@@ -1,7 +1,7 @@
 {
-  "name": "homura",
+  "name": "pyris",
   "version": "0.1.0",
-  "description": "Hono-compatible API surface and minimal runtime helpers for Homura",
+  "description": "Hono-compatible API surface and minimal runtime helpers for Pyris",
   "type": "module",
   "main": "./src/index.ts",
   "types": "./src/index.ts",

@@ -27,7 +27,7 @@ export type MiddlewareHandler<E extends Env = Env> = (
  * Hono-compatible application entry point.
  *
  * Route registrations on `Hono` instances are statically analyzed and
- * compiled ahead of time by the Rust `homura-compiler`.
+ * compiled ahead of time by the Rust `pyris-compiler`.
  */
 export class Hono<E extends Env = Env> {
   get(_path: string, ..._handlers: Array<Handler<E> | MiddlewareHandler<E>>): this {

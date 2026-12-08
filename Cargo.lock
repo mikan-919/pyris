@@ -3,12 +3,12 @@
 version = 4
 
 [[package]]
-name = "homura-cli"
+name = "pyris-cli"
 version = "0.1.0"
 dependencies = [
- "homura-compiler",
+ "pyris-compiler",
 ]
 
 [[package]]
-name = "homura-compiler"
+name = "pyris-compiler"
 version = "0.1.0"

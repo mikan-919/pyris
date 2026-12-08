@@ -1,8 +1,8 @@
-# Homura
+# Pyris
 
 **Hono-compatible, ahead-of-time compiled web framework powered by a Rust transpiler.**
 
-Homura lets you write standard [Hono](https://hono.dev/)-compatible TypeScript/JavaScript applications and compiles routing tables, middleware chains, and context helpers ahead of time into minimal, zero-overhead `fetch(req)` handlers.
+Pyris lets you write standard [Hono](https://hono.dev/)-compatible TypeScript/JavaScript applications and compiles routing tables, middleware chains, and context helpers ahead of time into minimal, zero-overhead `fetch(req)` handlers.
 
 ## Concept
 
@@ -13,12 +13,12 @@ Homura lets you write standard [Hono](https://hono.dev/)-compatible TypeScript/J
 ## Repository Layout
 
 ```text
-homura/
+pyris/
 ├── crates/
-│   ├── homura-compiler/   # Core Rust static analyzer, route compiler & JS/TS emitter
-│   └── homura-cli/        # `homura` CLI binary
+│   ├── pyris-compiler/    # Core Rust static analyzer, route compiler & JS/TS emitter
+│   └── pyris-cli/         # `pyris` CLI binary
 ├── packages/
-│   └── homura/            # Hono-compatible TypeScript API types & minimal runtime helpers
+│   └── pyris/             # Hono-compatible TypeScript API types & minimal runtime helpers
 └── examples/
     └── basic/             # Sample Hono-compatible application
 ```
@@ -29,7 +29,7 @@ homura/
 
 ```bash
 cargo test
-cargo run -p homura-cli -- --help
+cargo run -p pyris-cli -- --help
 ```
 
 ### TypeScript Workspace

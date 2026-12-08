@@ -2,12 +2,12 @@ use std::env;
 use std::process;
 
 fn print_help() {
-    println!("homura {}", env!("CARGO_PKG_VERSION"));
+    println!("pyris {}", env!("CARGO_PKG_VERSION"));
     println!("Ahead-of-time compiler for Hono-compatible applications\n");
     println!("USAGE:");
-    println!("  homura build <entry> [--out <dir>]");
-    println!("  homura --version");
-    println!("  homura --help");
+    println!("  pyris build <entry> [--out <dir>]");
+    println!("  pyris --version");
+    println!("  pyris --help");
 }
 
 fn main() {
@@ -18,14 +18,14 @@ fn main() {
             print_help();
         }
         Some("-V") | Some("--version") => {
-            println!("homura {}", env!("CARGO_PKG_VERSION"));
+            println!("pyris {}", env!("CARGO_PKG_VERSION"));
         }
         Some("build") => {
             let Some(entry) = args.get(1) else {
-                eprintln!("error: missing <entry> argument for `homura build`");
+                eprintln!("error: missing <entry> argument for `pyris build`");
                 process::exit(1);
             };
-            println!("homura: build pipeline initialized for `{entry}` (WIP)");
+            println!("pyris: build pipeline initialized for `{entry}` (WIP)");
         }
         Some(cmd) => {
             eprintln!("error: unknown command `{cmd}`");

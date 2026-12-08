@@ -1,8 +1,8 @@
 {
-  "name": "@homura/example-basic",
+  "name": "@pyris/example-basic",
   "private": true,
   "type": "module",
   "dependencies": {
-    "homura": "workspace:*"
+    "pyris": "workspace:*"
   }
 }

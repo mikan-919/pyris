@@ -1,12 +1,12 @@
 {
-  "name": "homura-workspace",
+  "name": "pyris-workspace",
   "private": true,
   "workspaces": [
     "packages/*",
     "examples/*"
   ],
   "scripts": {
-    "build:compiler": "cargo build --release -p homura-cli",
+    "build:compiler": "cargo build --release -p pyris-cli",
     "test:compiler": "cargo test --workspace"
   }
 }
