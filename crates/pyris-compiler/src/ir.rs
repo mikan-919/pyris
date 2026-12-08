@@ -1,6 +1,8 @@
-//! Intermediate Representation (IR) for statically extracted Hono routes.
+//! Intermediate Representation (IR) for statically extracted Hono applications.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+use crate::path::ParsedPath;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum HttpMethod {
     Get,
     Post,
@@ -10,10 +12,38 @@ pub enum HttpMethod {
     Options,
     Head,
     All,
+    Custom(String),
 }
 
 impl HttpMethod {
-    pub fn as_str(&self) -> &'static str {
+    pub fn from_method_name(name: &str) -> Option<Self> {
+        match name {
+            "get" => Some(Self::Get),
+            "post" => Some(Self::Post),
+            "put" => Some(Self::Put),
+            "delete" => Some(Self::Delete),
+            "patch" => Some(Self::Patch),
+            "options" => Some(Self::Options),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    pub fn from_http_verb(verb: &str) -> Self {
+        match verb.to_ascii_uppercase().as_str() {
+            "GET" => Self::Get,
+            "POST" => Self::Post,
+            "PUT" => Self::Put,
+            "DELETE" => Self::Delete,
+            "PATCH" => Self::Patch,
+            "OPTIONS" => Self::Options,
+            "HEAD" => Self::Head,
+            "ALL" => Self::All,
+            other => Self::Custom(other.to_string()),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Get => "GET",
             Self::Post => "POST",
@@ -23,27 +53,70 @@ impl HttpMethod {
             Self::Options => "OPTIONS",
             Self::Head => "HEAD",
             Self::All => "ALL",
+            Self::Custom(s) => s.as_str(),
         }
     }
 }
 
+/// A handler or middleware expression extracted as stripped JavaScript source.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RouteEntry {
-    pub method: HttpMethod,
-    pub path: String,
-    pub handler_name: String,
+pub struct HandlerExpr {
+    /// Unique hoisted identifier name (e.g. `__h_0`).
+    pub id: String,
+    /// JavaScript expression source code (TypeScript already stripped).
+    pub js_code: String,
 }
 
-impl RouteEntry {
-    pub fn new(
-        method: HttpMethod,
-        path: impl Into<String>,
-        handler_name: impl Into<String>,
-    ) -> Self {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteEntry {
+    /// Global registration order index (preserves Hono onion-model ordering).
+    pub order: usize,
+    pub method: HttpMethod,
+    pub path: ParsedPath,
+    pub handlers: Vec<HandlerExpr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MiddlewareEntry {
+    /// Global registration order index (preserves Hono onion-model ordering).
+    pub order: usize,
+    pub path: ParsedPath,
+    pub handlers: Vec<HandlerExpr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportKind {
+    Default,
+    Named(String),
+    None,
+}
+
+#[derive(Debug, Clone)]
+pub struct AppIR {
+    pub app_name: String,
+    pub strict: bool,
+    pub routes: Vec<RouteEntry>,
+    pub middlewares: Vec<MiddlewareEntry>,
+    pub not_found: Option<HandlerExpr>,
+    pub on_error: Option<HandlerExpr>,
+    /// Non-Hono statements (imports, helper functions, constants) preserved in output.
+    pub passthrough_imports: Vec<String>,
+    pub passthrough_stmts: Vec<String>,
+    pub export_kind: ExportKind,
+}
+
+impl AppIR {
+    pub fn new(app_name: impl Into<String>) -> Self {
         Self {
-            method,
-            path: path.into(),
-            handler_name: handler_name.into(),
+            app_name: app_name.into(),
+            strict: true,
+            routes: Vec::new(),
+            middlewares: Vec::new(),
+            not_found: None,
+            on_error: None,
+            passthrough_imports: Vec::new(),
+            passthrough_stmts: Vec::new(),
+            export_kind: ExportKind::None,
         }
     }
 }

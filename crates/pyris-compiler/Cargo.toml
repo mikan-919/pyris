@@ -8,3 +8,10 @@ repository.workspace = true
 description = "Ahead-of-time Rust compiler for Hono-compatible applications"
 
 [dependencies]
+oxc_allocator = "0.162.0"
+oxc_ast = "0.162.0"
+oxc_codegen = "0.162.0"
+oxc_parser = "0.162.0"
+oxc_semantic = "0.162.0"
+oxc_span = "0.162.0"
+oxc_transformer = "0.162.0"
