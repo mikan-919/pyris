@@ -10,6 +10,12 @@ pub enum PathSegment {
         regex: Option<String>,
         optional: bool,
     },
+    /// Compound segment mixing literals and one or more `:param` placeholders,
+    /// e.g. `:name.:ext` or `item-:id{[0-9]+}`.
+    Compound {
+        regex: String,
+        param_names: Vec<String>,
+    },
     /// Wildcard segment `*` matching remaining path segments.
     Wildcard,
 }
@@ -52,8 +58,10 @@ fn match_segments(pattern: &[PathSegment], target: &[PathSegment]) -> bool {
             let head_compatible = match (p, t) {
                 (PathSegment::Static(a), PathSegment::Static(b)) => a == b,
                 (PathSegment::Static(_), PathSegment::Param { .. }) => true,
+                (PathSegment::Static(_), PathSegment::Compound { .. }) => true,
                 (PathSegment::Static(_), PathSegment::Wildcard) => true,
                 (PathSegment::Param { .. }, _) => true,
+                (PathSegment::Compound { .. }, _) => true,
                 (PathSegment::Wildcard, _) => true,
             };
             if !head_compatible {
@@ -129,9 +137,8 @@ pub fn parse_path(raw: &str) -> Result<ParsedPath, String> {
     for part in split_segments(trimmed)? {
         if part == "*" {
             segments.push(PathSegment::Wildcard);
-        } else if let Some(rest) = part.strip_prefix(':') {
-            let seg = parse_param_segment(rest)?;
-            segments.push(seg);
+        } else if part.contains(':') {
+            segments.push(parse_param_or_compound_segment(part)?);
         } else {
             segments.push(PathSegment::Static(part.to_string()));
         }
@@ -178,6 +185,93 @@ fn split_segments(input: &str) -> Result<Vec<&str>, String> {
     }
 
     Ok(parts)
+}
+
+fn parse_param_or_compound_segment(part: &str) -> Result<PathSegment, String> {
+    // Simple full-segment `:name`, `:name?`, or `:name{regex}`
+    if let Some(rest) = part.strip_prefix(':') {
+        if !rest.contains(':') {
+            // Check if there are trailing literals outside `{...}` (e.g. `:id.json`)
+            let has_trailing_lit = if rest.contains('{') {
+                if let Some(close) = rest.rfind('}') {
+                    let after = &rest[close + 1..];
+                    !after.is_empty() && after != "?"
+                } else {
+                    false
+                }
+            } else {
+                let without_opt = rest.strip_suffix('?').unwrap_or(rest);
+                without_opt
+                    .chars()
+                    .any(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+            };
+            if !has_trailing_lit {
+                return parse_param_segment(rest);
+            }
+        }
+    }
+
+    // Compound segment: e.g. `:name.:ext`, `item-:id{[0-9]+}`, `:id.json`
+    let bytes = part.as_bytes();
+    let mut i = 0;
+    let mut regex = String::new();
+    let mut param_names = Vec::new();
+
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            i += 1;
+            let name_start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+            {
+                i += 1;
+            }
+            if i == name_start {
+                return Err(format!("Empty parameter name in segment `{part}`"));
+            }
+            let name = &part[name_start..i];
+            param_names.push(name.to_string());
+
+            if i < bytes.len() && bytes[i] == b'{' {
+                i += 1;
+                let re_start = i;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'{' {
+                        depth += 1;
+                    } else if bytes[i] == b'}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                if depth != 0 {
+                    return Err(format!("Unclosed `{{` in segment `{part}`"));
+                }
+                let re_body = &part[re_start..i];
+                i += 1; // skip '}'
+                regex.push('(');
+                regex.push_str(re_body);
+                regex.push(')');
+            } else {
+                regex.push_str("([^/]+)");
+            }
+        } else {
+            let ch = part[i..].chars().next().unwrap();
+            if matches!(
+                ch,
+                '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\'
+            ) {
+                regex.push('\\');
+            }
+            regex.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    Ok(PathSegment::Compound { regex, param_names })
 }
 
 fn parse_param_segment(rest: &str) -> Result<PathSegment, String> {

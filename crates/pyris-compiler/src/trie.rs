@@ -21,9 +21,17 @@ pub struct ParamBranch {
     pub child: TrieNode,
 }
 
+#[derive(Debug, Clone)]
+pub struct CompoundBranch {
+    pub param_names: Vec<String>,
+    pub regex_idx: usize,
+    pub child: TrieNode,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TrieNode {
     pub static_children: BTreeMap<String, TrieNode>,
+    pub compound_children: Vec<CompoundBranch>,
     pub param_children: Vec<ParamBranch>,
     pub wildcard_routes: Vec<TrieRoute>,
     pub terminal_routes: Vec<TrieRoute>,
@@ -76,6 +84,24 @@ impl TrieNode {
                     });
                 }
             }
+            PathSegment::Compound { regex, param_names } => {
+                let regex_idx = regex_map[regex];
+                if let Some(existing) = self
+                    .compound_children
+                    .iter_mut()
+                    .find(|b| b.regex_idx == regex_idx && b.param_names == *param_names)
+                {
+                    existing.child.insert(&segments[1..], route, regex_map);
+                } else {
+                    let mut child = TrieNode::default();
+                    child.insert(&segments[1..], route, regex_map);
+                    self.compound_children.push(CompoundBranch {
+                        param_names: param_names.clone(),
+                        regex_idx,
+                        child,
+                    });
+                }
+            }
             PathSegment::Wildcard => {
                 self.wildcard_routes.push(route);
             }
@@ -84,6 +110,7 @@ impl TrieNode {
 
     pub fn is_empty(&self) -> bool {
         self.static_children.is_empty()
+            && self.compound_children.is_empty()
             && self.param_children.is_empty()
             && self.wildcard_routes.is_empty()
             && self.terminal_routes.is_empty()
@@ -113,7 +140,9 @@ fn emit_node(
     params: &mut Vec<(String, String)>,
     emit_return: &dyn Fn(&mut String, &str, &[String], bool),
 ) {
-    let has_children = !node.static_children.is_empty() || !node.param_children.is_empty();
+    let has_children = !node.static_children.is_empty()
+        || !node.compound_children.is_empty()
+        || !node.param_children.is_empty();
 
     // If this node has terminal routes (exact end of path reached)
     if !node.terminal_routes.is_empty() {
@@ -124,6 +153,9 @@ fn emit_node(
             format!("{pos_expr} === -1")
         };
         out.push_str(&format!("{indent}if ({end_cond}) {{\n"));
+        out.push_str(&format!(
+            "{indent}  const c = new __PyrisContext(request, pathname, env, executionCtx);\n"
+        ));
         emit_params(out, &format!("{indent}  "), params);
         emit_return(out, &format!("{indent}  "), &route.chain, route.head_aware);
         out.push_str(&format!("{indent}}}\n"));
@@ -174,6 +206,33 @@ fn emit_node(
             out.push_str(&format!("{inner}}}\n"));
         }
 
+        // 1.5. Compound segment branches (e.g. `:name.:ext`, `item-:id`)
+        for (c_idx, branch) in node.compound_children.iter().enumerate() {
+            let match_var = format!("__cm_{depth}_{c_idx}");
+            out.push_str(&format!(
+                "{inner}const {match_var} = __re_{}.exec({seg_var});\n",
+                branch.regex_idx
+            ));
+            out.push_str(&format!("{inner}if ({match_var} !== null) {{\n"));
+            let pushed = branch.param_names.len();
+            for (p_i, pname) in branch.param_names.iter().enumerate() {
+                params.push((pname.clone(), format!("{match_var}[{}]", p_i + 1)));
+            }
+            emit_node(
+                out,
+                &branch.child,
+                depth + 1,
+                &next_pos_var,
+                &format!("{inner}  "),
+                params,
+                emit_return,
+            );
+            for _ in 0..pushed {
+                params.pop();
+            }
+            out.push_str(&format!("{inner}}}\n"));
+        }
+
         // 2. Parameterized child branches (regex-constrained first or in registration order)
         for branch in &node.param_children {
             let cond = match branch.regex_idx {
@@ -202,6 +261,9 @@ fn emit_node(
     if !node.wildcard_routes.is_empty() {
         let route = &node.wildcard_routes[0];
         out.push_str(&format!("{indent}{{\n"));
+        out.push_str(&format!(
+            "{indent}  const c = new __PyrisContext(request, pathname, env, executionCtx);\n"
+        ));
         emit_params(out, &format!("{indent}  "), params);
         emit_return(out, &format!("{indent}  "), &route.chain, route.head_aware);
         out.push_str(&format!("{indent}}}\n"));

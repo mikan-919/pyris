@@ -59,13 +59,16 @@ pub fn generate_esm(app: &AppIR) -> String {
 
     // 3. Hoisted handler & middleware functions
     let mut emitted_handlers = HashMap::<String, ()>::new();
+    let mut handler_code_map = HashMap::<String, String>::new();
     for mw in &app.middlewares {
         for h in &mw.handlers {
+            handler_code_map.insert(h.id.clone(), h.js_code.clone());
             emit_handler(&mut out, h, &mut emitted_handlers);
         }
     }
     for route in &app.routes {
         for h in &route.handlers {
+            handler_code_map.insert(h.id.clone(), h.js_code.clone());
             emit_handler(&mut out, h, &mut emitted_handlers);
         }
     }
@@ -76,15 +79,19 @@ pub fn generate_esm(app: &AppIR) -> String {
         emit_handler(&mut out, oe, &mut emitted_handlers);
     }
 
-    // 4. Hoisted regexes for `:param{regex}` constraints
+    // 4. Hoisted regexes for `:param{regex}` and compound segments (`:name.:ext`)
     let mut regex_table: Vec<String> = Vec::new();
     let mut regex_map: HashMap<String, usize> = HashMap::new();
     for route in &app.routes {
         for seg in &route.path.segments {
-            if let PathSegment::Param {
-                regex: Some(re), ..
-            } = seg
-            {
+            let maybe_re = match seg {
+                PathSegment::Param {
+                    regex: Some(re), ..
+                } => Some(re),
+                PathSegment::Compound { regex, .. } => Some(regex),
+                _ => None,
+            };
+            if let Some(re) = maybe_re {
                 if !regex_map.contains_key(re) {
                     let idx = regex_table.len();
                     regex_table.push(re.clone());
@@ -132,7 +139,7 @@ pub fn generate_esm(app: &AppIR) -> String {
         out.push_str(DYNAMIC_FALLBACK_RUNTIME_JS);
         out.push_str("\nconst __pyris_dyn = new __PyrisFallbackRouter();\n\n");
     }
-    emit_fetch_function(&mut out, app, &regex_map);
+    emit_fetch_function(&mut out, app, &regex_map, &handler_code_map);
 
     // 8. Exported app object with `fetch` and `request`
     if app.dynamic_stmts.is_empty() {
@@ -204,7 +211,89 @@ fn build_route_chain(app: &AppIR, routes: &[&RouteEntry]) -> Vec<String> {
     items.into_iter().map(|(_, id)| id).collect()
 }
 
-fn emit_chain_return(out: &mut String, indent: &str, chain: &[String], head_aware: bool) {
+/// Detects trivial zero-middleware arrow handlers like `(c) => c.text("ok")` or
+/// `(c) => c.json({ ok: true })` that never read `c.req`/`c.env`/`c.var`, allowing
+/// complete elimination of `__PyrisContext` allocation on the hot path.
+fn try_inline_trivial_response(js_code: &str) -> Option<String> {
+    let trimmed = js_code.trim();
+    // Match `(c) => c.<method>(<arg>)` or `c => c.<method>(<arg>)`
+    let (param, body) = trimmed.split_once("=>")?;
+    let param = param.trim();
+    let param_name = param
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(param)
+        .trim();
+    if param_name.is_empty()
+        || !param_name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
+    {
+        return None;
+    }
+
+    let body = body.trim();
+    if body.starts_with('{') {
+        return None;
+    }
+
+    let prefix_text = format!("{param_name}.text(");
+    let prefix_json = format!("{param_name}.json(");
+    let prefix_html = format!("{param_name}.html(");
+
+    let (kind, inner) = if let Some(rest) = body.strip_prefix(&prefix_text) {
+        ("text", rest.strip_suffix(')')?)
+    } else if let Some(rest) = body.strip_prefix(&prefix_json) {
+        ("json", rest.strip_suffix(')')?)
+    } else if let Some(rest) = body.strip_prefix(&prefix_html) {
+        ("html", rest.strip_suffix(')')?)
+    } else {
+        return None;
+    };
+
+    // Must be single argument (no top-level comma for custom status/headers)
+    // and must not reference `c.` inside the argument expression.
+    if has_top_level_comma(inner) || inner.contains(&format!("{param_name}.")) {
+        return None;
+    }
+
+    match kind {
+        "text" => Some(format!("new Response({inner})")),
+        "json" => Some(format!("new Response(JSON.stringify({inner}), __JSON_200)")),
+        "html" => Some(format!("new Response({inner}, __HTML_200)")),
+        _ => None,
+    }
+}
+
+fn has_top_level_comma(s: &str) -> bool {
+    let mut depth = 0usize;
+    let mut in_str: Option<char> = None;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = in_str {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_str = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' | '`' => in_str = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn emit_chain_return_with_ctx(out: &mut String, indent: &str, chain: &[String], head_aware: bool) {
     let head_arg = if head_aware { "__isHead" } else { "false" };
     if chain.len() == 1 {
         let h = &chain[0];
@@ -219,7 +308,50 @@ fn emit_chain_return(out: &mut String, indent: &str, chain: &[String], head_awar
     }
 }
 
-fn emit_fetch_function(out: &mut String, app: &AppIR, regex_map: &HashMap<String, usize>) {
+fn emit_chain_return(out: &mut String, indent: &str, chain: &[String], head_aware: bool) {
+    let head_arg = if head_aware { "__isHead" } else { "false" };
+    if chain.len() == 1 {
+        let h = &chain[0];
+        out.push_str(&format!(
+            "{indent}{{ const c = new __PyrisContext(request, pathname, env, executionCtx); return __pyris_single({h}(c, __pyris_noop_next), c, {head_arg}); }}\n"
+        ));
+    } else {
+        let arr = chain.join(", ");
+        out.push_str(&format!(
+            "{indent}{{ const c = new __PyrisContext(request, pathname, env, executionCtx); return __pyris_compose_head([{arr}], c, {head_arg}); }}\n"
+        ));
+    }
+}
+
+fn emit_static_chain_return(
+    out: &mut String,
+    chain: &[String],
+    head_aware: bool,
+    handler_code_map: &HashMap<String, String>,
+) {
+    if chain.len() == 1 {
+        if let Some(code) = handler_code_map.get(&chain[0]) {
+            if let Some(inlined) = try_inline_trivial_response(code) {
+                if head_aware {
+                    out.push_str(&format!(
+                        "return __isHead ? __pyris_to_head({inlined}) : {inlined};\n"
+                    ));
+                } else {
+                    out.push_str(&format!("return {inlined};\n"));
+                }
+                return;
+            }
+        }
+    }
+    emit_chain_return(out, "", chain, head_aware);
+}
+
+fn emit_fetch_function(
+    out: &mut String,
+    app: &AppIR,
+    regex_map: &HashMap<String, usize>,
+    handler_code_map: &HashMap<String, String>,
+) {
     out.push_str("function __pyris_fetch(request, env, executionCtx) {\n");
     out.push_str("  const __url = request.url;\n");
     out.push_str("  const __pathStart = __url.indexOf(\"/\", __url.indexOf(\"://\") + 3);\n");
@@ -233,7 +365,6 @@ fn emit_fetch_function(out: &mut String, app: &AppIR, regex_map: &HashMap<String
     }
 
     out.push_str("  const method = request.method;\n");
-    out.push_str("  const c = new __PyrisContext(request, pathname, env, executionCtx);\n");
     out.push_str("  try {\n");
 
     let mut static_by_method: BTreeMap<String, BTreeMap<String, Vec<&RouteEntry>>> =
@@ -313,7 +444,12 @@ fn emit_fetch_function(out: &mut String, app: &AppIR, regex_map: &HashMap<String
                 for (path, entries) in &merged_static {
                     let chain = build_route_chain(app, entries);
                     out.push_str(&format!("          case {path:?}: "));
-                    emit_chain_return(out, "", &chain, has_get && !has_head && m == "GET");
+                    emit_static_chain_return(
+                        out,
+                        &chain,
+                        has_get && !has_head && m == "GET",
+                        handler_code_map,
+                    );
                 }
                 out.push_str("        }\n");
                 out.push_str("        break;\n");
@@ -327,7 +463,7 @@ fn emit_fetch_function(out: &mut String, app: &AppIR, regex_map: &HashMap<String
             for (path, entries) in &all_static {
                 let chain = build_route_chain(app, entries);
                 out.push_str(&format!("          case {path:?}: "));
-                emit_chain_return(out, "", &chain, false);
+                emit_static_chain_return(out, &chain, false, handler_code_map);
             }
             out.push_str("        }\n");
             out.push_str("        break;\n");
@@ -373,7 +509,7 @@ fn emit_fetch_function(out: &mut String, app: &AppIR, regex_map: &HashMap<String
             out.push_str("    switch (__m) {\n");
             for (m, root) in &method_tries {
                 out.push_str(&format!("      case {m:?}: {{\n"));
-                emit_trie(out, root, "        ", &emit_chain_return);
+                emit_trie(out, root, "        ", &emit_chain_return_with_ctx);
                 out.push_str("        break;\n");
                 out.push_str("      }\n");
             }
@@ -394,7 +530,7 @@ fn emit_fetch_function(out: &mut String, app: &AppIR, regex_map: &HashMap<String
                     );
                 }
                 out.push_str("      default: {\n");
-                emit_trie(out, &all_root, "        ", &emit_chain_return);
+                emit_trie(out, &all_root, "        ", &emit_chain_return_with_ctx);
                 out.push_str("        break;\n");
                 out.push_str("      }\n");
             }
@@ -402,7 +538,7 @@ fn emit_fetch_function(out: &mut String, app: &AppIR, regex_map: &HashMap<String
         }
     }
 
-    // 3. Hybrid dynamic fallback + 404 fallback (still executes global `*` middleware if present)
+    // 3. Hybrid dynamic fallback + 404 fallback (still executes scoped & global middlewares)
     let mut global_mws: Vec<(usize, String)> = Vec::new();
     for mw in &app.middlewares {
         if mw.path.raw == "*" || mw.path.raw == "/*" {
@@ -416,22 +552,26 @@ fn emit_fetch_function(out: &mut String, app: &AppIR, regex_map: &HashMap<String
 
     if !app.dynamic_stmts.is_empty() {
         let head_arg = if has_get && !has_head { "__isHead" } else { "false" };
+        out.push_str("    const __dynC = new __PyrisContext(request, pathname, env, executionCtx);\n");
         out.push_str(&format!(
-            "    const __dynRes = __pyris_dyn.dispatch(__m, pathname, c, {head_arg}, [{}]);\n",
+            "    const __dynRes = __pyris_dyn.dispatch(__m, pathname, __dynC, {head_arg}, [{}]);\n",
             global_mw_ids.join(", ")
         ));
         out.push_str("    if (__dynRes !== null) return __dynRes;\n");
     }
 
     if global_mw_ids.is_empty() && app.middlewares.is_empty() {
-        out.push_str("    return __pyris_not_found(c);\n");
+        if app.not_found.is_none() {
+            out.push_str("    return new Response(\"404 Not Found\", { status: 404 });\n");
+        } else {
+            out.push_str("    return __pyris_not_found(new __PyrisContext(request, pathname, env, executionCtx));\n");
+        }
     } else if app.middlewares.iter().all(|m| m.path.raw == "*" || m.path.raw == "/*") {
         out.push_str(&format!(
-            "    return __pyris_compose_head([{}], c, false);\n",
+            "    return __pyris_compose_head([{}], new __PyrisContext(request, pathname, env, executionCtx), false);\n",
             global_mw_ids.join(", ")
         ));
     } else {
-        // Collect all middlewares matching `pathname` in registration order (supports scoped OPTIONS/404 like hono/cors)
         out.push_str("    const __nfMws = [];\n");
         let mut sorted_mws: Vec<_> = app.middlewares.iter().collect();
         sorted_mws.sort_by_key(|m| m.order);
@@ -456,11 +596,16 @@ fn emit_fetch_function(out: &mut String, app: &AppIR, regex_map: &HashMap<String
                 ));
             }
         }
-        out.push_str("    return __nfMws.length === 0 ? __pyris_not_found(c) : __pyris_compose_head(__nfMws, c, false);\n");
+        if app.not_found.is_none() {
+            out.push_str("    return __nfMws.length === 0 ? new Response(\"404 Not Found\", { status: 404 }) : __pyris_compose_head(__nfMws, new __PyrisContext(request, pathname, env, executionCtx), false);\n");
+        } else {
+            out.push_str("    const __nfC = new __PyrisContext(request, pathname, env, executionCtx);\n");
+            out.push_str("    return __nfMws.length === 0 ? __pyris_not_found(__nfC) : __pyris_compose_head(__nfMws, __nfC, false);\n");
+        }
     }
 
     out.push_str("  } catch (err) {\n");
-    out.push_str("    return __pyris_on_error(err, c);\n");
+    out.push_str("    return __pyris_on_error(err, new __PyrisContext(request, pathname, env, executionCtx));\n");
     out.push_str("  }\n");
     out.push_str("}\n");
 }
@@ -470,19 +615,55 @@ const __TEXT_200 = { status: 200, headers: { "content-type": "text/plain; charse
 const __JSON_200 = { status: 200, headers: { "content-type": "application/json; charset=UTF-8" } };
 const __HTML_200 = { status: 200, headers: { "content-type": "text/html; charset=UTF-8" } };
 
+function __pyris_decode(v) {
+  if (v === undefined || v.indexOf("%") === -1) return v;
+  try { return decodeURIComponent(v); } catch { return v; }
+}
+
 class __PyrisRequest {
   constructor(raw, path, params) {
     this.raw = raw;
     this.path = path;
     this._p = params;
     this._url = null;
+    this._validated = null;
+    this.bodyCache = {};
   }
   get method() { return this.raw.method; }
   get url() { return this.raw.url; }
   param(key) {
     const p = this._p;
-    if (key === undefined) return p ? { ...p } : {};
-    return p ? p[key] : undefined;
+    if (key === undefined) {
+      if (!p) return {};
+      const out = {};
+      for (const k in p) out[k] = __pyris_decode(p[k]);
+      return out;
+    }
+    return p ? __pyris_decode(p[key]) : undefined;
+  }
+  addValidatedData(target, data) {
+    if (this._validated === null) this._validated = {};
+    this._validated[target] = data;
+  }
+  valid(target) {
+    return this._validated ? this._validated[target] : undefined;
+  }
+  async parseBody() {
+    const ct = this.raw.headers.get("content-type") || "";
+    const out = {};
+    if (ct.includes("multipart/form-data") || ct.includes("application/x-www-form-urlencoded")) {
+      const fd = this.bodyCache.formData ? await this.bodyCache.formData : await this.raw.formData();
+      this.bodyCache.formData = fd;
+      fd.forEach((value, key) => {
+        if (key in out) {
+          if (Array.isArray(out[key])) out[key].push(value);
+          else out[key] = [out[key], value];
+        } else {
+          out[key] = value;
+        }
+      });
+    }
+    return out;
   }
   _searchParams() {
     if (this._url === null) this._url = new URL(this.raw.url);

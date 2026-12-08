@@ -1,7 +1,10 @@
+use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
+use std::thread;
+use std::time::{Duration, SystemTime};
 
 use pyris_compiler::{CompileOptions, compile_file};
 
@@ -9,7 +12,7 @@ fn print_help() {
     println!("pyris {}", env!("CARGO_PKG_VERSION"));
     println!("Ahead-of-time compiler for Hono-compatible applications\n");
     println!("USAGE:");
-    println!("  pyris build <entry> [-o|--out <file>] [--strict] [--inspect]");
+    println!("  pyris build <entry> [-o|--out <file>] [--strict] [--inspect] [--watch]");
     println!("  pyris --version");
     println!("  pyris --help");
 }
@@ -40,6 +43,7 @@ fn run_build(args: &[String]) {
     let mut out_path: Option<PathBuf> = None;
     let mut strict = false;
     let mut inspect = false;
+    let mut watch = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -54,6 +58,7 @@ fn run_build(args: &[String]) {
             }
             "--strict" => strict = true,
             "--inspect" => inspect = true,
+            "-w" | "--watch" => watch = true,
             arg if arg.starts_with('-') => {
                 eprintln!("error: unknown option `{arg}`");
                 process::exit(1);
@@ -76,8 +81,42 @@ fn run_build(args: &[String]) {
     };
 
     let options = CompileOptions { strict };
+    let ok = build_once(&entry_path, out_path.as_deref(), &options, inspect);
+    if !watch {
+        if !ok {
+            process::exit(1);
+        }
+        return;
+    }
 
-    match compile_file(&entry_path, &options) {
+    let watch_root = entry_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    println!(
+        "pyris: watching `{}` for changes (Ctrl+C to stop)...",
+        watch_root.display()
+    );
+
+    let mut prev = snapshot_mtimes(&watch_root);
+    loop {
+        thread::sleep(Duration::from_millis(200));
+        let next = snapshot_mtimes(&watch_root);
+        if next != prev {
+            prev = next;
+            let _ = build_once(&entry_path, out_path.as_deref(), &options, inspect);
+        }
+    }
+}
+
+fn build_once(
+    entry_path: &Path,
+    out_path: Option<&Path>,
+    options: &CompileOptions,
+    inspect: bool,
+) -> bool {
+    match compile_file(entry_path, options) {
         Ok(result) => {
             for diag in &result.diagnostics {
                 eprintln!("{diag}");
@@ -112,13 +151,13 @@ fn run_build(args: &[String]) {
                                 "error: failed to create output directory `{}`: {err}",
                                 parent.display()
                             );
-                            process::exit(1);
+                            return false;
                         }
                     }
                 }
-                if let Err(err) = fs::write(&out, &result.code) {
+                if let Err(err) = fs::write(out, &result.code) {
                     eprintln!("error: failed to write `{}`: {err}", out.display());
-                    process::exit(1);
+                    return false;
                 }
                 println!(
                     "pyris: compiled `{}` -> `{}` ({} routes, {} middlewares)",
@@ -130,12 +169,45 @@ fn run_build(args: &[String]) {
             } else if !inspect {
                 print!("{}", result.code);
             }
+            true
         }
         Err(diags) => {
             for diag in diags {
                 eprintln!("{diag}");
             }
-            process::exit(1);
+            false
+        }
+    }
+}
+
+fn snapshot_mtimes(root: &Path) -> HashMap<PathBuf, SystemTime> {
+    let mut map = HashMap::new();
+    collect_mtimes(root, &mut map);
+    map
+}
+
+fn collect_mtimes(dir: &Path, out: &mut HashMap<PathBuf, SystemTime>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if matches!(name, "dist" | "node_modules" | "target" | ".git") {
+            continue;
+        }
+        if path.is_dir() {
+            collect_mtimes(&path, out);
+        } else if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+            if matches!(ext, "ts" | "tsx" | "mts" | "js" | "mjs") {
+                if let Ok(meta) = fs::metadata(&path) {
+                    if let Ok(mtime) = meta.modified() {
+                        out.insert(path, mtime);
+                    }
+                }
+            }
         }
     }
 }

@@ -1,0 +1,9 @@
+name = "pyris-worker-example"
+main = "dist/index.js"
+compatibility_date = "2026-12-01"
+
+[build]
+command = "pyris build src/index.ts -o dist/index.js"
+
+[vars]
+APP_ENV = "production"

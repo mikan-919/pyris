@@ -1,0 +1,69 @@
+import { describe, expect, test } from "bun:test";
+import app from "./dist/hono-api.js";
+
+describe("Pyris Step 1: Real-world Hono API compatibility", () => {
+  test("hono/validator validates JSON and populates c.req.valid()", async () => {
+    const bad = await app.request("/validated", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title: "" }),
+    });
+    expect(bad.status).toBe(400);
+    expect(await bad.json()).toEqual({ error: "title required" });
+
+    const ok = await app.request("/validated", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title: "  Pyris  " }),
+    });
+    expect(ok.status).toBe(201);
+    expect(await ok.json()).toEqual({ saved: "Pyris" });
+  });
+
+  test("hono/cookie setCookie, getCookie, and deleteCookie", async () => {
+    const s = await app.request("/cookie/set");
+    expect(s.status).toBe(200);
+    expect(s.headers.get("set-cookie")).toContain("session=abc123");
+    expect(s.headers.get("set-cookie")).toContain("HttpOnly");
+
+    const r = await app.request("/cookie/read", {
+      headers: { cookie: "session=abc123; other=1" },
+    });
+    expect(await r.json()).toEqual({ session: "abc123" });
+
+    const d = await app.request("/cookie/delete");
+    expect(d.status).toBe(200);
+    expect(d.headers.get("set-cookie")).toContain("Max-Age=0");
+  });
+
+  test("c.req.parseBody() parses application/x-www-form-urlencoded", async () => {
+    const res = await app.request("/form", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: "user=mikan&role=admin",
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ user: "mikan", role: "admin" });
+  });
+
+  test("URL-encoded path params are automatically decoded", async () => {
+    const r1 = await app.request("/greet/hello%20world");
+    expect(await r1.text()).toBe("hi hello world");
+
+    const r2 = await app.request("/greet/%E3%81%93%E3%82%93%E3%81%AB%E3%81%A1%E3%81%AF");
+    expect(await r2.text()).toBe("hi こんにちは");
+  });
+
+  test("compound segments: /files/:name.:ext and /items/item-:id{[0-9]+}", async () => {
+    const f = await app.request("/files/report.pdf");
+    expect(f.status).toBe(200);
+    expect(await f.json()).toEqual({ name: "report", ext: "pdf" });
+
+    const ok = await app.request("/items/item-42");
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ itemId: 42 });
+
+    const miss = await app.request("/items/item-abc");
+    expect(miss.status).toBe(404);
+  });
+});
