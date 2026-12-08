@@ -1,0 +1,29 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "pyris-workspace",
+      "devDependencies": {
+        "hono": "^5.0.0",
+      },
+    },
+    "examples/basic": {
+      "name": "@pyris/example-basic",
+      "dependencies": {
+        "pyris": "workspace:*",
+      },
+    },
+    "packages/pyris": {
+      "name": "pyris",
+      "version": "0.1.0",
+    },
+  },
+  "packages": {
+    "@pyris/example-basic": ["@pyris/example-basic@workspace:examples/basic"],
+
+    "hono": ["hono@5.0.0", "", {}, "sha512-+EP4+PFiq78pifh+iQKBQFkavoP37i+ZAPaV1cVdU+fpBRe25Sp1M2pwZb01Ixt5d3GL5Hndtv9V9pGHgw7hxw=="],
+
+    "pyris": ["pyris@workspace:packages/pyris"],
+  }
+}

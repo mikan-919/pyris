@@ -1,0 +1,49 @@
+import type { Plugin } from "vite";
+import { spawnSync } from "node:child_process";
+
+export type PyrisVitePluginOptions = {
+  /** Path to the `pyris` CLI binary (defaults to `"pyris"` on PATH). */
+  bin?: string;
+  /** Fail build if any dynamic fallback warning (`W001`) is emitted. */
+  strict?: boolean;
+  /** Regex matching Hono entry files to compile ahead of time. */
+  filter?: RegExp;
+};
+
+/**
+ * Vite / Rolldown plugin that ahead-of-time compiles Hono-compatible entry files with `pyris`.
+ */
+export function pyrisVitePlugin(options: PyrisVitePluginOptions = {}): Plugin {
+  const bin = options.bin ?? "pyris";
+  const filter = options.filter ?? /\.hono\.(ts|tsx|js|mjs)$/;
+
+  return {
+    name: "vite-plugin-pyris",
+    enforce: "pre",
+    load(id: string) {
+      const cleanId = id.split("?")[0] ?? id;
+      if (!filter.test(cleanId)) return null;
+
+      const args = ["build", cleanId];
+      if (options.strict) args.push("--strict");
+
+      const res = spawnSync(bin, args, { encoding: "utf8" });
+      if (res.error) {
+        this.error(`Failed to execute \`${bin}\`: ${res.error.message}`);
+      }
+      if (res.status !== 0) {
+        this.error(`pyris build failed for ${cleanId}:\n${res.stderr}`);
+      }
+      if (res.stderr && res.stderr.trim().length > 0) {
+        this.warn(res.stderr.trim());
+      }
+
+      return {
+        code: res.stdout,
+        map: null,
+      };
+    },
+  };
+}
+
+export default pyrisVitePlugin;
