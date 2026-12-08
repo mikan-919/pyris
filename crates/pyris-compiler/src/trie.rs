@@ -62,26 +62,26 @@ impl TrieNode {
                 regex,
                 optional,
             } => {
-                if *optional {
-                    // Branch A: optional segment omitted
-                    self.insert(&segments[1..], route.clone(), regex_map);
-                }
-                // Branch B: segment present
+                // Branch A: segment present (inserted first so left-to-right greedy order matches Hono)
                 let regex_idx = regex.as_ref().map(|r| regex_map[r]);
                 if let Some(existing) = self
                     .param_children
                     .iter_mut()
                     .find(|b| b.param_name == *name && b.regex_idx == regex_idx)
                 {
-                    existing.child.insert(&segments[1..], route, regex_map);
+                    existing.child.insert(&segments[1..], route.clone(), regex_map);
                 } else {
                     let mut child = TrieNode::default();
-                    child.insert(&segments[1..], route, regex_map);
+                    child.insert(&segments[1..], route.clone(), regex_map);
                     self.param_children.push(ParamBranch {
                         param_name: name.clone(),
                         regex_idx,
                         child,
                     });
+                }
+                // Branch B: optional segment omitted
+                if *optional {
+                    self.insert(&segments[1..], route, regex_map);
                 }
             }
             PathSegment::Compound { regex, param_names } => {
