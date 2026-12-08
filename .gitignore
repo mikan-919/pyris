@@ -1,0 +1,17 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# JavaScript / TypeScript / Bun
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Environment & Editor
+.env
+.env.*
+.DS_Store
+*.swp
+*.swo
+.vscode/*
+!.vscode/settings.json

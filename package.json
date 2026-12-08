@@ -1,0 +1,12 @@
+{
+  "name": "homura-workspace",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "examples/*"
+  ],
+  "scripts": {
+    "build:compiler": "cargo build --release -p homura-cli",
+    "test:compiler": "cargo test --workspace"
+  }
+}

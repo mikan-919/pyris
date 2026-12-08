@@ -1,0 +1,15 @@
+[package]
+name = "homura-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "CLI for the Homura Hono-compatible ahead-of-time compiler"
+
+[[bin]]
+name = "homura"
+path = "src/main.rs"
+
+[dependencies]
+homura-compiler = { path = "../homura-compiler" }

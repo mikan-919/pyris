@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/homura-compiler",
+    "crates/homura-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["mikan-919"]
+repository = "https://github.com/mikan-919/homura"

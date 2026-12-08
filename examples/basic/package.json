@@ -1,0 +1,8 @@
+{
+  "name": "@homura/example-basic",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "homura": "workspace:*"
+  }
+}
