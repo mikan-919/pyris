@@ -110,6 +110,7 @@ struct Analyzer<'a> {
     imported_idents: HashMap<String, (usize, String, ImportedName)>,
     consumed_import_indices: HashSet<usize>,
     passthrough_stmts: Vec<String>,
+    dynamic_stmts: Vec<String>,
     exported_apps: HashMap<String, String>, // export name ("default" or named) -> local app var
     exported_app: Option<(String, ExportKind)>,
     diagnostics: Vec<Diagnostic>,
@@ -129,6 +130,7 @@ impl<'a> Analyzer<'a> {
             imported_idents: HashMap::new(),
             consumed_import_indices: HashSet::new(),
             passthrough_stmts: Vec::new(),
+            dynamic_stmts: Vec::new(),
             exported_apps: HashMap::new(),
             exported_app: None,
             diagnostics: Vec::new(),
@@ -308,14 +310,32 @@ impl<'a> Analyzer<'a> {
             Statement::ExpressionStatement(expr_stmt) => {
                 if !self.try_handle_call_chain(&expr_stmt.expression) {
                     let sp = expr_stmt.span();
-                    self.passthrough_stmts
-                        .push(self.slice(sp.start, sp.end).to_string());
+                    let text = self.slice(sp.start, sp.end).to_string();
+                    if self.references_known_app(&text) {
+                        self.diagnostics.push(Diagnostic::warning(
+                            "W001",
+                            "Dynamic Hono registration detected; routing this statement via hybrid runtime fallback",
+                            Some((sp.start, sp.end)),
+                        ));
+                        self.dynamic_stmts.push(text);
+                    } else {
+                        self.passthrough_stmts.push(text);
+                    }
                 }
             }
             other => {
                 let sp = other.span();
-                self.passthrough_stmts
-                    .push(self.slice(sp.start, sp.end).to_string());
+                let text = self.slice(sp.start, sp.end).to_string();
+                if self.references_known_app(&text) {
+                    self.diagnostics.push(Diagnostic::warning(
+                        "W001",
+                        "Control-flow or dynamic Hono registration detected; routing via hybrid runtime fallback",
+                        Some((sp.start, sp.end)),
+                    ));
+                    self.dynamic_stmts.push(text);
+                } else {
+                    self.passthrough_stmts.push(text);
+                }
             }
         }
     }
@@ -432,6 +452,13 @@ impl<'a> Analyzer<'a> {
         true
     }
 
+    fn references_known_app(&self, code: &str) -> bool {
+        self.apps.keys().any(|name| {
+            let dot = format!("{name}.");
+            code.contains(&dot)
+        })
+    }
+
     fn apply_app_method(
         &mut self,
         root_app: &str,
@@ -446,9 +473,12 @@ impl<'a> Analyzer<'a> {
             let Some(path_str) = extract_string_arg(call.arguments.first()) else {
                 self.diagnostics.push(Diagnostic::warning(
                     "W001",
-                    format!("Dynamic path in `app.{method_name}()` is not yet statically supported"),
+                    format!("Dynamic path in `app.{method_name}()` routed via hybrid runtime fallback"),
                     span,
                 ));
+                let sp = call.span();
+                self.dynamic_stmts
+                    .push(format!("{};", self.slice(sp.start, sp.end)));
                 return;
             };
             let full_path = join_paths(prefix, &path_str);
@@ -745,7 +775,30 @@ impl<'a> Analyzer<'a> {
         app.on_error = state.on_error;
         app.passthrough_imports = passthrough_imports;
         app.passthrough_stmts = self.passthrough_stmts;
+        app.dynamic_stmts = self.dynamic_stmts;
         app.export_kind = export_kind;
+
+        // Check for shadowed dynamic routes (e.g. `/*` registered before later dynamic routes)
+        let mut seen_catch_all: HashSet<String> = HashSet::new();
+        for route in &app.routes {
+            let m = route.method.as_str().to_string();
+            if seen_catch_all.contains(&m) || seen_catch_all.contains("ALL") {
+                if !route.path.is_static() {
+                    self.diagnostics.push(Diagnostic::warning(
+                        "W002",
+                        format!(
+                            "Route `{} {}` may be shadowed by an earlier catch-all `/*` route",
+                            route.method.as_str(),
+                            route.path.raw
+                        ),
+                        None,
+                    ));
+                }
+            }
+            if route.path.raw == "/*" || route.path.raw == "*" {
+                seen_catch_all.insert(m);
+            }
+        }
 
         Ok(AnalyzeResult {
             app,

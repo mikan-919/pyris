@@ -133,6 +133,8 @@ pub struct AppIR {
     pub module_scopes: Vec<ModuleScope>,
     /// Cross-file `app.route(prefix, subApp)` calls pending resolution by the project loader.
     pub pending_route_imports: Vec<PendingRouteImport>,
+    /// Runtime statements that dynamically mutate the Hono app (hybrid fallback tier).
+    pub dynamic_stmts: Vec<String>,
     pub export_kind: ExportKind,
 }
 
@@ -149,6 +151,7 @@ impl AppIR {
             passthrough_stmts: Vec::new(),
             module_scopes: Vec::new(),
             pending_route_imports: Vec::new(),
+            dynamic_stmts: Vec::new(),
             export_kind: ExportKind::None,
         }
     }

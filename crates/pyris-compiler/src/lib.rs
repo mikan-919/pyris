@@ -136,4 +136,36 @@ export default app;
         let paths: Vec<&str> = out.app.routes.iter().map(|r| r.path.raw.as_str()).collect();
         assert_eq!(paths, vec!["/api/users", "/api/users/:id", "/api/health"]);
     }
+
+    #[test]
+    fn emits_w001_on_dynamic_registration_and_fails_in_strict_mode() {
+        let src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+const names = ["a", "b"];
+for (const n of names) {
+  app.get("/" + n, (c) => c.text(n));
+}
+export default app;
+"#;
+        let non_strict = compile_source(src, "dyn.ts", &CompileOptions { strict: false }).unwrap();
+        assert!(non_strict.diagnostics.iter().any(|d| d.code == "W001"));
+        assert!(non_strict.code.contains("__PyrisFallbackRouter"));
+
+        let strict_err = compile_source(src, "dyn.ts", &CompileOptions { strict: true });
+        assert!(strict_err.is_err());
+    }
+
+    #[test]
+    fn emits_w002_on_shadowed_dynamic_route() {
+        let src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/*", (c) => c.text("catch-all"));
+app.get("/users/:id", (c) => c.text("never"));
+export default app;
+"#;
+        let out = compile_source(src, "shadow.ts", &CompileOptions::default()).unwrap();
+        assert!(out.diagnostics.iter().any(|d| d.code == "W002"));
+    }
 }

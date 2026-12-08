@@ -127,13 +127,29 @@ pub fn generate_esm(app: &AppIR) -> String {
 
     // 7. Compiled fetch dispatcher
     out.push('\n');
+    if !app.dynamic_stmts.is_empty() {
+        out.push_str(DYNAMIC_FALLBACK_RUNTIME_JS);
+        out.push_str("\nconst __pyris_dyn = new __PyrisFallbackRouter();\n\n");
+    }
     emit_fetch_function(&mut out, app, &regex_map);
 
     // 8. Exported app object with `fetch` and `request`
-    out.push_str(&format!(
-        "\nconst {} = {{\n  fetch: __pyris_fetch,\n  request: __pyris_request,\n}};\n",
-        app.app_name
-    ));
+    if app.dynamic_stmts.is_empty() {
+        out.push_str(&format!(
+            "\nconst {} = {{\n  fetch: __pyris_fetch,\n  request: __pyris_request,\n}};\n",
+            app.app_name
+        ));
+    } else {
+        out.push_str(&format!(
+            "\nconst {} = __pyris_dyn.attach({{\n  fetch: __pyris_fetch,\n  request: __pyris_request,\n}});\n",
+            app.app_name
+        ));
+        out.push_str("\n// Dynamic fallback registrations (executed once at module load)\n");
+        for stmt in &app.dynamic_stmts {
+            out.push_str(stmt);
+            out.push('\n');
+        }
+    }
 
     match &app.export_kind {
         ExportKind::Default => {
@@ -369,7 +385,7 @@ fn emit_fetch_function(out: &mut String, app: &AppIR, regex_map: &HashMap<String
         }
     }
 
-    // 3. 404 fallback (still executes global `*` middleware if present)
+    // 3. Hybrid dynamic fallback + 404 fallback (still executes global `*` middleware if present)
     let mut global_mws: Vec<(usize, String)> = Vec::new();
     for mw in &app.middlewares {
         if mw.path.raw == "*" || mw.path.raw == "/*" {
@@ -379,13 +395,23 @@ fn emit_fetch_function(out: &mut String, app: &AppIR, regex_map: &HashMap<String
         }
     }
     global_mws.sort_by_key(|(o, _)| *o);
-    if global_mws.is_empty() {
+    let global_mw_ids: Vec<String> = global_mws.into_iter().map(|(_, id)| id).collect();
+
+    if !app.dynamic_stmts.is_empty() {
+        let head_arg = if has_get && !has_head { "__isHead" } else { "false" };
+        out.push_str(&format!(
+            "    const __dynRes = __pyris_dyn.dispatch(__m, pathname, c, {head_arg}, [{}]);\n",
+            global_mw_ids.join(", ")
+        ));
+        out.push_str("    if (__dynRes !== null) return __dynRes;\n");
+    }
+
+    if global_mw_ids.is_empty() {
         out.push_str("    return __pyris_not_found(c);\n");
     } else {
-        let arr: Vec<String> = global_mws.into_iter().map(|(_, id)| id).collect();
         out.push_str(&format!(
             "    return __pyris_compose_head([{}], c, false);\n",
-            arr.join(", ")
+            global_mw_ids.join(", ")
         ));
     }
 
@@ -804,5 +830,66 @@ function __pyris_request(input, requestInit, env, executionCtx) {
     req = new Request(url, requestInit);
   }
   return __pyris_fetch(req, env, executionCtx);
+}
+"#;
+
+const DYNAMIC_FALLBACK_RUNTIME_JS: &str = r#"class __PyrisFallbackRouter {
+  constructor() {
+    this._routes = [];
+  }
+  _add(method, path, handlers) {
+    const p = path.startsWith("/") || path === "*" ? path : "/" + path;
+    const segs = p === "/" ? [] : p.slice(1).split("/");
+    this._routes.push({ method: method.toUpperCase(), path: p, segs, handlers });
+  }
+  attach(app) {
+    const self = this;
+    for (const m of ["get", "post", "put", "delete", "patch", "options", "all"]) {
+      app[m] = (path, ...handlers) => { self._add(m, path, handlers); return app; };
+    }
+    app.on = (methods, paths, ...handlers) => {
+      const ms = Array.isArray(methods) ? methods : [methods];
+      const ps = Array.isArray(paths) ? paths : [paths];
+      for (const m of ms) for (const p of ps) self._add(m, p, handlers);
+      return app;
+    };
+    return app;
+  }
+  dispatch(method, pathname, c, isHead, globalMws) {
+    const reqSegs = pathname === "/" ? [] : pathname.slice(1).split("/");
+    for (let r = 0; r < this._routes.length; r++) {
+      const route = this._routes[r];
+      if (route.method !== "ALL" && route.method !== method) continue;
+      if (route.path === pathname) {
+        const chain = globalMws.length ? globalMws.concat(route.handlers) : route.handlers;
+        return chain.length === 1
+          ? __pyris_single(chain[0](c, __pyris_noop_next), c, isHead)
+          : __pyris_compose_head(chain, c, isHead);
+      }
+      const segs = route.segs;
+      const params = {};
+      let ok = true;
+      let i = 0;
+      for (; i < segs.length; i++) {
+        const s = segs[i];
+        if (s === "*") break;
+        if (i >= reqSegs.length) { ok = false; break; }
+        if (s.charCodeAt(0) === 58) {
+          params[s.slice(1)] = reqSegs[i];
+        } else if (s !== reqSegs[i]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok && (i === reqSegs.length || segs[i] === "*")) {
+        c._p = params;
+        const chain = globalMws.length ? globalMws.concat(route.handlers) : route.handlers;
+        return chain.length === 1
+          ? __pyris_single(chain[0](c, __pyris_noop_next), c, isHead)
+          : __pyris_compose_head(chain, c, isHead);
+      }
+    }
+    return null;
+  }
 }
 "#;
