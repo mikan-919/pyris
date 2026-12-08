@@ -23,6 +23,10 @@ pyris/
     └── basic/             # Sample Hono-compatible application
 ```
 
+## Documentation
+
+- [Architecture & Hono Compatibility Specification](docs/ARCHITECTURE.md)
+
 ## Quick Start
 
 ### Rust Compiler & CLI
