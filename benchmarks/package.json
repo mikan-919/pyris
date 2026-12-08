@@ -1,0 +1,8 @@
+{
+  "name": "@pyris/benchmarks",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "hono": "latest"
+  }
+}

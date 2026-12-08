@@ -83,7 +83,7 @@ export default app;
         assert_eq!(out.app.routes.len(), 2);
         assert_eq!(out.app.middlewares.len(), 1);
         assert!(out.code.contains("case \"/\":"));
-        assert!(out.code.contains("__re_0.test(__segs[1])"));
+        assert!(out.code.contains("__re_0.test(__v1)"));
         assert!(out.code.contains("export default app;"));
         // TypeScript type alias should be stripped
         assert!(!out.code.contains("type User"));

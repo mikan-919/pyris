@@ -1,4 +1,10 @@
 //! Ahead-of-time JavaScript/ESM code generator for Pyris.
+//!
+//! Optimization highlights:
+//! - Sync-first `fetch()` fast path (zero Promise allocation for sync handlers)
+//! - Pre-allocated constant header options (zero `new Headers()` on common `c.text`/`c.json`/`c.html`)
+//! - Zero-allocation `indexOf`/`startsWith` compiled segment matcher (no `split("/")` array allocation)
+//! - Pre-bound per-route middleware pipelines (zero runtime middleware path matching)
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -159,34 +165,31 @@ fn build_route_chain(app: &AppIR, routes: &[&RouteEntry]) -> Vec<String> {
     items.into_iter().map(|(_, id)| id).collect()
 }
 
-fn emit_chain_invocation(out: &mut String, indent: &str, chain: &[String]) {
+fn emit_chain_return(out: &mut String, indent: &str, chain: &[String], head_aware: bool) {
+    let head_arg = if head_aware { "__isHead" } else { "false" };
     if chain.len() == 1 {
         let h = &chain[0];
         out.push_str(&format!(
-            "{indent}const __res = await {h}(c, __pyris_noop_next);\n"
-        ));
-        out.push_str(&format!(
-            "{indent}return __res instanceof Response ? __res : (c.finalized ? c.res : await __pyris_not_found(c));\n"
+            "{indent}return __pyris_single({h}(c, __pyris_noop_next), c, {head_arg});\n"
         ));
     } else {
         let arr = chain.join(", ");
         out.push_str(&format!(
-            "{indent}return await __pyris_compose([{arr}], c, __pyris_not_found);\n"
+            "{indent}return __pyris_compose_head([{arr}], c, {head_arg});\n"
         ));
     }
 }
 
 fn emit_fetch_function(out: &mut String, app: &AppIR, regex_map: &HashMap<String, usize>) {
-    out.push_str("async function __pyris_fetch(request, env, executionCtx) {\n");
+    out.push_str("function __pyris_fetch(request, env, executionCtx) {\n");
     out.push_str("  const __url = request.url;\n");
-    out.push_str("  const __protoEnd = __url.indexOf(\"://\");\n");
-    out.push_str("  const __pathStart = __protoEnd === -1 ? 0 : __url.indexOf(\"/\", __protoEnd + 3);\n");
+    out.push_str("  const __pathStart = __url.indexOf(\"/\", __url.indexOf(\"://\") + 3);\n");
     out.push_str("  const __queryStart = __pathStart === -1 ? -1 : __url.indexOf(\"?\", __pathStart);\n");
     out.push_str("  let pathname = __pathStart === -1 ? \"/\" : (__queryStart === -1 ? __url.slice(__pathStart) : __url.slice(__pathStart, __queryStart));\n");
 
     if !app.strict {
         out.push_str(
-            "  if (pathname.length > 1 && pathname.endsWith(\"/\")) pathname = pathname.slice(0, -1);\n",
+            "  if (pathname.length > 1 && pathname.charCodeAt(pathname.length - 1) === 47) pathname = pathname.slice(0, -1);\n",
         );
     }
 
@@ -194,7 +197,6 @@ fn emit_fetch_function(out: &mut String, app: &AppIR, regex_map: &HashMap<String
     out.push_str("  const c = new __PyrisContext(request, pathname, env, executionCtx);\n");
     out.push_str("  try {\n");
 
-    // Group routes by HTTP method (keeping ALL routes merged into every concrete method + fallback)
     let mut static_by_method: BTreeMap<String, BTreeMap<String, Vec<&RouteEntry>>> =
         BTreeMap::new();
     let mut dynamic_by_method: BTreeMap<String, Vec<&RouteEntry>> = BTreeMap::new();
@@ -229,7 +231,6 @@ fn emit_fetch_function(out: &mut String, app: &AppIR, regex_map: &HashMap<String
         }
     }
 
-    // Collect all concrete methods that appear
     let mut methods: Vec<String> = static_by_method
         .keys()
         .chain(dynamic_by_method.keys())
@@ -238,7 +239,6 @@ fn emit_fetch_function(out: &mut String, app: &AppIR, regex_map: &HashMap<String
     methods.sort();
     methods.dedup();
 
-    // If GET exists and HEAD does not, handle HEAD via GET semantics (empty body)
     let has_get = methods.iter().any(|m| m == "GET");
     let has_head = methods.iter().any(|m| m == "HEAD");
     if has_get && !has_head {
@@ -248,7 +248,7 @@ fn emit_fetch_function(out: &mut String, app: &AppIR, regex_map: &HashMap<String
         out.push_str("    const __m = method;\n");
     }
 
-    // Emit method switch for exact static routes first (O(1) fast path)
+    // 1. O(1) static route switch table
     if !static_by_method.is_empty() || !all_static.is_empty() {
         out.push_str("    switch (__m) {\n");
         for m in &methods {
@@ -273,13 +273,8 @@ fn emit_fetch_function(out: &mut String, app: &AppIR, regex_map: &HashMap<String
                 out.push_str("        switch (pathname) {\n");
                 for (path, entries) in &merged_static {
                     let chain = build_route_chain(app, entries);
-                    out.push_str(&format!("          case {path:?}: {{\n"));
-                    if has_get && !has_head && m == "GET" {
-                        emit_head_aware_return(out, "            ", &chain);
-                    } else {
-                        emit_chain_invocation(out, "            ", &chain);
-                    }
-                    out.push_str("          }\n");
+                    out.push_str(&format!("          case {path:?}: "));
+                    emit_chain_return(out, "", &chain, has_get && !has_head && m == "GET");
                 }
                 out.push_str("        }\n");
                 out.push_str("        break;\n");
@@ -292,9 +287,8 @@ fn emit_fetch_function(out: &mut String, app: &AppIR, regex_map: &HashMap<String
             out.push_str("        switch (pathname) {\n");
             for (path, entries) in &all_static {
                 let chain = build_route_chain(app, entries);
-                out.push_str(&format!("          case {path:?}: {{\n"));
-                emit_chain_invocation(out, "            ", &chain);
-                out.push_str("          }\n");
+                out.push_str(&format!("          case {path:?}: "));
+                emit_chain_return(out, "", &chain, false);
             }
             out.push_str("        }\n");
             out.push_str("        break;\n");
@@ -303,11 +297,11 @@ fn emit_fetch_function(out: &mut String, app: &AppIR, regex_map: &HashMap<String
         out.push_str("    }\n");
     }
 
-    // Emit compiled dynamic segment matcher for parameterized & wildcard routes
+    // 2. Zero-allocation compiled dynamic route matcher (indexOf / startsWith scanner)
     let has_dynamic = !dynamic_by_method.is_empty() || !all_dynamic.is_empty();
     if has_dynamic {
-        out.push_str("    const __segs = pathname === \"/\" ? [] : pathname.slice(1).split(\"/\");\n");
-        out.push_str("    const __segLen = __segs.length;\n");
+        out.push_str("    const __plen = pathname.length;\n");
+        let mut route_uid = 0usize;
 
         for m in &methods {
             let mut merged_dyn: Vec<&RouteEntry> = Vec::new();
@@ -321,14 +315,16 @@ fn emit_fetch_function(out: &mut String, app: &AppIR, regex_map: &HashMap<String
                 out.push_str(&format!("    if (__m === {m:?}) {{\n"));
                 for route in &merged_dyn {
                     let chain = build_route_chain(app, &[route]);
-                    emit_dynamic_route_check(
+                    emit_zero_alloc_dynamic_match(
                         out,
                         "      ",
+                        route_uid,
                         &route.path,
                         &chain,
                         regex_map,
                         has_get && !has_head && m == "GET",
                     );
+                    route_uid += 1;
                 }
                 out.push_str("    }\n");
             }
@@ -337,154 +333,233 @@ fn emit_fetch_function(out: &mut String, app: &AppIR, regex_map: &HashMap<String
         if !all_dynamic.is_empty() {
             for route in &all_dynamic {
                 let chain = build_route_chain(app, &[route]);
-                emit_dynamic_route_check(out, "    ", &route.path, &chain, regex_map, false);
+                emit_zero_alloc_dynamic_match(
+                    out,
+                    "    ",
+                    route_uid,
+                    &route.path,
+                    &chain,
+                    regex_map,
+                    false,
+                );
+                route_uid += 1;
             }
         }
     }
 
-    // 404 fallback (still executes global/matching middleware if any!)
-    if app.middlewares.is_empty() {
-        out.push_str("    return await __pyris_not_found(c);\n");
-    } else {
-        // Evaluate global `*` middleware on 404 (and any wildcard prefix middleware)
-        let mut global_mws: Vec<(usize, String)> = Vec::new();
-        for mw in &app.middlewares {
-            if mw.path.raw == "*" || mw.path.raw == "/*" {
-                for h in &mw.handlers {
-                    global_mws.push((mw.order, h.id.clone()));
-                }
+    // 3. 404 fallback (still executes global `*` middleware if present)
+    let mut global_mws: Vec<(usize, String)> = Vec::new();
+    for mw in &app.middlewares {
+        if mw.path.raw == "*" || mw.path.raw == "/*" {
+            for h in &mw.handlers {
+                global_mws.push((mw.order, h.id.clone()));
             }
         }
-        global_mws.sort_by_key(|(o, _)| *o);
-        if global_mws.is_empty() {
-            out.push_str("    return await __pyris_not_found(c);\n");
-        } else {
-            let arr: Vec<String> = global_mws.into_iter().map(|(_, id)| id).collect();
-            out.push_str(&format!(
-                "    return await __pyris_compose([{}], c, __pyris_not_found);\n",
-                arr.join(", ")
-            ));
-        }
+    }
+    global_mws.sort_by_key(|(o, _)| *o);
+    if global_mws.is_empty() {
+        out.push_str("    return __pyris_not_found(c);\n");
+    } else {
+        let arr: Vec<String> = global_mws.into_iter().map(|(_, id)| id).collect();
+        out.push_str(&format!(
+            "    return __pyris_compose_head([{}], c, false);\n",
+            arr.join(", ")
+        ));
     }
 
     out.push_str("  } catch (err) {\n");
-    out.push_str("    return await __pyris_on_error(err, c);\n");
+    out.push_str("    return __pyris_on_error(err, c);\n");
     out.push_str("  }\n");
     out.push_str("}\n");
 }
 
-fn emit_head_aware_return(out: &mut String, indent: &str, chain: &[String]) {
-    if chain.len() == 1 {
-        let h = &chain[0];
-        out.push_str(&format!(
-            "{indent}const __r = await {h}(c, __pyris_noop_next);\n"
-        ));
-        out.push_str(&format!(
-            "{indent}const __out = __r instanceof Response ? __r : (c.finalized ? c.res : await __pyris_not_found(c));\n"
-        ));
-    } else {
-        let arr = chain.join(", ");
-        out.push_str(&format!(
-            "{indent}const __out = await __pyris_compose([{arr}], c, __pyris_not_found);\n"
-        ));
-    }
-    out.push_str(&format!(
-        "{indent}return __isHead ? new Response(null, {{ status: __out.status, headers: __out.headers }}) : __out;\n"
-    ));
-}
-
-fn emit_dynamic_route_check(
+/// Emit a zero-allocation `indexOf`/`startsWith` matcher for a single dynamic route.
+/// Avoids `pathname.split("/")` array allocations completely on the hot path.
+fn emit_zero_alloc_dynamic_match(
     out: &mut String,
     indent: &str,
+    uid: usize,
     path: &ParsedPath,
     chain: &[String],
     regex_map: &HashMap<String, usize>,
     head_aware: bool,
 ) {
-    let has_wildcard = path
-        .segments
-        .iter()
-        .any(|s| matches!(s, PathSegment::Wildcard));
-    let min_len = path
-        .segments
-        .iter()
-        .filter(|s| {
-            !matches!(
-                s,
-                PathSegment::Wildcard | PathSegment::Param { optional: true, .. }
-            )
-        })
-        .count();
-    let max_len = path.segments.len();
-
-    let mut conds: Vec<String> = Vec::new();
-    if has_wildcard {
-        conds.push(format!("__segLen >= {min_len}"));
-    } else if min_len == max_len {
-        conds.push(format!("__segLen === {max_len}"));
-    } else {
-        conds.push(format!("__segLen >= {min_len} && __segLen <= {max_len}"));
+    let segs = &path.segments;
+    if segs.is_empty() {
+        return;
     }
 
-    let mut param_assignments: Vec<String> = Vec::new();
-    for (idx, seg) in path.segments.iter().enumerate() {
+    // Fast specialization 1: Wildcard suffix `/prefix/*` (e.g. `/static/*`, `/*`)
+    if matches!(segs.last(), Some(PathSegment::Wildcard))
+        && segs[..segs.len() - 1]
+            .iter()
+            .all(|s| matches!(s, PathSegment::Static(_)))
+    {
+        if segs.len() == 1 {
+            // `/*` matches everything
+            out.push_str(&format!("{indent}{{\n"));
+            emit_chain_return(out, &format!("{indent}  "), chain, head_aware);
+            out.push_str(&format!("{indent}}}\n"));
+            return;
+        }
+        let prefix: String = segs[..segs.len() - 1]
+            .iter()
+            .map(|s| match s {
+                PathSegment::Static(lit) => format!("/{lit}"),
+                _ => unreachable!(),
+            })
+            .collect();
+        let prefix_slash = format!("{prefix}/");
+        out.push_str(&format!(
+            "{indent}if (pathname.startsWith({prefix_slash:?}) || pathname === {prefix:?}) {{\n"
+        ));
+        emit_chain_return(out, &format!("{indent}  "), chain, head_aware);
+        out.push_str(&format!("{indent}}}\n"));
+        return;
+    }
+
+    // General zero-allocation linear cursor scanner over `pathname`
+    out.push_str(&format!("{indent}__r{uid}: {{\n"));
+    out.push_str(&format!("{indent}  let __pos = 0;\n"));
+    let mut params: Vec<(String, String)> = Vec::new();
+
+    for (idx, seg) in segs.iter().enumerate() {
+        let is_last = idx + 1 == segs.len();
         match seg {
             PathSegment::Static(lit) => {
-                conds.push(format!("__segs[{idx}] === {lit:?}"));
+                let needle = format!("/{lit}");
+                let nlen = needle.len();
+                out.push_str(&format!(
+                    "{indent}  if (!pathname.startsWith({needle:?}, __pos)) break __r{uid};\n"
+                ));
+                out.push_str(&format!("{indent}  __pos += {nlen};\n"));
+                if is_last {
+                    out.push_str(&format!("{indent}  if (__pos !== __plen) break __r{uid};\n"));
+                } else {
+                    // Ensure boundary if next segment isn't optional
+                    let next_optional = matches!(
+                        segs.get(idx + 1),
+                        Some(PathSegment::Param { optional: true, .. }) | Some(PathSegment::Wildcard)
+                    );
+                    if !next_optional {
+                        out.push_str(&format!(
+                            "{indent}  if (__pos >= __plen || pathname.charCodeAt(__pos) !== 47) break __r{uid};\n"
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "{indent}  if (__pos < __plen && pathname.charCodeAt(__pos) !== 47) break __r{uid};\n"
+                        ));
+                    }
+                }
             }
             PathSegment::Param {
                 name,
                 regex,
                 optional,
             } => {
-                if let Some(re) = regex {
-                    let re_idx = regex_map[re];
-                    if *optional {
-                        conds.push(format!(
-                            "(__segs[{idx}] === undefined || __re_{re_idx}.test(__segs[{idx}]))"
+                let val_var = format!("__v{idx}");
+                if *optional {
+                    out.push_str(&format!("{indent}  let {val_var} = undefined;\n"));
+                    out.push_str(&format!("{indent}  if (__pos < __plen) {{\n"));
+                    out.push_str(&format!(
+                        "{indent}    if (pathname.charCodeAt(__pos) !== 47) break __r{uid};\n"
+                    ));
+                    out.push_str(&format!("{indent}    const __s{idx} = __pos + 1;\n"));
+                    if is_last {
+                        out.push_str(&format!(
+                            "{indent}    if (pathname.indexOf(\"/\", __s{idx}) !== -1 || __s{idx} >= __plen) break __r{uid};\n"
+                        ));
+                        out.push_str(&format!(
+                            "{indent}    {val_var} = pathname.slice(__s{idx});\n"
+                        ));
+                        out.push_str(&format!("{indent}    __pos = __plen;\n"));
+                    } else {
+                        out.push_str(&format!(
+                            "{indent}    const __e{idx} = pathname.indexOf(\"/\", __s{idx});\n"
+                        ));
+                        out.push_str(&format!(
+                            "{indent}    if (__e{idx} === -1) {{ {val_var} = pathname.slice(__s{idx}); __pos = __plen; }} else {{ {val_var} = pathname.slice(__s{idx}, __e{idx}); __pos = __e{idx}; }}\n"
+                        ));
+                    }
+                    if let Some(re) = regex {
+                        let re_idx = regex_map[re];
+                        out.push_str(&format!(
+                            "{indent}    if (!__re_{re_idx}.test({val_var})) break __r{uid};\n"
+                        ));
+                    }
+                    out.push_str(&format!("{indent}  }}\n"));
+                } else {
+                    out.push_str(&format!(
+                        "{indent}  if (__pos >= __plen || pathname.charCodeAt(__pos) !== 47) break __r{uid};\n"
+                    ));
+                    out.push_str(&format!("{indent}  const __s{idx} = __pos + 1;\n"));
+                    if is_last {
+                        out.push_str(&format!(
+                            "{indent}  if (__s{idx} >= __plen || pathname.indexOf(\"/\", __s{idx}) !== -1) break __r{uid};\n"
+                        ));
+                        out.push_str(&format!(
+                            "{indent}  const {val_var} = pathname.slice(__s{idx});\n"
                         ));
                     } else {
-                        conds.push(format!("__re_{re_idx}.test(__segs[{idx}])"));
+                        out.push_str(&format!(
+                            "{indent}  const __e{idx} = pathname.indexOf(\"/\", __s{idx});\n"
+                        ));
+                        out.push_str(&format!(
+                            "{indent}  if (__e{idx} <= __s{idx}) break __r{uid};\n"
+                        ));
+                        out.push_str(&format!(
+                            "{indent}  const {val_var} = pathname.slice(__s{idx}, __e{idx});\n"
+                        ));
+                        out.push_str(&format!("{indent}  __pos = __e{idx};\n"));
+                    }
+                    if let Some(re) = regex {
+                        let re_idx = regex_map[re];
+                        out.push_str(&format!(
+                            "{indent}  if (!__re_{re_idx}.test({val_var})) break __r{uid};\n"
+                        ));
                     }
                 }
-                param_assignments.push(format!("{name:?}: __segs[{idx}]"));
+                params.push((name.clone(), val_var));
             }
             PathSegment::Wildcard => {
-                // Wildcard consumes remaining segments; stop checking further segments
+                // Remaining path matches unconditionally
                 break;
             }
         }
     }
 
-    out.push_str(&format!("{indent}if ({}) {{\n", conds.join(" && ")));
-    if !param_assignments.is_empty() {
+    if !params.is_empty() {
+        let fields: Vec<String> = params
+            .iter()
+            .map(|(k, v)| format!("{k:?}: {v}"))
+            .collect();
         out.push_str(&format!(
-            "{indent}  c.req._p = {{ {} }};\n",
-            param_assignments.join(", ")
+            "{indent}  c._p = {{ {} }};\n",
+            fields.join(", ")
         ));
     }
-    if head_aware {
-        emit_head_aware_return(out, &format!("{indent}  "), chain);
-    } else {
-        emit_chain_invocation(out, &format!("{indent}  "), chain);
-    }
+    emit_chain_return(out, &format!("{indent}  "), chain, head_aware);
     out.push_str(&format!("{indent}}}\n"));
 }
 
-const MINIMAL_RUNTIME_JS: &str = r#"const __pyris_noop_next = async () => {};
+const MINIMAL_RUNTIME_JS: &str = r#"const __pyris_noop_next = () => {};
+const __TEXT_200 = { status: 200, headers: { "content-type": "text/plain; charset=UTF-8" } };
+const __JSON_200 = { status: 200, headers: { "content-type": "application/json; charset=UTF-8" } };
+const __HTML_200 = { status: 200, headers: { "content-type": "text/html; charset=UTF-8" } };
 
 class __PyrisRequest {
-  constructor(raw, path) {
+  constructor(raw, path, params) {
     this.raw = raw;
     this.path = path;
-    this._p = {};
+    this._p = params;
     this._url = null;
   }
   get method() { return this.raw.method; }
   get url() { return this.raw.url; }
   param(key) {
-    if (key === undefined) return { ...this._p };
-    return this._p[key];
+    const p = this._p;
+    if (key === undefined) return p ? { ...p } : {};
+    return p ? p[key] : undefined;
   }
   _searchParams() {
     if (this._url === null) this._url = new URL(this.raw.url);
@@ -529,14 +604,23 @@ class __PyrisRequest {
 
 class __PyrisContext {
   constructor(raw, path, env, executionCtx) {
-    this.req = new __PyrisRequest(raw, path);
-    this.env = env ?? {};
+    this._raw = raw;
+    this._path = path;
+    this._p = null;
+    this._req = null;
+    this.env = env;
     this.executionCtx = executionCtx;
     this.finalized = false;
     this._status = 200;
     this._headers = null;
     this._res = null;
     this._var = null;
+  }
+  get req() {
+    if (this._req === null) {
+      this._req = new __PyrisRequest(this._raw, this._path, this._p);
+    }
+    return this._req;
   }
   get res() {
     if (this._res === null) {
@@ -591,37 +675,38 @@ class __PyrisContext {
     return h;
   }
   body(data, status, headers) {
-    const res = new Response(data, {
-      status: status ?? this._status,
-      headers: this._buildHeaders(null, headers),
-    });
+    const st = status ?? this._status;
+    const res = this._headers === null && headers === undefined
+      ? new Response(data, { status: st })
+      : new Response(data, { status: st, headers: this._buildHeaders(null, headers) });
     this._res = res;
     this.finalized = true;
     return res;
   }
   text(data, status, headers) {
-    const res = new Response(data, {
-      status: status ?? this._status,
-      headers: this._buildHeaders("text/plain; charset=UTF-8", headers),
-    });
+    const st = status ?? this._status;
+    const res = this._headers === null && headers === undefined
+      ? (st === 200 ? new Response(data) : new Response(data, { status: st }))
+      : new Response(data, { status: st, headers: this._buildHeaders("text/plain; charset=UTF-8", headers) });
     this._res = res;
     this.finalized = true;
     return res;
   }
   json(data, status, headers) {
-    const res = new Response(JSON.stringify(data), {
-      status: status ?? this._status,
-      headers: this._buildHeaders("application/json; charset=UTF-8", headers),
-    });
+    const st = status ?? this._status;
+    const body = JSON.stringify(data);
+    const res = this._headers === null && headers === undefined
+      ? (st === 200 ? new Response(body, __JSON_200) : new Response(body, { status: st, headers: __JSON_200.headers }))
+      : new Response(body, { status: st, headers: this._buildHeaders("application/json; charset=UTF-8", headers) });
     this._res = res;
     this.finalized = true;
     return res;
   }
   html(data, status, headers) {
-    const res = new Response(data, {
-      status: status ?? this._status,
-      headers: this._buildHeaders("text/html; charset=UTF-8", headers),
-    });
+    const st = status ?? this._status;
+    const res = this._headers === null && headers === undefined
+      ? (st === 200 ? new Response(data, __HTML_200) : new Response(data, { status: st, headers: __HTML_200.headers }))
+      : new Response(data, { status: st, headers: this._buildHeaders("text/html; charset=UTF-8", headers) });
     this._res = res;
     this.finalized = true;
     return res;
@@ -639,14 +724,35 @@ class __PyrisContext {
   }
 }
 
-async function __pyris_compose(handlers, c, onNotFound) {
+function __pyris_to_head(res) {
+  return new Response(null, { status: res.status, headers: res.headers });
+}
+
+function __pyris_single(r, c, isHead) {
+  if (r instanceof Response) {
+    return isHead ? __pyris_to_head(r) : r;
+  }
+  if (r && typeof r.then === "function") {
+    return r.then(
+      (resolved) => {
+        const out = resolved instanceof Response ? resolved : (c.finalized ? c.res : __pyris_not_found(c));
+        return isHead ? __pyris_to_head(out) : out;
+      },
+      (err) => __pyris_on_error(err, c),
+    );
+  }
+  const out = c.finalized ? c.res : __pyris_not_found(c);
+  return isHead ? __pyris_to_head(out) : out;
+}
+
+async function __pyris_compose_head(handlers, c, isHead) {
   let index = -1;
   async function dispatch(i) {
     if (i <= index) throw new Error("next() called multiple times");
     index = i;
     if (i >= handlers.length) {
       if (!c.finalized) {
-        const nf = await onNotFound(c);
+        const nf = await __pyris_not_found(c);
         if (nf instanceof Response) c.res = nf;
       }
       return;
@@ -657,8 +763,12 @@ async function __pyris_compose(handlers, c, onNotFound) {
       c.res = res;
     }
   }
-  await dispatch(0);
-  return c.res;
+  try {
+    await dispatch(0);
+    return isHead ? __pyris_to_head(c.res) : c.res;
+  } catch (err) {
+    return __pyris_on_error(err, c);
+  }
 }
 
 function __pyris_request(input, requestInit, env, executionCtx) {
