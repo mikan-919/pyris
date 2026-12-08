@@ -34,6 +34,28 @@ pub fn generate_esm(app: &AppIR) -> String {
         out.push('\n');
     }
 
+    // 2.5. Lexically isolated module scopes for imported cross-file sub-apps
+    for scope in &app.module_scopes {
+        out.push_str(&format!("// Module scope: {}\n", scope.label));
+        let ids: Vec<&str> = scope.handlers.iter().map(|h| h.id.as_str()).collect();
+        out.push_str(&format!("const [{}] = (() => {{\n", ids.join(", ")));
+        for stmt in &scope.stmts {
+            for line in stmt.lines() {
+                out.push_str("  ");
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out.push_str("  return [\n");
+        for h in &scope.handlers {
+            out.push_str("    ");
+            out.push_str(&h.js_code);
+            out.push_str(",\n");
+        }
+        out.push_str("  ];\n");
+        out.push_str("})();\n\n");
+    }
+
     // 3. Hoisted handler & middleware functions
     let mut emitted_handlers = HashMap::<String, ()>::new();
     for mw in &app.middlewares {
@@ -134,7 +156,7 @@ pub fn generate_esm(app: &AppIR) -> String {
 }
 
 fn emit_handler(out: &mut String, h: &HandlerExpr, emitted: &mut HashMap<String, ()>) {
-    if emitted.contains_key(&h.id) {
+    if h.from_module_scope || emitted.contains_key(&h.id) {
         return;
     }
     emitted.insert(h.id.clone(), ());

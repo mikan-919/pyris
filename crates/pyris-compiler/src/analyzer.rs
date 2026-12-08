@@ -1,6 +1,6 @@
 //! Static AST analyzer for Hono-compatible TypeScript/JavaScript sources using `oxc`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use oxc_allocator::Allocator;
@@ -15,7 +15,10 @@ use oxc_span::{GetSpan, SourceType};
 use oxc_transformer::{TransformOptions, Transformer};
 
 use crate::diagnostics::Diagnostic;
-use crate::ir::{AppIR, ExportKind, HandlerExpr, HttpMethod, MiddlewareEntry, RouteEntry};
+use crate::ir::{
+    AppIR, ExportKind, HandlerExpr, HttpMethod, ImportedName, MiddlewareEntry, PendingRouteImport,
+    RouteEntry,
+};
 use crate::path::{join_paths, parse_path};
 
 /// Result of analyzing a single source file.
@@ -68,6 +71,7 @@ struct AppState {
     parent: Option<String>,
     routes: Vec<RouteEntry>,
     middlewares: Vec<MiddlewareEntry>,
+    pending_route_imports: Vec<PendingRouteImport>,
     not_found: Option<HandlerExpr>,
     on_error: Option<HandlerExpr>,
 }
@@ -81,36 +85,51 @@ impl AppState {
             parent: None,
             routes: Vec::new(),
             middlewares: Vec::new(),
+            pending_route_imports: Vec::new(),
             not_found: None,
             on_error: None,
         }
     }
 }
 
+#[derive(Debug, Clone)]
+struct ImportRecord {
+    raw_stmt: String,
+}
+
 struct Analyzer<'a> {
     source: &'a str,
+    handler_prefix: String,
     hono_ctors: Vec<String>,
     apps: HashMap<String, AppState>,
     app_order: Vec<String>,
     order_counter: usize,
     handler_counter: usize,
-    passthrough_imports: Vec<String>,
+    imports: Vec<ImportRecord>,
+    /// local ident -> (import index, source path, ImportedName)
+    imported_idents: HashMap<String, (usize, String, ImportedName)>,
+    consumed_import_indices: HashSet<usize>,
     passthrough_stmts: Vec<String>,
+    exported_apps: HashMap<String, String>, // export name ("default" or named) -> local app var
     exported_app: Option<(String, ExportKind)>,
     diagnostics: Vec<Diagnostic>,
 }
 
 impl<'a> Analyzer<'a> {
-    fn new(source: &'a str) -> Self {
+    fn new(source: &'a str, handler_prefix: impl Into<String>) -> Self {
         Self {
             source,
+            handler_prefix: handler_prefix.into(),
             hono_ctors: Vec::new(),
             apps: HashMap::new(),
             app_order: Vec::new(),
             order_counter: 0,
             handler_counter: 0,
-            passthrough_imports: Vec::new(),
+            imports: Vec::new(),
+            imported_idents: HashMap::new(),
+            consumed_import_indices: HashSet::new(),
             passthrough_stmts: Vec::new(),
+            exported_apps: HashMap::new(),
             exported_app: None,
             diagnostics: Vec::new(),
         }
@@ -127,12 +146,13 @@ impl<'a> Analyzer<'a> {
     }
 
     fn alloc_handler(&mut self, expr: &Expression<'a>) -> HandlerExpr {
-        let id = format!("__h_{}", self.handler_counter);
+        let id = format!("{}__h_{}", self.handler_prefix, self.handler_counter);
         self.handler_counter += 1;
         let span = expr.span();
         HandlerExpr {
             id,
             js_code: self.slice(span.start, span.end).trim().to_string(),
+            from_module_scope: false,
         }
     }
 
@@ -196,16 +216,41 @@ impl<'a> Analyzer<'a> {
                         }
                     }
                     if !remaining.is_empty() {
-                        self.passthrough_imports.push(format!(
+                        let raw_stmt = format!(
                             "import {{ {} }} from {:?};",
                             remaining.join(", "),
                             pkg
-                        ));
+                        );
+                        self.imports.push(ImportRecord { raw_stmt });
                     }
                 } else {
                     let sp = import_decl.span();
-                    self.passthrough_imports
-                        .push(self.slice(sp.start, sp.end).to_string());
+                    let raw_stmt = self.slice(sp.start, sp.end).to_string();
+                    let import_idx = self.imports.len();
+                    if let Some(specifiers) = &import_decl.specifiers {
+                        for spec in specifiers {
+                            match spec {
+                                ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
+                                    let local = d.local.name.to_string();
+                                    self.imported_idents.insert(
+                                        local,
+                                        (import_idx, pkg.to_string(), ImportedName::Default),
+                                    );
+                                }
+                                ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                                    let local = s.local.name.to_string();
+                                    let imported =
+                                        ImportedName::Named(s.imported.name().to_string());
+                                    self.imported_idents.insert(
+                                        local,
+                                        (import_idx, pkg.to_string(), imported),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    self.imports.push(ImportRecord { raw_stmt });
                 }
             }
             Statement::VariableDeclaration(var_decl) => {
@@ -226,17 +271,21 @@ impl<'a> Analyzer<'a> {
                     .push(self.slice(sp.start, sp.end).to_string());
             }
             Statement::ExportNamedDeclaration(export_named) => {
-                // Check `export { app }`
-                if export_named.specifiers.len() == 1 {
-                    let spec = &export_named.specifiers[0];
+                let mut all_apps = !export_named.specifiers.is_empty();
+                for spec in &export_named.specifiers {
                     let local = spec.local.name().as_str();
                     if self.apps.contains_key(local) {
-                        self.exported_app = Some((
-                            local.to_string(),
-                            ExportKind::Named(spec.exported.name().to_string()),
-                        ));
-                        return;
+                        let exported = spec.exported.name().to_string();
+                        self.exported_apps
+                            .insert(exported.clone(), local.to_string());
+                        self.exported_app =
+                            Some((local.to_string(), ExportKind::Named(exported)));
+                    } else {
+                        all_apps = false;
                     }
+                }
+                if all_apps {
+                    return;
                 }
                 let sp = export_named.span();
                 self.passthrough_stmts
@@ -246,6 +295,8 @@ impl<'a> Analyzer<'a> {
                 if let ExportDefaultDeclarationKind::Identifier(id) = &export_default.declaration {
                     let name = id.name.as_str();
                     if self.apps.contains_key(name) {
+                        self.exported_apps
+                            .insert("default".to_string(), name.to_string());
                         self.exported_app = Some((name.to_string(), ExportKind::Default));
                         return;
                     }
@@ -297,6 +348,8 @@ impl<'a> Analyzer<'a> {
                         .insert(var_name.clone(), AppState::new(var_name.clone(), strict));
                     self.app_order.push(var_name.clone());
                     if is_exported {
+                        self.exported_apps
+                            .insert(var_name.clone(), var_name.clone());
                         self.exported_app = Some((var_name.clone(), ExportKind::Named(var_name)));
                     }
                     return true;
@@ -335,6 +388,8 @@ impl<'a> Analyzer<'a> {
                         alias.parent = Some(root_app);
                         self.apps.insert(var_name.clone(), alias);
                         if is_exported {
+                            self.exported_apps
+                                .insert(var_name.clone(), var_name.clone());
                             self.exported_app =
                                 Some((var_name.clone(), ExportKind::Named(var_name)));
                         }
@@ -386,7 +441,7 @@ impl<'a> Analyzer<'a> {
     ) {
         let span = Some((call.span.start, call.span.end));
 
-        // 1. Standard HTTP verb methods: get, post, put, delete, patch, options, all
+        // 1. Standard HTTP verb methods
         if let Some(http_method) = HttpMethod::from_method_name(method_name) {
             let Some(path_str) = extract_string_arg(call.arguments.first()) else {
                 self.diagnostics.push(Diagnostic::warning(
@@ -495,7 +550,7 @@ impl<'a> Analyzer<'a> {
                     }
                 }
             }
-            // 4. app.route(subPrefix, subApp)
+            // 4. app.route(subPrefix, subApp) — local OR cross-file imported sub-app
             "route" => {
                 let Some(sub_prefix) = extract_string_arg(call.arguments.first()) else {
                     self.diagnostics.push(Diagnostic::warning(
@@ -512,50 +567,80 @@ impl<'a> Analyzer<'a> {
                 let Some(sub_name) = sub_app_name else {
                     self.diagnostics.push(Diagnostic::warning(
                         "W001",
-                        "Sub-app in `app.route()` must be a local Hono instance identifier (cross-file support arrives in Phase 2)",
+                        "Sub-app in `app.route()` must be an identifier referencing a local or imported Hono app",
                         span,
                     ));
                     return;
                 };
                 let combined_prefix = join_paths(prefix, &sub_prefix);
-                let Some(sub_state) = self.apps.get(&sub_name).cloned() else {
-                    self.diagnostics.push(Diagnostic::warning(
-                        "W001",
-                        format!("Unknown sub-app `{sub_name}` passed to `app.route()`"),
-                        span,
-                    ));
+
+                // Case A: Local sub-app in the same file
+                if let Some(sub_state) = self.apps.get(&sub_name).cloned() {
+                    let mut merged_mws = Vec::new();
+                    for mw in sub_state.middlewares {
+                        let joined = join_paths(&combined_prefix, &mw.path.raw);
+                        if let Ok(parsed) = parse_path(&joined) {
+                            merged_mws.push(MiddlewareEntry {
+                                order: self.next_order(),
+                                path: parsed,
+                                handlers: mw.handlers,
+                            });
+                        }
+                    }
+                    let mut merged_routes = Vec::new();
+                    for r in sub_state.routes {
+                        let joined = join_paths(&combined_prefix, &r.path.raw);
+                        if let Ok(parsed) = parse_path(&joined) {
+                            merged_routes.push(RouteEntry {
+                                order: self.next_order(),
+                                method: r.method,
+                                path: parsed,
+                                handlers: r.handlers,
+                            });
+                        }
+                    }
+                    let mut merged_pending = Vec::new();
+                    for p in sub_state.pending_route_imports {
+                        merged_pending.push(PendingRouteImport {
+                            order: self.next_order(),
+                            prefix: join_paths(&combined_prefix, &p.prefix),
+                            import_source: p.import_source,
+                            imported_name: p.imported_name,
+                        });
+                    }
+
+                    if let Some(app) = self.apps.get_mut(root_app) {
+                        app.middlewares.extend(merged_mws);
+                        app.routes.extend(merged_routes);
+                        app.pending_route_imports.extend(merged_pending);
+                    }
                     return;
-                };
-
-                // Merge sub-app middlewares & routes with combined prefix
-                let mut merged_mws = Vec::new();
-                for mw in sub_state.middlewares {
-                    let joined = join_paths(&combined_prefix, &mw.path.raw);
-                    if let Ok(parsed) = parse_path(&joined) {
-                        merged_mws.push(MiddlewareEntry {
-                            order: self.next_order(),
-                            path: parsed,
-                            handlers: mw.handlers,
-                        });
-                    }
                 }
-                let mut merged_routes = Vec::new();
-                for r in sub_state.routes {
-                    let joined = join_paths(&combined_prefix, &r.path.raw);
-                    if let Ok(parsed) = parse_path(&joined) {
-                        merged_routes.push(RouteEntry {
-                            order: self.next_order(),
-                            method: r.method,
-                            path: parsed,
-                            handlers: r.handlers,
-                        });
+
+                // Case B: Imported cross-file sub-app!
+                if let Some((import_idx, source_spec, imported_name)) =
+                    self.imported_idents.get(&sub_name).cloned()
+                {
+                    if source_spec.starts_with('.') {
+                        self.consumed_import_indices.insert(import_idx);
+                        let order = self.next_order();
+                        if let Some(app) = self.apps.get_mut(root_app) {
+                            app.pending_route_imports.push(PendingRouteImport {
+                                order,
+                                prefix: combined_prefix,
+                                import_source: source_spec,
+                                imported_name,
+                            });
+                        }
+                        return;
                     }
                 }
 
-                if let Some(app) = self.apps.get_mut(root_app) {
-                    app.middlewares.extend(merged_mws);
-                    app.routes.extend(merged_routes);
-                }
+                self.diagnostics.push(Diagnostic::warning(
+                    "W001",
+                    format!("Unknown sub-app `{sub_name}` passed to `app.route()`"),
+                    span,
+                ));
             }
             // 5. app.notFound(handler)
             "notFound" => {
@@ -582,7 +667,7 @@ impl<'a> Analyzer<'a> {
             other => {
                 self.diagnostics.push(Diagnostic::warning(
                     "W001",
-                    format!("Unsupported Hono method `app.{other}()` ignored in Phase 1"),
+                    format!("Unsupported Hono method `app.{other}()` ignored"),
                     span,
                 ));
             }
@@ -599,8 +684,28 @@ impl<'a> Analyzer<'a> {
         out
     }
 
-    fn finish(mut self) -> Result<AnalyzeResult, Vec<Diagnostic>> {
-        let (target_name, export_kind) = if let Some((name, kind)) = self.exported_app.take() {
+    fn finish(mut self, target_export: Option<&ImportedName>) -> Result<AnalyzeResult, Vec<Diagnostic>> {
+        let (target_name, export_kind) = if let Some(wanted) = target_export {
+            let key = match wanted {
+                ImportedName::Default => "default",
+                ImportedName::Named(n) => n.as_str(),
+            };
+            let local = self.exported_apps.get(key).cloned().ok_or_else(|| {
+                vec![Diagnostic::error(
+                    "E002",
+                    format!("Export `{key}` is not a statically known `new Hono()` instance"),
+                    None,
+                )]
+            })?;
+            let (root, _) = self
+                .resolve_root_app_and_prefix(&local)
+                .unwrap_or((local, String::new()));
+            let kind = match wanted {
+                ImportedName::Default => ExportKind::Default,
+                ImportedName::Named(n) => ExportKind::Named(n.clone()),
+            };
+            (root, kind)
+        } else if let Some((name, kind)) = self.exported_app.take() {
             let (root, _) = self
                 .resolve_root_app_and_prefix(&name)
                 .unwrap_or((name, String::new()));
@@ -623,13 +728,22 @@ impl<'a> Analyzer<'a> {
             )]
         })?;
 
+        let passthrough_imports: Vec<String> = self
+            .imports
+            .into_iter()
+            .enumerate()
+            .filter(|(idx, _)| !self.consumed_import_indices.contains(idx))
+            .map(|(_, rec)| rec.raw_stmt)
+            .collect();
+
         let mut app = AppIR::new(state.name);
         app.strict = state.strict;
         app.routes = state.routes;
         app.middlewares = state.middlewares;
+        app.pending_route_imports = state.pending_route_imports;
         app.not_found = state.not_found;
         app.on_error = state.on_error;
-        app.passthrough_imports = self.passthrough_imports;
+        app.passthrough_imports = passthrough_imports;
         app.passthrough_stmts = self.passthrough_stmts;
         app.export_kind = export_kind;
 
@@ -725,6 +839,16 @@ fn extract_strict_option(args: &[Argument<'_>]) -> Option<bool> {
 
 /// Analyze a TypeScript or JavaScript source file into a static `AppIR`.
 pub fn analyze_source(source: &str, filename: &str) -> Result<AnalyzeResult, Vec<Diagnostic>> {
+    analyze_source_with_options(source, filename, "", None)
+}
+
+/// Analyze a module with a custom handler identifier prefix and optional target export.
+pub fn analyze_source_with_options(
+    source: &str,
+    filename: &str,
+    handler_prefix: &str,
+    target_export: Option<&ImportedName>,
+) -> Result<AnalyzeResult, Vec<Diagnostic>> {
     let js_source = transpile_to_js(source, filename)?;
 
     let allocator = Allocator::default();
@@ -738,7 +862,7 @@ pub fn analyze_source(source: &str, filename: &str) -> Result<AnalyzeResult, Vec
         return Err(diags);
     }
 
-    let mut analyzer = Analyzer::new(&js_source);
+    let mut analyzer = Analyzer::new(&js_source, handler_prefix);
     analyzer.analyze_program(&parsed.program.body);
-    analyzer.finish()
+    analyzer.finish(target_export)
 }

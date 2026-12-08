@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process;
 
-use pyris_compiler::{CompileOptions, compile_source};
+use pyris_compiler::{CompileOptions, compile_file};
 
 fn print_help() {
     println!("pyris {}", env!("CARGO_PKG_VERSION"));
@@ -75,18 +75,9 @@ fn run_build(args: &[String]) {
         process::exit(1);
     };
 
-    let source = match fs::read_to_string(&entry_path) {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("error: failed to read `{}`: {err}", entry_path.display());
-            process::exit(1);
-        }
-    };
-
-    let filename = entry_path.to_string_lossy().to_string();
     let options = CompileOptions { strict };
 
-    match compile_source(&source, &filename, &options) {
+    match compile_file(&entry_path, &options) {
         Ok(result) => {
             for diag in &result.diagnostics {
                 eprintln!("{diag}");

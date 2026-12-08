@@ -61,10 +61,37 @@ impl HttpMethod {
 /// A handler or middleware expression extracted as stripped JavaScript source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandlerExpr {
-    /// Unique hoisted identifier name (e.g. `__h_0`).
+    /// Unique hoisted identifier name (e.g. `__h_0` or `__m1_h_0`).
     pub id: String,
     /// JavaScript expression source code (TypeScript already stripped).
     pub js_code: String,
+    /// True if this handler is already bound inside a `ModuleScope` IIFE.
+    pub from_module_scope: bool,
+}
+
+/// A lexically isolated scope block emitted for an imported sub-app module.
+/// Prevents identifier collisions between sub-app helper functions/constants while
+/// keeping zero per-request overhead (evaluated once at module load time).
+#[derive(Debug, Clone)]
+pub struct ModuleScope {
+    pub label: String,
+    pub stmts: Vec<String>,
+    pub handlers: Vec<HandlerExpr>,
+}
+
+/// Unresolved cross-file `app.route(prefix, importedIdent)` reference.
+#[derive(Debug, Clone)]
+pub struct PendingRouteImport {
+    pub order: usize,
+    pub prefix: String,
+    pub import_source: String,
+    pub imported_name: ImportedName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportedName {
+    Default,
+    Named(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +129,10 @@ pub struct AppIR {
     /// Non-Hono statements (imports, helper functions, constants) preserved in output.
     pub passthrough_imports: Vec<String>,
     pub passthrough_stmts: Vec<String>,
+    /// Lexically isolated IIFE scopes for imported cross-file sub-apps.
+    pub module_scopes: Vec<ModuleScope>,
+    /// Cross-file `app.route(prefix, subApp)` calls pending resolution by the project loader.
+    pub pending_route_imports: Vec<PendingRouteImport>,
     pub export_kind: ExportKind,
 }
 
@@ -116,6 +147,8 @@ impl AppIR {
             on_error: None,
             passthrough_imports: Vec::new(),
             passthrough_stmts: Vec::new(),
+            module_scopes: Vec::new(),
+            pending_route_imports: Vec::new(),
             export_kind: ExportKind::None,
         }
     }

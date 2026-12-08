@@ -8,6 +8,9 @@ pub mod codegen;
 pub mod diagnostics;
 pub mod ir;
 pub mod path;
+pub mod project;
+
+use std::path::Path;
 
 use diagnostics::{Diagnostic, Severity};
 
@@ -33,6 +36,30 @@ pub fn compile_source(
     options: &CompileOptions,
 ) -> Result<CompileOutput, Vec<Diagnostic>> {
     let analyzed = analyzer::analyze_source(source, filename)?;
+
+    let has_errors = analyzed
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error || (options.strict && d.severity == Severity::Warning));
+    if has_errors {
+        return Err(analyzed.diagnostics);
+    }
+
+    let code = codegen::generate_esm(&analyzed.app);
+
+    Ok(CompileOutput {
+        code,
+        app: analyzed.app,
+        diagnostics: analyzed.diagnostics,
+    })
+}
+
+/// Compile a TypeScript or JavaScript entry file, resolving cross-file `app.route()` imports.
+pub fn compile_file(
+    entry_path: &Path,
+    options: &CompileOptions,
+) -> Result<CompileOutput, Vec<Diagnostic>> {
+    let analyzed = project::analyze_project(entry_path)?;
 
     let has_errors = analyzed
         .diagnostics
