@@ -58,6 +58,8 @@ struct RuntimeFeatures {
     ctx_render: bool,
     needs_json_const: bool,
     needs_html_const: bool,
+    needs_jstr: bool,
+    needs_query_helper: bool,
     needs_compose: bool,
     needs_single: bool,
     needs_head_helper: bool,
@@ -87,6 +89,8 @@ impl RuntimeFeatures {
             ctx_render: true,
             needs_json_const: true,
             needs_html_const: true,
+            needs_jstr: true,
+            needs_query_helper: true,
             needs_compose: true,
             needs_single: true,
             needs_head_helper: has_head_auto,
@@ -136,6 +140,8 @@ fn analyze_runtime_features(
     let mut needs_json_const = false;
     let mut needs_html_const = false;
     let mut needs_decode_inline = false;
+    let mut needs_jstr = false;
+    let mut needs_query_helper = false;
 
     for mw in &app.middlewares {
         for h in &mw.handlers {
@@ -179,6 +185,12 @@ fn analyze_runtime_features(
             }
             if body_expr.contains("__pyris_decode(") {
                 needs_decode_inline = true;
+            }
+            if body_expr.contains("__pyris_jstr(") {
+                needs_jstr = true;
+            }
+            if body_expr.contains("__pyris_query(") {
+                needs_query_helper = true;
             }
         } else {
             has_non_inlined_route = true;
@@ -231,6 +243,8 @@ fn analyze_runtime_features(
             ctx_render: false,
             needs_json_const,
             needs_html_const,
+            needs_jstr,
+            needs_query_helper,
             needs_compose: false,
             needs_single: false,
             needs_head_helper: false,
@@ -295,6 +309,8 @@ fn analyze_runtime_features(
         ctx_render,
         needs_json_const: needs_json_const || ctx_json,
         needs_html_const: needs_html_const || ctx_html,
+        needs_jstr,
+        needs_query_helper,
         needs_compose,
         needs_single,
         needs_head_helper: has_head_auto,
@@ -982,6 +998,8 @@ fn try_inline_dynamic_parts(
         "json" => {
             if let Some(pre_serialized) = try_pre_serialize_json_expr(&rewritten) {
                 Some(("json", format!("{pre_serialized:?}")))
+            } else if let Some(fast_tpl) = try_compile_fast_json_template(&rewritten) {
+                Some(("json", fast_tpl))
             } else {
                 Some(("json", format!("JSON.stringify({rewritten})")))
             }
@@ -1090,9 +1108,10 @@ fn collect_ctx_replacements(
             collect_ctx_replacements(&mem.object, c_name, params, out)
         }
         Expression::CallExpression(call) => {
-            // Check `c.req.param("key")` or `c.param("key")`
+            // Check `c.req.param("key")`, `c.param("key")`, `c.req.header("name")`, `c.req.query("key")`
             if let Expression::StaticMemberExpression(mem) = &call.callee {
-                if mem.property.name.as_str() == "param" && call.arguments.len() == 1 {
+                let prop_name = mem.property.name.as_str();
+                if prop_name == "param" && call.arguments.len() == 1 {
                     let is_c_param = match &mem.object {
                         Expression::Identifier(id) => id.name.as_str() == c_name,
                         Expression::StaticMemberExpression(inner) => {
@@ -1115,6 +1134,37 @@ fn collect_ctx_replacements(
                                 let sp = call.span();
                                 out.push((sp.start as usize, sp.end as usize, rep));
                                 return true;
+                            }
+                        }
+                        return false;
+                    }
+                } else if (prop_name == "header" || prop_name == "query") && call.arguments.len() == 1
+                {
+                    let is_c_req = matches!(
+                        &mem.object,
+                        Expression::StaticMemberExpression(inner)
+                            if inner.property.name.as_str() == "req"
+                                && matches!(&inner.object, Expression::Identifier(id) if id.name.as_str() == c_name)
+                    );
+                    if is_c_req {
+                        if let Some(Expression::StringLiteral(lit)) = call.arguments[0].as_expression()
+                        {
+                            if let Some(key) = lit.value.as_str() {
+                                if prop_name == "header" {
+                                    let rep = format!("(request.headers.get({key:?}) ?? undefined)");
+                                    let sp = call.span();
+                                    out.push((sp.start as usize, sp.end as usize, rep));
+                                    return true;
+                                } else if !key.is_empty()
+                                    && key
+                                        .chars()
+                                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+                                {
+                                    let rep = format!("__pyris_query(__url, __queryStart, {key:?})");
+                                    let sp = call.span();
+                                    out.push((sp.start as usize, sp.end as usize, rep));
+                                    return true;
+                                }
                             }
                         }
                         return false;
@@ -1237,6 +1287,142 @@ fn try_pre_serialize_json_expr(expr_src: &str) -> Option<String> {
     let mut json = String::new();
     eval_json(&stmt.expression, &mut json)?;
     Some(json)
+}
+
+/// Compile a dynamic object literal `{ k1: expr1, k2: expr2, ... }` into a fast
+/// string-concatenation JSON template (bypassing `JSON.stringify` reflection and
+/// intermediate object allocation) whenever every property value is guaranteed
+/// non-undefined (known constant, matched path param, `pathname`/`method`/`__url`,
+/// template literal, or `expr ?? "fallback"` / `expr ?? null`).
+fn try_compile_fast_json_template(js_expr: &str) -> Option<String> {
+    use oxc_ast::ast::{Expression, LogicalOperator, ObjectPropertyKind, PropertyKey, Statement};
+
+    let wrapped = format!("({js_expr});");
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return None;
+    }
+    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+        return None;
+    };
+    let expr = match &stmt.expression {
+        Expression::ParenthesizedExpression(p) => &p.expression,
+        other => other,
+    };
+    let Expression::ObjectExpression(obj) = expr else {
+        return None;
+    };
+    if obj.properties.is_empty() {
+        return None;
+    }
+
+    fn is_guaranteed_string(e: &Expression<'_>) -> bool {
+        match e {
+            Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => true,
+            Expression::Identifier(id) => {
+                matches!(id.name.as_str(), "pathname" | "method" | "__url")
+            }
+            Expression::CallExpression(call) => {
+                matches!(&call.callee, Expression::Identifier(id) if id.name.as_str() == "__pyris_decode")
+            }
+            Expression::LogicalExpression(l) if l.operator == LogicalOperator::Coalesce => {
+                is_guaranteed_string(&l.right)
+            }
+            Expression::ParenthesizedExpression(p) => is_guaranteed_string(&p.expression),
+            _ => false,
+        }
+    }
+
+    fn is_string_or_nullish(e: &Expression<'_>) -> bool {
+        if is_guaranteed_string(e) {
+            return true;
+        }
+        match e {
+            Expression::Identifier(id) => id.name.as_str() == "undefined",
+            Expression::NullLiteral(_) => true,
+            Expression::CallExpression(call) => {
+                matches!(&call.callee, Expression::Identifier(id) if id.name.as_str() == "__pyris_query")
+            }
+            Expression::ParenthesizedExpression(p) => is_string_or_nullish(&p.expression),
+            Expression::LogicalExpression(l) if l.operator == LogicalOperator::Coalesce => {
+                matches!(l.right, Expression::NullLiteral(_))
+                    || is_string_or_nullish(&l.right)
+            }
+            _ => false,
+        }
+    }
+
+    enum Chunk {
+        Lit(String),
+        Dyn(String),
+    }
+
+    let mut chunks: Vec<Chunk> = Vec::new();
+    let mut cur_lit = String::from("{");
+    let mut has_dyn = false;
+
+    for (i, prop) in obj.properties.iter().enumerate() {
+        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+            return None;
+        };
+        if i > 0 {
+            cur_lit.push(',');
+        }
+        let key = match &p.key {
+            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+            PropertyKey::StringLiteral(s) => s.value.as_str()?,
+            _ => return None,
+        };
+        let key_json = format!("{key:?}");
+        cur_lit.push_str(&key_json);
+        cur_lit.push(':');
+
+        let val = &p.value;
+        let vspan = val.span();
+        let vsrc = &wrapped[vspan.start as usize..vspan.end as usize];
+
+        if let Some(const_json) = try_pre_serialize_json_expr(vsrc) {
+            cur_lit.push_str(&const_json);
+        } else if is_guaranteed_string(val) {
+            chunks.push(Chunk::Lit(std::mem::take(&mut cur_lit)));
+            chunks.push(Chunk::Dyn(format!("__pyris_jstr({vsrc})")));
+            has_dyn = true;
+        } else if let Expression::LogicalExpression(l) = val {
+            if l.operator == LogicalOperator::Coalesce
+                && matches!(l.right, Expression::NullLiteral(_))
+                && is_string_or_nullish(&l.left)
+            {
+                let lspan = l.left.span();
+                let lsrc = &wrapped[lspan.start as usize..lspan.end as usize];
+                chunks.push(Chunk::Lit(std::mem::take(&mut cur_lit)));
+                chunks.push(Chunk::Dyn(format!(
+                    "(({lsrc}) == null ? \"null\" : __pyris_jstr({lsrc}))"
+                )));
+                has_dyn = true;
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    cur_lit.push('}');
+    chunks.push(Chunk::Lit(cur_lit));
+
+    if !has_dyn {
+        return None;
+    }
+
+    let parts: Vec<String> = chunks
+        .into_iter()
+        .filter_map(|c| match c {
+            Chunk::Lit(s) if s.is_empty() => None,
+            Chunk::Lit(s) => Some(format!("{s:?}")),
+            Chunk::Dyn(d) => Some(d),
+        })
+        .collect();
+    Some(parts.join(" + "))
 }
 
 fn emit_chain_return_with_ctx(out: &mut String, indent: &str, chain: &[String], head_aware: bool) {
@@ -1769,6 +1955,41 @@ fn emit_runtime(out: &mut String, f: &RuntimeFeatures) {
 function __pyris_decode(v) {
   if (v === undefined || v.indexOf("%") === -1) return v;
   try { return decodeURIComponent(v); } catch { return v; }
+}
+"#);
+    }
+    if f.needs_jstr {
+        out.push_str(r#"
+function __pyris_jstr(s) {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 34 || c === 92 || c < 32) return JSON.stringify(s);
+  }
+  return '"' + s + '"';
+}
+"#);
+    }
+    if f.needs_query_helper {
+        out.push_str(r#"
+function __pyris_query(url, qs, key) {
+  if (qs === -1) return undefined;
+  const len = url.length;
+  const klen = key.length;
+  let pos = qs + 1;
+  while (pos <= len) {
+    let amp = url.indexOf("&", pos);
+    if (amp === -1) amp = len;
+    const eq = url.indexOf("=", pos);
+    const kEnd = eq !== -1 && eq < amp ? eq : amp;
+    if (kEnd - pos === klen && url.startsWith(key, pos)) {
+      if (eq === -1 || eq >= amp) return "";
+      const raw = url.slice(eq + 1, amp);
+      if (raw.indexOf("%") === -1 && raw.indexOf("+") === -1) return raw;
+      try { return decodeURIComponent(raw.replace(/\+/g, " ")); } catch { return raw; }
+    }
+    pos = amp + 1;
+  }
+  return undefined;
 }
 "#);
     }

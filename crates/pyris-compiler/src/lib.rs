@@ -225,4 +225,23 @@ export default app;
         assert!(min.code.len() < out.code.len());
         assert!(min.code.len() < 1024, "Expected < 1KB minified trivial worker, got {} bytes", min.code.len());
     }
+
+    #[test]
+    fn inlines_dynamic_params_query_header_and_fast_json_template() {
+        let src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/items/:id", (c) => c.json({
+  id: c.req.param("id"),
+  q: c.req.query("q") ?? "all",
+  token: c.req.header("x-token") ?? null,
+}));
+export default app;
+"#;
+        let out = compile_source(src, "fast.ts", &CompileOptions::default()).unwrap();
+        assert!(!out.code.contains("__PyrisContext"));
+        assert!(out.code.contains("__pyris_jstr("));
+        assert!(out.code.contains("__pyris_query(__url, __queryStart, \"q\")"));
+        assert!(out.code.contains("request.headers.get(\"x-token\")"));
+    }
 }
