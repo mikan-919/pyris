@@ -13,6 +13,7 @@
     "bench:large": "cargo build --release -p pyris-cli && bun run benchmarks/bench-large.ts"
   },
   "devDependencies": {
+    "@types/node": "^26.6.11",
     "hono": "^5.0.0"
   }
 }

@@ -3,15 +3,30 @@
   "version": "0.1.0",
   "description": "Hono-compatible API surface, TypeScript types, and Bun/Vite plugins for the Pyris AOT compiler",
   "type": "module",
-  "main": "./src/index.ts",
-  "types": "./src/index.ts",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "files": [
-    "src"
+    "dist",
+    "README.md",
+    "LICENSE"
   ],
   "exports": {
-    ".": "./src/index.ts",
-    "./bun": "./src/bun-plugin.ts",
-    "./vite": "./src/vite-plugin.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./bun": {
+      "types": "./dist/bun-plugin.d.ts",
+      "import": "./dist/bun-plugin.js"
+    },
+    "./vite": {
+      "types": "./dist/vite-plugin.d.ts",
+      "import": "./dist/vite-plugin.js"
+    }
+  },
+  "scripts": {
+    "build": "bunx --bun tsc -p tsconfig.json",
+    "prepublishOnly": "bun run build"
   },
   "keywords": [
     "hono",

@@ -1,5 +1,3 @@
-import type { BunPlugin } from "bun";
-
 export type PyrisPluginOptions = {
   /** Path to the `pyris` CLI binary (defaults to `"pyris"` on PATH). */
   bin?: string;
@@ -11,10 +9,27 @@ export type PyrisPluginOptions = {
   filter?: RegExp;
 };
 
+export interface PyrisBunPlugin {
+  name: string;
+  setup(build: {
+    onLoad(
+      constraints: { filter: RegExp },
+      callback: (args: { path: string }) => { contents: string; loader: "js" },
+    ): void;
+  }): void;
+}
+
+declare const Bun: {
+  spawnSync(
+    cmd: string[],
+    options: { stdout: "pipe"; stderr: "pipe" },
+  ): { exitCode: number; stdout: Uint8Array; stderr: Uint8Array };
+};
+
 /**
  * Bun bundler plugin that ahead-of-time compiles Hono-compatible entry files with `pyris`.
  */
-export function pyrisPlugin(options: PyrisPluginOptions = {}): BunPlugin {
+export function pyrisPlugin(options: PyrisPluginOptions = {}): PyrisBunPlugin {
   const bin = options.bin ?? "pyris";
   const filter = options.filter ?? /\.hono\.(ts|tsx|js|mjs)$/;
 

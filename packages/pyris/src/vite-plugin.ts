@@ -1,4 +1,3 @@
-import type { Plugin } from "vite";
 import { spawnSync } from "node:child_process";
 
 export type PyrisVitePluginOptions = {
@@ -12,10 +11,19 @@ export type PyrisVitePluginOptions = {
   filter?: RegExp;
 };
 
+export interface PyrisVitePlugin {
+  name: string;
+  enforce: "pre";
+  load(
+    this: { error(msg: string): never; warn(msg: string): void },
+    id: string,
+  ): { code: string; map: null } | null;
+}
+
 /**
  * Vite / Rolldown plugin that ahead-of-time compiles Hono-compatible entry files with `pyris`.
  */
-export function pyrisVitePlugin(options: PyrisVitePluginOptions = {}): Plugin {
+export function pyrisVitePlugin(options: PyrisVitePluginOptions = {}): PyrisVitePlugin {
   const bin = options.bin ?? "pyris";
   const filter = options.filter ?? /\.hono\.(ts|tsx|js|mjs)$/;
 

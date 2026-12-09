@@ -1,0 +1,87 @@
+# Pyris
+
+**Hono-compatible, ahead-of-time compiled web framework powered by a Rust (`oxc`) transpiler.**
+
+Pyris lets you write standard [Hono](https://hono.dev/) TypeScript/TSX/JavaScript applications—including official middleware (`hono/cors`, `hono/etag`, `hono/bearer-auth`, `hono/secure-headers`, `hono/validator`, `hono/cookie`), `hono/jsx` SSR (`jsxRenderer`, async components), `hono/streaming` (`streamText`, `streamSSE`), `hono/client` (`hc<AppType>()`), and multi-file `app.route()`—and compiles routing tables, middleware pipelines, and context fast paths ahead of time into zero-overhead ESM `fetch(req)` handlers.
+
+## Highlights
+
+- **Drop-in Hono Compatibility**: Parses `import { Hono } from "hono"` (or `"pyris"`), transpiles TypeScript & `hono/jsx` via `oxc`, preserves exact onion-model middleware order, `HTTPException`, `notFound`, `onError`, `basePath`, cross-file `route()`, chained `new Hono().get(...).post(...)` RPC apps, and compound params (`:id{[0-9]+}`, `:type?`, `:name.:ext`, `*`).
+- **Ahead-of-Time Compiled Dispatch**:
+  - Static routes compile into O(1) `switch (pathname)` tables with **Zero-Context inlining** for trivial handlers.
+  - Dynamic routes compile into a zero-allocation `indexOf` + nested `switch` **Segment Trie** (O(depth), independent of route count).
+  - Sync-first `fetch()` avoids `Promise` allocation on synchronous routes.
+- **Ultra-Small Output (Tree-Shaking + `oxc_minifier`)**: Static usage analysis strips unused `Context`/`HonoRequest` helpers automatically (emitting zero context runtime for trivial workers), and `--minify` compresses output via `oxc_minifier` (< 1 KB for minimal Workers, ~3.3 KB for full dynamic Workers).
+- **Static-First with Safe Dynamic Fallback**: Dynamic/control-flow route registrations emit a `W001` diagnostic (error under `--strict`) and route safely via a minimal hybrid fallback without breaking compatibility.
+- **Zero-Overhead Multi-File Composition**: Cross-file `app.route()` flattens sub-apps at build time with IIFE lexical scope isolation so local helpers never collide.
+
+## Benchmarks (vs Hono v5.0.0 on Bun 1.4.4)
+
+Both Hono and Pyris run the exact same TypeScript source with full status/body parity checks (`bun run bench` / `bun run bench:large`, 100,000 req/scenario):
+
+### 20-Route Mixed App (`benchmarks/app.ts`)
+
+| Scenario | Hono v5 (ops/s) | Pyris AOT (ops/s) | Speedup |
+|---|---:|---:|---:|
+| Static `/` (no mw) | 2,837,518 | **4,166,727** | **1.47x** |
+| Static `/api/v1/health` (with mw) | 419,051 | **838,618** | **2.00x** |
+| Param `/users/:id` | 2,067,321 | **2,921,096** | **1.41x** |
+| Regex `/posts/:id{[0-9]+}` | 1,784,129 | **2,906,102** | **1.63x** |
+| 404 Not Found | 853,360 | **3,659,355** | **4.29x** |
+
+### 120-Dynamic-Route App (`benchmarks/bench-large.ts`)
+
+| Scenario | Hono v5 (ops/s) | Pyris Segment Trie (ops/s) | Speedup |
+|---|---:|---:|---:|
+| First route (`res_0`) | 948,075 | **1,359,522** | **1.43x** |
+| Middle route (`res_50`) | 791,216 | **2,584,172** | **3.27x** |
+| Last route (`res_99`) | 950,379 | **2,813,473** | **2.96x** |
+| Deep nested (`org_19`) | 756,649 | **1,749,180** | **2.31x** |
+| 404 Not Found | 883,206 | **3,285,172** | **3.72x** |
+
+## CLI & Integrations
+
+```bash
+# Build a Hono entry file ahead of time (with optional minification)
+pyris build src/index.ts -o dist/index.js --minify
+
+# Inspect extracted routes/middlewares, watch for changes, or disallow dynamic fallback
+pyris build src/index.ts -o dist/index.js --inspect --watch --strict
+```
+
+Prebuilt binaries for Linux (`gnu` / static `musl`), macOS (`arm64` / `x86_64`), and Windows are published automatically on [GitHub Releases](https://github.com/mikan-919/pyris/releases).
+
+- **Bun Plugin**: `import { pyrisPlugin } from "pyris/bun"`
+- **Vite / Rolldown Plugin**: `import { pyrisVitePlugin } from "pyris/vite"`
+- **Cloudflare Workers**: See [`examples/cloudflare-workers/`](examples/cloudflare-workers/)
+
+## Repository Layout
+
+```text
+pyris/
+├── crates/
+│   ├── pyris-compiler/    # oxc-based Rust analyzer, Segment Trie & ESM codegen
+│   └── pyris-cli/         # `pyris` CLI binary (`build`, `--watch`, `--strict`, `--inspect`)
+├── packages/
+│   └── pyris/             # Hono-compatible TypeScript types + Bun & Vite plugins
+├── benchmarks/            # Parity-checked Hono v5 vs Pyris benchmarks
+├── examples/              # Basic & Cloudflare Workers examples
+└── tests/e2e/             # Differential Hono parity, middleware, validator & multi-file suites
+```
+
+## Documentation
+
+- [Architecture & Hono Compatibility Specification](docs/ARCHITECTURE.md)
+
+## Development
+
+```bash
+cargo test --workspace   # Rust unit tests
+bun run test:e2e         # Full E2E + differential Hono v5 parity suite
+bun run bench            # 20-route benchmark vs Hono v5
+bun run bench:large      # 120-dynamic-route Segment Trie benchmark vs Hono v5
+```
+
+## License
+
+MIT
