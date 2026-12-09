@@ -349,4 +349,47 @@ export default app;
         assert!(nf_out.code.contains(r#"\"error\":\"missing\""#));
         assert!(nf_out.code.contains("status: 404"));
     }
+
+    #[test]
+    fn round6_env_raw_string_methods_cors_origin_onerror_and_trie_optimizations() {
+        let src = r#"
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+const app = new Hono();
+app.use("*", cors({ origin: "https://example.com" }));
+app.post("/kv/:key", (c) => c.json({
+  key: c.req.param("key").toLowerCase(),
+  method: c.req.method,
+  hasRaw: Boolean(c.req.raw),
+  envBound: String(c.env.NAMESPACE),
+}));
+app.get("/orgs/:org/repos/:repo", (c) => c.json({ org: c.req.param("org"), repo: c.req.param("repo") }));
+app.get("/a/:x/:y", (c) => c.text(c.req.param("y")));
+app.onError((err, c) => c.json({ error: err.message }, 500));
+export default app;
+"#;
+        let out = compile_source(src, "r6.ts", &CompileOptions::default()).unwrap();
+        // cors({ origin: "..." }) fuses access-control-allow-origin & vary on non-OPTIONS routes
+        assert!(out.code.contains("\"access-control-allow-origin\": \"https://example.com\""));
+        assert!(out.code.contains("\"vary\": \"Origin\""));
+        // c.env / c.req.raw / c.req.method / String(...) / .toLowerCase() inline via Fast-JSON
+        assert!(out.code.contains("__pyris_jstr("));
+        // Unsigned >>> 0 range check and hoisted __pN offset in trie
+        assert!(out.code.contains(">>> 0) < __plen"));
+        assert!(out.code.contains("const __p3 = (__n1 + 6);"));
+
+        // Pure zero-context app with c.env + c.onError eliminates __PyrisContext completely
+        let cf_src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.post("/echo", (c) => c.json({ ok: true, ns: String(c.env.NS) }));
+app.onError((err, c) => c.json({ error: err.message }, 500));
+export default app;
+"#;
+        let cf_out = compile_source(cf_src, "cf.ts", &CompileOptions::default()).unwrap();
+        assert!(!cf_out.code.contains("__PyrisContext"));
+        assert!(!cf_out.code.contains("const __m = method;"));
+        assert!(cf_out.code.contains("if (method === \"POST\")"));
+        assert!(cf_out.code.contains("status: 500"));
+    }
 }

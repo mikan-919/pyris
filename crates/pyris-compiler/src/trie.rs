@@ -348,6 +348,17 @@ fn emit_node(
         return;
     }
 
+    // Optimization 33: Hoist `const __pN = (__nK + len)` once when `pos_expr` is an offset expression
+    let hoisted_pos_var;
+    let pos_expr = if pos_expr.contains('+') && (!node.terminal_routes.is_empty() || has_children)
+    {
+        hoisted_pos_var = format!("__p{depth}");
+        out.push_str(&format!("{indent}const {hoisted_pos_var} = {pos_expr};\n"));
+        hoisted_pos_var.as_str()
+    } else {
+        pos_expr
+    };
+
     // If this node has terminal routes (exact end of path reached)
     if !node.terminal_routes.is_empty() {
         let route = &node.terminal_routes[0];
@@ -379,7 +390,8 @@ fn emit_node(
         } else if pos_known_valid {
             format!("{pos_expr} < __plen")
         } else {
-            format!("{pos_expr} !== -1 && {pos_expr} < __plen")
+            // Optimization 31: Unsigned >>> 0 checks both !== -1 and < __plen in a single comparison
+            format!("({pos_expr} >>> 0) < __plen")
         };
         out.push_str(&format!(
             "{indent}if ({guard} && pathname.indexOf(\"/\", {pos_expr}) === -1) {{\n"
@@ -447,7 +459,8 @@ fn emit_node(
         } else if pos_known_valid {
             format!("{pos_expr} < __plen")
         } else {
-            format!("{pos_expr} !== -1 && {pos_expr} < __plen")
+            // Optimization 31: Unsigned >>> 0 checks both !== -1 and < __plen in a single comparison
+            format!("({pos_expr} >>> 0) < __plen")
         };
 
         out.push_str(&format!("{indent}if ({guard}) {{\n"));
@@ -455,9 +468,17 @@ fn emit_node(
         out.push_str(&format!(
             "{inner}const {end_var} = pathname.indexOf(\"/\", {pos_expr});\n"
         ));
-        out.push_str(&format!(
-            "{inner}const {seg_var} = {end_var} === -1 ? pathname.slice({pos_expr}) : pathname.slice({pos_expr}, {end_var});\n"
-        ));
+        let need_seg_early = !node.static_children.is_empty()
+            || !node.compound_children.is_empty()
+            || node
+                .param_children
+                .iter()
+                .any(|b| !matches!(b.constraint, ParamConstraint::None));
+        if need_seg_early {
+            out.push_str(&format!(
+                "{inner}const {seg_var} = {end_var} === -1 ? pathname.slice({pos_expr}) : pathname.slice({pos_expr}, {end_var});\n"
+            ));
+        }
         out.push_str(&format!(
             "{inner}const {next_pos_var} = {end_var} === -1 ? -1 : {end_var} + 1;\n"
         ));
@@ -469,8 +490,9 @@ fn emit_node(
             let body_indent = format!("{inner}    ");
             for (lit, child) in &node.static_children {
                 out.push_str(&format!("{case_indent}case {lit:?}: {{\n"));
+                let mut case_buf = String::new();
                 emit_node(
-                    out,
+                    &mut case_buf,
                     child,
                     depth + 1,
                     &next_pos_var,
@@ -479,7 +501,13 @@ fn emit_node(
                     params,
                     emit_leaf,
                 );
-                out.push_str(&format!("{body_indent}break;\n"));
+                out.push_str(&case_buf);
+                // Optimization 32: Omit unreachable `break;` when case ends with an unconditional `return`
+                let last_line = case_buf.trim_end().rsplit('\n').next().unwrap_or("");
+                let ends_with_top_return = last_line.starts_with(&format!("{body_indent}return "));
+                if !ends_with_top_return {
+                    out.push_str(&format!("{body_indent}break;\n"));
+                }
                 out.push_str(&format!("{case_indent}}}\n"));
             }
             out.push_str(&format!("{inner}}}\n"));
@@ -520,29 +548,43 @@ fn emit_node(
         // 2. Parameterized child branches
         for branch in &node.param_children {
             let cond = match &branch.constraint {
-                ParamConstraint::None => format!("{seg_var}.length > 0"),
+                ParamConstraint::None => {
+                    if need_seg_early {
+                        format!("{end_var} === -1 || {end_var} > {pos_expr}")
+                    } else {
+                        format!("{end_var} === -1 || {end_var} > {pos_expr}")
+                    }
+                }
                 ParamConstraint::InlineClass(cls) => format!("{}({seg_var})", cls.helper_name()),
                 ParamConstraint::Regex { idx, .. } => {
-                    format!("{seg_var}.length > 0 && __re_{idx}.test({seg_var})")
+                    format!("({end_var} === -1 || {end_var} > {pos_expr}) && __re_{idx}.test({seg_var})")
                 }
             };
             out.push_str(&format!("{inner}if ({cond}) {{\n"));
+            let child_indent = format!("{inner}  ");
             params.push(TrieParam {
                 name: branch.param_name.clone(),
                 expr: seg_var.clone(),
                 safe_raw: branch.constraint.is_safe_raw(),
             });
+            let mut child_buf = String::new();
             emit_node(
-                out,
+                &mut child_buf,
                 &branch.child,
                 depth + 1,
                 &next_pos_var,
                 false,
-                &format!("{inner}  "),
+                &child_indent,
                 params,
                 emit_leaf,
             );
             params.pop();
+            if !need_seg_early && child_buf.contains(&seg_var) {
+                out.push_str(&format!(
+                    "{child_indent}const {seg_var} = {end_var} === -1 ? pathname.slice({pos_expr}) : pathname.slice({pos_expr}, {end_var});\n"
+                ));
+            }
+            out.push_str(&child_buf);
             out.push_str(&format!("{inner}}}\n"));
         }
 

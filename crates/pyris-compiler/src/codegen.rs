@@ -148,6 +148,48 @@ fn can_inline_not_found(app: &AppIR) -> Option<InlineResponse> {
     Some(inlined)
 }
 
+// Optimization 39: Zero-context inlining for simple `(err, c) => c.json(...)` / `c.text(...)` onError handlers
+fn can_inline_on_error(app: &AppIR) -> Option<InlineResponse> {
+    use oxc_ast::ast::{BindingPattern, Expression, Statement};
+    let oe = app.on_error.as_ref()?;
+    let wrapped = format!("({});", oe.js_code);
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return None;
+    }
+    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+        return None;
+    };
+    let expr = match &stmt.expression {
+        Expression::ParenthesizedExpression(p) => &p.expression,
+        other => other,
+    };
+    let Expression::ArrowFunctionExpression(arrow) = expr else {
+        return None;
+    };
+    if arrow.r#async || arrow.params.items.len() != 2 {
+        return None;
+    }
+    let BindingPattern::BindingIdentifier(err_id) = &arrow.params.items[0].pattern else {
+        return None;
+    };
+    let BindingPattern::BindingIdentifier(c_id) = &arrow.params.items[1].pattern else {
+        return None;
+    };
+    let body_src = &wrapped[arrow.body.span().start as usize..arrow.body.span().end as usize];
+    let err_name = err_id.name.as_str();
+    if err_name != "err" && body_src.contains(err_name) {
+        return None;
+    }
+    let synthetic = format!("({}) => {body_src}", c_id.name.as_str());
+    let inlined = try_inline_dynamic_parts(&synthetic, &[])?;
+    if !inlined.preamble.is_empty() || matches!(inlined.kind, InlineKind::RedirectDynamic) {
+        return None;
+    }
+    Some(inlined)
+}
+
 fn analyze_runtime_features(
     app: &AppIR,
     handler_code_map: &HashMap<String, String>,
@@ -313,7 +355,25 @@ fn analyze_runtime_features(
         all_non_inlined_code.push_str(&nf.js_code);
         all_non_inlined_code.push('\n');
     }
-    if let Some(oe) = &app.on_error {
+    let inlined_oe = can_inline_on_error(app);
+    if let Some(oe_inlined) = &inlined_oe {
+        if oe_inlined.has_user_call {
+            has_user_call = true;
+        }
+        if oe_inlined.status == 200 && oe_inlined.extra_headers.is_empty() {
+            match oe_inlined.kind {
+                InlineKind::Json => needs_json_const = true,
+                InlineKind::Html => needs_html_const = true,
+                _ => {}
+            }
+        }
+        if oe_inlined.body_expr.contains("__pyris_jstr(") {
+            needs_jstr = true;
+        }
+        if oe_inlined.body_expr.contains("__pyris_query(") {
+            needs_query_helper = true;
+        }
+    } else if let Some(oe) = &app.on_error {
         all_non_inlined_code.push_str(&oe.js_code);
         all_non_inlined_code.push('\n');
     }
@@ -321,7 +381,7 @@ fn analyze_runtime_features(
     let needs_context = has_non_inlined_route
         || (!app.middlewares.is_empty() && !fuse_404_mw)
         || (app.not_found.is_some() && inlined_nf.is_none())
-        || app.on_error.is_some();
+        || (app.on_error.is_some() && inlined_oe.is_none());
 
     if !needs_context {
         return RuntimeFeatures {
@@ -997,14 +1057,52 @@ fn extract_static_header_middleware(
                     non_options_only: false,
                 });
             }
-            // Optimization 23: Official `cors()` default from `hono/cors` fuses on non-OPTIONS routes
-            if official.cors.contains(name) && call.arguments.is_empty() {
-                return Some(StaticHeaderMw {
-                    pre: vec![("access-control-allow-origin".into(), "*".into())],
-                    post: Vec::new(),
-                    post_delete: Vec::new(),
-                    non_options_only: true,
-                });
+            // Optimization 23 & 38: Official `cors()` / `cors({ origin: "..." })` from `hono/cors` fuses on non-OPTIONS routes
+            if official.cors.contains(name) {
+                if call.arguments.is_empty() {
+                    return Some(StaticHeaderMw {
+                        pre: vec![("access-control-allow-origin".into(), "*".into())],
+                        post: Vec::new(),
+                        post_delete: Vec::new(),
+                        non_options_only: true,
+                    });
+                }
+                if call.arguments.len() == 1 {
+                    if let Some(Expression::ObjectExpression(obj)) =
+                        call.arguments[0].as_expression()
+                    {
+                        if obj.properties.len() == 1 {
+                            if let ObjectPropertyKind::ObjectProperty(p) = &obj.properties[0] {
+                                let key = match &p.key {
+                                    PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                                    PropertyKey::StaticStringLiteral(s)
+                                    | PropertyKey::StringLiteral(s) => s.value.as_str().unwrap_or(""),
+                                    _ => "",
+                                };
+                                if key == "origin" {
+                                    if let Expression::StringLiteral(s) = &p.value {
+                                        if let Some(origin) = s.value.as_str() {
+                                            let mut pre = vec![(
+                                                "access-control-allow-origin".into(),
+                                                origin.to_string(),
+                                            )];
+                                            if origin != "*" {
+                                                pre.push(("vary".into(), "Origin".into()));
+                                            }
+                                            return Some(StaticHeaderMw {
+                                                pre,
+                                                post: Vec::new(),
+                                                post_delete: Vec::new(),
+                                                non_options_only: true,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return None;
             }
         }
         return None;
@@ -1616,7 +1714,7 @@ fn collect_ctx_replacements(
             ObjectPropertyKind::MethodProperty(_) => false,
         }),
         Expression::StaticMemberExpression(mem) => {
-            // Check `c.req.path` / `c.req.method` / `c.req.url`
+            // Check `c.req.path` / `c.req.method` / `c.req.url` / `c.req.raw`
             if let Expression::StaticMemberExpression(inner) = &mem.object {
                 if let Expression::Identifier(obj) = &inner.object {
                     if obj.name.as_str() == c_name && inner.property.name.as_str() == "req" {
@@ -1624,6 +1722,8 @@ fn collect_ctx_replacements(
                             "path" => Some("pathname"),
                             "method" => Some("method"),
                             "url" => Some("__url"),
+                            // Optimization 35: Inline `c.req.raw` directly to `request`
+                            "raw" => Some("request"),
                             _ => None,
                         };
                         if let Some(rep) = replacement {
@@ -1637,6 +1737,17 @@ fn collect_ctx_replacements(
             }
             if let Expression::Identifier(obj) = &mem.object {
                 if obj.name.as_str() == c_name {
+                    // Optimization 36: Inline `c.env` and `c.executionCtx` directly to Worker args
+                    let replacement = match mem.property.name.as_str() {
+                        "env" => Some("env"),
+                        "executionCtx" => Some("executionCtx"),
+                        _ => None,
+                    };
+                    if let Some(rep) = replacement {
+                        let sp = mem.span();
+                        out.push((sp.start as usize, sp.end as usize, rep.to_string()));
+                        return true;
+                    }
                     return false;
                 }
             }
@@ -1889,7 +2000,19 @@ fn try_compile_fast_json_template(js_expr: &str, safe_raw_vars: &HashSet<&str>) 
                     || safe_raw_vars.contains(id.name.as_str())
             }
             Expression::CallExpression(call) => {
-                matches!(&call.callee, Expression::Identifier(id) if id.name.as_str() == "__pyris_decode")
+                // Optimization 37: `String(x)` and `.toLowerCase()/.toUpperCase()/.trim()` on guaranteed strings
+                match &call.callee {
+                    Expression::Identifier(id) => {
+                        matches!(id.name.as_str(), "__pyris_decode" | "String")
+                    }
+                    Expression::StaticMemberExpression(mem) if call.arguments.is_empty() => {
+                        matches!(
+                            mem.property.name.as_str(),
+                            "toLowerCase" | "toUpperCase" | "trim" | "trimStart" | "trimEnd"
+                        ) && is_guaranteed_string(&mem.object, safe_raw_vars)
+                    }
+                    _ => false,
+                }
             }
             Expression::LogicalExpression(l) if l.operator == LogicalOperator::Coalesce => {
                 is_guaranteed_string(&l.right, safe_raw_vars)
@@ -2497,12 +2620,14 @@ fn emit_fetch_function(
 
     let has_get = methods.iter().any(|m| m == "GET");
     let has_head = methods.iter().any(|m| m == "HEAD");
-    if has_get && !has_head {
+    let method_var = if has_get && !has_head {
         out.push_str("    const __isHead = method === \"HEAD\";\n");
         out.push_str("    const __m = __isHead ? \"GET\" : method;\n");
+        "__m"
     } else {
-        out.push_str("    const __m = method;\n");
-    }
+        // Optimization 40: Omit redundant `const __m = method;` when no HEAD-to-GET rewrite is needed
+        "method"
+    };
 
     let emit_trie_for_root = |out: &mut String,
                               root: &TrieNode,
@@ -2552,7 +2677,7 @@ fn emit_fetch_function(
         let single_method_if =
             methods.len() == 1 && all_static.is_empty() && all_dynamic.is_empty();
         if !single_method_if {
-            out.push_str("    switch (__m) {\n");
+            out.push_str(&format!("    switch ({method_var}) {{\n"));
         }
         for m in &methods {
             let mut merged_static: BTreeMap<String, Vec<&RouteEntry>> = BTreeMap::new();
@@ -2585,7 +2710,7 @@ fn emit_fetch_function(
             let head_aware = has_get && !has_head && m == "GET";
             let allow_non_options_mw = m != "OPTIONS";
             let body_ind = if single_method_if {
-                out.push_str(&format!("    if (__m === {m:?}) {{\n"));
+                out.push_str(&format!("    if ({method_var} === {m:?}) {{\n"));
                 "      "
             } else {
                 out.push_str(&format!("      case {m:?}: {{\n"));
@@ -2737,7 +2862,7 @@ fn emit_fetch_function(
         let head_arg = if has_get && !has_head { "__isHead" } else { "false" };
         out.push_str("    const __dynC = new __PyrisContext(request, pathname, env, executionCtx);\n");
         out.push_str(&format!(
-            "    const __dynRes = __pyris_dyn.dispatch(__m, pathname, __dynC, {head_arg}, [{}]);\n",
+            "    const __dynRes = __pyris_dyn.dispatch({method_var}, pathname, __dynC, {head_arg}, [{}]);\n",
             global_mw_ids.join(", ")
         ));
         out.push_str("    if (__dynRes !== null) return __dynRes;\n");
@@ -2847,7 +2972,20 @@ fn emit_fetch_function(
 
     if features.needs_fetch_try {
         out.push_str("  } catch (err) {\n");
-        if features.needs_context {
+        if let Some(oe_inlined) = can_inline_on_error(app) {
+            let dummy_chain = vec!["__oe".to_string()];
+            emit_inlined_response(
+                out,
+                "    ",
+                &oe_inlined,
+                &dummy_chain,
+                false,
+                false,
+                handler_code_map,
+                header_pool,
+                &official_mw,
+            );
+        } else if features.needs_context {
             out.push_str("    return __pyris_on_error(err, new __PyrisContext(request, pathname, env, executionCtx));\n");
         } else {
             out.push_str("    return (err && typeof err.getResponse === \"function\") ? err.getResponse() : new Response(\"Internal Server Error\", { status: 500 });\n");
