@@ -228,7 +228,40 @@ pub fn emit_trie(
         return;
     }
     let mut params: Vec<TrieParam> = Vec::new();
-    emit_node(out, node, 0, "1", true, indent, &mut params, emit_leaf);
+    let mut deferred_slices: Vec<(String, String)> = Vec::new();
+    emit_node(
+        out,
+        node,
+        0,
+        "1",
+        true,
+        indent,
+        &mut params,
+        &mut deferred_slices,
+        emit_leaf,
+    );
+}
+
+fn emit_leaf_with_deferred(
+    out: &mut String,
+    indent: &str,
+    route: &TrieRoute,
+    params: &[TrieParam],
+    deferred_slices: &[(String, String)],
+    emit_leaf: &mut dyn FnMut(&mut String, &str, &TrieRoute, &[TrieParam]),
+) {
+    if deferred_slices.is_empty() {
+        emit_leaf(out, indent, route, params);
+        return;
+    }
+    let mut leaf_buf = String::new();
+    emit_leaf(&mut leaf_buf, indent, route, params);
+    for (var_name, slice_expr) in deferred_slices {
+        if leaf_buf.contains(var_name.as_str()) {
+            out.push_str(&format!("{indent}const {var_name} = {slice_expr};\n"));
+        }
+    }
+    out.push_str(&leaf_buf);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -240,6 +273,7 @@ fn emit_node(
     pos_known_valid: bool,
     indent: &str,
     params: &mut Vec<TrieParam>,
+    deferred_slices: &mut Vec<(String, String)>,
     emit_leaf: &mut dyn FnMut(&mut String, &str, &TrieRoute, &[TrieParam]),
 ) {
     let has_children = node.has_children();
@@ -278,7 +312,14 @@ fn emit_node(
             out.push_str(&format!(
                 "{indent}if ({pos_guard}__plen === {target_len} && pathname.startsWith({joined:?}, {pos_expr})) {{\n"
             ));
-            emit_leaf(out, &format!("{indent}  "), &cur.terminal_routes[0], params);
+            emit_leaf_with_deferred(
+                out,
+                &format!("{indent}  "),
+                &cur.terminal_routes[0],
+                params,
+                deferred_slices,
+                emit_leaf,
+            );
             out.push_str(&format!("{indent}}}\n"));
             return;
         }
@@ -298,6 +339,7 @@ fn emit_node(
                 true,
                 &format!("{indent}  "),
                 params,
+                deferred_slices,
                 emit_leaf,
             );
             out.push_str(&format!("{indent}}}\n"));
@@ -341,6 +383,7 @@ fn emit_node(
                 true,
                 &format!("{indent}  "),
                 params,
+                deferred_slices,
                 emit_leaf,
             );
         }
@@ -370,7 +413,14 @@ fn emit_node(
             format!("{pos_expr} === -1")
         };
         out.push_str(&format!("{indent}if ({end_cond}) {{\n"));
-        emit_leaf(out, &format!("{indent}  "), route, params);
+        emit_leaf_with_deferred(
+            out,
+            &format!("{indent}  "),
+            route,
+            params,
+            deferred_slices,
+            emit_leaf,
+        );
         out.push_str(&format!("{indent}}}\n"));
     }
 
@@ -404,9 +454,16 @@ fn emit_node(
         });
         match &branch.constraint {
             ParamConstraint::None => {
-                // Optimization 16: Dead slice elimination when leaf does not reference the param
+                // Optimization 16 & 42: Dead slice elimination & deferred parent slices at leaf
                 let mut leaf_buf = String::new();
-                emit_leaf(&mut leaf_buf, &inner, &branch.child.terminal_routes[0], params);
+                emit_leaf_with_deferred(
+                    &mut leaf_buf,
+                    &inner,
+                    &branch.child.terminal_routes[0],
+                    params,
+                    deferred_slices,
+                    emit_leaf,
+                );
                 if leaf_buf.contains(&seg_var) {
                     out.push_str(&format!(
                         "{inner}const {seg_var} = pathname.slice({pos_expr});\n"
@@ -422,11 +479,13 @@ fn emit_node(
                     "{inner}if ({}({seg_var})) {{\n",
                     cls.helper_name()
                 ));
-                emit_leaf(
+                emit_leaf_with_deferred(
                     out,
                     &format!("{inner}  "),
                     &branch.child.terminal_routes[0],
                     params,
+                    deferred_slices,
+                    emit_leaf,
                 );
                 out.push_str(&format!("{inner}}}\n"));
             }
@@ -435,11 +494,13 @@ fn emit_node(
                     "{inner}const {seg_var} = pathname.slice({pos_expr});\n"
                 ));
                 out.push_str(&format!("{inner}if (__re_{idx}.test({seg_var})) {{\n"));
-                emit_leaf(
+                emit_leaf_with_deferred(
                     out,
                     &format!("{inner}  "),
                     &branch.child.terminal_routes[0],
                     params,
+                    deferred_slices,
+                    emit_leaf,
                 );
                 out.push_str(&format!("{inner}}}\n"));
             }
@@ -479,9 +540,17 @@ fn emit_node(
                 "{inner}const {seg_var} = {end_var} === -1 ? pathname.slice({pos_expr}) : pathname.slice({pos_expr}, {end_var});\n"
             ));
         }
-        out.push_str(&format!(
-            "{inner}const {next_pos_var} = {end_var} === -1 ? -1 : {end_var} + 1;\n"
-        ));
+        let single_non_terminal_param = node.static_children.is_empty()
+            && node.compound_children.is_empty()
+            && node.param_children.len() == 1
+            && node.wildcard_routes.is_empty()
+            && node.param_children[0].child.terminal_routes.is_empty()
+            && node.param_children[0].child.wildcard_routes.is_empty();
+        if !single_non_terminal_param {
+            out.push_str(&format!(
+                "{inner}const {next_pos_var} = {end_var} === -1 ? -1 : {end_var} + 1;\n"
+            ));
+        }
 
         // 1. O(1) switch table for static child segments
         if !node.static_children.is_empty() {
@@ -499,6 +568,7 @@ fn emit_node(
                     false,
                     &body_indent,
                     params,
+                    deferred_slices,
                     emit_leaf,
                 );
                 out.push_str(&case_buf);
@@ -537,6 +607,7 @@ fn emit_node(
                 false,
                 &format!("{inner}  "),
                 params,
+                deferred_slices,
                 emit_leaf,
             );
             for _ in 0..pushed {
@@ -547,44 +618,69 @@ fn emit_node(
 
         // 2. Parameterized child branches
         for branch in &node.param_children {
+            // Optimization 41: When child requires a trailing "/", `__eN !== -1` is guaranteed by `__eN > pos`
+            let must_have_slash = branch.child.terminal_routes.is_empty()
+                && branch.child.wildcard_routes.is_empty();
             let cond = match &branch.constraint {
                 ParamConstraint::None => {
-                    if need_seg_early {
-                        format!("{end_var} === -1 || {end_var} > {pos_expr}")
+                    if must_have_slash {
+                        format!("{end_var} > {pos_expr}")
                     } else {
                         format!("{end_var} === -1 || {end_var} > {pos_expr}")
                     }
                 }
-                ParamConstraint::InlineClass(cls) => format!("{}({seg_var})", cls.helper_name()),
+                ParamConstraint::InlineClass(cls) => {
+                    if must_have_slash {
+                        format!("{end_var} !== -1 && {}({seg_var})", cls.helper_name())
+                    } else {
+                        format!("{}({seg_var})", cls.helper_name())
+                    }
+                }
                 ParamConstraint::Regex { idx, .. } => {
-                    format!("({end_var} === -1 || {end_var} > {pos_expr}) && __re_{idx}.test({seg_var})")
+                    if must_have_slash {
+                        format!("{end_var} > {pos_expr} && __re_{idx}.test({seg_var})")
+                    } else {
+                        format!(
+                            "({end_var} === -1 || {end_var} > {pos_expr}) && __re_{idx}.test({seg_var})"
+                        )
+                    }
                 }
             };
             out.push_str(&format!("{inner}if ({cond}) {{\n"));
             let child_indent = format!("{inner}  ");
+            if single_non_terminal_param {
+                out.push_str(&format!("{child_indent}const {next_pos_var} = {end_var} + 1;\n"));
+            }
+            // Optimization 42: Defer param slicing to leaf when !need_seg_early
+            let slice_expr = if must_have_slash {
+                format!("pathname.slice({pos_expr}, {end_var})")
+            } else {
+                format!("{end_var} === -1 ? pathname.slice({pos_expr}) : pathname.slice({pos_expr}, {end_var})")
+            };
+            let pushed_deferred = !need_seg_early;
+            if pushed_deferred {
+                deferred_slices.push((seg_var.clone(), slice_expr));
+            }
             params.push(TrieParam {
                 name: branch.param_name.clone(),
                 expr: seg_var.clone(),
                 safe_raw: branch.constraint.is_safe_raw(),
             });
-            let mut child_buf = String::new();
             emit_node(
-                &mut child_buf,
+                out,
                 &branch.child,
                 depth + 1,
                 &next_pos_var,
-                false,
+                single_non_terminal_param,
                 &child_indent,
                 params,
+                deferred_slices,
                 emit_leaf,
             );
             params.pop();
-            if !need_seg_early && child_buf.contains(&seg_var) {
-                out.push_str(&format!(
-                    "{child_indent}const {seg_var} = {end_var} === -1 ? pathname.slice({pos_expr}) : pathname.slice({pos_expr}, {end_var});\n"
-                ));
+            if pushed_deferred {
+                deferred_slices.pop();
             }
-            out.push_str(&child_buf);
             out.push_str(&format!("{inner}}}\n"));
         }
 
@@ -594,7 +690,7 @@ fn emit_node(
     // 3. Wildcard routes at this node match any remaining path (including empty suffix)
     if !node.wildcard_routes.is_empty() {
         let route = &node.wildcard_routes[0];
-        emit_leaf(out, indent, route, params);
+        emit_leaf_with_deferred(out, indent, route, params, deferred_slices, emit_leaf);
     }
 }
 

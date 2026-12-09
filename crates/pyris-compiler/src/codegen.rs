@@ -123,7 +123,7 @@ fn can_fuse_404_middlewares(
                 handler_code_map
                     .get(&h.id)
                     .and_then(|mc| extract_static_header_middleware(mc, official_mw))
-                    .is_some_and(|m| !m.non_options_only)
+                    .is_some_and(|m| !m.non_options_only && m.bearer_tokens.is_empty())
             })
     });
     if !all_static_hdr {
@@ -304,7 +304,20 @@ fn analyze_runtime_features(
                     _ => {}
                 }
             }
-            let all_expr = format!("{} {}", inlined.preamble.join(" "), inlined.body_expr);
+            let mut all_expr = format!("{} {}", inlined.preamble.join(" "), inlined.body_expr);
+            for er in &inlined.early_returns {
+                if chain.len() == 1 && er.res.status == 200 && er.res.extra_headers.is_empty() {
+                    match er.res.kind {
+                        InlineKind::Json => needs_json_const = true,
+                        InlineKind::Html => needs_html_const = true,
+                        _ => {}
+                    }
+                }
+                all_expr.push(' ');
+                all_expr.push_str(&er.cond);
+                all_expr.push(' ');
+                all_expr.push_str(&er.res.body_expr);
+            }
             if all_expr.contains("__pyris_decode(") {
                 needs_decode_inline = true;
             }
@@ -696,26 +709,39 @@ pub fn generate_esm(app: &AppIR) -> String {
     out.push('\n');
     emit_runtime(&mut out, &features);
 
-    // 6. Custom or default notFound / onError helpers
+    // 6. Custom or default notFound / onError helpers (Optimization 49: tree-shake when unused)
     if features.needs_context {
-        if let Some(nf) = &app.not_found {
-            out.push_str(&format!(
-                "const __pyris_not_found = (c) => {}(c);\n",
-                nf.id
-            ));
-        } else {
-            out.push_str("const __pyris_not_found = (c) => c.text(\"404 Not Found\", 404);\n");
+        let needs_nf_fn = features.needs_single
+            || features.needs_compose
+            || features.needs_compose2
+            || features.ctx_not_found
+            || (app.not_found.is_some() && can_inline_not_found(app).is_none());
+        if needs_nf_fn {
+            if let Some(nf) = &app.not_found {
+                out.push_str(&format!(
+                    "const __pyris_not_found = (c) => {}(c);\n",
+                    nf.id
+                ));
+            } else {
+                out.push_str("const __pyris_not_found = (c) => c.text(\"404 Not Found\", 404);\n");
+            }
         }
 
-        if let Some(oe) = &app.on_error {
-            out.push_str(&format!(
-                "const __pyris_on_error = (err, c) => {}(err, c);\n",
-                oe.id
-            ));
-        } else {
-            out.push_str(
-                "const __pyris_on_error = (err, c) => (err && typeof err.getResponse === \"function\") ? err.getResponse() : c.text(\"Internal Server Error\", 500);\n",
-            );
+        let needs_oe_fn = features.needs_single
+            || features.needs_compose
+            || features.needs_compose2
+            || (features.needs_fetch_try && can_inline_on_error(app).is_none());
+        if needs_oe_fn {
+            if let Some(oe) = &app.on_error {
+                out.push_str(&format!(
+                    "const __pyris_on_error = (err, c) => {}(err, c);\n",
+                    oe.id
+                ));
+            } else {
+                out.push_str(
+                    "const __pyris_on_error = (err, c) => (err && typeof err.getResponse === \"function\") ? err.getResponse() : c.text(\"Internal Server Error\", 500);\n",
+                );
+            }
         }
     }
 
@@ -896,6 +922,7 @@ struct StaticHeaderMw {
     post: Vec<(String, String)>,
     post_delete: Vec<String>,
     non_options_only: bool,
+    bearer_tokens: Vec<String>,
 }
 
 #[derive(Default)]
@@ -903,6 +930,7 @@ struct OfficialMwBindings {
     powered_by: HashSet<String>,
     secure_headers: HashSet<String>,
     cors: HashSet<String>,
+    bearer_auth: HashSet<String>,
 }
 
 fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
@@ -941,6 +969,8 @@ fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                     out.secure_headers.insert(local);
                 } else if src == "hono/cors" && imported == "cors" {
                     out.cors.insert(local);
+                } else if src == "hono/bearer-auth" && imported == "bearerAuth" {
+                    out.bearer_auth.insert(local);
                 }
             }
         }
@@ -986,6 +1016,7 @@ fn extract_static_header_middleware(
                         post: vec![("x-powered-by".to_string(), "Hono".to_string())],
                         post_delete: Vec::new(),
                         non_options_only: false,
+bearer_tokens: Vec::new(),
                     });
                 }
                 if call.arguments.len() == 1 {
@@ -1028,6 +1059,7 @@ fn extract_static_header_middleware(
                                 )],
                                 post_delete: Vec::new(),
                                 non_options_only: false,
+bearer_tokens: Vec::new(),
                             });
                         }
                     }
@@ -1055,6 +1087,7 @@ fn extract_static_header_middleware(
                     ],
                     post_delete: vec!["x-powered-by".into()],
                     non_options_only: false,
+bearer_tokens: Vec::new(),
                 });
             }
             // Optimization 23 & 38: Official `cors()` / `cors({ origin: "..." })` from `hono/cors` fuses on non-OPTIONS routes
@@ -1065,6 +1098,7 @@ fn extract_static_header_middleware(
                         post: Vec::new(),
                         post_delete: Vec::new(),
                         non_options_only: true,
+bearer_tokens: Vec::new(),
                     });
                 }
                 if call.arguments.len() == 1 {
@@ -1094,8 +1128,38 @@ fn extract_static_header_middleware(
                                                 post: Vec::new(),
                                                 post_delete: Vec::new(),
                                                 non_options_only: true,
+bearer_tokens: Vec::new(),
                                             });
                                         }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+            // Optimization 45: Official `bearerAuth({ token: "..." })` from `hono/bearer-auth`
+            if official.bearer_auth.contains(name) && call.arguments.len() == 1 {
+                if let Some(Expression::ObjectExpression(obj)) = call.arguments[0].as_expression() {
+                    if obj.properties.len() == 1 {
+                        if let ObjectPropertyKind::ObjectProperty(p) = &obj.properties[0] {
+                            let key = match &p.key {
+                                PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                                PropertyKey::StaticStringLiteral(s)
+                                | PropertyKey::StringLiteral(s) => s.value.as_str().unwrap_or(""),
+                                _ => "",
+                            };
+                            if key == "token" {
+                                if let Expression::StringLiteral(s) = &p.value {
+                                    if let Some(tok) = s.value.as_str() {
+                                        return Some(StaticHeaderMw {
+                                            pre: Vec::new(),
+                                            post: Vec::new(),
+                                            post_delete: Vec::new(),
+                                            non_options_only: false,
+                                            bearer_tokens: vec![tok.to_string()],
+                                        });
                                     }
                                 }
                             }
@@ -1188,6 +1252,7 @@ fn extract_static_header_middleware(
         post,
         post_delete: Vec::new(),
         non_options_only: false,
+bearer_tokens: Vec::new(),
     })
 }
 
@@ -1202,12 +1267,19 @@ enum InlineKind {
 }
 
 #[derive(Debug, Clone)]
+struct EarlyReturn {
+    cond: String,
+    res: InlineResponse,
+}
+
+#[derive(Debug, Clone)]
 struct InlineResponse {
     kind: InlineKind,
     body_expr: String,
     status: u16,
     extra_headers: Vec<(String, String)>,
     preamble: Vec<String>,
+    early_returns: Vec<EarlyReturn>,
     has_user_call: bool,
 }
 
@@ -1277,8 +1349,328 @@ fn parse_static_status_arg(arg: &oxc_ast::ast::Argument<'_>) -> Option<u16> {
     None
 }
 
+fn parse_static_response_init(
+    arg: &oxc_ast::ast::Argument<'_>,
+) -> Option<(u16, Vec<(String, String)>)> {
+    use oxc_ast::ast::{Expression, ObjectPropertyKind, PropertyKey};
+    let Expression::ObjectExpression(obj) = arg.as_expression()? else {
+        return None;
+    };
+    let mut status = 200u16;
+    let mut headers = Vec::new();
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+            return None;
+        };
+        if p.shorthand {
+            return None;
+        }
+        let key = match &p.key {
+            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                s.value.as_str()?
+            }
+            _ => return None,
+        };
+        match key {
+            "status" => {
+                if let Expression::NumericLiteral(n) = &p.value {
+                    let v = n.value;
+                    if v.fract() == 0.0 && (100.0..=599.0).contains(&v) {
+                        status = v as u16;
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            "headers" => {
+                let Expression::ObjectExpression(hobj) = &p.value else {
+                    return None;
+                };
+                for hprop in &hobj.properties {
+                    let ObjectPropertyKind::ObjectProperty(hp) = hprop else {
+                        return None;
+                    };
+                    if hp.shorthand {
+                        return None;
+                    }
+                    let hkey = match &hp.key {
+                        PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                            s.value.as_str()?
+                        }
+                        _ => return None,
+                    };
+                    let Expression::StringLiteral(hv) = &hp.value else {
+                        return None;
+                    };
+                    headers.push((hkey.to_ascii_lowercase(), hv.value.as_str()?.to_string()));
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some((status, headers))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_inline_return_expr<'a>(
+    ret_expr: &'a oxc_ast::ast::Expression<'a>,
+    c_name: &str,
+    params: &[TrieParam],
+    wrapped: &str,
+    pre_status: Option<u16>,
+    mut extra_headers: Vec<(String, String)>,
+    mut const_bindings: Vec<(String, String)>,
+    has_user_call: &mut bool,
+) -> Option<InlineResponse> {
+    use oxc_ast::ast::Expression;
+
+    // Optimization 48: Support `new Response(body, init?)` and `Response.json(data, init?)`
+    if let Expression::NewExpression(ne) = ret_expr {
+        if matches!(&ne.callee, Expression::Identifier(id) if id.name.as_str() == "Response")
+            && ne.arguments.len() <= 2
+            && const_bindings.is_empty()
+        {
+            let mut status = pre_status.unwrap_or(200);
+            if ne.arguments.len() == 2 {
+                let (st, hdrs) = parse_static_response_init(&ne.arguments[1])?;
+                status = st;
+                extra_headers.extend(hdrs);
+            }
+            let body_expr = if ne.arguments.is_empty() {
+                "null".to_string()
+            } else {
+                let arg_expr = ne.arguments[0].as_expression()?;
+                let mut replacements = Vec::new();
+                if !collect_ctx_replacements(arg_expr, c_name, params, &mut replacements, has_user_call)
+                {
+                    return None;
+                }
+                inline_fast_decode_calls(&apply_span_replacements(
+                    wrapped,
+                    arg_expr.span(),
+                    replacements,
+                )?)
+            };
+            return Some(InlineResponse {
+                kind: InlineKind::Body,
+                body_expr,
+                status,
+                extra_headers,
+                preamble: Vec::new(),
+                early_returns: Vec::new(),
+                has_user_call: *has_user_call,
+            });
+        }
+    }
+
+    let Expression::CallExpression(call) = ret_expr else {
+        return None;
+    };
+    let Expression::StaticMemberExpression(mem) = &call.callee else {
+        return None;
+    };
+    let Expression::Identifier(obj) = &mem.object else {
+        return None;
+    };
+
+    if obj.name.as_str() == "Response"
+        && mem.property.name.as_str() == "json"
+        && (1..=2).contains(&call.arguments.len())
+        && const_bindings.is_empty()
+    {
+        let mut status = pre_status.unwrap_or(200);
+        if call.arguments.len() == 2 {
+            let (st, hdrs) = parse_static_response_init(&call.arguments[1])?;
+            status = st;
+            extra_headers.extend(hdrs);
+        }
+        let arg_expr = call.arguments[0].as_expression()?;
+        let mut replacements = Vec::new();
+        if !collect_ctx_replacements(arg_expr, c_name, params, &mut replacements, has_user_call) {
+            return None;
+        }
+        let rewritten = apply_span_replacements(wrapped, arg_expr.span(), replacements)?;
+        let safe_raw_vars: HashSet<&str> = params
+            .iter()
+            .filter(|p| p.safe_raw)
+            .map(|p| p.expr.as_str())
+            .collect();
+        let body = if let Some(pre_serialized) = try_pre_serialize_json_expr(&rewritten) {
+            format!("{pre_serialized:?}")
+        } else if let Some(fast_tpl) = try_compile_fast_json_template(&rewritten, &safe_raw_vars) {
+            inline_fast_decode_calls(&fast_tpl)
+        } else {
+            format!("JSON.stringify({})", inline_fast_decode_calls(&rewritten))
+        };
+        return Some(InlineResponse {
+            kind: InlineKind::Json,
+            body_expr: body,
+            status,
+            extra_headers,
+            preamble: Vec::new(),
+            early_returns: Vec::new(),
+            has_user_call: *has_user_call,
+        });
+    }
+
+    if obj.name.as_str() != c_name || call.arguments.is_empty() || call.arguments.len() > 3 {
+        return None;
+    }
+    let method_name = mem.property.name.as_str();
+    if method_name == "redirect" && call.arguments.len() > 2 {
+        return None;
+    }
+    let status = if call.arguments.len() >= 2 {
+        parse_static_status_arg(&call.arguments[1])?
+    } else if method_name == "redirect" {
+        302
+    } else {
+        pre_status.unwrap_or(200)
+    };
+    // Optimization 22: Support 3rd-argument static headers object `c.json(body, 202, { "x-k": "v" })`
+    if call.arguments.len() == 3 {
+        let arg_hdrs = parse_static_headers_arg(&call.arguments[2])?;
+        extra_headers.extend(arg_hdrs);
+    }
+    let arg_expr = call.arguments[0].as_expression()?;
+
+    if method_name == "redirect" {
+        if const_bindings.is_empty() {
+            if let Expression::StringLiteral(s) = arg_expr {
+                let loc = s.value.as_str()?.to_string();
+                return Some(InlineResponse {
+                    kind: InlineKind::RedirectStatic(loc),
+                    body_expr: "null".to_string(),
+                    status,
+                    extra_headers,
+                    preamble: Vec::new(),
+                    early_returns: Vec::new(),
+                    has_user_call: *has_user_call,
+                });
+            }
+        }
+        if !extra_headers.is_empty() {
+            return None;
+        }
+        let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+        if !collect_ctx_replacements(arg_expr, c_name, params, &mut replacements, has_user_call) {
+            return None;
+        }
+        let rewritten = inline_fast_decode_calls(&apply_span_replacements(
+            wrapped,
+            arg_expr.span(),
+            replacements,
+        )?);
+        let preamble = const_bindings
+            .into_iter()
+            .map(|(k, v)| format!("const {k} = {};", inline_fast_decode_calls(&v)))
+            .collect();
+        return Some(InlineResponse {
+            kind: InlineKind::RedirectDynamic,
+            body_expr: rewritten,
+            status,
+            extra_headers: Vec::new(),
+            preamble,
+            early_returns: Vec::new(),
+            has_user_call: *has_user_call,
+        });
+    }
+
+    let kind = match method_name {
+        "text" => InlineKind::Text,
+        "json" => InlineKind::Json,
+        "html" => InlineKind::Html,
+        "body" => InlineKind::Body,
+        _ => return None,
+    };
+
+    // If there is a single `const x = <expr>; return c.xxx(x);`, fold `x` directly into arg
+    // so Fast-JSON template & constant pre-serialization still trigger!
+    let (rewritten, preamble): (String, Vec<String>) = if const_bindings.len() == 1
+        && matches!(arg_expr, Expression::Identifier(id) if id.name.as_str() == const_bindings[0].0)
+    {
+        (const_bindings.remove(0).1, Vec::new())
+    } else {
+        let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+        if !collect_ctx_replacements(arg_expr, c_name, params, &mut replacements, has_user_call) {
+            return None;
+        }
+        let rw = apply_span_replacements(wrapped, arg_expr.span(), replacements)?;
+        let pre = const_bindings
+            .into_iter()
+            .map(|(k, v)| format!("const {k} = {};", inline_fast_decode_calls(&v)))
+            .collect();
+        (rw, pre)
+    };
+
+    match kind {
+        InlineKind::Text | InlineKind::Body => Some(InlineResponse {
+            kind,
+            body_expr: inline_fast_decode_calls(&rewritten),
+            status,
+            extra_headers,
+            preamble,
+            early_returns: Vec::new(),
+            has_user_call: *has_user_call,
+        }),
+        InlineKind::Json => {
+            let safe_raw_vars: HashSet<&str> = params
+                .iter()
+                .filter(|p| p.safe_raw)
+                .map(|p| p.expr.as_str())
+                .collect();
+            let body = if let Some(pre_serialized) = try_pre_serialize_json_expr(&rewritten) {
+                format!("{pre_serialized:?}")
+            } else if let Some(fast_tpl) =
+                try_compile_fast_json_template(&rewritten, &safe_raw_vars)
+            {
+                inline_fast_decode_calls(&fast_tpl)
+            } else {
+                format!("JSON.stringify({})", inline_fast_decode_calls(&rewritten))
+            };
+            Some(InlineResponse {
+                kind,
+                body_expr: body,
+                status,
+                extra_headers,
+                preamble,
+                early_returns: Vec::new(),
+                has_user_call: *has_user_call,
+            })
+        }
+        InlineKind::Html => {
+            // Optimization 30: Allow arbitrary safe string expressions in `c.html(...)`
+            // (Skip JSX/Promise-like expressions by requiring non-async safe expressions)
+            let t = rewritten.trim();
+            if t.starts_with('"')
+                || t.starts_with('\'')
+                || t.starts_with('`')
+                || !*has_user_call
+            {
+                Some(InlineResponse {
+                    kind,
+                    body_expr: inline_fast_decode_calls(&rewritten),
+                    status,
+                    extra_headers,
+                    preamble,
+                    early_returns: Vec::new(),
+                    has_user_call: *has_user_call,
+                })
+            } else {
+                None
+            }
+        }
+        InlineKind::RedirectStatic(_) | InlineKind::RedirectDynamic => unreachable!(),
+    }
+}
+
 /// AST-verified zero-context inlining for dynamic (and static) handlers, including
-/// single-expression arrows and multi-statement blocks with leading `const` declarations.
+/// single-expression arrows, FunctionExpressions (#44), and multi-statement blocks with
+/// leading `const` declarations, `c.status`/`c.header`, and early-return `if` guards (#43).
 fn try_inline_dynamic_parts(js_code: &str, params: &[TrieParam]) -> Option<InlineResponse> {
     use oxc_ast::ast::{
         ArrowFunctionBody, BindingPattern, Expression, Statement, VariableDeclarationKind,
@@ -1297,30 +1689,56 @@ fn try_inline_dynamic_parts(js_code: &str, params: &[TrieParam]) -> Option<Inlin
         Expression::ParenthesizedExpression(p) => &p.expression,
         other => other,
     };
-    let Expression::ArrowFunctionExpression(arrow) = expr else {
-        return None;
+    let (c_name, arrow_expr_opt, func_body_opt) = match expr {
+        Expression::ArrowFunctionExpression(arrow) => {
+            if arrow.r#async || arrow.params.items.len() > 1 {
+                return None;
+            }
+            let c_name = if arrow.params.items.is_empty() {
+                "__pyris_no_ctx"
+            } else {
+                let BindingPattern::BindingIdentifier(c_id) = &arrow.params.items[0].pattern else {
+                    return None;
+                };
+                c_id.name.as_str()
+            };
+            match &arrow.body {
+                ArrowFunctionBody::FunctionBody(body) => (c_name, None, Some(&**body)),
+                _ => (c_name, arrow.body.as_expression(), None),
+            }
+        }
+        // Optimization 44: Support `function(c) { ... }` handlers
+        Expression::FunctionExpression(func) => {
+            if func.r#async || func.r#generator || func.params.items.len() > 1 {
+                return None;
+            }
+            let c_name = if func.params.items.is_empty() {
+                "__pyris_no_ctx"
+            } else {
+                let BindingPattern::BindingIdentifier(c_id) = &func.params.items[0].pattern else {
+                    return None;
+                };
+                c_id.name.as_str()
+            };
+            (c_name, None, func.body.as_deref())
+        }
+        _ => return None,
     };
-    if arrow.r#async || arrow.params.items.len() != 1 {
-        return None;
-    }
-    let BindingPattern::BindingIdentifier(c_id) = &arrow.params.items[0].pattern else {
-        return None;
-    };
-    let c_name = c_id.name.as_str();
 
     let mut has_user_call = false;
     let mut const_bindings: Vec<(String, String)> = Vec::new();
     let mut pre_status: Option<u16> = None;
     let mut extra_headers: Vec<(String, String)> = Vec::new();
+    let mut early_returns: Vec<EarlyReturn> = Vec::new();
 
-    let ret_expr = if let Some(e) = arrow.body.as_expression() {
+    let ret_expr = if let Some(e) = arrow_expr_opt {
         e
-    } else if let ArrowFunctionBody::FunctionBody(body) = &arrow.body {
+    } else if let Some(body) = func_body_opt {
         if body.statements.is_empty() {
             return None;
         }
-        // Optimization 15 & 21: Support leading `const x = <safe_expr>;`, `c.status(N);`,
-        // and `c.header("k", "v");` statements before `return c.xxx(...)`
+        // Optimization 15, 21 & 43: Support leading `const x = <safe_expr>;`, `c.status(N);`,
+        // `c.header("k", "v");`, and early-return `if (<cond>) return c.xxx(...);`
         for stmt in &body.statements[..body.statements.len() - 1] {
             match stmt {
                 Statement::VariableDeclaration(vd) => {
@@ -1393,6 +1811,51 @@ fn try_inline_dynamic_parts(js_code: &str, params: &[TrieParam]) -> Option<Inlin
                         _ => return None,
                     }
                 }
+                // Optimization 43: Early-return `if (<safe_cond>) return c.xxx(...)`
+                Statement::IfStatement(if_stmt) if if_stmt.alternate.is_none() => {
+                    let er_expr = match &if_stmt.consequent {
+                        Statement::ReturnStatement(rs) => rs.argument.as_ref()?,
+                        Statement::BlockStatement(blk) if blk.body.len() == 1 => {
+                            let Statement::ReturnStatement(rs) = &blk.body[0] else {
+                                return None;
+                            };
+                            rs.argument.as_ref()?
+                        }
+                        _ => return None,
+                    };
+                    let mut cond_reps = Vec::new();
+                    if !collect_ctx_replacements(
+                        &if_stmt.test,
+                        c_name,
+                        params,
+                        &mut cond_reps,
+                        &mut has_user_call,
+                    ) {
+                        return None;
+                    }
+                    let cond_js = inline_fast_decode_calls(&apply_span_replacements(
+                        &wrapped,
+                        if_stmt.test.span(),
+                        cond_reps,
+                    )?);
+                    let er_res = parse_inline_return_expr(
+                        er_expr,
+                        c_name,
+                        params,
+                        &wrapped,
+                        pre_status,
+                        extra_headers.clone(),
+                        Vec::new(),
+                        &mut has_user_call,
+                    )?;
+                    if matches!(er_res.kind, InlineKind::RedirectDynamic) {
+                        return None;
+                    }
+                    early_returns.push(EarlyReturn {
+                        cond: cond_js,
+                        res: er_res,
+                    });
+                }
                 _ => return None,
             }
         }
@@ -1405,171 +1868,19 @@ fn try_inline_dynamic_parts(js_code: &str, params: &[TrieParam]) -> Option<Inlin
         return None;
     };
 
-    let Expression::CallExpression(call) = ret_expr else {
-        return None;
-    };
-    let Expression::StaticMemberExpression(mem) = &call.callee else {
-        return None;
-    };
-    let Expression::Identifier(obj) = &mem.object else {
-        return None;
-    };
-    if obj.name.as_str() != c_name || call.arguments.is_empty() || call.arguments.len() > 3 {
-        return None;
-    }
-    let method_name = mem.property.name.as_str();
-    if method_name == "redirect" && call.arguments.len() > 2 {
-        return None;
-    }
-    let status = if call.arguments.len() >= 2 {
-        parse_static_status_arg(&call.arguments[1])?
-    } else if method_name == "redirect" {
-        302
-    } else {
-        pre_status.unwrap_or(200)
-    };
-    // Optimization 22: Support 3rd-argument static headers object `c.json(body, 202, { "x-k": "v" })`
-    if call.arguments.len() == 3 {
-        let arg_hdrs = parse_static_headers_arg(&call.arguments[2])?;
-        extra_headers.extend(arg_hdrs);
-    }
-    let arg_expr = call.arguments[0].as_expression()?;
-
-    if method_name == "redirect" {
-        if const_bindings.is_empty() {
-            if let Expression::StringLiteral(s) = arg_expr {
-                let loc = s.value.as_str()?.to_string();
-                return Some(InlineResponse {
-                    kind: InlineKind::RedirectStatic(loc),
-                    body_expr: "null".to_string(),
-                    status,
-                    extra_headers,
-                    preamble: Vec::new(),
-                    has_user_call,
-                });
-            }
-        }
-        if !extra_headers.is_empty() {
-            return None;
-        }
-        let mut replacements: Vec<(usize, usize, String)> = Vec::new();
-        if !collect_ctx_replacements(
-            arg_expr,
-            c_name,
-            params,
-            &mut replacements,
-            &mut has_user_call,
-        ) {
-            return None;
-        }
-        let rewritten = inline_fast_decode_calls(&apply_span_replacements(
-            &wrapped,
-            arg_expr.span(),
-            replacements,
-        )?);
-        let preamble = const_bindings
-            .into_iter()
-            .map(|(k, v)| format!("const {k} = {};", inline_fast_decode_calls(&v)))
-            .collect();
-        return Some(InlineResponse {
-            kind: InlineKind::RedirectDynamic,
-            body_expr: rewritten,
-            status,
-            extra_headers: Vec::new(),
-            preamble,
-            has_user_call,
-        });
-    }
-
-    let kind = match method_name {
-        "text" => InlineKind::Text,
-        "json" => InlineKind::Json,
-        "html" => InlineKind::Html,
-        "body" => InlineKind::Body,
-        _ => return None,
-    };
-
-    // If there is a single `const x = <expr>; return c.xxx(x);`, fold `x` directly into arg
-    // so Fast-JSON template & constant pre-serialization still trigger!
-    let (rewritten, preamble): (String, Vec<String>) = if const_bindings.len() == 1
-        && matches!(arg_expr, Expression::Identifier(id) if id.name.as_str() == const_bindings[0].0)
-    {
-        (const_bindings.remove(0).1, Vec::new())
-    } else {
-        let mut replacements: Vec<(usize, usize, String)> = Vec::new();
-        if !collect_ctx_replacements(
-            arg_expr,
-            c_name,
-            params,
-            &mut replacements,
-            &mut has_user_call,
-        ) {
-            return None;
-        }
-        let rw = apply_span_replacements(&wrapped, arg_expr.span(), replacements)?;
-        let pre = const_bindings
-            .into_iter()
-            .map(|(k, v)| format!("const {k} = {};", inline_fast_decode_calls(&v)))
-            .collect();
-        (rw, pre)
-    };
-
-    match kind {
-        InlineKind::Text | InlineKind::Body => Some(InlineResponse {
-            kind,
-            body_expr: inline_fast_decode_calls(&rewritten),
-            status,
-            extra_headers,
-            preamble,
-            has_user_call,
-        }),
-        InlineKind::Json => {
-            let safe_raw_vars: HashSet<&str> = params
-                .iter()
-                .filter(|p| p.safe_raw)
-                .map(|p| p.expr.as_str())
-                .collect();
-            let body = if let Some(pre_serialized) = try_pre_serialize_json_expr(&rewritten) {
-                format!("{pre_serialized:?}")
-            } else if let Some(fast_tpl) =
-                try_compile_fast_json_template(&rewritten, &safe_raw_vars)
-            {
-                inline_fast_decode_calls(&fast_tpl)
-            } else {
-                format!("JSON.stringify({})", inline_fast_decode_calls(&rewritten))
-            };
-            Some(InlineResponse {
-                kind,
-                body_expr: body,
-                status,
-                extra_headers,
-                preamble,
-                has_user_call,
-            })
-        }
-        InlineKind::Html => {
-            // Optimization 30: Allow arbitrary safe string expressions in `c.html(...)`
-            // (Skip JSX/Promise-like expressions by requiring non-async safe expressions)
-            let t = rewritten.trim();
-            if t.starts_with('"')
-                || t.starts_with('\'')
-                || t.starts_with('`')
-                || !has_user_call
-            {
-                Some(InlineResponse {
-                    kind,
-                    body_expr: inline_fast_decode_calls(&rewritten),
-                    status,
-                    extra_headers,
-                    preamble,
-                    has_user_call,
-                })
-            } else {
-                None
-            }
-        }
-        InlineKind::RedirectStatic(_) | InlineKind::RedirectDynamic => unreachable!(),
-    }
+    let mut res = parse_inline_return_expr(
+        ret_expr,
+        c_name,
+        params,
+        &wrapped,
+        pre_status,
+        extra_headers,
+        const_bindings,
+        &mut has_user_call,
+    )?;
+    res.early_returns = early_returns;
+    res.has_user_call = has_user_call;
+    Some(res)
 }
 
 fn apply_span_replacements(
@@ -1869,6 +2180,46 @@ fn try_pre_serialize_json_expr(expr_src: &str) -> Option<String> {
         return None;
     };
 
+    fn eval_const_num(expr: &Expression<'_>) -> Option<f64> {
+        use oxc_ast::ast::UnaryOperator;
+        match expr {
+            Expression::ParenthesizedExpression(p) => eval_const_num(&p.expression),
+            Expression::NumericLiteral(n) if n.value.is_finite() => Some(n.value),
+            Expression::UnaryExpression(u) => match u.operator {
+                UnaryOperator::UnaryNegation => Some(-eval_const_num(&u.argument)?),
+                UnaryOperator::UnaryPlus => eval_const_num(&u.argument),
+                _ => None,
+            },
+            Expression::BinaryExpression(b) => eval_const_num_bin(b),
+            _ => None,
+        }
+    }
+
+    fn eval_const_num_bin(b: &oxc_ast::ast::BinaryExpression<'_>) -> Option<f64> {
+        use oxc_ast::ast::BinaryOperator;
+        let l = eval_const_num(&b.left)?;
+        let r = eval_const_num(&b.right)?;
+        let res = match b.operator {
+            BinaryOperator::Addition => l + r,
+            BinaryOperator::Subtraction => l - r,
+            BinaryOperator::Multiplication => l * r,
+            BinaryOperator::Division => {
+                if r == 0.0 {
+                    return None;
+                }
+                l / r
+            }
+            BinaryOperator::Remainder => {
+                if r == 0.0 {
+                    return None;
+                }
+                l % r
+            }
+            _ => return None,
+        };
+        res.is_finite().then_some(res)
+    }
+
     fn eval_json(expr: &Expression<'_>, out: &mut String) -> Option<()> {
         match expr {
             Expression::ParenthesizedExpression(p) => eval_json(&p.expression, out),
@@ -1894,6 +2245,51 @@ fn try_pre_serialize_json_expr(expr_src: &str) -> Option<String> {
             Expression::StringLiteral(s) => {
                 let text = s.value.as_str()?;
                 push_json_string(text, out);
+                Some(())
+            }
+            // Optimization 50: Compile-time constant folding for static template literals, unary -/+/!, and arithmetic
+            Expression::TemplateLiteral(tpl) if tpl.expressions.is_empty() && tpl.quasis.len() == 1 => {
+                let text = tpl.quasis[0].value.cooked.as_ref()?.as_str()?;
+                push_json_string(text, out);
+                Some(())
+            }
+            Expression::UnaryExpression(u) => {
+                use oxc_ast::ast::UnaryOperator;
+                match u.operator {
+                    UnaryOperator::UnaryNegation => {
+                        let v = eval_const_num(&u.argument)?;
+                        let neg = -v;
+                        if !neg.is_finite() {
+                            return None;
+                        }
+                        if neg.fract() == 0.0 && neg.abs() < 9007199254740991.0 {
+                            out.push_str(&format!("{}", neg as i64));
+                        } else {
+                            out.push_str(&format!("{neg}"));
+                        }
+                        Some(())
+                    }
+                    UnaryOperator::LogicalNot => {
+                        if let Expression::BooleanLiteral(b) = &u.argument {
+                            out.push_str(if !b.value { "true" } else { "false" });
+                            Some(())
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            Expression::BinaryExpression(b) => {
+                let v = eval_const_num_bin(b)?;
+                if !v.is_finite() {
+                    return None;
+                }
+                if v.fract() == 0.0 && v.abs() < 9007199254740991.0 {
+                    out.push_str(&format!("{}", v as i64));
+                } else {
+                    out.push_str(&format!("{v}"));
+                }
                 Some(())
             }
             Expression::ArrayExpression(arr) => {
@@ -2020,6 +2416,11 @@ fn try_compile_fast_json_template(js_expr: &str, safe_raw_vars: &HashSet<&str>) 
             Expression::ParenthesizedExpression(p) => {
                 is_guaranteed_string(&p.expression, safe_raw_vars)
             }
+            // Optimization 46: Ternary `cond ? strA : strB` in Fast-JSON template
+            Expression::ConditionalExpression(cond) => {
+                is_guaranteed_string(&cond.consequent, safe_raw_vars)
+                    && is_guaranteed_string(&cond.alternate, safe_raw_vars)
+            }
             _ => false,
         }
     }
@@ -2079,6 +2480,12 @@ fn try_compile_fast_json_template(js_expr: &str, safe_raw_vars: &HashSet<&str>) 
             Expression::StaticMemberExpression(mem) => mem.property.name.as_str() == "length",
             Expression::CallExpression(call) => {
                 matches!(&call.callee, Expression::Identifier(id) if id.name.as_str() == "Boolean")
+            }
+            Expression::ConditionalExpression(cond) => {
+                (is_guaranteed_primitive_json(&cond.consequent)
+                    || matches!(cond.consequent, Expression::BooleanLiteral(_) | Expression::NumericLiteral(_) | Expression::NullLiteral(_)))
+                    && (is_guaranteed_primitive_json(&cond.alternate)
+                        || matches!(cond.alternate, Expression::BooleanLiteral(_) | Expression::NumericLiteral(_) | Expression::NullLiteral(_)))
             }
             _ => false,
         }
@@ -2290,23 +2697,17 @@ fn emit_chain_return(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_inlined_response(
-    out: &mut String,
-    indent: &str,
-    inlined: &InlineResponse,
-    chain: &[String],
+fn build_inlined_return_stmt(
+    res: &InlineResponse,
+    mws: &[StaticHeaderMw],
     head_aware: bool,
-    allow_non_options_mw: bool,
-    handler_code_map: &HashMap<String, String>,
     header_pool: &mut FusedHeaderPool,
-    official_mw: &OfficialMwBindings,
-) -> bool {
-    let status = inlined.status;
-    let body_expr = &inlined.body_expr;
+) -> Option<String> {
+    let status = res.status;
+    let body_expr = &res.body_expr;
 
-    if chain.len() == 1 && inlined.extra_headers.is_empty() {
-        let (get_expr, head_expr) = match &inlined.kind {
+    if mws.is_empty() && res.extra_headers.is_empty() {
+        let (get_expr, head_expr) = match &res.kind {
             InlineKind::Text | InlineKind::Body => {
                 if status == 200 {
                     (
@@ -2373,48 +2774,23 @@ fn emit_inlined_response(
                 (expr.clone(), expr)
             }
         };
-        let ret_stmt = if head_aware && get_expr != head_expr {
+        return Some(if head_aware && get_expr != head_expr {
             format!("return __isHead ? {head_expr} : {get_expr};")
         } else {
             format!("return {get_expr};")
-        };
-        if inlined.preamble.is_empty() {
-            out.push_str(&format!("{indent}{ret_stmt}\n"));
-        } else {
-            out.push_str(&format!(
-                "{indent}{{ {} {ret_stmt} }}\n",
-                inlined.preamble.join(" ")
-            ));
-        }
-        return true;
+        });
     }
 
-    // chain.len() >= 2 or extra_headers non-empty: AOT Middleware/Header-to-Response Fusion
-    if matches!(inlined.kind, InlineKind::RedirectDynamic) {
-        return false;
-    }
-    let mut mws = Vec::with_capacity(chain.len().saturating_sub(1));
-    if chain.len() >= 2 {
-        for mw_id in &chain[..chain.len() - 1] {
-            let Some(mw_code) = handler_code_map.get(mw_id) else {
-                return false;
-            };
-            let Some(parsed_mw) = extract_static_header_middleware(mw_code, official_mw) else {
-                return false;
-            };
-            if parsed_mw.non_options_only && !allow_non_options_mw {
-                return false;
-            }
-            mws.push(parsed_mw);
-        }
+    if matches!(res.kind, InlineKind::RedirectDynamic) {
+        return None;
     }
     let mut headers = BTreeMap::new();
-    for mw in &mws {
+    for mw in mws {
         for (k, v) in &mw.pre {
             headers.insert(k.to_ascii_lowercase(), v.clone());
         }
     }
-    match &inlined.kind {
+    match &res.kind {
         InlineKind::Json => {
             headers
                 .entry("content-type".to_string())
@@ -2435,10 +2811,9 @@ fn emit_inlined_response(
         }
         InlineKind::Body | InlineKind::RedirectDynamic => {}
     }
-    for (k, v) in &inlined.extra_headers {
+    for (k, v) in &res.extra_headers {
         headers.insert(k.to_ascii_lowercase(), v.clone());
     }
-    // Onion post-next order: innermost middleware runs first, outermost runs last
     for mw in mws.iter().rev() {
         for (k, v) in &mw.post {
             headers.insert(k.to_ascii_lowercase(), v.clone());
@@ -2448,19 +2823,88 @@ fn emit_inlined_response(
         }
     }
     let idx = header_pool.intern(status, headers);
-    let is_null_body = matches!(inlined.kind, InlineKind::RedirectStatic(_)) || body_expr == "null";
-    let ret_stmt = if head_aware && !is_null_body {
+    let is_null_body = matches!(res.kind, InlineKind::RedirectStatic(_)) || body_expr == "null";
+    Some(if head_aware && !is_null_body {
         format!("return __isHead ? new Response(null, __HDR_{idx}) : new Response({body_expr}, __HDR_{idx});")
     } else {
         format!("return new Response({body_expr}, __HDR_{idx});")
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_inlined_response(
+    out: &mut String,
+    indent: &str,
+    inlined: &InlineResponse,
+    chain: &[String],
+    head_aware: bool,
+    allow_non_options_mw: bool,
+    handler_code_map: &HashMap<String, String>,
+    header_pool: &mut FusedHeaderPool,
+    official_mw: &OfficialMwBindings,
+) -> bool {
+    let mut mws = Vec::with_capacity(chain.len().saturating_sub(1));
+    if chain.len() >= 2 {
+        if matches!(inlined.kind, InlineKind::RedirectDynamic) {
+            return false;
+        }
+        for mw_id in &chain[..chain.len() - 1] {
+            let Some(mw_code) = handler_code_map.get(mw_id) else {
+                return false;
+            };
+            let Some(parsed_mw) = extract_static_header_middleware(mw_code, official_mw) else {
+                return false;
+            };
+            if parsed_mw.non_options_only && !allow_non_options_mw {
+                return false;
+            }
+            mws.push(parsed_mw);
+        }
+    }
+
+    let mut auth_guards = Vec::new();
+    for (mw_idx, mw) in mws.iter().enumerate() {
+        for tok in &mw.bearer_tokens {
+            let mut h = BTreeMap::new();
+            h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
+            h.insert("www-authenticate".to_string(), "Bearer realm=\"\"".to_string());
+            for outer in mws[..mw_idx].iter().rev() {
+                for (k, v) in &outer.post {
+                    h.insert(k.to_ascii_lowercase(), v.clone());
+                }
+                for k in &outer.post_delete {
+                    h.remove(&k.to_ascii_lowercase());
+                }
+            }
+            let idx = header_pool.intern(401, h);
+            let expected = format!("Bearer {tok}");
+            auth_guards.push(format!(
+                "if (request.headers.get(\"authorization\") !== {expected:?}) return new Response(\"Unauthorized\", __HDR_{idx});"
+            ));
+        }
+    }
+
+    let mut early_stmts = Vec::with_capacity(inlined.early_returns.len());
+    for er in &inlined.early_returns {
+        let Some(er_ret) = build_inlined_return_stmt(&er.res, &mws, head_aware, header_pool) else {
+            return false;
+        };
+        early_stmts.push(format!("if ({}) {er_ret}", er.cond));
+    }
+
+    let Some(ret_stmt) = build_inlined_return_stmt(inlined, &mws, head_aware, header_pool) else {
+        return false;
     };
-    if inlined.preamble.is_empty() {
+
+    if auth_guards.is_empty() && inlined.preamble.is_empty() && early_stmts.is_empty() {
         out.push_str(&format!("{indent}{ret_stmt}\n"));
     } else {
-        out.push_str(&format!(
-            "{indent}{{ {} {ret_stmt} }}\n",
-            inlined.preamble.join(" ")
-        ));
+        let mut parts = Vec::new();
+        parts.extend(auth_guards);
+        parts.extend(inlined.preamble.iter().cloned());
+        parts.extend(early_stmts);
+        parts.push(ret_stmt);
+        out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
     }
     true
 }

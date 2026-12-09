@@ -364,6 +364,7 @@ app.post("/kv/:key", (c) => c.json({
   envBound: String(c.env.NAMESPACE),
 }));
 app.get("/orgs/:org/repos/:repo", (c) => c.json({ org: c.req.param("org"), repo: c.req.param("repo") }));
+app.get("/a/:x", (c) => c.text(c.req.param("x")));
 app.get("/a/:x/:y", (c) => c.text(c.req.param("y")));
 app.onError((err, c) => c.json({ error: err.message }, 500));
 export default app;
@@ -391,5 +392,47 @@ export default app;
         assert!(!cf_out.code.contains("const __m = method;"));
         assert!(cf_out.code.contains("if (method === \"POST\")"));
         assert!(cf_out.code.contains("status: 500"));
+    }
+
+    #[test]
+    fn round7_early_return_fn_expr_bearer_auth_web_response_const_fold_and_trie_defer() {
+        let src = r#"
+import { Hono } from "hono";
+import { bearerAuth } from "hono/bearer-auth";
+const app = new Hono();
+app.use("/secure/*", bearerAuth({ token: "secret-123" }));
+app.get("/secure/profile", (c) => c.json({ ok: true }));
+app.get("/search", (c) => {
+  const q = c.req.query("q");
+  if (!q) return c.json({ error: "missing" }, 400);
+  return c.json({ q: String(q), kind: c.req.header("x-admin") ? "admin" : "user" });
+});
+app.get("/fn", function(c) {
+  return c.json({ ttl: 60 * 60, neg: -1, tag: `v1` });
+});
+app.get("/native", () => new Response("ok", { status: 201, headers: { "x-nat": "1" } }));
+app.get("/native-json/:id", (c) => Response.json({ id: c.req.param("id") }, { status: 202 }));
+app.get("/orgs/:org/repos/:repo/issues/:num", (c) => c.json({
+  org: c.req.param("org"),
+  repo: c.req.param("repo"),
+  num: c.req.param("num"),
+}));
+export default app;
+"#;
+        let out = compile_source(src, "r7.ts", &CompileOptions::default()).unwrap();
+        // bearerAuth inline guard
+        assert!(out.code.contains("request.headers.get(\"authorization\") !== \"Bearer secret-123\""));
+        assert!(out.code.contains("\"www-authenticate\": \"Bearer realm=\\\"\\\"\""));
+        // early-return `if (!q)` + ternary Fast-JSON
+        assert!(out.code.contains("if (!q) return"));
+        assert!(out.code.contains("__pyris_jstr((request.headers.get(\"x-admin\") ?? undefined) ? \"admin\" : \"user\")"));
+        // FunctionExpression + compile-time arithmetic/unary/template constant folding
+        assert!(out.code.contains(r#"\"ttl\":3600,\"neg\":-1,\"tag\":\"v1\""#));
+        // new Response + Response.json zero-context
+        assert!(out.code.contains("new Response(\"ok\""));
+        assert!(out.code.contains("__pyris_jstr_dec("));
+        // Exact non-terminal ParamChild `__e1 > 6` without `=== -1`
+        assert!(out.code.contains("if (__e1 > 6)"));
+        assert!(out.code.contains("const __n1 = __e1 + 1;"));
     }
 }
