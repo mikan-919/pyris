@@ -24,11 +24,11 @@ Both Hono and Pyris run the exact same TypeScript source with full status/body p
 
 | Scenario | Hono v5 (ops/s) | Pyris AOT (ops/s) | Speedup |
 |---|---:|---:|---:|
-| Static `/` (no mw) | 2,837,518 | **4,166,727** | **1.47x** |
-| Static `/api/v1/health` (with mw) | 419,051 | **838,618** | **2.00x** |
-| Param `/users/:id` | 2,067,321 | **2,921,096** | **1.41x** |
-| Regex `/posts/:id{[0-9]+}` | 1,784,129 | **2,906,102** | **1.63x** |
-| 404 Not Found | 853,360 | **3,659,355** | **4.29x** |
+| Static `/` (no mw) | 3,541,639 | **4,419,738** | **1.25x** |
+| Static `/api/v1/health` (with mw, fused) | 386,775 | **2,154,482** | **5.57x** |
+| Param `/users/:id` | 1,831,490 | **3,016,027** | **1.65x** |
+| Regex `/posts/:id{[0-9]+}` | 1,711,149 | **2,570,662** | **1.50x** |
+| 404 Not Found | 835,818 | **3,186,137** | **3.81x** |
 
 ### 120-Dynamic-Route App (`benchmarks/bench-large.ts`)
 
@@ -59,7 +59,7 @@ Prebuilt binaries for Linux (`gnu` / static `musl`), macOS (`arm64` / `x86_64`),
 
 - **Bun Plugin**: `import { pyrisPlugin } from "pyris/bun"`
 - **Vite / Rolldown Plugin**: `import { pyrisVitePlugin } from "pyris/vite"`
-- **Cloudflare Workers**: See [`examples/cloudflare-workers/`](examples/cloudflare-workers/)
+- **Starters**: [`examples/cloudflare-workers/`](examples/cloudflare-workers/), [`examples/bun/`](examples/bun/), [`examples/node/`](examples/node/)
 
 ## Repository Layout
 
