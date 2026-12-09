@@ -1,6 +1,6 @@
 {
   "name": "pyris",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Hono-compatible API surface, TypeScript types, and Bun/Vite plugins for the Pyris AOT compiler",
   "type": "module",
   "main": "./dist/index.js",
