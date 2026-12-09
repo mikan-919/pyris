@@ -2,7 +2,7 @@
 
 **Hono-compatible, ahead-of-time compiled web framework powered by a Rust (`oxc`) transpiler.**
 
-Pyris lets you write standard [Hono](https://hono.dev/) TypeScript/TSX/JavaScript applications—including official middleware (`hono/cors`, `hono/etag`, `hono/bearer-auth`, `hono/secure-headers`, `hono/validator`, `hono/cookie`, `hono/logger`, `hono/timing`, `hono/timeout`, `hono/jwt`), `hono/jsx` SSR (`jsxRenderer`, async components), `hono/streaming` (`streamText`, `streamSSE`), `hono/client` (`hc<AppType>()`), and multi-file `app.route()`—and compiles routing tables, middleware pipelines, and context fast paths ahead of time into zero-overhead ESM `fetch(req)` handlers.
+Pyris lets you write standard [Hono](https://hono.dev/) TypeScript/TSX/JavaScript applications—including official middleware (`hono/cors`, `hono/etag`, `hono/bearer-auth`, `hono/secure-headers`, `hono/validator`, `hono/cookie`, `hono/logger`, `hono/timing`, `hono/timeout`, `hono/jwt`, `hono/compress`), `@hono/zod-validator`, `@hono/bun` (`serveStatic`, `createBunWebSocket`/`upgradeWebSocket`), `hono/jsx` SSR (`jsxRenderer`, async components), `hono/streaming` (`streamText`, `streamSSE`), `hono/client` (`hc<AppType>()`), `app.mount()`, and multi-file `app.route()`—and compiles routing tables, middleware pipelines, and context fast paths ahead of time into zero-overhead ESM `fetch(req)` handlers.
 
 ## Highlights
 
@@ -40,6 +40,24 @@ Both Hono and Pyris run the exact same TypeScript source with full status/body p
 | Deep nested (`org_19`) | 756,649 | **1,749,180** | **2.31x** |
 | 404 Not Found | 883,206 | **3,285,172** | **3.72x** |
 
+### Real HTTP Server (`Bun.serve()`, `bun run bench:http`, concurrency=32, 16,000 req/scenario)
+
+| Scenario | Hono v5 (req/s, p99) | Pyris AOT (req/s, p99) | Speedup |
+|---|---:|---:|---:|
+| `GET /` (static) | 44,797 (2.64ms) | 37,334 (3.15ms) | 0.83x |
+| `GET /api/v1/health` (mw fused) | 25,968 (4.59ms) | **39,188** (3.45ms) | **1.51x** |
+| `GET /users/42` (param) | 39,460 (4.14ms) | **48,495** (3.01ms) | **1.23x** |
+| `GET /posts/98765` (regex) | 44,978 (2.51ms) | 44,260 (2.90ms) | 0.98x |
+| `GET /does-not-exist` (404) | 37,759 (2.72ms) | **50,139** (2.39ms) | **1.33x** |
+
+### Bundle Size Comparison (`bun run bench:size`, minified ESM + gzip)
+
+| App | Hono v5 (raw / gzip) | Pyris `--minify` (raw / gzip) | Gzip Reduction |
+|---|---:|---:|---:|
+| Minimal Worker (2 routes) | 19.16 KB / 7.92 KB | **0.91 KB / 0.50 KB** | **-93.7%** |
+| Cloudflare Worker Example | 19.25 KB / 7.97 KB | **3.32 KB / 1.32 KB** | **-83.4%** |
+| 20-Route Mixed App (`app.ts`) | 20.13 KB / 8.19 KB | **7.91 KB / 2.30 KB** | **-71.9%** |
+
 ## CLI & Integrations
 
 ```bash
@@ -47,6 +65,9 @@ Both Hono and Pyris run the exact same TypeScript source with full status/body p
 npm install pyris
 # or
 bun add pyris
+
+# Run a live auto-rebuilding local dev server (Bun or Node.js)
+bunx pyris dev src/index.ts --port 3000
 
 # Build a Hono entry file ahead of time (with optional minification & source map)
 bunx pyris build src/index.ts -o dist/index.js --minify --sourcemap
@@ -84,8 +105,10 @@ pyris/
 ```bash
 cargo test --workspace   # Rust unit tests
 bun run test:e2e         # Full E2E + differential Hono v5 parity suite
-bun run bench            # 20-route benchmark vs Hono v5
+bun run bench            # 20-route in-process benchmark vs Hono v5
 bun run bench:large      # 120-dynamic-route Segment Trie benchmark vs Hono v5
+bun run bench:http       # Real HTTP server benchmark (Bun.serve) vs Hono v5
+bun run bench:size       # Minified raw & gzip bundle size comparison vs Hono v5
 ```
 
 ## License

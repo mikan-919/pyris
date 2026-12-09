@@ -5,6 +5,7 @@
 # JavaScript / TypeScript / Bun
 node_modules/
 dist/
+.pyris/
 *.tsbuildinfo
 
 # Environment & Editor

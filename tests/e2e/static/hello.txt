@@ -1,0 +1,1 @@
+hello from pyris static asset

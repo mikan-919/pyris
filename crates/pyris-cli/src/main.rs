@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process;
+use std::process::{self, Child, Command};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -13,6 +13,7 @@ fn print_help() {
     println!("Ahead-of-time compiler for Hono-compatible applications\n");
     println!("USAGE:");
     println!("  pyris build <entry> [-o|--out <file>] [--minify] [--sourcemap] [--strict] [--inspect] [--watch]");
+    println!("  pyris dev <entry> [-p|--port <port>] [--strict]");
     println!("  pyris --version");
     println!("  pyris --help");
 }
@@ -29,6 +30,9 @@ fn main() {
         }
         Some("build") => {
             run_build(&args[1..]);
+        }
+        Some("dev") => {
+            run_dev(&args[1..]);
         }
         Some(cmd) => {
             eprintln!("error: unknown command `{cmd}`");
@@ -214,19 +218,164 @@ fn collect_mtimes(dir: &Path, out: &mut HashMap<PathBuf, SystemTime>) {
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if matches!(name, "dist" | "node_modules" | "target" | ".git") {
+        if matches!(name, "dist" | "node_modules" | "target" | ".git" | ".pyris") {
             continue;
         }
         if path.is_dir() {
             collect_mtimes(&path, out);
         } else if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
-            if matches!(ext, "ts" | "tsx" | "mts" | "js" | "mjs") {
+            if matches!(ext, "ts" | "tsx" | "mts" | "js" | "jsx" | "mjs") {
                 if let Ok(meta) = fs::metadata(&path) {
                     if let Ok(mtime) = meta.modified() {
                         out.insert(path, mtime);
                     }
                 }
             }
+        }
+    }
+}
+
+fn run_dev(args: &[String]) {
+    let mut entry: Option<PathBuf> = None;
+    let mut port: u16 = 3000;
+    let mut strict = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-p" | "--port" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: missing value for `--port`");
+                    process::exit(1);
+                };
+                match val.parse::<u16>() {
+                    Ok(p) => port = p,
+                    Err(_) => {
+                        eprintln!("error: invalid port `{val}`");
+                        process::exit(1);
+                    }
+                }
+            }
+            "--strict" => strict = true,
+            arg if arg.starts_with('-') => {
+                eprintln!("error: unknown option `{arg}`");
+                process::exit(1);
+            }
+            arg => {
+                if entry.is_none() {
+                    entry = Some(PathBuf::from(arg));
+                } else {
+                    eprintln!("error: unexpected positional argument `{arg}`");
+                    process::exit(1);
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let Some(entry_path) = entry else {
+        eprintln!("error: missing <entry> argument for `pyris dev`");
+        process::exit(1);
+    };
+
+    let dev_dir = PathBuf::from(".pyris");
+    if let Err(err) = fs::create_dir_all(&dev_dir) {
+        eprintln!("error: failed to create `.pyris` directory: {err}");
+        process::exit(1);
+    }
+
+    let out_js = dev_dir.join("dev-app.mjs");
+    let runner_js = dev_dir.join("dev-server.mjs");
+    let options = CompileOptions {
+        strict,
+        minify: false,
+        sourcemap: true,
+    };
+
+    let runner_code = format!(
+        r#"import app from "./dev-app.mjs";
+const port = {port};
+if (typeof Bun !== "undefined") {{
+  const server = Bun.serve({{ port, fetch: app.fetch }});
+  console.log(`pyris dev: listening on http://localhost:${{server.port}} (Bun)`);
+}} else {{
+  const http = await import("node:http");
+  const server = http.createServer(async (req, res) => {{
+    const url = `http://${{req.headers.host || "localhost:" + port}}${{req.url || "/"}}`;
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length > 0 && req.method !== "GET" && req.method !== "HEAD" ? Buffer.concat(chunks) : undefined;
+    const webReq = new Request(url, {{ method: req.method, headers: req.headers, body }});
+    const webRes = await app.fetch(webReq);
+    res.statusCode = webRes.status;
+    webRes.headers.forEach((v, k) => res.setHeader(k, v));
+    const buf = Buffer.from(await webRes.arrayBuffer());
+    res.end(buf);
+  }});
+  server.listen(port, () => console.log(`pyris dev: listening on http://localhost:${{port}} (Node.js)`));
+}}
+"#
+    );
+    if let Err(err) = fs::write(&runner_js, runner_code) {
+        eprintln!("error: failed to write dev runner: {err}");
+        process::exit(1);
+    }
+
+    let runtime = detect_js_runtime();
+    let mut child: Option<Child> = None;
+
+    if build_once(&entry_path, Some(&out_js), &options, false) {
+        child = spawn_dev_server(&runtime, &runner_js);
+    }
+
+    let watch_root = entry_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    println!(
+        "pyris dev: watching `{}` (Ctrl+C to stop)...",
+        watch_root.display()
+    );
+
+    let mut prev = snapshot_mtimes(&watch_root);
+    loop {
+        thread::sleep(Duration::from_millis(200));
+        let next = snapshot_mtimes(&watch_root);
+        if next != prev {
+            prev = next;
+            println!("pyris dev: change detected, rebuilding...");
+            if build_once(&entry_path, Some(&out_js), &options, false) {
+                if let Some(mut c) = child.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                child = spawn_dev_server(&runtime, &runner_js);
+            }
+        }
+    }
+}
+
+fn detect_js_runtime() -> &'static str {
+    if Command::new("bun").arg("--version").output().is_ok() {
+        "bun"
+    } else {
+        "node"
+    }
+}
+
+fn spawn_dev_server(runtime: &str, runner_js: &Path) -> Option<Child> {
+    let mut cmd = Command::new(runtime);
+    if runtime == "node" {
+        cmd.arg("--enable-source-maps");
+    }
+    cmd.arg(runner_js);
+    match cmd.spawn() {
+        Ok(child) => Some(child),
+        Err(err) => {
+            eprintln!("error: failed to start dev server with `{runtime}`: {err}");
+            None
         }
     }
 }
