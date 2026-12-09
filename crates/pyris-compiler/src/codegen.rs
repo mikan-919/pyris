@@ -45,6 +45,7 @@ struct RuntimeFeatures {
     req_body: bool,
     req_parse_body: bool,
     req_validated: bool,
+    req_route_meta: bool,
     ctx_header_merge: bool,
     ctx_var: bool,
     ctx_text: bool,
@@ -73,6 +74,7 @@ impl RuntimeFeatures {
             req_body: true,
             req_parse_body: true,
             req_validated: true,
+            req_route_meta: true,
             ctx_header_merge: true,
             ctx_var: true,
             ctx_text: true,
@@ -202,6 +204,7 @@ fn analyze_runtime_features(
             req_body: false,
             req_parse_body: false,
             req_validated: false,
+            req_route_meta: false,
             ctx_header_merge: false,
             ctx_var: false,
             ctx_text: false,
@@ -232,10 +235,12 @@ fn analyze_runtime_features(
     let req_parse_body = src.contains(".parseBody(");
     let req_validated =
         src.contains(".valid(") || src.contains(".addValidatedData(") || src.contains("bodyCache");
+    let req_route_meta = src.contains(".routePath") || src.contains(".matchedRoutes");
     let needs_request = src.contains(".req")
         || src.contains(".param(")
         || req_parse_body
-        || req_validated;
+        || req_validated
+        || req_route_meta;
 
     let ctx_header_merge = !app.middlewares.is_empty()
         || src.contains(".header(")
@@ -263,6 +268,7 @@ fn analyze_runtime_features(
         req_body,
         req_parse_body,
         req_validated,
+        req_route_meta,
         ctx_header_merge,
         ctx_var,
         ctx_text,
@@ -591,7 +597,13 @@ fn try_inline_trivial_response(js_code: &str) -> Option<String> {
 
     match kind {
         "text" => Some(format!("new Response({inner})")),
-        "json" => Some(format!("new Response(JSON.stringify({inner}), __JSON_200)")),
+        "json" => {
+            if let Some(pre_serialized) = try_pre_serialize_json_expr(inner) {
+                Some(format!("new Response({pre_serialized:?}, __JSON_200)"))
+            } else {
+                Some(format!("new Response(JSON.stringify({inner}), __JSON_200)"))
+            }
+        }
         "html" => {
             let t = inner.trim();
             if t.starts_with('"') || t.starts_with('\'') || t.starts_with('`') {
@@ -602,6 +614,113 @@ fn try_inline_trivial_response(js_code: &str) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Compile-time JSON pre-serialization for constant JS object/array/primitive literals.
+/// Eliminates runtime object allocation and `JSON.stringify()` calls on static JSON routes.
+fn try_pre_serialize_json_expr(expr_src: &str) -> Option<String> {
+    use oxc_ast::ast::{ArrayExpressionElement, Expression, ObjectPropertyKind, PropertyKey, Statement};
+
+    let wrapped = format!("({expr_src});");
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return None;
+    }
+    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+        return None;
+    };
+
+    fn eval_json(expr: &Expression<'_>, out: &mut String) -> Option<()> {
+        match expr {
+            Expression::ParenthesizedExpression(p) => eval_json(&p.expression, out),
+            Expression::NullLiteral(_) => {
+                out.push_str("null");
+                Some(())
+            }
+            Expression::BooleanLiteral(b) => {
+                out.push_str(if b.value { "true" } else { "false" });
+                Some(())
+            }
+            Expression::NumericLiteral(n) => {
+                if !n.value.is_finite() {
+                    return None;
+                }
+                if n.value.fract() == 0.0 && n.value.abs() < 9007199254740991.0 {
+                    out.push_str(&format!("{}", n.value as i64));
+                } else {
+                    out.push_str(&format!("{}", n.value));
+                }
+                Some(())
+            }
+            Expression::StringLiteral(s) => {
+                let text = s.value.as_str()?;
+                push_json_string(text, out);
+                Some(())
+            }
+            Expression::ArrayExpression(arr) => {
+                out.push('[');
+                for (i, elem) in arr.elements.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let expr = match elem {
+                        ArrayExpressionElement::SpreadElement(_)
+                        | ArrayExpressionElement::Elision(_) => return None,
+                        _ => elem.as_expression()?,
+                    };
+                    eval_json(expr, out)?;
+                }
+                out.push(']');
+                Some(())
+            }
+            Expression::ObjectExpression(obj) => {
+                out.push('{');
+                for (i, prop) in obj.properties.iter().enumerate() {
+                    let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                        return None;
+                    };
+                    if p.shorthand {
+                        return None;
+                    }
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let key = match &p.key {
+                        PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                        PropertyKey::StringLiteral(s) => s.value.as_str()?,
+                        _ => return None,
+                    };
+                    push_json_string(key, out);
+                    out.push(':');
+                    eval_json(&p.value, out)?;
+                }
+                out.push('}');
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    fn push_json_string(s: &str, out: &mut String) {
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+
+    let mut json = String::new();
+    eval_json(&stmt.expression, &mut json)?;
+    Some(json)
 }
 
 fn has_top_level_comma(s: &str) -> bool {
@@ -647,17 +766,27 @@ fn emit_chain_return_with_ctx(out: &mut String, indent: &str, chain: &[String], 
     }
 }
 
-fn emit_chain_return(out: &mut String, indent: &str, chain: &[String], head_aware: bool) {
+fn emit_chain_return(
+    out: &mut String,
+    indent: &str,
+    chain: &[String],
+    head_aware: bool,
+    route_path: Option<&str>,
+) {
     let head_arg = if head_aware { "__isHead" } else { "false" };
+    let rp_stmt = match route_path {
+        Some(rp) => format!(" c._routePath = {rp:?};"),
+        None => String::new(),
+    };
     if chain.len() == 1 {
         let h = &chain[0];
         out.push_str(&format!(
-            "{indent}{{ const c = new __PyrisContext(request, pathname, env, executionCtx); return __pyris_single({h}(c, __pyris_noop_next), c, {head_arg}); }}\n"
+            "{indent}{{ const c = new __PyrisContext(request, pathname, env, executionCtx);{rp_stmt} return __pyris_single({h}(c, __pyris_noop_next), c, {head_arg}); }}\n"
         ));
     } else {
         let arr = chain.join(", ");
         out.push_str(&format!(
-            "{indent}{{ const c = new __PyrisContext(request, pathname, env, executionCtx); return __pyris_compose_head([{arr}], c, {head_arg}); }}\n"
+            "{indent}{{ const c = new __PyrisContext(request, pathname, env, executionCtx);{rp_stmt} return __pyris_compose_head([{arr}], c, {head_arg}); }}\n"
         ));
     }
 }
@@ -667,6 +796,7 @@ fn emit_static_chain_return(
     chain: &[String],
     head_aware: bool,
     handler_code_map: &HashMap<String, String>,
+    route_path: Option<&str>,
 ) {
     if chain.len() == 1 {
         if let Some(code) = handler_code_map.get(&chain[0]) {
@@ -682,7 +812,7 @@ fn emit_static_chain_return(
             }
         }
     }
-    emit_chain_return(out, "", chain, head_aware);
+    emit_chain_return(out, "", chain, head_aware, route_path);
 }
 
 fn emit_fetch_function(
@@ -783,12 +913,14 @@ fn emit_fetch_function(
                 out.push_str("        switch (pathname) {\n");
                 for (path, entries) in &merged_static {
                     let chain = build_route_chain(app, entries);
+                    let rp = features.req_route_meta.then_some(path.as_str());
                     out.push_str(&format!("          case {path:?}: "));
                     emit_static_chain_return(
                         out,
                         &chain,
                         has_get && !has_head && m == "GET",
                         handler_code_map,
+                        rp,
                     );
                 }
                 out.push_str("        }\n");
@@ -802,8 +934,9 @@ fn emit_fetch_function(
             out.push_str("        switch (pathname) {\n");
             for (path, entries) in &all_static {
                 let chain = build_route_chain(app, entries);
+                let rp = features.req_route_meta.then_some(path.as_str());
                 out.push_str(&format!("          case {path:?}: "));
-                emit_static_chain_return(out, &chain, false, handler_code_map);
+                emit_static_chain_return(out, &chain, false, handler_code_map, rp);
             }
             out.push_str("        }\n");
             out.push_str("        break;\n");
@@ -837,6 +970,7 @@ fn emit_fetch_function(
                             order: route.order,
                             chain,
                             head_aware,
+                            route_path: features.req_route_meta.then(|| route.path.raw.clone()),
                         },
                         regex_map,
                     );
@@ -865,6 +999,7 @@ fn emit_fetch_function(
                             order: route.order,
                             chain,
                             head_aware: false,
+                            route_path: features.req_route_meta.then(|| route.path.raw.clone()),
                         },
                         regex_map,
                     );
@@ -976,7 +1111,10 @@ function __pyris_decode(v) {
 "#);
             }
 
-            out.push_str("\nclass __PyrisRequest {\n  constructor(raw, path, params) {\n    this.raw = raw;\n    this.path = path;\n    this._p = params;\n");
+            out.push_str("\nclass __PyrisRequest {\n  constructor(raw, path, params, routePath) {\n    this.raw = raw;\n    this.path = path;\n    this._p = params;\n");
+            if f.req_route_meta {
+                out.push_str("    this._routePath = routePath || \"\";\n");
+            }
             if f.req_query {
                 out.push_str("    this._url = null;\n");
             }
@@ -987,6 +1125,9 @@ function __pyris_decode(v) {
                 out.push_str("    this.bodyCache = {};\n");
             }
             out.push_str("  }\n  get method() { return this.raw.method; }\n  get url() { return this.raw.url; }\n");
+            if f.req_route_meta {
+                out.push_str("  get routePath() { return this._routePath; }\n  get matchedRoutes() { return this._routePath ? [{ path: this._routePath, method: this.raw.method, basePath: \"\" }] : []; }\n");
+            }
 
             if f.req_param {
                 out.push_str(r#"  param(key) {
@@ -1089,6 +1230,7 @@ class __PyrisContext {
     this._raw = raw;
     this._path = path;
     this._p = null;
+    this._routePath = "";
     this._req = null;
     this.env = env;
     this.executionCtx = executionCtx;
@@ -1102,7 +1244,7 @@ class __PyrisContext {
         if f.needs_request {
             out.push_str(r#"  get req() {
     if (this._req === null) {
-      this._req = new __PyrisRequest(this._raw, this._path, this._p);
+      this._req = new __PyrisRequest(this._raw, this._path, this._p, this._routePath);
     }
     return this._req;
   }
@@ -1342,26 +1484,36 @@ function __pyris_single(r, c, isHead) {
 
     if f.needs_compose {
         out.push_str(r#"
-async function __pyris_compose_head(handlers, c, isHead) {
+function __pyris_compose_head(handlers, c, isHead) {
   let index = -1;
-  async function dispatch(i) {
+  function dispatch(i) {
     if (i <= index) throw new Error("next() called multiple times");
     index = i;
     if (i >= handlers.length) {
       if (!c.finalized) {
-        const nf = await __pyris_not_found(c);
+        const nf = __pyris_not_found(c);
+        if (nf && typeof nf.then === "function") {
+          return nf.then((r) => { if (r instanceof Response) c.res = r; });
+        }
         if (nf instanceof Response) c.res = nf;
       }
       return;
     }
     const fn = handlers[i];
-    const res = await fn(c, () => dispatch(i + 1));
-    if (res instanceof Response) {
-      c.res = res;
+    const res = fn(c, () => dispatch(i + 1));
+    if (res && typeof res.then === "function") {
+      return res.then((r) => { if (r instanceof Response) c.res = r; });
     }
+    if (res instanceof Response) c.res = res;
   }
   try {
-    await dispatch(0);
+    const p = dispatch(0);
+    if (p && typeof p.then === "function") {
+      return p.then(
+        () => (isHead ? __pyris_to_head(c.res) : c.res),
+        (err) => __pyris_on_error(err, c),
+      );
+    }
     return isHead ? __pyris_to_head(c.res) : c.res;
   } catch (err) {
     return __pyris_on_error(err, c);

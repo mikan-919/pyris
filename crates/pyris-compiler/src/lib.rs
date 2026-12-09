@@ -9,8 +9,10 @@ pub mod diagnostics;
 pub mod ir;
 pub mod path;
 pub mod project;
+pub mod sourcemap;
 pub mod trie;
 
+use std::fs;
 use std::path::Path;
 
 use diagnostics::{Diagnostic, Severity};
@@ -22,12 +24,15 @@ pub struct CompileOptions {
     pub strict: bool,
     /// Minify the emitted JavaScript bundle using `oxc_minifier`.
     pub minify: bool,
+    /// Emit a Source Map v3 JSON string mapping generated JS lines back to the entry source.
+    pub sourcemap: bool,
 }
 
 /// Output produced by the Pyris compiler.
 #[derive(Debug, Clone)]
 pub struct CompileOutput {
     pub code: String,
+    pub sourcemap: Option<String>,
     pub app: ir::AppIR,
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -53,8 +58,17 @@ pub fn compile_source(
         code = codegen::minify_js(&code);
     }
 
+    let sourcemap = if options.sourcemap {
+        Some(sourcemap::generate_sourcemap(
+            "index.js", filename, source, &code,
+        ))
+    } else {
+        None
+    };
+
     Ok(CompileOutput {
         code,
+        sourcemap,
         app: analyzed.app,
         diagnostics: analyzed.diagnostics,
     })
@@ -80,8 +94,22 @@ pub fn compile_file(
         code = codegen::minify_js(&code);
     }
 
+    let sourcemap = if options.sourcemap {
+        let orig = fs::read_to_string(entry_path).unwrap_or_default();
+        let src_name = entry_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("index.ts");
+        Some(sourcemap::generate_sourcemap(
+            "index.js", src_name, &orig, &code,
+        ))
+    } else {
+        None
+    };
+
     Ok(CompileOutput {
         code,
+        sourcemap,
         app: analyzed.app,
         diagnostics: analyzed.diagnostics,
     })
@@ -157,11 +185,11 @@ for (const n of names) {
 }
 export default app;
 "#;
-        let non_strict = compile_source(src, "dyn.ts", &CompileOptions { strict: false, minify: false }).unwrap();
+        let non_strict = compile_source(src, "dyn.ts", &CompileOptions { strict: false, ..Default::default() }).unwrap();
         assert!(non_strict.diagnostics.iter().any(|d| d.code == "W001"));
         assert!(non_strict.code.contains("__PyrisFallbackRouter"));
 
-        let strict_err = compile_source(src, "dyn.ts", &CompileOptions { strict: true, minify: false });
+        let strict_err = compile_source(src, "dyn.ts", &CompileOptions { strict: true, ..Default::default() });
         assert!(strict_err.is_err());
     }
 
@@ -193,7 +221,7 @@ export default app;
         assert!(!out.code.contains("__PyrisRequest"));
         assert!(!out.code.contains("__pyris_compose_head"));
 
-        let min = compile_source(src, "worker.ts", &CompileOptions { strict: false, minify: true }).unwrap();
+        let min = compile_source(src, "worker.ts", &CompileOptions { minify: true, ..Default::default() }).unwrap();
         assert!(min.code.len() < out.code.len());
         assert!(min.code.len() < 1024, "Expected < 1KB minified trivial worker, got {} bytes", min.code.len());
     }

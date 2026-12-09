@@ -12,6 +12,7 @@ pub struct TrieRoute {
     pub order: usize,
     pub chain: Vec<String>,
     pub head_aware: bool,
+    pub route_path: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +157,9 @@ fn emit_node(
         out.push_str(&format!(
             "{indent}  const c = new __PyrisContext(request, pathname, env, executionCtx);\n"
         ));
+        if let Some(rp) = &route.route_path {
+            out.push_str(&format!("{indent}  c._routePath = {rp:?};\n"));
+        }
         emit_params(out, &format!("{indent}  "), params);
         emit_return(out, &format!("{indent}  "), &route.chain, route.head_aware);
         out.push_str(&format!("{indent}}}\n"));
@@ -264,6 +268,9 @@ fn emit_node(
         out.push_str(&format!(
             "{indent}  const c = new __PyrisContext(request, pathname, env, executionCtx);\n"
         ));
+        if let Some(rp) = &route.route_path {
+            out.push_str(&format!("{indent}  c._routePath = {rp:?};\n"));
+        }
         emit_params(out, &format!("{indent}  "), params);
         emit_return(out, &format!("{indent}  "), &route.chain, route.head_aware);
         out.push_str(&format!("{indent}}}\n"));
@@ -301,6 +308,7 @@ mod tests {
                 order: 0,
                 chain: vec!["__h_0".into()],
                 head_aware: false,
+                route_path: None,
             },
             &regex_map,
         );
@@ -310,6 +318,7 @@ mod tests {
                 order: 1,
                 chain: vec!["__h_1".into()],
                 head_aware: false,
+                route_path: None,
             },
             &regex_map,
         );
@@ -319,6 +328,7 @@ mod tests {
                 order: 2,
                 chain: vec!["__h_2".into()],
                 head_aware: false,
+                route_path: None,
             },
             &regex_map,
         );

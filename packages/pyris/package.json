@@ -5,6 +5,9 @@
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "bin": {
+    "pyris": "./dist/cli.js"
+  },
   "files": [
     "dist",
     "README.md",
@@ -25,7 +28,7 @@
     }
   },
   "scripts": {
-    "build": "bunx --bun tsc -p tsconfig.json",
+    "build": "bunx --bun tsc -p tsconfig.json && chmod +x dist/cli.js",
     "prepublishOnly": "bun run build"
   },
   "keywords": [

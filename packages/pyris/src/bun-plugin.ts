@@ -1,5 +1,7 @@
+import { findCachedBinary } from "./resolve-bin.js";
+
 export type PyrisPluginOptions = {
-  /** Path to the `pyris` CLI binary (defaults to `"pyris"` on PATH). */
+  /** Path to the `pyris` CLI binary (defaults to cached/env binary or `"pyris"` on PATH). */
   bin?: string;
   /** Fail build if any dynamic fallback warning (`W001`) is emitted. */
   strict?: boolean;
@@ -30,7 +32,7 @@ declare const Bun: {
  * Bun bundler plugin that ahead-of-time compiles Hono-compatible entry files with `pyris`.
  */
 export function pyrisPlugin(options: PyrisPluginOptions = {}): PyrisBunPlugin {
-  const bin = options.bin ?? "pyris";
+  const bin = options.bin ?? findCachedBinary() ?? "pyris";
   const filter = options.filter ?? /\.hono\.(ts|tsx|js|mjs)$/;
 
   return {

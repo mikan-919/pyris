@@ -14,6 +14,8 @@ export interface HonoRequest {
   readonly method: string;
   readonly url: string;
   readonly path: string;
+  readonly routePath: string;
+  readonly matchedRoutes: Array<{ path: string; method: string; basePath: string }>;
   param(): Record<string, string>;
   param(key: string): string | undefined;
   query(): Record<string, string>;

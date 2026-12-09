@@ -12,7 +12,7 @@ fn print_help() {
     println!("pyris {}", env!("CARGO_PKG_VERSION"));
     println!("Ahead-of-time compiler for Hono-compatible applications\n");
     println!("USAGE:");
-    println!("  pyris build <entry> [-o|--out <file>] [--minify] [--strict] [--inspect] [--watch]");
+    println!("  pyris build <entry> [-o|--out <file>] [--minify] [--sourcemap] [--strict] [--inspect] [--watch]");
     println!("  pyris --version");
     println!("  pyris --help");
 }
@@ -43,6 +43,7 @@ fn run_build(args: &[String]) {
     let mut out_path: Option<PathBuf> = None;
     let mut strict = false;
     let mut minify = false;
+    let mut sourcemap = false;
     let mut inspect = false;
     let mut watch = false;
 
@@ -59,6 +60,7 @@ fn run_build(args: &[String]) {
             }
             "--strict" => strict = true,
             "-m" | "--minify" => minify = true,
+            "--sourcemap" => sourcemap = true,
             "--inspect" => inspect = true,
             "-w" | "--watch" => watch = true,
             arg if arg.starts_with('-') => {
@@ -82,7 +84,7 @@ fn run_build(args: &[String]) {
         process::exit(1);
     };
 
-    let options = CompileOptions { strict, minify };
+    let options = CompileOptions { strict, minify, sourcemap };
     let ok = build_once(&entry_path, out_path.as_deref(), &options, inspect);
     if !watch {
         if !ok {
@@ -157,7 +159,22 @@ fn build_once(
                         }
                     }
                 }
-                if let Err(err) = fs::write(out, &result.code) {
+                let mut final_code = result.code.clone();
+                if let Some(map_json) = &result.sourcemap {
+                    let map_filename = format!(
+                        "{}.map",
+                        out.file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("index.js")
+                    );
+                    let map_path = out.with_file_name(&map_filename);
+                    if let Err(err) = fs::write(&map_path, map_json) {
+                        eprintln!("error: failed to write `{}`: {err}", map_path.display());
+                        return false;
+                    }
+                    final_code.push_str(&format!("\n//# sourceMappingURL={map_filename}\n"));
+                }
+                if let Err(err) = fs::write(out, &final_code) {
                     eprintln!("error: failed to write `{}`: {err}", out.display());
                     return false;
                 }

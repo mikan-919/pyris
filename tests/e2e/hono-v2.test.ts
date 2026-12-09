@@ -1,0 +1,74 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { sign } from "hono/jwt";
+// @ts-ignore — generated at build time by `pyris build --sourcemap`
+import app, { logs } from "./dist/hono-v2.js";
+
+describe("Pyris v0.2: official middlewares, routePath, sourcemaps & AOT JSON pre-serialization", () => {
+  test("hono/logger records request log lines", async () => {
+    const before = logs.length;
+    const res = await app.request("/logged/ping");
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("pong");
+    expect(logs.length).toBeGreaterThan(before);
+    expect(logs.some((l: string) => l.includes("/logged/ping"))).toBe(true);
+  });
+
+  test("hono/timing sets Server-Timing header", async () => {
+    const res = await app.request("/timed/work");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("server-timing")).toContain("db;");
+  });
+
+  test("hono/timeout allows fast route and aborts slow route with 504", async () => {
+    const fast = await app.request("/slow/fast");
+    expect(fast.status).toBe(200);
+    expect(await fast.text()).toBe("quick");
+
+    const slow = await app.request("/slow/hang");
+    expect(slow.status).toBe(504);
+  });
+
+  test("hono/jwt rejects missing token and validates signed HS256 JWT", async () => {
+    const unauth = await app.request("/jwt/me");
+    expect(unauth.status).toBe(401);
+
+    const token = await sign({ sub: "user-777" }, "pyris-super-secret", "HS256");
+    const ok = await app.request("/jwt/me", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ sub: "user-777" });
+  });
+
+  test("c.req.routePath and c.req.matchedRoutes work on static and dynamic routes", async () => {
+    const s = await app.request("/meta/static");
+    expect(await s.json()).toEqual({ routePath: "/meta/static", matchedCount: 1 });
+
+    const d = await app.request("/meta/orgs/pyris/repos/compiler");
+    expect(await d.json()).toEqual({
+      routePath: "/meta/orgs/:org/repos/:repo",
+      org: "pyris",
+      repo: "compiler",
+    });
+  });
+
+  test("constant c.json() literal is pre-serialized at compile time and emits valid v3 sourcemap", async () => {
+    const res = await app.request("/const-json");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, items: [1, 2, 3] });
+
+    const jsPath = join(import.meta.dir, "dist", "hono-v2.js");
+    const mapPath = join(import.meta.dir, "dist", "hono-v2.js.map");
+    const js = readFileSync(jsPath, "utf8");
+    const map = JSON.parse(readFileSync(mapPath, "utf8"));
+
+    expect(js).toContain('new Response("{\\"ok\\":true,\\"items\\":[1,2,3]}", __JSON_200)');
+    expect(js).toContain("//# sourceMappingURL=hono-v2.js.map");
+    expect(map.version).toBe(3);
+    expect(map.sources).toEqual(["hono-v2.ts"]);
+    expect(typeof map.mappings).toBe("string");
+    expect(map.mappings.length).toBeGreaterThan(0);
+  });
+});
