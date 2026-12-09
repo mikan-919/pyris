@@ -20,6 +20,7 @@ app.use(
 app.use("/etag/*", etag());
 app.use("/secure/*", bearerAuth({ token: "top-secret" }));
 
+app.get("/fused", (c) => c.json({ fused: true }));
 app.get("/api/ping", (c) => c.json({ pong: true }));
 app.get("/etag/hello", (c) => c.text("etag-body"));
 app.get("/secure/data", (c) => c.json({ ok: true }));

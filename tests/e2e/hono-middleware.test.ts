@@ -1,7 +1,27 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import app from "./dist/hono-middleware.js";
 
 describe("Pyris + Official Hono Built-in Middlewares", () => {
+  test("official poweredBy() and secureHeaders() fuse at compile time into __HDR_0", async () => {
+    const res = await app.request("/fused");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ fused: true });
+    expect(res.headers.get("x-powered-by")).toBe("Pyris");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(res.headers.get("x-frame-options")).toBe("SAMEORIGIN");
+    expect(res.headers.get("referrer-policy")).toBe("no-referrer");
+
+    const head = await app.request("/fused", { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(await head.text()).toBe("");
+    expect(head.headers.get("x-powered-by")).toBe("Pyris");
+
+    const compiled = readFileSync(new URL("./dist/hono-middleware.js", import.meta.url), "utf8");
+    expect(compiled).toContain("const __HDR_0 =");
+    expect(compiled).toContain('case "/fused": return __isHead ? new Response(null, __HDR_0) : new Response("{\\"fused\\":true}", __HDR_0);');
+  });
+
   test("hono/powered-by and hono/secure-headers work seamlessly", async () => {
     const res = await app.request("/api/ping", {
       headers: { origin: "https://example.com" },

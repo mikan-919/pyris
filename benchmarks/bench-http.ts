@@ -11,7 +11,8 @@ import pyrisApp from "./dist/app.pyris.js";
 
 const CONCURRENCY = 32;
 const REQUESTS = 16_000;
-const WARMUP = 1_000;
+const WARMUP = 2_000;
+const ROUNDS = 3;
 
 const scenarios = [
   { name: "GET / (static)", path: "/" },
@@ -103,8 +104,29 @@ try {
     await runLoad(honoUrl, s.path, WARMUP, false);
     await runLoad(pyrisUrl, s.path, WARMUP, false);
 
-    const h = await runLoad(honoUrl, s.path, REQUESTS, true);
-    const p = await runLoad(pyrisUrl, s.path, REQUESTS, true);
+    const hRounds: { rps: number; p99: number }[] = [];
+    const pRounds: { rps: number; p99: number }[] = [];
+    for (let r = 0; r < ROUNDS; r++) {
+      if (r % 2 === 0) {
+        hRounds.push(await runLoad(honoUrl, s.path, REQUESTS, true));
+        pRounds.push(await runLoad(pyrisUrl, s.path, REQUESTS, true));
+      } else {
+        pRounds.push(await runLoad(pyrisUrl, s.path, REQUESTS, true));
+        hRounds.push(await runLoad(honoUrl, s.path, REQUESTS, true));
+      }
+    }
+    const median = (arr: number[]) => {
+      const sorted = [...arr].sort((a, b) => a - b);
+      return sorted[Math.floor(sorted.length / 2)] ?? 0;
+    };
+    const h = {
+      rps: median(hRounds.map((x) => x.rps)),
+      p99: median(hRounds.map((x) => x.p99)),
+    };
+    const p = {
+      rps: median(pRounds.map((x) => x.rps)),
+      p99: median(pRounds.map((x) => x.p99)),
+    };
     const speedup = p.rps / h.rps;
 
     console.log(

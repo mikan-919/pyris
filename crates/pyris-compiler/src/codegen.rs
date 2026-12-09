@@ -596,13 +596,68 @@ impl FusedHeaderPool {
 struct StaticHeaderMw {
     pre: Vec<(String, String)>,
     post: Vec<(String, String)>,
+    post_delete: Vec<String>,
 }
 
-/// Detect pure static-header middlewares of the form:
-/// `async (c, next) => { [c.header("k", "v");]* await next(); [c.header("k", "v");]* }`
+#[derive(Default)]
+struct OfficialMwBindings {
+    powered_by: HashSet<String>,
+    secure_headers: HashSet<String>,
+}
+
+fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
+    use oxc_ast::ast::{ImportDeclarationSpecifier, ModuleExportName, Statement};
+
+    let mut out = OfficialMwBindings::default();
+    for import_stmt in &app.passthrough_imports {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, import_stmt, SourceType::mjs()).parse();
+        if !parsed.diagnostics.is_empty() {
+            continue;
+        }
+        for stmt in &parsed.program.body {
+            let Statement::ImportDeclaration(decl) = stmt else {
+                continue;
+            };
+            let Some(src) = decl.source.value.as_str() else {
+                continue;
+            };
+            let Some(specifiers) = &decl.specifiers else {
+                continue;
+            };
+            for spec in specifiers {
+                let ImportDeclarationSpecifier::ImportSpecifier(named) = spec else {
+                    continue;
+                };
+                let imported = match &named.imported {
+                    ModuleExportName::IdentifierName(id) => id.name.as_str(),
+                    ModuleExportName::IdentifierReference(id) => id.name.as_str(),
+                    ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or(""),
+                };
+                let local = named.local.name.as_str().to_string();
+                if src == "hono/powered-by" && imported == "poweredBy" {
+                    out.powered_by.insert(local);
+                } else if src == "hono/secure-headers" && imported == "secureHeaders" {
+                    out.secure_headers.insert(local);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Detect pure static-header middlewares:
+/// 1. Official `poweredBy()` / `poweredBy({ serverName: "..." })` from `hono/powered-by`
+/// 2. Official `secureHeaders()` (default options) from `hono/secure-headers`
+/// 3. Inline `async (c, next) => { [c.header("k", "v");]* await next(); [c.header("k", "v");]* }`
 /// so they can be fused into pre-allocated ResponseInit objects at compile time.
-fn extract_static_header_middleware(js_code: &str) -> Option<StaticHeaderMw> {
-    use oxc_ast::ast::{ArrowFunctionBody, BindingPattern, Expression, Statement};
+fn extract_static_header_middleware(
+    js_code: &str,
+    official: &OfficialMwBindings,
+) -> Option<StaticHeaderMw> {
+    use oxc_ast::ast::{
+        ArrowFunctionBody, BindingPattern, Expression, ObjectPropertyKind, PropertyKey, Statement,
+    };
 
     let wrapped = format!("({js_code});");
     let allocator = Allocator::default();
@@ -617,6 +672,90 @@ fn extract_static_header_middleware(js_code: &str) -> Option<StaticHeaderMw> {
         Expression::ParenthesizedExpression(p) => &p.expression,
         other => other,
     };
+
+    // Official middleware factory calls: poweredBy(...) / secureHeaders()
+    if let Expression::CallExpression(call) = expr {
+        if let Expression::Identifier(callee) = &call.callee {
+            let name = callee.name.as_str();
+            if official.powered_by.contains(name) {
+                if call.arguments.is_empty() {
+                    return Some(StaticHeaderMw {
+                        pre: Vec::new(),
+                        post: vec![("x-powered-by".to_string(), "Hono".to_string())],
+                        post_delete: Vec::new(),
+                    });
+                }
+                if call.arguments.len() == 1 {
+                    if let Some(Expression::ObjectExpression(obj)) =
+                        call.arguments[0].as_expression()
+                    {
+                        let mut server_name: Option<String> = None;
+                        let mut valid = true;
+                        for prop in &obj.properties {
+                            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                                valid = false;
+                                break;
+                            };
+                            let key = match &p.key {
+                                PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                                PropertyKey::StringLiteral(s) => s.value.as_str().unwrap_or(""),
+                                _ => {
+                                    valid = false;
+                                    break;
+                                }
+                            };
+                            if key == "serverName" {
+                                if let Expression::StringLiteral(s) = &p.value {
+                                    server_name = s.value.as_str().map(|v| v.to_string());
+                                } else {
+                                    valid = false;
+                                    break;
+                                }
+                            } else {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        if valid {
+                            return Some(StaticHeaderMw {
+                                pre: Vec::new(),
+                                post: vec![(
+                                    "x-powered-by".to_string(),
+                                    server_name.unwrap_or_else(|| "Hono".to_string()),
+                                )],
+                                post_delete: Vec::new(),
+                            });
+                        }
+                    }
+                }
+                return None;
+            }
+            if official.secure_headers.contains(name) && call.arguments.is_empty() {
+                return Some(StaticHeaderMw {
+                    pre: Vec::new(),
+                    post: vec![
+                        ("cross-origin-opener-policy".into(), "same-origin".into()),
+                        ("cross-origin-resource-policy".into(), "same-origin".into()),
+                        ("origin-agent-cluster".into(), "?1".into()),
+                        ("referrer-policy".into(), "no-referrer".into()),
+                        (
+                            "strict-transport-security".into(),
+                            "max-age=15552000; includeSubDomains".into(),
+                        ),
+                        ("x-content-type-options".into(), "nosniff".into()),
+                        ("x-dns-prefetch-control".into(), "off".into()),
+                        ("x-download-options".into(), "noopen".into()),
+                        ("x-frame-options".into(), "SAMEORIGIN".into()),
+                        ("x-permitted-cross-domain-policies".into(), "none".into()),
+                        ("x-xss-protection".into(), "0".into()),
+                    ],
+                    post_delete: vec!["x-powered-by".into()],
+                });
+            }
+        }
+        return None;
+    }
+
     let Expression::ArrowFunctionExpression(arrow) = expr else {
         return None;
     };
@@ -692,7 +831,11 @@ fn extract_static_header_middleware(js_code: &str) -> Option<StaticHeaderMw> {
     if !seen_next {
         return None;
     }
-    Some(StaticHeaderMw { pre, post })
+    Some(StaticHeaderMw {
+        pre,
+        post,
+        post_delete: Vec::new(),
+    })
 }
 
 /// Extract `(kind, body_expr)` for trivial zero-context handlers like `(c) => c.json({ ok: true })`.
@@ -952,16 +1095,30 @@ fn emit_static_chain_return(
     handler_code_map: &HashMap<String, String>,
     route_path: Option<&str>,
     header_pool: &mut FusedHeaderPool,
+    official_mw: &OfficialMwBindings,
 ) {
     if chain.len() == 1 {
         if let Some(code) = handler_code_map.get(&chain[0]) {
-            if let Some(inlined) = try_inline_trivial_response(code) {
+            if let Some((kind, body_expr)) = try_inline_trivial_parts(code) {
+                let (get_expr, head_expr) = match kind {
+                    "text" => (
+                        format!("new Response({body_expr})"),
+                        "new Response(null)".to_string(),
+                    ),
+                    "json" => (
+                        format!("new Response({body_expr}, __JSON_200)"),
+                        "new Response(null, __JSON_200)".to_string(),
+                    ),
+                    "html" => (
+                        format!("new Response({body_expr}, __HTML_200)"),
+                        "new Response(null, __HTML_200)".to_string(),
+                    ),
+                    _ => unreachable!(),
+                };
                 if head_aware {
-                    out.push_str(&format!(
-                        "return __isHead ? __pyris_to_head({inlined}) : {inlined};\n"
-                    ));
+                    out.push_str(&format!("return __isHead ? {head_expr} : {get_expr};\n"));
                 } else {
-                    out.push_str(&format!("return {inlined};\n"));
+                    out.push_str(&format!("return {get_expr};\n"));
                 }
                 return;
             }
@@ -975,7 +1132,9 @@ fn emit_static_chain_return(
                 let mut all_fusable = true;
                 for mw_id in &chain[..chain.len() - 1] {
                     if let Some(mw_code) = handler_code_map.get(mw_id) {
-                        if let Some(parsed_mw) = extract_static_header_middleware(mw_code) {
+                        if let Some(parsed_mw) =
+                            extract_static_header_middleware(mw_code, official_mw)
+                        {
                             mws.push(parsed_mw);
                             continue;
                         }
@@ -1003,15 +1162,17 @@ fn emit_static_chain_return(
                         for (k, v) in &mw.post {
                             headers.insert(k.to_ascii_lowercase(), v.clone());
                         }
+                        for k in &mw.post_delete {
+                            headers.remove(&k.to_ascii_lowercase());
+                        }
                     }
                     let idx = header_pool.intern(headers);
-                    let inlined = format!("new Response({body_expr}, __HDR_{idx})");
                     if head_aware {
                         out.push_str(&format!(
-                            "return __isHead ? __pyris_to_head({inlined}) : {inlined};\n"
+                            "return __isHead ? new Response(null, __HDR_{idx}) : new Response({body_expr}, __HDR_{idx});\n"
                         ));
                     } else {
-                        out.push_str(&format!("return {inlined};\n"));
+                        out.push_str(&format!("return new Response({body_expr}, __HDR_{idx});\n"));
                     }
                     return;
                 }
@@ -1029,9 +1190,10 @@ fn emit_fetch_function(
     features: &RuntimeFeatures,
     header_pool: &mut FusedHeaderPool,
 ) {
+    let official_mw = collect_official_mw_bindings(app);
     out.push_str("function __pyris_fetch(request, env, executionCtx) {\n");
     out.push_str("  const __url = request.url;\n");
-    out.push_str("  const __pathStart = __url.indexOf(\"/\", __url.indexOf(\"://\") + 3);\n");
+    out.push_str("  const __pathStart = __url.indexOf(\"/\", __url.charCodeAt(4) === 58 ? 7 : (__url.charCodeAt(5) === 58 ? 8 : __url.indexOf(\"://\") + 3));\n");
     out.push_str("  const __queryStart = __pathStart === -1 ? -1 : __url.indexOf(\"?\", __pathStart);\n");
     out.push_str("  let pathname = __pathStart === -1 ? \"/\" : (__queryStart === -1 ? __url.slice(__pathStart) : __url.slice(__pathStart, __queryStart));\n");
 
@@ -1129,6 +1291,7 @@ fn emit_fetch_function(
                         handler_code_map,
                         rp,
                         header_pool,
+                        &official_mw,
                     );
                 }
                 out.push_str("        }\n");
@@ -1144,7 +1307,15 @@ fn emit_fetch_function(
                 let chain = build_route_chain(app, entries);
                 let rp = features.req_route_meta.then_some(path.as_str());
                 out.push_str(&format!("          case {path:?}: "));
-                emit_static_chain_return(out, &chain, false, handler_code_map, rp, header_pool);
+                emit_static_chain_return(
+                    out,
+                    &chain,
+                    false,
+                    handler_code_map,
+                    rp,
+                    header_pool,
+                    &official_mw,
+                );
             }
             out.push_str("        }\n");
             out.push_str("        break;\n");

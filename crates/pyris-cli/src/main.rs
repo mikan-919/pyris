@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{self, Child, Command};
+use std::process::{self, Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -296,6 +296,12 @@ fn run_dev(args: &[String]) {
     let runner_code = format!(
         r#"import app from "./dev-app.mjs";
 const port = {port};
+// Exit automatically when parent `pyris dev` terminates and closes stdin
+if (typeof process !== "undefined" && process.stdin) {{
+  process.stdin.resume();
+  process.stdin.on("end", () => process.exit(0));
+  process.stdin.on("close", () => process.exit(0));
+}}
 if (typeof Bun !== "undefined") {{
   const server = Bun.serve({{ port, fetch: app.fetch }});
   console.log(`pyris dev: listening on http://localhost:${{server.port}} (Bun)`);
@@ -339,11 +345,20 @@ if (typeof Bun !== "undefined") {{
         watch_root.display()
     );
 
-    let mut prev = snapshot_mtimes(&watch_root);
+    let mut prev = snapshot_dev_mtimes(&watch_root);
     loop {
         thread::sleep(Duration::from_millis(200));
-        let next = snapshot_mtimes(&watch_root);
+        let mut next = snapshot_dev_mtimes(&watch_root);
         if next != prev {
+            // Debounce rapid multi-file saves (150ms quiet window)
+            loop {
+                thread::sleep(Duration::from_millis(150));
+                let settled = snapshot_dev_mtimes(&watch_root);
+                if settled == next {
+                    break;
+                }
+                next = settled;
+            }
             prev = next;
             println!("pyris dev: change detected, rebuilding...");
             if build_once(&entry_path, Some(&out_js), &options, false) {
@@ -355,6 +370,46 @@ if (typeof Bun !== "undefined") {{
             }
         }
     }
+}
+
+fn snapshot_dev_mtimes(watch_root: &Path) -> HashMap<PathBuf, SystemTime> {
+    let mut map = snapshot_mtimes(watch_root);
+    let dotenv = Path::new(".env");
+    if let Ok(meta) = fs::metadata(dotenv) {
+        if let Ok(mtime) = meta.modified() {
+            map.insert(dotenv.to_path_buf(), mtime);
+        }
+    }
+    map
+}
+
+fn load_dotenv(path: &Path) -> Vec<(String, String)> {
+    let Ok(content) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut pairs = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let mut val = v.trim();
+        if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+        {
+            val = &val[1..val.len() - 1];
+        }
+        pairs.push((key.to_string(), val.to_string()));
+    }
+    pairs
 }
 
 fn detect_js_runtime() -> &'static str {
@@ -371,6 +426,10 @@ fn spawn_dev_server(runtime: &str, runner_js: &Path) -> Option<Child> {
         cmd.arg("--enable-source-maps");
     }
     cmd.arg(runner_js);
+    cmd.stdin(Stdio::piped());
+    for (k, v) in load_dotenv(Path::new(".env")) {
+        cmd.env(k, v);
+    }
     match cmd.spawn() {
         Ok(child) => Some(child),
         Err(err) => {
