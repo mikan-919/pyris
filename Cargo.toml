@@ -11,3 +11,10 @@ edition = "2024"
 license = "MIT"
 authors = ["mikan-919"]
 repository = "https://github.com/mikan-919/pyris"
+homepage = "https://github.com/mikan-919/pyris"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

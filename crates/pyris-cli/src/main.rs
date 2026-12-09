@@ -12,7 +12,7 @@ fn print_help() {
     println!("pyris {}", env!("CARGO_PKG_VERSION"));
     println!("Ahead-of-time compiler for Hono-compatible applications\n");
     println!("USAGE:");
-    println!("  pyris build <entry> [-o|--out <file>] [--strict] [--inspect] [--watch]");
+    println!("  pyris build <entry> [-o|--out <file>] [--minify] [--strict] [--inspect] [--watch]");
     println!("  pyris --version");
     println!("  pyris --help");
 }
@@ -42,6 +42,7 @@ fn run_build(args: &[String]) {
     let mut entry: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut strict = false;
+    let mut minify = false;
     let mut inspect = false;
     let mut watch = false;
 
@@ -57,6 +58,7 @@ fn run_build(args: &[String]) {
                 out_path = Some(PathBuf::from(val));
             }
             "--strict" => strict = true,
+            "-m" | "--minify" => minify = true,
             "--inspect" => inspect = true,
             "-w" | "--watch" => watch = true,
             arg if arg.starts_with('-') => {
@@ -80,7 +82,7 @@ fn run_build(args: &[String]) {
         process::exit(1);
     };
 
-    let options = CompileOptions { strict };
+    let options = CompileOptions { strict, minify };
     let ok = build_once(&entry_path, out_path.as_deref(), &options, inspect);
     if !watch {
         if !ok {

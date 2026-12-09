@@ -20,6 +20,8 @@ use diagnostics::{Diagnostic, Severity};
 pub struct CompileOptions {
     /// Treat warnings (such as dynamic fallback patterns) as hard errors.
     pub strict: bool,
+    /// Minify the emitted JavaScript bundle using `oxc_minifier`.
+    pub minify: bool,
 }
 
 /// Output produced by the Pyris compiler.
@@ -46,7 +48,10 @@ pub fn compile_source(
         return Err(analyzed.diagnostics);
     }
 
-    let code = codegen::generate_esm(&analyzed.app);
+    let mut code = codegen::generate_esm(&analyzed.app);
+    if options.minify {
+        code = codegen::minify_js(&code);
+    }
 
     Ok(CompileOutput {
         code,
@@ -70,7 +75,10 @@ pub fn compile_file(
         return Err(analyzed.diagnostics);
     }
 
-    let code = codegen::generate_esm(&analyzed.app);
+    let mut code = codegen::generate_esm(&analyzed.app);
+    if options.minify {
+        code = codegen::minify_js(&code);
+    }
 
     Ok(CompileOutput {
         code,
@@ -149,11 +157,11 @@ for (const n of names) {
 }
 export default app;
 "#;
-        let non_strict = compile_source(src, "dyn.ts", &CompileOptions { strict: false }).unwrap();
+        let non_strict = compile_source(src, "dyn.ts", &CompileOptions { strict: false, minify: false }).unwrap();
         assert!(non_strict.diagnostics.iter().any(|d| d.code == "W001"));
         assert!(non_strict.code.contains("__PyrisFallbackRouter"));
 
-        let strict_err = compile_source(src, "dyn.ts", &CompileOptions { strict: true });
+        let strict_err = compile_source(src, "dyn.ts", &CompileOptions { strict: true, minify: false });
         assert!(strict_err.is_err());
     }
 
@@ -168,5 +176,25 @@ export default app;
 "#;
         let out = compile_source(src, "shadow.ts", &CompileOptions::default()).unwrap();
         assert!(out.diagnostics.iter().any(|d| d.code == "W002"));
+    }
+
+    #[test]
+    fn tree_shakes_unused_runtime_and_minifies_trivial_app() {
+        let src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/", (c) => c.text("Hello Cloudflare!"));
+app.get("/health", (c) => c.json({ ok: true }));
+export default app;
+"#;
+        let out = compile_source(src, "worker.ts", &CompileOptions::default()).unwrap();
+        // All routes are zero-context inlined: neither __PyrisContext nor __PyrisRequest should be emitted!
+        assert!(!out.code.contains("__PyrisContext"));
+        assert!(!out.code.contains("__PyrisRequest"));
+        assert!(!out.code.contains("__pyris_compose_head"));
+
+        let min = compile_source(src, "worker.ts", &CompileOptions { strict: false, minify: true }).unwrap();
+        assert!(min.code.len() < out.code.len());
+        assert!(min.code.len() < 1024, "Expected < 1KB minified trivial worker, got {} bytes", min.code.len());
     }
 }

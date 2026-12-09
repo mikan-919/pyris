@@ -6,6 +6,8 @@ export type PyrisVitePluginOptions = {
   bin?: string;
   /** Fail build if any dynamic fallback warning (`W001`) is emitted. */
   strict?: boolean;
+  /** Minify the emitted JavaScript output with `oxc_minifier`. */
+  minify?: boolean;
   /** Regex matching Hono entry files to compile ahead of time. */
   filter?: RegExp;
 };
@@ -26,6 +28,7 @@ export function pyrisVitePlugin(options: PyrisVitePluginOptions = {}): Plugin {
 
       const args = ["build", cleanId];
       if (options.strict) args.push("--strict");
+      if (options.minify) args.push("--minify");
 
       const res = spawnSync(bin, args, { encoding: "utf8" });
       if (res.error) {

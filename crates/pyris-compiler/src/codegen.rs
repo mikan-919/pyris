@@ -6,11 +6,324 @@
 //! - Zero-allocation `indexOf`/`startsWith` compiled segment matcher (no `split("/")` array allocation)
 //! - Pre-bound per-route middleware pipelines (zero runtime middleware path matching)
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use oxc_allocator::Allocator;
+use oxc_codegen::{Codegen, CodegenOptions};
+use oxc_minifier::{Minifier, MinifierOptions};
+use oxc_parser::Parser;
+use oxc_span::SourceType;
 
 use crate::ir::{AppIR, ExportKind, HandlerExpr, HttpMethod, RouteEntry};
 use crate::path::PathSegment;
 use crate::trie::{TrieNode, TrieRoute, emit_trie};
+
+/// Minify generated ESM JavaScript using `oxc_minifier` + `oxc_codegen`.
+pub fn minify_js(code: &str) -> String {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, code, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return code.to_string();
+    }
+    let mut program = parsed.program;
+    let ret = Minifier::new(MinifierOptions::default()).minify(&allocator, &mut program);
+    Codegen::new()
+        .with_options(CodegenOptions::minify())
+        .with_scoping(ret.scoping)
+        .build(&program)
+        .code
+}
+
+/// Static analysis of which runtime helpers/methods the compiled app actually uses.
+#[derive(Debug, Clone)]
+struct RuntimeFeatures {
+    needs_context: bool,
+    needs_request: bool,
+    req_param: bool,
+    req_query: bool,
+    req_header: bool,
+    req_body: bool,
+    req_parse_body: bool,
+    req_validated: bool,
+    ctx_header_merge: bool,
+    ctx_var: bool,
+    ctx_text: bool,
+    ctx_json: bool,
+    ctx_html: bool,
+    ctx_body: bool,
+    ctx_redirect: bool,
+    ctx_new_response: bool,
+    ctx_not_found: bool,
+    ctx_render: bool,
+    needs_json_const: bool,
+    needs_html_const: bool,
+    needs_compose: bool,
+    needs_single: bool,
+    needs_head_helper: bool,
+}
+
+impl RuntimeFeatures {
+    fn full(has_head_auto: bool) -> Self {
+        Self {
+            needs_context: true,
+            needs_request: true,
+            req_param: true,
+            req_query: true,
+            req_header: true,
+            req_body: true,
+            req_parse_body: true,
+            req_validated: true,
+            ctx_header_merge: true,
+            ctx_var: true,
+            ctx_text: true,
+            ctx_json: true,
+            ctx_html: true,
+            ctx_body: true,
+            ctx_redirect: true,
+            ctx_new_response: true,
+            ctx_not_found: true,
+            ctx_render: true,
+            needs_json_const: true,
+            needs_html_const: true,
+            needs_compose: true,
+            needs_single: true,
+            needs_head_helper: has_head_auto,
+        }
+    }
+}
+
+fn analyze_runtime_features(
+    app: &AppIR,
+    handler_code_map: &HashMap<String, String>,
+    inlined_only_handlers: &HashSet<String>,
+) -> RuntimeFeatures {
+    let has_get = app.routes.iter().any(|r| r.method == HttpMethod::Get);
+    let has_head = app.routes.iter().any(|r| r.method == HttpMethod::Head);
+    let has_head_auto = has_get && !has_head;
+
+    // Conservative fallback when external imports or dynamic fallback registrations exist,
+    // since imported middlewares/helpers (e.g. hono/cors, hono/cookie, hono/validator)
+    // may call arbitrary Context/HonoRequest methods.
+    if !app.passthrough_imports.is_empty() || !app.dynamic_stmts.is_empty() {
+        return RuntimeFeatures::full(has_head_auto);
+    }
+
+    let mut all_non_inlined_code = String::new();
+    for s in &app.passthrough_stmts {
+        all_non_inlined_code.push_str(s);
+        all_non_inlined_code.push('\n');
+    }
+    for scope in &app.module_scopes {
+        for s in &scope.stmts {
+            all_non_inlined_code.push_str(s);
+            all_non_inlined_code.push('\n');
+        }
+        for h in &scope.handlers {
+            if !inlined_only_handlers.contains(&h.id) {
+                all_non_inlined_code.push_str(&h.js_code);
+                all_non_inlined_code.push('\n');
+            }
+        }
+    }
+
+    let mut has_non_inlined_route = false;
+    let mut needs_compose = !app.middlewares.is_empty();
+    let mut needs_single = false;
+    let mut has_dynamic_route = false;
+    let mut needs_json_const = false;
+    let mut needs_html_const = false;
+
+    for mw in &app.middlewares {
+        for h in &mw.handlers {
+            all_non_inlined_code.push_str(&h.js_code);
+            all_non_inlined_code.push('\n');
+        }
+    }
+
+    for route in &app.routes {
+        if !route.path.is_static() {
+            has_dynamic_route = true;
+        }
+        let chain = build_route_chain(app, &[route]);
+        let is_inlined = route.path.is_static()
+            && chain.len() == 1
+            && handler_code_map
+                .get(&chain[0])
+                .and_then(|code| try_inline_trivial_response(code))
+                .is_some();
+
+        if is_inlined {
+            if let Some(inlined) = handler_code_map
+                .get(&chain[0])
+                .and_then(|code| try_inline_trivial_response(code))
+            {
+                if inlined.contains("__JSON_200") {
+                    needs_json_const = true;
+                }
+                if inlined.contains("__HTML_200") {
+                    needs_html_const = true;
+                }
+            }
+        } else {
+            has_non_inlined_route = true;
+            if chain.len() > 1 {
+                needs_compose = true;
+            } else {
+                needs_single = true;
+            }
+            for h in &route.handlers {
+                all_non_inlined_code.push_str(&h.js_code);
+                all_non_inlined_code.push('\n');
+            }
+        }
+    }
+
+    if let Some(nf) = &app.not_found {
+        all_non_inlined_code.push_str(&nf.js_code);
+        all_non_inlined_code.push('\n');
+    }
+    if let Some(oe) = &app.on_error {
+        all_non_inlined_code.push_str(&oe.js_code);
+        all_non_inlined_code.push('\n');
+    }
+
+    let needs_context = has_non_inlined_route
+        || !app.middlewares.is_empty()
+        || app.not_found.is_some()
+        || app.on_error.is_some();
+
+    if !needs_context {
+        return RuntimeFeatures {
+            needs_context: false,
+            needs_request: false,
+            req_param: false,
+            req_query: false,
+            req_header: false,
+            req_body: false,
+            req_parse_body: false,
+            req_validated: false,
+            ctx_header_merge: false,
+            ctx_var: false,
+            ctx_text: false,
+            ctx_json: false,
+            ctx_html: false,
+            ctx_body: false,
+            ctx_redirect: false,
+            ctx_new_response: false,
+            ctx_not_found: false,
+            ctx_render: false,
+            needs_json_const,
+            needs_html_const,
+            needs_compose: false,
+            needs_single: false,
+            needs_head_helper: has_head_auto,
+        };
+    }
+
+    let src = &all_non_inlined_code;
+    let req_param = has_dynamic_route || src.contains(".param(");
+    let req_query = src.contains(".query(") || src.contains(".queries(");
+    let req_header = src.contains(".header(");
+    let req_body = src.contains(".json(")
+        || src.contains(".text(")
+        || src.contains(".arrayBuffer(")
+        || src.contains(".blob(")
+        || src.contains(".formData(");
+    let req_parse_body = src.contains(".parseBody(");
+    let req_validated =
+        src.contains(".valid(") || src.contains(".addValidatedData(") || src.contains("bodyCache");
+    let needs_request = src.contains(".req")
+        || src.contains(".param(")
+        || req_parse_body
+        || req_validated;
+
+    let ctx_header_merge = !app.middlewares.is_empty()
+        || src.contains(".header(")
+        || src.contains(".res")
+        || src.contains(".newResponse(");
+    let ctx_var = src.contains(".set(") || src.contains(".get(") || src.contains(".var");
+    let ctx_json = src.contains(".json(");
+    let ctx_body = src.contains(".body(");
+    let ctx_redirect = src.contains(".redirect(");
+    let ctx_new_response = src.contains(".newResponse(");
+    let ctx_not_found = src.contains(".notFound(");
+    let ctx_render = src.contains(".render(")
+        || src.contains(".setRenderer(")
+        || src.contains(".setLayout(")
+        || src.contains(".getLayout(");
+    let ctx_html = src.contains(".html(") || ctx_render;
+    let ctx_text = true; // default notFound / onError use c.text()
+
+    RuntimeFeatures {
+        needs_context: true,
+        needs_request,
+        req_param,
+        req_query,
+        req_header,
+        req_body,
+        req_parse_body,
+        req_validated,
+        ctx_header_merge,
+        ctx_var,
+        ctx_text,
+        ctx_json,
+        ctx_html,
+        ctx_body,
+        ctx_redirect,
+        ctx_new_response,
+        ctx_not_found,
+        ctx_render,
+        needs_json_const: needs_json_const || ctx_json,
+        needs_html_const: needs_html_const || ctx_html,
+        needs_compose,
+        needs_single,
+        needs_head_helper: has_head_auto,
+    }
+}
+
+/// Collect handler IDs that are ONLY used in Zero-Context inlined static routes,
+/// so their `const __h_N = ...;` declarations can be omitted completely.
+fn find_inlined_only_handlers(
+    app: &AppIR,
+    handler_code_map: &HashMap<String, String>,
+) -> HashSet<String> {
+    let mut used_directly = HashSet::<String>::new();
+    let mut inlined_ids = HashSet::<String>::new();
+
+    for mw in &app.middlewares {
+        for h in &mw.handlers {
+            used_directly.insert(h.id.clone());
+        }
+    }
+    if let Some(nf) = &app.not_found {
+        used_directly.insert(nf.id.clone());
+    }
+    if let Some(oe) = &app.on_error {
+        used_directly.insert(oe.id.clone());
+    }
+
+    for route in &app.routes {
+        let chain = build_route_chain(app, &[route]);
+        let can_inline = route.path.is_static()
+            && chain.len() == 1
+            && handler_code_map
+                .get(&chain[0])
+                .and_then(|code| try_inline_trivial_response(code))
+                .is_some();
+        if can_inline {
+            inlined_ids.insert(chain[0].clone());
+        } else {
+            for id in chain {
+                used_directly.insert(id);
+            }
+        }
+    }
+
+    inlined_ids
+        .into_iter()
+        .filter(|id| !used_directly.contains(id))
+        .collect()
+}
 
 /// Emit a standalone, runnable ESM module from a statically analyzed `AppIR`.
 pub fn generate_esm(app: &AppIR) -> String {
@@ -58,25 +371,37 @@ pub fn generate_esm(app: &AppIR) -> String {
     }
 
     // 3. Hoisted handler & middleware functions
-    let mut emitted_handlers = HashMap::<String, ()>::new();
     let mut handler_code_map = HashMap::<String, String>::new();
     for mw in &app.middlewares {
         for h in &mw.handlers {
             handler_code_map.insert(h.id.clone(), h.js_code.clone());
-            emit_handler(&mut out, h, &mut emitted_handlers);
         }
     }
     for route in &app.routes {
         for h in &route.handlers {
             handler_code_map.insert(h.id.clone(), h.js_code.clone());
-            emit_handler(&mut out, h, &mut emitted_handlers);
+        }
+    }
+
+    let inlined_only = find_inlined_only_handlers(app, &handler_code_map);
+    let features = analyze_runtime_features(app, &handler_code_map, &inlined_only);
+
+    let mut emitted_handlers = HashMap::<String, ()>::new();
+    for mw in &app.middlewares {
+        for h in &mw.handlers {
+            emit_handler(&mut out, h, &mut emitted_handlers, &inlined_only);
+        }
+    }
+    for route in &app.routes {
+        for h in &route.handlers {
+            emit_handler(&mut out, h, &mut emitted_handlers, &inlined_only);
         }
     }
     if let Some(nf) = &app.not_found {
-        emit_handler(&mut out, nf, &mut emitted_handlers);
+        emit_handler(&mut out, nf, &mut emitted_handlers, &inlined_only);
     }
     if let Some(oe) = &app.on_error {
-        emit_handler(&mut out, oe, &mut emitted_handlers);
+        emit_handler(&mut out, oe, &mut emitted_handlers, &inlined_only);
     }
 
     // 4. Hoisted regexes for `:param{regex}` and compound segments (`:name.:ext`)
@@ -108,29 +433,31 @@ pub fn generate_esm(app: &AppIR) -> String {
         }
     }
 
-    // 5. Minimal Hono-compatible runtime helpers (Context, HonoRequest, compose)
+    // 5. Tree-shaken minimal Hono-compatible runtime helpers
     out.push('\n');
-    out.push_str(MINIMAL_RUNTIME_JS);
+    emit_runtime(&mut out, &features);
 
     // 6. Custom or default notFound / onError helpers
-    if let Some(nf) = &app.not_found {
-        out.push_str(&format!(
-            "const __pyris_not_found = (c) => {}(c);\n",
-            nf.id
-        ));
-    } else {
-        out.push_str("const __pyris_not_found = (c) => c.text(\"404 Not Found\", 404);\n");
-    }
+    if features.needs_context {
+        if let Some(nf) = &app.not_found {
+            out.push_str(&format!(
+                "const __pyris_not_found = (c) => {}(c);\n",
+                nf.id
+            ));
+        } else {
+            out.push_str("const __pyris_not_found = (c) => c.text(\"404 Not Found\", 404);\n");
+        }
 
-    if let Some(oe) = &app.on_error {
-        out.push_str(&format!(
-            "const __pyris_on_error = (err, c) => {}(err, c);\n",
-            oe.id
-        ));
-    } else {
-        out.push_str(
-            "const __pyris_on_error = (err, c) => (err && typeof err.getResponse === \"function\") ? err.getResponse() : c.text(\"Internal Server Error\", 500);\n",
-        );
+        if let Some(oe) = &app.on_error {
+            out.push_str(&format!(
+                "const __pyris_on_error = (err, c) => {}(err, c);\n",
+                oe.id
+            ));
+        } else {
+            out.push_str(
+                "const __pyris_on_error = (err, c) => (err && typeof err.getResponse === \"function\") ? err.getResponse() : c.text(\"Internal Server Error\", 500);\n",
+            );
+        }
     }
 
     // 7. Compiled fetch dispatcher
@@ -139,7 +466,7 @@ pub fn generate_esm(app: &AppIR) -> String {
         out.push_str(DYNAMIC_FALLBACK_RUNTIME_JS);
         out.push_str("\nconst __pyris_dyn = new __PyrisFallbackRouter();\n\n");
     }
-    emit_fetch_function(&mut out, app, &regex_map, &handler_code_map);
+    emit_fetch_function(&mut out, app, &regex_map, &handler_code_map, &features);
 
     // 8. Exported app object with `fetch` and `request`
     if app.dynamic_stmts.is_empty() {
@@ -179,8 +506,13 @@ pub fn generate_esm(app: &AppIR) -> String {
     out
 }
 
-fn emit_handler(out: &mut String, h: &HandlerExpr, emitted: &mut HashMap<String, ()>) {
-    if h.from_module_scope || emitted.contains_key(&h.id) {
+fn emit_handler(
+    out: &mut String,
+    h: &HandlerExpr,
+    emitted: &mut HashMap<String, ()>,
+    inlined_only: &HashSet<String>,
+) {
+    if h.from_module_scope || emitted.contains_key(&h.id) || inlined_only.contains(&h.id) {
         return;
     }
     emitted.insert(h.id.clone(), ());
@@ -260,7 +592,14 @@ fn try_inline_trivial_response(js_code: &str) -> Option<String> {
     match kind {
         "text" => Some(format!("new Response({inner})")),
         "json" => Some(format!("new Response(JSON.stringify({inner}), __JSON_200)")),
-        "html" => Some(format!("new Response({inner}, __HTML_200)")),
+        "html" => {
+            let t = inner.trim();
+            if t.starts_with('"') || t.starts_with('\'') || t.starts_with('`') {
+                Some(format!("new Response({inner}, __HTML_200)"))
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -351,6 +690,7 @@ fn emit_fetch_function(
     app: &AppIR,
     regex_map: &HashMap<String, usize>,
     handler_code_map: &HashMap<String, String>,
+    features: &RuntimeFeatures,
 ) {
     out.push_str("function __pyris_fetch(request, env, executionCtx) {\n");
     out.push_str("  const __url = request.url;\n");
@@ -605,33 +945,51 @@ fn emit_fetch_function(
     }
 
     out.push_str("  } catch (err) {\n");
-    out.push_str("    return __pyris_on_error(err, new __PyrisContext(request, pathname, env, executionCtx));\n");
+    if features.needs_context {
+        out.push_str("    return __pyris_on_error(err, new __PyrisContext(request, pathname, env, executionCtx));\n");
+    } else {
+        out.push_str("    return (err && typeof err.getResponse === \"function\") ? err.getResponse() : new Response(\"Internal Server Error\", { status: 500 });\n");
+    }
     out.push_str("  }\n");
     out.push_str("}\n");
 }
 
-const MINIMAL_RUNTIME_JS: &str = r#"const __pyris_noop_next = () => {};
-const __TEXT_200 = { status: 200, headers: { "content-type": "text/plain; charset=UTF-8" } };
-const __JSON_200 = { status: 200, headers: { "content-type": "application/json; charset=UTF-8" } };
-const __HTML_200 = { status: 200, headers: { "content-type": "text/html; charset=UTF-8" } };
+fn emit_runtime(out: &mut String, f: &RuntimeFeatures) {
+    if f.needs_single {
+        out.push_str("const __pyris_noop_next = () => {};\n");
+    }
+    if f.needs_json_const {
+        out.push_str("const __JSON_200 = { status: 200, headers: { \"content-type\": \"application/json; charset=UTF-8\" } };\n");
+    }
+    if f.needs_html_const {
+        out.push_str("const __HTML_200 = { status: 200, headers: { \"content-type\": \"text/html; charset=UTF-8\" } };\n");
+    }
 
+    if f.needs_context {
+        if f.needs_request {
+            if f.req_param {
+                out.push_str(r#"
 function __pyris_decode(v) {
   if (v === undefined || v.indexOf("%") === -1) return v;
   try { return decodeURIComponent(v); } catch { return v; }
 }
+"#);
+            }
 
-class __PyrisRequest {
-  constructor(raw, path, params) {
-    this.raw = raw;
-    this.path = path;
-    this._p = params;
-    this._url = null;
-    this._validated = null;
-    this.bodyCache = {};
-  }
-  get method() { return this.raw.method; }
-  get url() { return this.raw.url; }
-  param(key) {
+            out.push_str("\nclass __PyrisRequest {\n  constructor(raw, path, params) {\n    this.raw = raw;\n    this.path = path;\n    this._p = params;\n");
+            if f.req_query {
+                out.push_str("    this._url = null;\n");
+            }
+            if f.req_validated {
+                out.push_str("    this._validated = null;\n");
+            }
+            if f.req_validated || f.req_parse_body {
+                out.push_str("    this.bodyCache = {};\n");
+            }
+            out.push_str("  }\n  get method() { return this.raw.method; }\n  get url() { return this.raw.url; }\n");
+
+            if f.req_param {
+                out.push_str(r#"  param(key) {
     const p = this._p;
     if (key === undefined) {
       if (!p) return {};
@@ -641,14 +999,20 @@ class __PyrisRequest {
     }
     return p ? __pyris_decode(p[key]) : undefined;
   }
-  addValidatedData(target, data) {
+"#);
+            }
+            if f.req_validated {
+                out.push_str(r#"  addValidatedData(target, data) {
     if (this._validated === null) this._validated = {};
     this._validated[target] = data;
   }
   valid(target) {
     return this._validated ? this._validated[target] : undefined;
   }
-  async parseBody() {
+"#);
+            }
+            if f.req_parse_body {
+                out.push_str(r#"  async parseBody() {
     const ct = this.raw.headers.get("content-type") || "";
     const out = {};
     if (ct.includes("multipart/form-data") || ct.includes("application/x-www-form-urlencoded")) {
@@ -665,7 +1029,10 @@ class __PyrisRequest {
     }
     return out;
   }
-  _searchParams() {
+"#);
+            }
+            if f.req_query {
+                out.push_str(r#"  _searchParams() {
     if (this._url === null) this._url = new URL(this.raw.url);
     return this._url.searchParams;
   }
@@ -690,7 +1057,10 @@ class __PyrisRequest {
     }
     return sp.getAll(key);
   }
-  header(name) {
+"#);
+            }
+            if f.req_header {
+                out.push_str(r#"  header(name) {
     if (name === undefined) {
       const obj = {};
       this.raw.headers.forEach((v, k) => { obj[k.toLowerCase()] = v; });
@@ -699,13 +1069,21 @@ class __PyrisRequest {
     const v = this.raw.headers.get(name);
     return v === null ? undefined : v;
   }
-  json() { return this.raw.json(); }
+"#);
+            }
+            if f.req_body {
+                out.push_str(r#"  json() { return this.raw.json(); }
   text() { return this.raw.text(); }
   arrayBuffer() { return this.raw.arrayBuffer(); }
   blob() { return this.raw.blob(); }
   formData() { return this.raw.formData(); }
-}
+"#);
+            }
+            out.push_str("}\n");
+        }
 
+        // __PyrisContext
+        out.push_str(r#"
 class __PyrisContext {
   constructor(raw, path, env, executionCtx) {
     this._raw = raw;
@@ -720,26 +1098,34 @@ class __PyrisContext {
     this._res = null;
     this._var = null;
   }
-  get req() {
+"#);
+        if f.needs_request {
+            out.push_str(r#"  get req() {
     if (this._req === null) {
       this._req = new __PyrisRequest(this._raw, this._path, this._p);
     }
     return this._req;
   }
-  get res() {
+"#);
+        }
+        out.push_str(r#"  get res() {
     if (this._res === null) {
       this._res = new Response(null, { status: 404 });
     }
     return this._res;
   }
   set res(val) {
-    if (this._res !== null && this._res !== val && val instanceof Response) {
+"#);
+        if f.ctx_header_merge {
+            out.push_str(r#"    if (this._res !== null && this._res !== val && val instanceof Response) {
       val = this._mergeExistingHeaders(val);
     }
-    this._res = val;
-    this.finalized = true;
-  }
-  _mergeExistingHeaders(val) {
+"#);
+        }
+        out.push_str("    this._res = val;\n    this.finalized = true;\n  }\n");
+
+        if f.ctx_header_merge {
+            out.push_str(r#"  _mergeExistingHeaders(val) {
     let hasAny = false;
     this._res.headers.forEach(() => { hasAny = true; });
     if (!hasAny) return val;
@@ -761,9 +1147,16 @@ class __PyrisContext {
       });
     }
   }
-  param(key) { return this.req.param(key); }
-  status(code) { this._status = code; }
-  header(name, value, options) {
+"#);
+        }
+
+        if f.req_param && f.needs_request {
+            out.push_str("  param(key) { return this.req.param(key); }\n");
+        }
+        out.push_str("  status(code) { this._status = code; }\n");
+
+        if f.ctx_header_merge {
+            out.push_str(r#"  header(name, value, options) {
     if (this.finalized && this._res) {
       let headers = this._res.headers;
       try {
@@ -791,7 +1184,11 @@ class __PyrisContext {
     if (options && options.append) this._headers.append(name, value);
     else this._headers.set(name, value);
   }
-  newResponse(data, arg, headers) {
+"#);
+        }
+
+        if f.ctx_new_response {
+            out.push_str(r#"  newResponse(data, arg, headers) {
     const status = typeof arg === "number" ? arg : (arg && arg.status) ?? this._status;
     const extra = typeof arg === "object" && arg !== null && "headers" in arg ? arg.headers : headers;
     const h = this._headers ? new Headers(this._headers) : new Headers();
@@ -804,7 +1201,11 @@ class __PyrisContext {
     this.finalized = true;
     return res;
   }
-  set(key, value) {
+"#);
+        }
+
+        if f.ctx_var {
+            out.push_str(r#"  set(key, value) {
     if (this._var === null) this._var = new Map();
     this._var.set(key, value);
   }
@@ -814,7 +1215,10 @@ class __PyrisContext {
   get var() {
     return this._var ? Object.fromEntries(this._var) : {};
   }
-  _buildHeaders(contentType, extra) {
+"#);
+        }
+
+        out.push_str(r#"  _buildHeaders(contentType, extra) {
     const h = this._headers ? new Headers(this._headers) : new Headers();
     if (contentType && !h.has("content-type")) h.set("content-type", contentType);
     if (extra) {
@@ -823,28 +1227,34 @@ class __PyrisContext {
     return h;
   }
   _finalize(res) {
-    if (this._res !== null && this._res !== res) {
-      res = this._mergeExistingHeaders(res);
-    }
-    this._res = res;
-    this.finalized = true;
-    return res;
-  }
-  body(data, status, headers) {
+"#);
+        if f.ctx_header_merge {
+            out.push_str("    if (this._res !== null && this._res !== res) res = this._mergeExistingHeaders(res);\n");
+        }
+        out.push_str("    this._res = res;\n    this.finalized = true;\n    return res;\n  }\n");
+
+        if f.ctx_body {
+            out.push_str(r#"  body(data, status, headers) {
     const st = status ?? this._status;
     const res = this._headers === null && headers === undefined
       ? new Response(data, { status: st })
       : new Response(data, { status: st, headers: this._buildHeaders(null, headers) });
     return this._finalize(res);
   }
-  text(data, status, headers) {
+"#);
+        }
+        if f.ctx_text {
+            out.push_str(r#"  text(data, status, headers) {
     const st = status ?? this._status;
     const res = this._headers === null && headers === undefined
       ? (st === 200 ? new Response(data) : new Response(data, { status: st }))
       : new Response(data, { status: st, headers: this._buildHeaders("text/plain; charset=UTF-8", headers) });
     return this._finalize(res);
   }
-  json(data, status, headers) {
+"#);
+        }
+        if f.ctx_json {
+            out.push_str(r#"  json(data, status, headers) {
     const st = status ?? this._status;
     const body = JSON.stringify(data);
     const res = this._headers === null && headers === undefined
@@ -852,27 +1262,65 @@ class __PyrisContext {
       : new Response(body, { status: st, headers: this._buildHeaders("application/json; charset=UTF-8", headers) });
     return this._finalize(res);
   }
-  html(data, status, headers) {
+"#);
+        }
+        if f.ctx_html {
+            out.push_str(r#"  html(data, status, headers) {
+    if (data && typeof data === "object" && typeof data.then === "function") {
+      return data.then((resolved) => this.html(resolved, status, headers));
+    }
+    const body = typeof data === "string" ? data : (data == null ? "" : data.toString());
+    if (body && typeof body === "object" && typeof body.then === "function") {
+      return body.then((resolved) => this.html(resolved, status, headers));
+    }
     const st = status ?? this._status;
     const res = this._headers === null && headers === undefined
-      ? (st === 200 ? new Response(data, __HTML_200) : new Response(data, { status: st, headers: __HTML_200.headers }))
-      : new Response(data, { status: st, headers: this._buildHeaders("text/html; charset=UTF-8", headers) });
+      ? (st === 200 ? new Response(body, __HTML_200) : new Response(body, { status: st, headers: __HTML_200.headers }))
+      : new Response(body, { status: st, headers: this._buildHeaders("text/html; charset=UTF-8", headers) });
     return this._finalize(res);
   }
-  redirect(location, status = 302) {
+"#);
+        }
+        if f.ctx_render {
+            out.push_str(r#"  setRenderer(renderer) {
+    this._renderer = renderer;
+  }
+  setLayout(layout) {
+    this._layout = layout;
+  }
+  getLayout() {
+    return this._layout;
+  }
+  render(content, ...args) {
+    if (this._renderer) return this._renderer(content, ...args);
+    return this.html(content);
+  }
+"#);
+        }
+        if f.ctx_redirect {
+            out.push_str(r#"  redirect(location, status = 302) {
     const h = this._headers ? new Headers(this._headers) : new Headers();
     h.set("location", location);
     return this._finalize(new Response(null, { status, headers: h }));
   }
-  notFound() {
-    return __pyris_not_found(this);
-  }
-}
+"#);
+        }
+        if f.ctx_not_found {
+            out.push_str("  notFound() {\n    return __pyris_not_found(this);\n  }\n");
+        }
+        out.push_str("}\n");
+    }
 
+    if f.needs_head_helper {
+        out.push_str(r#"
 function __pyris_to_head(res) {
   return new Response(null, { status: res.status, headers: res.headers });
 }
+"#);
+    }
 
+    if f.needs_single {
+        out.push_str(r#"
 function __pyris_single(r, c, isHead) {
   if (r instanceof Response) {
     return isHead ? __pyris_to_head(r) : r;
@@ -889,7 +1337,11 @@ function __pyris_single(r, c, isHead) {
   const out = c.finalized ? c.res : __pyris_not_found(c);
   return isHead ? __pyris_to_head(out) : out;
 }
+"#);
+    }
 
+    if f.needs_compose {
+        out.push_str(r#"
 async function __pyris_compose_head(handlers, c, isHead) {
   let index = -1;
   async function dispatch(i) {
@@ -915,7 +1367,10 @@ async function __pyris_compose_head(handlers, c, isHead) {
     return __pyris_on_error(err, c);
   }
 }
+"#);
+    }
 
+    out.push_str(r#"
 function __pyris_request(input, requestInit, env, executionCtx) {
   let req;
   if (input instanceof Request) {
@@ -928,7 +1383,8 @@ function __pyris_request(input, requestInit, env, executionCtx) {
   }
   return __pyris_fetch(req, env, executionCtx);
 }
-"#;
+"#);
+}
 
 const DYNAMIC_FALLBACK_RUNTIME_JS: &str = r#"class __PyrisFallbackRouter {
   constructor() {

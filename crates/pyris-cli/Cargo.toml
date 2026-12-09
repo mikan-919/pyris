@@ -5,11 +5,14 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
 description = "CLI for the Pyris Hono-compatible ahead-of-time compiler"
+keywords = ["hono", "compiler", "aot", "cli", "web"]
+categories = ["command-line-utilities", "compilers", "web-programming"]
 
 [[bin]]
 name = "pyris"
 path = "src/main.rs"
 
 [dependencies]
-pyris-compiler = { path = "../pyris-compiler" }
+pyris-compiler = { version = "0.1.0", path = "../pyris-compiler" }

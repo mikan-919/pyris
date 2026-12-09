@@ -2,15 +2,16 @@
 
 **Hono-compatible, ahead-of-time compiled web framework powered by a Rust (`oxc`) transpiler.**
 
-Pyris lets you write standard [Hono](https://hono.dev/) TypeScript/JavaScript applications—including official middleware (`hono/cors`, `hono/etag`, `hono/bearer-auth`, `hono/secure-headers`, `hono/validator`, `hono/cookie`) and multi-file `app.route()`—and compiles routing tables, middleware pipelines, and context fast paths ahead of time into zero-overhead ESM `fetch(req)` handlers.
+Pyris lets you write standard [Hono](https://hono.dev/) TypeScript/TSX/JavaScript applications—including official middleware (`hono/cors`, `hono/etag`, `hono/bearer-auth`, `hono/secure-headers`, `hono/validator`, `hono/cookie`), `hono/jsx` SSR (`jsxRenderer`, async components), `hono/streaming` (`streamText`, `streamSSE`), `hono/client` (`hc<AppType>()`), and multi-file `app.route()`—and compiles routing tables, middleware pipelines, and context fast paths ahead of time into zero-overhead ESM `fetch(req)` handlers.
 
 ## Highlights
 
-- **Drop-in Hono Compatibility**: Parses `import { Hono } from "hono"` (or `"pyris"`), strips TypeScript via `oxc`, preserves exact onion-model middleware order, `HTTPException`, `notFound`, `onError`, `basePath`, cross-file `route()`, and compound params (`:id{[0-9]+}`, `:type?`, `:name.:ext`, `*`).
+- **Drop-in Hono Compatibility**: Parses `import { Hono } from "hono"` (or `"pyris"`), transpiles TypeScript & `hono/jsx` via `oxc`, preserves exact onion-model middleware order, `HTTPException`, `notFound`, `onError`, `basePath`, cross-file `route()`, chained `new Hono().get(...).post(...)` RPC apps, and compound params (`:id{[0-9]+}`, `:type?`, `:name.:ext`, `*`).
 - **Ahead-of-Time Compiled Dispatch**:
   - Static routes compile into O(1) `switch (pathname)` tables with **Zero-Context inlining** for trivial handlers.
   - Dynamic routes compile into a zero-allocation `indexOf` + nested `switch` **Segment Trie** (O(depth), independent of route count).
   - Sync-first `fetch()` avoids `Promise` allocation on synchronous routes.
+- **Ultra-Small Output (Tree-Shaking + `oxc_minifier`)**: Static usage analysis strips unused `Context`/`HonoRequest` helpers automatically (emitting zero context runtime for trivial workers), and `--minify` compresses output via `oxc_minifier` (< 1 KB for minimal Workers, ~3.3 KB for full dynamic Workers).
 - **Static-First with Safe Dynamic Fallback**: Dynamic/control-flow route registrations emit a `W001` diagnostic (error under `--strict`) and route safely via a minimal hybrid fallback without breaking compatibility.
 - **Zero-Overhead Multi-File Composition**: Cross-file `app.route()` flattens sub-apps at build time with IIFE lexical scope isolation so local helpers never collide.
 
@@ -41,12 +42,14 @@ Both Hono and Pyris run the exact same TypeScript source with full status/body p
 ## CLI & Integrations
 
 ```bash
-# Build a Hono entry file ahead of time
-pyris build src/index.ts -o dist/index.js
+# Build a Hono entry file ahead of time (with optional minification)
+pyris build src/index.ts -o dist/index.js --minify
 
 # Inspect extracted routes/middlewares, watch for changes, or disallow dynamic fallback
 pyris build src/index.ts -o dist/index.js --inspect --watch --strict
 ```
+
+Prebuilt binaries for Linux (`gnu` / static `musl`), macOS (`arm64` / `x86_64`), and Windows are published automatically on [GitHub Releases](https://github.com/mikan-919/pyris/releases).
 
 - **Bun Plugin**: `import { pyrisPlugin } from "pyris/bun"`
 - **Vite / Rolldown Plugin**: `import { pyrisVitePlugin } from "pyris/vite"`

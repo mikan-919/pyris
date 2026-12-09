@@ -5,12 +5,16 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
 description = "Ahead-of-time Rust compiler for Hono-compatible applications"
+keywords = ["hono", "compiler", "aot", "oxc", "web"]
+categories = ["compilers", "web-programming"]
 
 [dependencies]
 oxc_allocator = "0.162.0"
 oxc_ast = "0.162.0"
 oxc_codegen = "0.162.0"
+oxc_minifier = "0.162.0"
 oxc_parser = "0.162.0"
 oxc_semantic = "0.162.0"
 oxc_span = "0.162.0"

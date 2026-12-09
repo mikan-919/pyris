@@ -1,14 +1,38 @@
 {
   "name": "pyris",
   "version": "0.1.0",
-  "description": "Hono-compatible API surface and minimal runtime helpers for Pyris",
+  "description": "Hono-compatible API surface, TypeScript types, and Bun/Vite plugins for the Pyris AOT compiler",
   "type": "module",
   "main": "./src/index.ts",
   "types": "./src/index.ts",
+  "files": [
+    "src"
+  ],
   "exports": {
     ".": "./src/index.ts",
     "./bun": "./src/bun-plugin.ts",
     "./vite": "./src/vite-plugin.ts"
+  },
+  "keywords": [
+    "hono",
+    "pyris",
+    "aot",
+    "compiler",
+    "cloudflare-workers",
+    "bun",
+    "vite"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mikan-919/pyris.git",
+    "directory": "packages/pyris"
+  },
+  "homepage": "https://github.com/mikan-919/pyris",
+  "bugs": {
+    "url": "https://github.com/mikan-919/pyris/issues"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "license": "MIT"
 }

@@ -44,7 +44,12 @@ export interface Context<E extends Env = Env> {
   body(data: BodyInit | null, status?: number, headers?: Record<string, string>): Response;
   text(text: string, status?: number, headers?: Record<string, string>): Response;
   json<T>(data: T, status?: number, headers?: Record<string, string>): Response;
-  html(html: string, status?: number, headers?: Record<string, string>): Response;
+  html(html: string | Promise<string> | { toString(): string }, status?: number, headers?: Record<string, string>): Response | Promise<Response>;
+  render(content: unknown, ...args: unknown[]): Response | Promise<Response>;
+  setRenderer(renderer: (content: unknown, ...args: unknown[]) => Response | Promise<Response>): void;
+  setLayout(layout: unknown): void;
+  getLayout(): unknown;
+  newResponse(data: BodyInit | null, arg?: number | ResponseInit, headers?: HeadersInit): Response;
   redirect(location: string, status?: number): Response;
   notFound(): Response | Promise<Response>;
 }

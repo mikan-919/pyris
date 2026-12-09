@@ -46,7 +46,11 @@ fn transpile_to_js(source: &str, filename: &str) -> Result<String, Vec<Diagnosti
     let semantic_ret = SemanticBuilder::new().build(&program);
     let scoping = semantic_ret.semantic.into_scoping();
 
-    let transform_options = TransformOptions::default();
+    let mut transform_options = TransformOptions::default();
+    if source_type.is_jsx() {
+        transform_options.jsx.runtime = oxc_transformer::JsxRuntime::Automatic;
+        transform_options.jsx.import_source = Some("hono/jsx".to_string());
+    }
     let transform_ret = Transformer::new(&allocator, Path::new(filename), &transform_options)
         .build_with_scoping(scoping, &mut program);
 
@@ -377,8 +381,44 @@ impl<'a> Analyzer<'a> {
             }
         }
 
-        // Case 2: `const api = app.basePath('/api')`
+        // Case 2: `const api = app.basePath('/api')`, `const routes = app.get(...)`,
+        // or `const app = new Hono().get(...).post(...)` (Hono RPC chaining idiom)
         if let Expression::CallExpression(call) = init {
+            if let Some((new_expr, steps)) = unwind_call_chain_from_new(call) {
+                if let Expression::Identifier(callee_id) = &new_expr.callee {
+                    let ctor = callee_id.name.as_str();
+                    if self.hono_ctors.iter().any(|c| c == ctor) || ctor == "Hono" {
+                        let strict = extract_strict_option(&new_expr.arguments).unwrap_or(true);
+                        self.apps
+                            .insert(var_name.clone(), AppState::new(var_name.clone(), strict));
+                        self.app_order.push(var_name.clone());
+                        let mut prefix = String::new();
+                        for step in steps {
+                            if step.method == "basePath" {
+                                if let Some(p) = extract_string_arg(step.call.arguments.first()) {
+                                    prefix = join_paths(&prefix, &p);
+                                } else {
+                                    self.diagnostics.push(Diagnostic::warning(
+                                        "W001",
+                                        "Dynamic argument in `basePath()` cannot be statically resolved",
+                                        Some((step.call.span.start, step.call.span.end)),
+                                    ));
+                                }
+                            } else {
+                                self.apply_app_method(&var_name, &prefix, step.method, step.call);
+                            }
+                        }
+                        if is_exported {
+                            self.exported_apps
+                                .insert(var_name.clone(), var_name.clone());
+                            self.exported_app =
+                                Some((var_name.clone(), ExportKind::Named(var_name)));
+                        }
+                        return true;
+                    }
+                }
+            }
+
             if let Some((root_name, steps)) = unwind_call_chain(call) {
                 if let Some((root_app, existing_prefix)) =
                     self.resolve_root_app_and_prefix(&root_name)
@@ -810,6 +850,35 @@ impl<'a> Analyzer<'a> {
 struct ChainStep<'a> {
     method: &'a str,
     call: &'a CallExpression<'a>,
+}
+
+/// Unwind `new Hono().get(...).post(...)` into `(new_expr, [get_call, post_call])` in execution order.
+fn unwind_call_chain_from_new<'a>(
+    call: &'a CallExpression<'a>,
+) -> Option<(&'a oxc_ast::ast::NewExpression<'a>, Vec<ChainStep<'a>>)> {
+    let mut steps = Vec::new();
+    let mut current = call;
+
+    loop {
+        let Expression::StaticMemberExpression(member) = &current.callee else {
+            return None;
+        };
+        steps.push(ChainStep {
+            method: member.property.name.as_str(),
+            call: current,
+        });
+
+        match &member.object {
+            Expression::NewExpression(new_expr) => {
+                steps.reverse();
+                return Some((new_expr, steps));
+            }
+            Expression::CallExpression(inner_call) => {
+                current = inner_call;
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// Unwind `app.get(...).post(...)` into `("app", [get_call, post_call])` in execution order.

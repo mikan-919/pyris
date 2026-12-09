@@ -5,6 +5,8 @@ export type PyrisPluginOptions = {
   bin?: string;
   /** Fail build if any dynamic fallback warning (`W001`) is emitted. */
   strict?: boolean;
+  /** Minify the emitted JavaScript output with `oxc_minifier`. */
+  minify?: boolean;
   /** Regex matching Hono entry files to compile ahead of time. */
   filter?: RegExp;
 };
@@ -22,6 +24,7 @@ export function pyrisPlugin(options: PyrisPluginOptions = {}): BunPlugin {
       build.onLoad({ filter }, (args) => {
         const cmd = [bin, "build", args.path];
         if (options.strict) cmd.push("--strict");
+        if (options.minify) cmd.push("--minify");
 
         const proc = Bun.spawnSync(cmd, {
           stdout: "pipe",

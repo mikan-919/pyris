@@ -235,7 +235,7 @@ fn resolve_module_path(base_dir: &Path, specifier: &str) -> Option<PathBuf> {
         return Some(raw);
     }
 
-    let extensions = ["ts", "tsx", "mts", "js", "mjs"];
+    let extensions = ["ts", "tsx", "mts", "js", "jsx", "mjs"];
     for ext in extensions {
         let candidate = base_dir.join(format!("{specifier}.{ext}"));
         if candidate.is_file() {
