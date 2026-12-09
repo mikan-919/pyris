@@ -95,3 +95,41 @@ jobs:
         with:
           generate_release_notes: true
           files: artifacts/*
+
+  publish-npm:
+    name: Publish to npm
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies & build package
+        run: |
+          bun install --frozen-lockfile
+          cd packages/pyris
+          bun run build
+
+      - name: Publish pyris to npm
+        working-directory: packages/pyris
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          PKG_VER=$(node -p "require('./package.json').version")
+          if npm view "pyris@${PKG_VER}" version >/dev/null 2>&1; then
+            echo "pyris@${PKG_VER} is already published on npm; skipping."
+            exit 0
+          fi
+          npm publish --provenance --access public

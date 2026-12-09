@@ -42,6 +42,11 @@ Both Hono and Pyris run the exact same TypeScript source with full status/body p
 ## CLI & Integrations
 
 ```bash
+# Install TypeScript types & Bun/Vite plugins
+npm install pyris
+# or
+bun add pyris
+
 # Build a Hono entry file ahead of time (with optional minification)
 pyris build src/index.ts -o dist/index.js --minify
 
