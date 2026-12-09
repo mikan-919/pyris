@@ -123,13 +123,13 @@ pub fn emit_trie(
     out: &mut String,
     node: &TrieNode,
     indent: &str,
-    emit_return: &dyn Fn(&mut String, &str, &[String], bool),
+    emit_leaf: &mut dyn FnMut(&mut String, &str, &TrieRoute, &[(String, String)]),
 ) {
     if node.is_empty() {
         return;
     }
     let mut params: Vec<(String, String)> = Vec::new();
-    emit_node(out, node, 0, "1", indent, &mut params, emit_return);
+    emit_node(out, node, 0, "1", indent, &mut params, emit_leaf);
 }
 
 fn emit_node(
@@ -139,7 +139,7 @@ fn emit_node(
     pos_expr: &str,
     indent: &str,
     params: &mut Vec<(String, String)>,
-    emit_return: &dyn Fn(&mut String, &str, &[String], bool),
+    emit_leaf: &mut dyn FnMut(&mut String, &str, &TrieRoute, &[(String, String)]),
 ) {
     let has_children = !node.static_children.is_empty()
         || !node.compound_children.is_empty()
@@ -154,14 +154,7 @@ fn emit_node(
             format!("{pos_expr} === -1")
         };
         out.push_str(&format!("{indent}if ({end_cond}) {{\n"));
-        out.push_str(&format!(
-            "{indent}  const c = new __PyrisContext(request, pathname, env, executionCtx);\n"
-        ));
-        if let Some(rp) = &route.route_path {
-            out.push_str(&format!("{indent}  c._routePath = {rp:?};\n"));
-        }
-        emit_params(out, &format!("{indent}  "), params);
-        emit_return(out, &format!("{indent}  "), &route.chain, route.head_aware);
+        emit_leaf(out, &format!("{indent}  "), route, params);
         out.push_str(&format!("{indent}}}\n"));
     }
 
@@ -202,7 +195,7 @@ fn emit_node(
                     &next_pos_var,
                     &body_indent,
                     params,
-                    emit_return,
+                    emit_leaf,
                 );
                 out.push_str(&format!("{body_indent}break;\n"));
                 out.push_str(&format!("{case_indent}}}\n"));
@@ -229,7 +222,7 @@ fn emit_node(
                 &next_pos_var,
                 &format!("{inner}  "),
                 params,
-                emit_return,
+                emit_leaf,
             );
             for _ in 0..pushed {
                 params.pop();
@@ -252,7 +245,7 @@ fn emit_node(
                 &next_pos_var,
                 &format!("{inner}  "),
                 params,
-                emit_return,
+                emit_leaf,
             );
             params.pop();
             out.push_str(&format!("{inner}}}\n"));
@@ -265,19 +258,12 @@ fn emit_node(
     if !node.wildcard_routes.is_empty() {
         let route = &node.wildcard_routes[0];
         out.push_str(&format!("{indent}{{\n"));
-        out.push_str(&format!(
-            "{indent}  const c = new __PyrisContext(request, pathname, env, executionCtx);\n"
-        ));
-        if let Some(rp) = &route.route_path {
-            out.push_str(&format!("{indent}  c._routePath = {rp:?};\n"));
-        }
-        emit_params(out, &format!("{indent}  "), params);
-        emit_return(out, &format!("{indent}  "), &route.chain, route.head_aware);
+        emit_leaf(out, &format!("{indent}  "), route, params);
         out.push_str(&format!("{indent}}}\n"));
     }
 }
 
-fn emit_params(out: &mut String, indent: &str, params: &[(String, String)]) {
+pub fn emit_params(out: &mut String, indent: &str, params: &[(String, String)]) {
     if params.is_empty() {
         return;
     }
@@ -334,8 +320,8 @@ mod tests {
         );
 
         let mut js = String::new();
-        emit_trie(&mut js, &root, "", &|buf, ind, chain, _| {
-            buf.push_str(&format!("{ind}return {};\n", chain[0]));
+        emit_trie(&mut js, &root, "", &mut |buf, ind, route, _| {
+            buf.push_str(&format!("{ind}return {};\n", route.chain[0]));
         });
 
         assert!(js.contains("switch (__s0)"));
