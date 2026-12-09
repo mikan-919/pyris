@@ -132,6 +132,13 @@ export class Hono<E extends Env = Env> {
     return this;
   }
 
+  mount(
+    _path: string,
+    _handler: (req: Request, env?: E["Bindings"], executionCtx?: unknown) => Response | Promise<Response>,
+  ): this {
+    return this;
+  }
+
   notFound(_handler: NotFoundHandler<E>): this {
     return this;
   }

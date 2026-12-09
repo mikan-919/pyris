@@ -71,4 +71,33 @@ describe("Pyris v0.2: official middlewares, routePath, sourcemaps & AOT JSON pre
     expect(typeof map.mappings).toBe("string");
     expect(map.mappings.length).toBeGreaterThan(0);
   });
+
+  test("AOT middleware-to-response fusion merges static headers at compile time", async () => {
+    const res = await app.request("/fused/info");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-fused")).toBe("pyris");
+    expect(await res.json()).toEqual({ fused: true });
+
+    const js = readFileSync(join(import.meta.dir, "dist", "hono-v2.js"), "utf8");
+    expect(js).toContain("const __HDR_");
+    expect(js).toContain('"x-fused": "pyris"');
+  });
+
+  test("app.mount() delegates stripped pathname and query to external Fetch handler", async () => {
+    const rootRes = await app.request("/legacy");
+    expect(rootRes.status).toBe(200);
+    expect(await rootRes.text()).toBe("legacy:GET:/");
+
+    const subRes = await app.request("/legacy/v1/items?limit=10", { method: "POST" });
+    expect(subRes.status).toBe(200);
+    expect(await subRes.text()).toBe("legacy:POST:/v1/items?limit=10");
+  });
+
+  test("hono/compress compresses responses when Accept-Encoding: gzip is sent", async () => {
+    const res = await app.request("/compressed/big", {
+      headers: { "Accept-Encoding": "gzip" },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-encoding")).toBe("gzip");
+  });
 });

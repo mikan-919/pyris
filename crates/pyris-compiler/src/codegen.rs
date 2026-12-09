@@ -472,7 +472,18 @@ pub fn generate_esm(app: &AppIR) -> String {
         out.push_str(DYNAMIC_FALLBACK_RUNTIME_JS);
         out.push_str("\nconst __pyris_dyn = new __PyrisFallbackRouter();\n\n");
     }
-    emit_fetch_function(&mut out, app, &regex_map, &handler_code_map, &features);
+    let mut header_pool = FusedHeaderPool::default();
+    let mut fetch_buf = String::with_capacity(4096);
+    emit_fetch_function(
+        &mut fetch_buf,
+        app,
+        &regex_map,
+        &handler_code_map,
+        &features,
+        &mut header_pool,
+    );
+    header_pool.emit_decls(&mut out);
+    out.push_str(&fetch_buf);
 
     // 8. Exported app object with `fetch` and `request`
     if app.dynamic_stmts.is_empty() {
@@ -549,12 +560,144 @@ fn build_route_chain(app: &AppIR, routes: &[&RouteEntry]) -> Vec<String> {
     items.into_iter().map(|(_, id)| id).collect()
 }
 
-/// Detects trivial zero-middleware arrow handlers like `(c) => c.text("ok")` or
-/// `(c) => c.json({ ok: true })` that never read `c.req`/`c.env`/`c.var`, allowing
-/// complete elimination of `__PyrisContext` allocation on the hot path.
-fn try_inline_trivial_response(js_code: &str) -> Option<String> {
+#[derive(Default)]
+struct FusedHeaderPool {
+    entries: Vec<BTreeMap<String, String>>,
+}
+
+impl FusedHeaderPool {
+    fn intern(&mut self, headers: BTreeMap<String, String>) -> usize {
+        if let Some(idx) = self.entries.iter().position(|e| e == &headers) {
+            return idx;
+        }
+        let idx = self.entries.len();
+        self.entries.push(headers);
+        idx
+    }
+
+    fn emit_decls(&self, out: &mut String) {
+        if self.entries.is_empty() {
+            return;
+        }
+        for (idx, map) in self.entries.iter().enumerate() {
+            let pairs: Vec<String> = map
+                .iter()
+                .map(|(k, v)| format!("{k:?}: {v:?}"))
+                .collect();
+            out.push_str(&format!(
+                "const __HDR_{idx} = {{ status: 200, headers: {{ {} }} }};\n",
+                pairs.join(", ")
+            ));
+        }
+        out.push('\n');
+    }
+}
+
+struct StaticHeaderMw {
+    pre: Vec<(String, String)>,
+    post: Vec<(String, String)>,
+}
+
+/// Detect pure static-header middlewares of the form:
+/// `async (c, next) => { [c.header("k", "v");]* await next(); [c.header("k", "v");]* }`
+/// so they can be fused into pre-allocated ResponseInit objects at compile time.
+fn extract_static_header_middleware(js_code: &str) -> Option<StaticHeaderMw> {
+    use oxc_ast::ast::{ArrowFunctionBody, BindingPattern, Expression, Statement};
+
+    let wrapped = format!("({js_code});");
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return None;
+    }
+    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+        return None;
+    };
+    let expr = match &stmt.expression {
+        Expression::ParenthesizedExpression(p) => &p.expression,
+        other => other,
+    };
+    let Expression::ArrowFunctionExpression(arrow) = expr else {
+        return None;
+    };
+    if arrow.params.items.len() != 2 {
+        return None;
+    }
+    let ArrowFunctionBody::FunctionBody(body) = &arrow.body else {
+        return None;
+    };
+    let BindingPattern::BindingIdentifier(c_id) = &arrow.params.items[0].pattern else {
+        return None;
+    };
+    let BindingPattern::BindingIdentifier(next_id) = &arrow.params.items[1].pattern else {
+        return None;
+    };
+    let c_name = c_id.name.as_str();
+    let next_name = next_id.name.as_str();
+
+    let mut pre = Vec::new();
+    let mut post = Vec::new();
+    let mut seen_next = false;
+
+    for s in &body.statements {
+        let Statement::ExpressionStatement(es) = s else {
+            return None;
+        };
+        match &es.expression {
+            Expression::AwaitExpression(aw) => {
+                if seen_next {
+                    return None;
+                }
+                let Expression::CallExpression(call) = &aw.argument else {
+                    return None;
+                };
+                let Expression::Identifier(id) = &call.callee else {
+                    return None;
+                };
+                if id.name.as_str() != next_name || !call.arguments.is_empty() {
+                    return None;
+                }
+                seen_next = true;
+            }
+            Expression::CallExpression(call) => {
+                let Expression::StaticMemberExpression(mem) = &call.callee else {
+                    return None;
+                };
+                let Expression::Identifier(obj) = &mem.object else {
+                    return None;
+                };
+                if obj.name.as_str() != c_name
+                    || mem.property.name.as_str() != "header"
+                    || call.arguments.len() != 2
+                {
+                    return None;
+                }
+                let Some(Expression::StringLiteral(k)) = call.arguments[0].as_expression() else {
+                    return None;
+                };
+                let Some(Expression::StringLiteral(v)) = call.arguments[1].as_expression() else {
+                    return None;
+                };
+                let pair = (k.value.as_str()?.to_string(), v.value.as_str()?.to_string());
+                if seen_next {
+                    post.push(pair);
+                } else {
+                    pre.push(pair);
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    if !seen_next {
+        return None;
+    }
+    Some(StaticHeaderMw { pre, post })
+}
+
+/// Extract `(kind, body_expr)` for trivial zero-context handlers like `(c) => c.json({ ok: true })`.
+fn try_inline_trivial_parts(js_code: &str) -> Option<(&'static str, String)> {
     let trimmed = js_code.trim();
-    // Match `(c) => c.<method>(<arg>)` or `c => c.<method>(<arg>)`
     let (param, body) = trimmed.split_once("=>")?;
     let param = param.trim();
     let param_name = param
@@ -589,29 +732,40 @@ fn try_inline_trivial_response(js_code: &str) -> Option<String> {
         return None;
     };
 
-    // Must be single argument (no top-level comma for custom status/headers)
-    // and must not reference `c.` inside the argument expression.
     if has_top_level_comma(inner) || inner.contains(&format!("{param_name}.")) {
         return None;
     }
 
     match kind {
-        "text" => Some(format!("new Response({inner})")),
+        "text" => Some(("text", inner.to_string())),
         "json" => {
             if let Some(pre_serialized) = try_pre_serialize_json_expr(inner) {
-                Some(format!("new Response({pre_serialized:?}, __JSON_200)"))
+                Some(("json", format!("{pre_serialized:?}")))
             } else {
-                Some(format!("new Response(JSON.stringify({inner}), __JSON_200)"))
+                Some(("json", format!("JSON.stringify({inner})")))
             }
         }
         "html" => {
             let t = inner.trim();
             if t.starts_with('"') || t.starts_with('\'') || t.starts_with('`') {
-                Some(format!("new Response({inner}, __HTML_200)"))
+                Some(("html", inner.to_string()))
             } else {
                 None
             }
         }
+        _ => None,
+    }
+}
+
+/// Detects trivial zero-middleware arrow handlers like `(c) => c.text("ok")` or
+/// `(c) => c.json({ ok: true })` that never read `c.req`/`c.env`/`c.var`, allowing
+/// complete elimination of `__PyrisContext` allocation on the hot path.
+fn try_inline_trivial_response(js_code: &str) -> Option<String> {
+    let (kind, body_expr) = try_inline_trivial_parts(js_code)?;
+    match kind {
+        "text" => Some(format!("new Response({body_expr})")),
+        "json" => Some(format!("new Response({body_expr}, __JSON_200)")),
+        "html" => Some(format!("new Response({body_expr}, __HTML_200)")),
         _ => None,
     }
 }
@@ -797,6 +951,7 @@ fn emit_static_chain_return(
     head_aware: bool,
     handler_code_map: &HashMap<String, String>,
     route_path: Option<&str>,
+    header_pool: &mut FusedHeaderPool,
 ) {
     if chain.len() == 1 {
         if let Some(code) = handler_code_map.get(&chain[0]) {
@@ -811,6 +966,57 @@ fn emit_static_chain_return(
                 return;
             }
         }
+    } else if chain.len() >= 2 {
+        // AOT Middleware-to-Response Fusion: fuse pure static-header middlewares + trivial handler
+        // into a single pre-allocated `new Response(body, __HDR_N)` with zero Context/Promise overhead.
+        if let Some(last_code) = handler_code_map.get(&chain[chain.len() - 1]) {
+            if let Some((kind, body_expr)) = try_inline_trivial_parts(last_code) {
+                let mut mws = Vec::with_capacity(chain.len() - 1);
+                let mut all_fusable = true;
+                for mw_id in &chain[..chain.len() - 1] {
+                    if let Some(mw_code) = handler_code_map.get(mw_id) {
+                        if let Some(parsed_mw) = extract_static_header_middleware(mw_code) {
+                            mws.push(parsed_mw);
+                            continue;
+                        }
+                    }
+                    all_fusable = false;
+                    break;
+                }
+                if all_fusable {
+                    let mut headers = BTreeMap::new();
+                    for mw in &mws {
+                        for (k, v) in &mw.pre {
+                            headers.insert(k.to_ascii_lowercase(), v.clone());
+                        }
+                    }
+                    let default_ct = match kind {
+                        "json" => "application/json; charset=UTF-8",
+                        "html" => "text/html; charset=UTF-8",
+                        _ => "text/plain; charset=UTF-8",
+                    };
+                    headers
+                        .entry("content-type".to_string())
+                        .or_insert_with(|| default_ct.to_string());
+                    // Onion post-next order: innermost middleware runs first, outermost runs last
+                    for mw in mws.iter().rev() {
+                        for (k, v) in &mw.post {
+                            headers.insert(k.to_ascii_lowercase(), v.clone());
+                        }
+                    }
+                    let idx = header_pool.intern(headers);
+                    let inlined = format!("new Response({body_expr}, __HDR_{idx})");
+                    if head_aware {
+                        out.push_str(&format!(
+                            "return __isHead ? __pyris_to_head({inlined}) : {inlined};\n"
+                        ));
+                    } else {
+                        out.push_str(&format!("return {inlined};\n"));
+                    }
+                    return;
+                }
+            }
+        }
     }
     emit_chain_return(out, "", chain, head_aware, route_path);
 }
@@ -821,6 +1027,7 @@ fn emit_fetch_function(
     regex_map: &HashMap<String, usize>,
     handler_code_map: &HashMap<String, String>,
     features: &RuntimeFeatures,
+    header_pool: &mut FusedHeaderPool,
 ) {
     out.push_str("function __pyris_fetch(request, env, executionCtx) {\n");
     out.push_str("  const __url = request.url;\n");
@@ -921,6 +1128,7 @@ fn emit_fetch_function(
                         has_get && !has_head && m == "GET",
                         handler_code_map,
                         rp,
+                        header_pool,
                     );
                 }
                 out.push_str("        }\n");
@@ -936,7 +1144,7 @@ fn emit_fetch_function(
                 let chain = build_route_chain(app, entries);
                 let rp = features.req_route_meta.then_some(path.as_str());
                 out.push_str(&format!("          case {path:?}: "));
-                emit_static_chain_return(out, &chain, false, handler_code_map, rp);
+                emit_static_chain_return(out, &chain, false, handler_code_map, rp, header_pool);
             }
             out.push_str("        }\n");
             out.push_str("        break;\n");

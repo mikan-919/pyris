@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { compress } from "hono/compress";
 import { jwt } from "hono/jwt";
 import { logger } from "hono/logger";
 import { timeout } from "hono/timeout";
@@ -53,5 +54,23 @@ app.get("/meta/orgs/:org/repos/:repo", (c) =>
 
 // Constant JSON literal — pre-serialized at compile time (zero JSON.stringify at runtime)
 app.get("/const-json", (c) => c.json({ ok: true, items: [1, 2, 3] }));
+
+// AOT Middleware-to-Response Fusion (static header mw + constant JSON)
+app.use("/fused/*", async (c, next) => {
+  await next();
+  c.header("x-fused", "pyris");
+});
+app.get("/fused/info", (c) => c.json({ fused: true }));
+
+// app.mount() — external Fetch handler with prefix stripping
+const legacyFetch = (req: Request) => {
+  const url = new URL(req.url);
+  return new Response(`legacy:${req.method}:${url.pathname}${url.search}`);
+};
+app.mount("/legacy", legacyFetch);
+
+// Official hono/compress middleware
+app.use("/compressed/*", compress());
+app.get("/compressed/big", (c) => c.json({ payload: "hello-pyris-".repeat(200) }));
 
 export default app;

@@ -712,6 +712,70 @@ impl<'a> Analyzer<'a> {
                     span,
                 ));
             }
+            // 4.5. app.mount(path, fetchHandler) — mount external Fetch handler at prefix
+            "mount" => {
+                let Some(mount_path) = extract_string_arg(call.arguments.first()) else {
+                    self.diagnostics.push(Diagnostic::warning(
+                        "W001",
+                        "Dynamic path in `app.mount()` cannot be statically resolved",
+                        span,
+                    ));
+                    return;
+                };
+                let Some(handler_arg) = call.arguments.get(1) else {
+                    return;
+                };
+                let hs = handler_arg.span();
+                let handler_src = self.slice(hs.start, hs.end).trim().to_string();
+                let combined_prefix = join_paths(prefix, &mount_path);
+                let normalized = if combined_prefix.len() > 1 {
+                    combined_prefix.trim_end_matches('/').to_string()
+                } else {
+                    combined_prefix.clone()
+                };
+                let wrapper_js = if normalized == "/" {
+                    format!("(c) => ({handler_src})(c.req.raw, c.env, c.executionCtx)")
+                } else {
+                    let strip_len = normalized.len();
+                    format!(
+                        "(c) => {{ const __u = new URL(c.req.url); __u.pathname = __u.pathname.slice({strip_len}) || \"/\"; return ({handler_src})(new Request(__u.toString(), c.req.raw), c.env, c.executionCtx); }}"
+                    )
+                };
+                let hid = format!("{}__h_{}", self.handler_prefix, self.handler_counter);
+                self.handler_counter += 1;
+                let handler = HandlerExpr {
+                    id: hid,
+                    js_code: wrapper_js,
+                    from_module_scope: false,
+                };
+                if let Ok(exact_path) = parse_path(&normalized) {
+                    let order = self.next_order();
+                    if let Some(app) = self.apps.get_mut(root_app) {
+                        app.routes.push(RouteEntry {
+                            order,
+                            method: HttpMethod::All,
+                            path: exact_path,
+                            handlers: vec![handler.clone()],
+                        });
+                    }
+                }
+                let wild_str = if normalized == "/" {
+                    "/*".to_string()
+                } else {
+                    format!("{normalized}/*")
+                };
+                if let Ok(wild_path) = parse_path(&wild_str) {
+                    let order = self.next_order();
+                    if let Some(app) = self.apps.get_mut(root_app) {
+                        app.routes.push(RouteEntry {
+                            order,
+                            method: HttpMethod::All,
+                            path: wild_path,
+                            handlers: vec![handler],
+                        });
+                    }
+                }
+            }
             // 5. app.notFound(handler)
             "notFound" => {
                 if let Some(arg) = call.arguments.first() {
