@@ -146,7 +146,7 @@ export default app;
         let out = compile_source(src, "index.ts", &CompileOptions::default()).unwrap();
         assert_eq!(out.app.routes.len(), 2);
         assert_eq!(out.app.middlewares.len(), 1);
-        assert!(out.code.contains("case \"/\":"));
+        assert!(out.code.contains("pathname === \"/\""));
         assert!(out.code.contains("__pyris_is_digits(__s1)"));
         assert!(!out.code.contains("__re_0"));
         assert!(out.code.contains("export default app;"));
@@ -301,5 +301,52 @@ export default app;
         assert!(out.code.contains("__pyris_jstr_dec("));
         // Dead slice elimination for unused :unused param
         assert!(!out.code.contains("const __s3 = pathname.slice(13)"));
+    }
+
+    #[test]
+    fn round5_status_header_cors_char_classes_primitives_and_custom_not_found() {
+        let src = r#"
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+const app = new Hono();
+app.use("*", cors());
+app.post("/items", (c) => {
+  c.status(201);
+  c.header("x-created", "1");
+  return c.json({ ok: true, id: c.req.header("x-id") ?? "none" });
+});
+app.get("/custom", (c) => c.json({ ok: true }, 202, { "x-custom": "yes" }));
+app.get("/hex/:h{[0-9a-f]+}", (c) => c.json({ h: c.req.param("h"), isLong: c.req.param("h").length > 4 }));
+app.get("/slug/:s{[a-z0-9-]+}", (c) => c.text(c.req.param("s")));
+app.get("/word/:w{\\w+}", (c) => c.text(c.req.param("w")));
+app.notFound((c) => c.json({ error: "missing" }, 404));
+export default app;
+"#;
+        let out = compile_source(src, "r5.ts", &CompileOptions::default()).unwrap();
+        // Inline char classes emit helper functions with zero RegExp instances
+        assert!(!out.code.contains("__re_0"));
+        assert!(out.code.contains("__pyris_is_hex_lower("));
+        assert!(out.code.contains("__pyris_is_slug("));
+        assert!(out.code.contains("__pyris_is_word("));
+        // c.status(201) + c.header("x-created", "1") + cors() fusion
+        assert!(out.code.contains("status: 201"));
+        assert!(out.code.contains("\"x-created\": \"1\""));
+        assert!(out.code.contains("\"access-control-allow-origin\": \"*\""));
+        // 3rd-arg static headers object
+        assert!(out.code.contains("status: 202"));
+        assert!(out.code.contains("\"x-custom\": \"yes\""));
+
+        // Custom zero-context notFound without cors() eliminates __PyrisContext completely
+        let nf_src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/hi", (c) => c.html("<h1>" + (c.req.query("name") ?? "world") + "</h1>"));
+app.notFound((c) => c.json({ error: "missing" }, 404));
+export default app;
+"#;
+        let nf_out = compile_source(nf_src, "nf.ts", &CompileOptions::default()).unwrap();
+        assert!(!nf_out.code.contains("__PyrisContext"));
+        assert!(nf_out.code.contains(r#"\"error\":\"missing\""#));
+        assert!(nf_out.code.contains("status: 404"));
     }
 }

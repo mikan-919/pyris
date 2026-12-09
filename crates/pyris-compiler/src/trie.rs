@@ -8,36 +8,60 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::path::PathSegment;
 
-/// Check whether a route param regex matches only ASCII digits (`[0-9]+` or `\d+`).
-pub fn is_digits_regex(re: &str) -> bool {
-    matches!(re, "[0-9]+" | "\\d+")
+/// Built-in inline character-class predicates that replace `RegExp.prototype.test`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InlineCharClass {
+    Digits,   // [0-9]+ | \d+
+    Hex,      // [0-9a-fA-F]+
+    HexLower, // [0-9a-f]+
+    Slug,     // [a-z0-9-]+
+    Word,     // \w+ | [a-zA-Z0-9_]+
+}
+
+impl InlineCharClass {
+    pub fn helper_name(self) -> &'static str {
+        match self {
+            InlineCharClass::Digits => "__pyris_is_digits",
+            InlineCharClass::Hex => "__pyris_is_hex",
+            InlineCharClass::HexLower => "__pyris_is_hex_lower",
+            InlineCharClass::Slug => "__pyris_is_slug",
+            InlineCharClass::Word => "__pyris_is_word",
+        }
+    }
+}
+
+/// Detect whether a route param regex can be compiled to a zero-RegExp inline char-code loop.
+pub fn match_inline_char_class(re: &str) -> Option<InlineCharClass> {
+    match re {
+        "[0-9]+" | "\\d+" => Some(InlineCharClass::Digits),
+        "[0-9a-fA-F]+" => Some(InlineCharClass::Hex),
+        "[0-9a-f]+" => Some(InlineCharClass::HexLower),
+        "[a-z0-9-]+" => Some(InlineCharClass::Slug),
+        "\\w+" | "[a-zA-Z0-9_]+" => Some(InlineCharClass::Word),
+        _ => None,
+    }
 }
 
 /// Check whether a route param regex guarantees no `%`, `"`, `\`, or control chars,
 /// allowing both `decodeURIComponent` and JSON string escaping to be skipped safely.
 pub fn is_safe_raw_regex(re: &str) -> bool {
-    matches!(
-        re,
-        "[0-9]+"
-            | "\\d+"
-            | "[a-z]+"
-            | "[A-Z]+"
-            | "[a-zA-Z]+"
-            | "[a-z0-9]+"
-            | "[a-zA-Z0-9]+"
-            | "[a-zA-Z0-9_-]+"
-            | "[a-z0-9_-]+"
-            | "[a-z0-9-]+"
-            | "[0-9a-fA-F]+"
-            | "[0-9a-f]+"
-            | "\\w+"
-    )
+    match_inline_char_class(re).is_some()
+        || matches!(
+            re,
+            "[a-z]+"
+                | "[A-Z]+"
+                | "[a-zA-Z]+"
+                | "[a-z0-9]+"
+                | "[a-zA-Z0-9]+"
+                | "[a-zA-Z0-9_-]+"
+                | "[a-z0-9_-]+"
+        )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParamConstraint {
     None,
-    Digits,
+    InlineClass(InlineCharClass),
     Regex { idx: usize, safe_raw: bool },
 }
 
@@ -45,7 +69,7 @@ impl ParamConstraint {
     pub fn is_safe_raw(&self) -> bool {
         match self {
             ParamConstraint::None => false,
-            ParamConstraint::Digits => true,
+            ParamConstraint::InlineClass(_) => true,
             ParamConstraint::Regex { safe_raw, .. } => *safe_raw,
         }
     }
@@ -116,11 +140,16 @@ impl TrieNode {
             } => {
                 // Branch A: segment present (inserted first so left-to-right greedy order matches Hono)
                 let constraint = match regex {
-                    Some(r) if is_digits_regex(r) => ParamConstraint::Digits,
-                    Some(r) => ParamConstraint::Regex {
-                        idx: regex_map[r],
-                        safe_raw: is_safe_raw_regex(r),
-                    },
+                    Some(r) => {
+                        if let Some(cls) = match_inline_char_class(r) {
+                            ParamConstraint::InlineClass(cls)
+                        } else {
+                            ParamConstraint::Regex {
+                                idx: regex_map[r],
+                                safe_raw: is_safe_raw_regex(r),
+                            }
+                        }
+                    }
                     None => ParamConstraint::None,
                 };
                 if let Some(existing) = self
@@ -276,14 +305,13 @@ fn emit_node(
         }
     }
 
-    // Optimization 12: 2-way static prefix startsWith dispatch.
-    // Avoids indexOf + slice + switch when a node splits into exactly 2 static prefix branches
-    // (e.g. `/api/v1/...` and `/api/v2/...`).
+    // Optimization 12 & 29: Small (2-3 way) static prefix startsWith dispatch.
+    // Avoids indexOf + slice + switch when a node splits into 2 or 3 static prefix branches.
     if node.terminal_routes.is_empty()
         && node.wildcard_routes.is_empty()
         && node.compound_children.is_empty()
         && node.param_children.is_empty()
-        && node.static_children.len() == 2
+        && (2..=3).contains(&node.static_children.len())
         && node.static_children.values().all(|c| {
             c.terminal_routes.is_empty() && c.wildcard_routes.is_empty() && c.has_children()
         })
@@ -293,39 +321,29 @@ fn emit_node(
         } else {
             format!("{pos_expr} !== -1 && ")
         };
-        let mut iter = node.static_children.iter();
-        let (lit0, child0) = iter.next().unwrap();
-        let (lit1, child1) = iter.next().unwrap();
-        let p0 = format!("{lit0}/");
-        let p1 = format!("{lit1}/");
-        let next0 = add_offset_expr(pos_expr, p0.len());
-        let next1 = add_offset_expr(pos_expr, p1.len());
-        out.push_str(&format!(
-            "{indent}if ({pos_guard}pathname.startsWith({p0:?}, {pos_expr})) {{\n"
-        ));
-        emit_node(
-            out,
-            child0,
-            depth + 1,
-            &next0,
-            true,
-            &format!("{indent}  "),
-            params,
-            emit_leaf,
-        );
-        out.push_str(&format!(
-            "{indent}}} else if ({pos_guard}pathname.startsWith({p1:?}, {pos_expr})) {{\n"
-        ));
-        emit_node(
-            out,
-            child1,
-            depth + 1,
-            &next1,
-            true,
-            &format!("{indent}  "),
-            params,
-            emit_leaf,
-        );
+        for (i, (lit, child)) in node.static_children.iter().enumerate() {
+            let p = format!("{lit}/");
+            let next_pos = add_offset_expr(pos_expr, p.len());
+            if i == 0 {
+                out.push_str(&format!(
+                    "{indent}if ({pos_guard}pathname.startsWith({p:?}, {pos_expr})) {{\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{indent}}} else if ({pos_guard}pathname.startsWith({p:?}, {pos_expr})) {{\n"
+                ));
+            }
+            emit_node(
+                out,
+                child,
+                depth + 1,
+                &next_pos,
+                true,
+                &format!("{indent}  "),
+                params,
+                emit_leaf,
+            );
+        }
         out.push_str(&format!("{indent}}}\n"));
         return;
     }
@@ -384,11 +402,14 @@ fn emit_node(
                 }
                 out.push_str(&leaf_buf);
             }
-            ParamConstraint::Digits => {
+            ParamConstraint::InlineClass(cls) => {
                 out.push_str(&format!(
                     "{inner}const {seg_var} = pathname.slice({pos_expr});\n"
                 ));
-                out.push_str(&format!("{inner}if (__pyris_is_digits({seg_var})) {{\n"));
+                out.push_str(&format!(
+                    "{inner}if ({}({seg_var})) {{\n",
+                    cls.helper_name()
+                ));
                 emit_leaf(
                     out,
                     &format!("{inner}  "),
@@ -500,7 +521,7 @@ fn emit_node(
         for branch in &node.param_children {
             let cond = match &branch.constraint {
                 ParamConstraint::None => format!("{seg_var}.length > 0"),
-                ParamConstraint::Digits => format!("__pyris_is_digits({seg_var})"),
+                ParamConstraint::InlineClass(cls) => format!("{}({seg_var})", cls.helper_name()),
                 ParamConstraint::Regex { idx, .. } => {
                     format!("{seg_var}.length > 0 && __re_{idx}.test({seg_var})")
                 }
@@ -605,9 +626,8 @@ mod tests {
         });
 
         assert!(js.contains("pathname.startsWith(\"api/v1/\", 1)"));
-        assert!(js.contains("switch (__s2)"));
-        assert!(js.contains("case \"users\":"));
-        assert!(js.contains("case \"posts\":"));
-        assert!(js.contains("case \"orgs\":"));
+        assert!(js.contains("pathname.startsWith(\"orgs/\", 8)"));
+        assert!(js.contains("pathname.startsWith(\"posts/\", 8)"));
+        assert!(js.contains("pathname.startsWith(\"users/\", 8)"));
     }
 }

@@ -1010,7 +1010,7 @@ fn extract_strict_option(args: &[Argument<'_>]) -> Option<bool> {
         if let ObjectPropertyKind::ObjectProperty(p) = prop {
             let key_matches = match &p.key {
                 PropertyKey::StaticIdentifier(id) => id.name.as_str() == "strict",
-                PropertyKey::StringLiteral(s) => s.value.as_str() == Some("strict"),
+                PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => s.value.as_str() == Some("strict"),
                 _ => false,
             };
             if key_matches {
