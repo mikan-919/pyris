@@ -147,7 +147,8 @@ export default app;
         assert_eq!(out.app.routes.len(), 2);
         assert_eq!(out.app.middlewares.len(), 1);
         assert!(out.code.contains("case \"/\":"));
-        assert!(out.code.contains("__re_0.test(__s1)"));
+        assert!(out.code.contains("__pyris_is_digits(__s1)"));
+        assert!(!out.code.contains("__re_0"));
         assert!(out.code.contains("export default app;"));
         // TypeScript type alias should be stripped
         assert!(!out.code.contains("type User"));
@@ -240,8 +241,39 @@ export default app;
 "#;
         let out = compile_source(src, "fast.ts", &CompileOptions::default()).unwrap();
         assert!(!out.code.contains("__PyrisContext"));
+        assert!(out.code.contains("__pyris_jstr_dec("));
         assert!(out.code.contains("__pyris_jstr("));
         assert!(out.code.contains("__pyris_query(__url, __queryStart, \"q\")"));
         assert!(out.code.contains("request.headers.get(\"x-token\")"));
+    }
+
+    #[test]
+    fn inlines_custom_status_redirect_nested_json_and_fused_404() {
+        let src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/api/*", async (c, next) => {
+  await next();
+  c.header("x-api", "1");
+});
+app.post("/api/items", (c) => c.json({ ok: true }, 201));
+app.delete("/api/items/:id{[0-9]+}", (c) => c.body(null, 204));
+app.get("/old", (c) => c.redirect("/new", 301));
+app.get("/users/:id{[0-9]+}/tags/:tag", (c) => c.json({
+  user: { id: c.req.param("id"), active: true },
+  tags: [c.req.param("tag")],
+}));
+export default app;
+"#;
+        let out = compile_source(src, "opt.ts", &CompileOptions::default()).unwrap();
+        assert!(!out.code.contains("__PyrisContext"));
+        assert!(!out.code.contains("__re_0"));
+        assert!(out.code.contains("__pyris_is_digits("));
+        assert!(out.code.contains("status: 201"));
+        assert!(out.code.contains("status: 204"));
+        assert!(out.code.contains("status: 301"));
+        assert!(out.code.contains("status: 404"));
+        assert!(out.code.contains("\"x-api\": \"1\""));
+        assert!(out.code.contains("__pyris_jstr_dec("));
     }
 }

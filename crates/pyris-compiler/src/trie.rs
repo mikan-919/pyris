@@ -1,11 +1,62 @@
 //! Compile-time Segment Trie builder and zero-allocation JS dispatcher emitter.
 //!
 //! Compiles arbitrarily many dynamic routes (100+ routes) into O(depth) nested
-//! `switch` + `indexOf("/", pos)` decision trees with zero array allocations.
+//! `switch` + `indexOf("/", pos)` + radix-compressed `startsWith` decision trees
+//! with zero array allocations.
 
 use std::collections::{BTreeMap, HashMap};
 
 use crate::path::PathSegment;
+
+/// Check whether a route param regex matches only ASCII digits (`[0-9]+` or `\d+`).
+pub fn is_digits_regex(re: &str) -> bool {
+    matches!(re, "[0-9]+" | "\\d+")
+}
+
+/// Check whether a route param regex guarantees no `%`, `"`, `\`, or control chars,
+/// allowing both `decodeURIComponent` and JSON string escaping to be skipped safely.
+pub fn is_safe_raw_regex(re: &str) -> bool {
+    matches!(
+        re,
+        "[0-9]+"
+            | "\\d+"
+            | "[a-z]+"
+            | "[A-Z]+"
+            | "[a-zA-Z]+"
+            | "[a-z0-9]+"
+            | "[a-zA-Z0-9]+"
+            | "[a-zA-Z0-9_-]+"
+            | "[a-z0-9_-]+"
+            | "[a-z0-9-]+"
+            | "[0-9a-fA-F]+"
+            | "[0-9a-f]+"
+            | "\\w+"
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParamConstraint {
+    None,
+    Digits,
+    Regex { idx: usize, safe_raw: bool },
+}
+
+impl ParamConstraint {
+    pub fn is_safe_raw(&self) -> bool {
+        match self {
+            ParamConstraint::None => false,
+            ParamConstraint::Digits => true,
+            ParamConstraint::Regex { safe_raw, .. } => *safe_raw,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TrieParam {
+    pub name: String,
+    pub expr: String,
+    pub safe_raw: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct TrieRoute {
@@ -18,7 +69,7 @@ pub struct TrieRoute {
 #[derive(Debug, Clone)]
 pub struct ParamBranch {
     pub param_name: String,
-    pub regex_idx: Option<usize>,
+    pub constraint: ParamConstraint,
     pub child: TrieNode,
 }
 
@@ -64,19 +115,28 @@ impl TrieNode {
                 optional,
             } => {
                 // Branch A: segment present (inserted first so left-to-right greedy order matches Hono)
-                let regex_idx = regex.as_ref().map(|r| regex_map[r]);
+                let constraint = match regex {
+                    Some(r) if is_digits_regex(r) => ParamConstraint::Digits,
+                    Some(r) => ParamConstraint::Regex {
+                        idx: regex_map[r],
+                        safe_raw: is_safe_raw_regex(r),
+                    },
+                    None => ParamConstraint::None,
+                };
                 if let Some(existing) = self
                     .param_children
                     .iter_mut()
-                    .find(|b| b.param_name == *name && b.regex_idx == regex_idx)
+                    .find(|b| b.param_name == *name && b.constraint == constraint)
                 {
-                    existing.child.insert(&segments[1..], route.clone(), regex_map);
+                    existing
+                        .child
+                        .insert(&segments[1..], route.clone(), regex_map);
                 } else {
                     let mut child = TrieNode::default();
                     child.insert(&segments[1..], route.clone(), regex_map);
                     self.param_children.push(ParamBranch {
                         param_name: name.clone(),
-                        regex_idx,
+                        constraint,
                         child,
                     });
                 }
@@ -116,46 +176,179 @@ impl TrieNode {
             && self.wildcard_routes.is_empty()
             && self.terminal_routes.is_empty()
     }
+
+    fn has_children(&self) -> bool {
+        !self.static_children.is_empty()
+            || !self.compound_children.is_empty()
+            || !self.param_children.is_empty()
+    }
+
+    fn is_terminal_only(&self) -> bool {
+        !self.has_children() && self.wildcard_routes.is_empty() && !self.terminal_routes.is_empty()
+    }
 }
 
-/// Emit zero-allocation `indexOf` + `switch` JS code for a compiled Segment Trie.
+/// Emit zero-allocation `indexOf` + `switch` + radix `startsWith` JS code for a compiled Segment Trie.
 pub fn emit_trie(
     out: &mut String,
     node: &TrieNode,
     indent: &str,
-    emit_leaf: &mut dyn FnMut(&mut String, &str, &TrieRoute, &[(String, String)]),
+    emit_leaf: &mut dyn FnMut(&mut String, &str, &TrieRoute, &[TrieParam]),
 ) {
     if node.is_empty() {
         return;
     }
-    let mut params: Vec<(String, String)> = Vec::new();
-    emit_node(out, node, 0, "1", indent, &mut params, emit_leaf);
+    let mut params: Vec<TrieParam> = Vec::new();
+    emit_node(out, node, 0, "1", true, indent, &mut params, emit_leaf);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_node(
     out: &mut String,
     node: &TrieNode,
     depth: usize,
     pos_expr: &str,
+    pos_known_valid: bool,
     indent: &str,
-    params: &mut Vec<(String, String)>,
-    emit_leaf: &mut dyn FnMut(&mut String, &str, &TrieRoute, &[(String, String)]),
+    params: &mut Vec<TrieParam>,
+    emit_leaf: &mut dyn FnMut(&mut String, &str, &TrieRoute, &[TrieParam]),
 ) {
-    let has_children = !node.static_children.is_empty()
-        || !node.compound_children.is_empty()
-        || !node.param_children.is_empty();
+    let has_children = node.has_children();
+
+    // Optimization 2: Radix path compression for single-static-child chains.
+    // Eliminates indexOf + slice + switch when only one static segment continues.
+    if node.terminal_routes.is_empty()
+        && node.wildcard_routes.is_empty()
+        && node.compound_children.is_empty()
+        && node.param_children.is_empty()
+        && node.static_children.len() == 1
+    {
+        let mut lits: Vec<&str> = Vec::new();
+        let mut cur = node;
+        while cur.terminal_routes.is_empty()
+            && cur.wildcard_routes.is_empty()
+            && cur.compound_children.is_empty()
+            && cur.param_children.is_empty()
+            && cur.static_children.len() == 1
+        {
+            let (lit, next) = cur.static_children.iter().next().unwrap();
+            lits.push(lit.as_str());
+            cur = next;
+        }
+
+        let pos_guard = if pos_known_valid {
+            String::new()
+        } else {
+            format!("{pos_expr} !== -1 && ")
+        };
+
+        if cur.is_terminal_only() {
+            let joined = lits.join("/");
+            let len = joined.len();
+            let target_len = add_offset_expr(pos_expr, len);
+            out.push_str(&format!(
+                "{indent}if ({pos_guard}__plen === {target_len} && pathname.startsWith({joined:?}, {pos_expr})) {{\n"
+            ));
+            emit_leaf(out, &format!("{indent}  "), &cur.terminal_routes[0], params);
+            out.push_str(&format!("{indent}}}\n"));
+            return;
+        }
+
+        if cur.terminal_routes.is_empty() && cur.wildcard_routes.is_empty() && cur.has_children() {
+            let prefix = format!("{}/", lits.join("/"));
+            let len = prefix.len();
+            let next_pos = add_offset_expr(pos_expr, len);
+            out.push_str(&format!(
+                "{indent}if ({pos_guard}pathname.startsWith({prefix:?}, {pos_expr})) {{\n"
+            ));
+            emit_node(
+                out,
+                cur,
+                depth + lits.len(),
+                &next_pos,
+                true,
+                &format!("{indent}  "),
+                params,
+                emit_leaf,
+            );
+            out.push_str(&format!("{indent}}}\n"));
+            return;
+        }
+    }
 
     // If this node has terminal routes (exact end of path reached)
     if !node.terminal_routes.is_empty() {
         let route = &node.terminal_routes[0];
         let end_cond = if depth == 0 {
             "__plen === 1".to_string()
+        } else if pos_known_valid {
+            format!("{pos_expr} === __plen")
         } else {
             format!("{pos_expr} === -1")
         };
         out.push_str(&format!("{indent}if ({end_cond}) {{\n"));
         emit_leaf(out, &format!("{indent}  "), route, params);
         out.push_str(&format!("{indent}}}\n"));
+    }
+
+    // Optimization 1: Leaf-only single param fast path.
+    // Avoids allocating sliced substrings when a trailing "/" exists, and skips redundant
+    // length > 0 & next_pos === -1 checks since pos < __plen && indexOf("/", pos) === -1 guarantees both.
+    if node.static_children.is_empty()
+        && node.compound_children.is_empty()
+        && node.param_children.len() == 1
+        && node.wildcard_routes.is_empty()
+        && node.param_children[0].child.is_terminal_only()
+    {
+        let branch = &node.param_children[0];
+        let seg_var = format!("__s{depth}");
+        let guard = if depth == 0 {
+            "__plen > 1".to_string()
+        } else if pos_known_valid {
+            format!("{pos_expr} < __plen")
+        } else {
+            format!("{pos_expr} !== -1 && {pos_expr} < __plen")
+        };
+        out.push_str(&format!(
+            "{indent}if ({guard} && pathname.indexOf(\"/\", {pos_expr}) === -1) {{\n"
+        ));
+        let inner = format!("{indent}  ");
+        out.push_str(&format!(
+            "{inner}const {seg_var} = pathname.slice({pos_expr});\n"
+        ));
+        params.push(TrieParam {
+            name: branch.param_name.clone(),
+            expr: seg_var.clone(),
+            safe_raw: branch.constraint.is_safe_raw(),
+        });
+        match &branch.constraint {
+            ParamConstraint::None => {
+                emit_leaf(out, &inner, &branch.child.terminal_routes[0], params);
+            }
+            ParamConstraint::Digits => {
+                out.push_str(&format!("{inner}if (__pyris_is_digits({seg_var})) {{\n"));
+                emit_leaf(
+                    out,
+                    &format!("{inner}  "),
+                    &branch.child.terminal_routes[0],
+                    params,
+                );
+                out.push_str(&format!("{inner}}}\n"));
+            }
+            ParamConstraint::Regex { idx, .. } => {
+                out.push_str(&format!("{inner}if (__re_{idx}.test({seg_var})) {{\n"));
+                emit_leaf(
+                    out,
+                    &format!("{inner}  "),
+                    &branch.child.terminal_routes[0],
+                    params,
+                );
+                out.push_str(&format!("{inner}}}\n"));
+            }
+        }
+        params.pop();
+        out.push_str(&format!("{indent}}}\n"));
+        return;
     }
 
     if has_children {
@@ -165,6 +358,8 @@ fn emit_node(
 
         let guard = if depth == 0 {
             "__plen > 1".to_string()
+        } else if pos_known_valid {
+            format!("{pos_expr} < __plen")
         } else {
             format!("{pos_expr} !== -1 && {pos_expr} < __plen")
         };
@@ -193,6 +388,7 @@ fn emit_node(
                     child,
                     depth + 1,
                     &next_pos_var,
+                    false,
                     &body_indent,
                     params,
                     emit_leaf,
@@ -213,13 +409,18 @@ fn emit_node(
             out.push_str(&format!("{inner}if ({match_var} !== null) {{\n"));
             let pushed = branch.param_names.len();
             for (p_i, pname) in branch.param_names.iter().enumerate() {
-                params.push((pname.clone(), format!("{match_var}[{}]", p_i + 1)));
+                params.push(TrieParam {
+                    name: pname.clone(),
+                    expr: format!("{match_var}[{}]", p_i + 1),
+                    safe_raw: false,
+                });
             }
             emit_node(
                 out,
                 &branch.child,
                 depth + 1,
                 &next_pos_var,
+                false,
                 &format!("{inner}  "),
                 params,
                 emit_leaf,
@@ -230,19 +431,27 @@ fn emit_node(
             out.push_str(&format!("{inner}}}\n"));
         }
 
-        // 2. Parameterized child branches (regex-constrained first or in registration order)
+        // 2. Parameterized child branches
         for branch in &node.param_children {
-            let cond = match branch.regex_idx {
-                Some(re_idx) => format!("{seg_var}.length > 0 && __re_{re_idx}.test({seg_var})"),
-                None => format!("{seg_var}.length > 0"),
+            let cond = match &branch.constraint {
+                ParamConstraint::None => format!("{seg_var}.length > 0"),
+                ParamConstraint::Digits => format!("__pyris_is_digits({seg_var})"),
+                ParamConstraint::Regex { idx, .. } => {
+                    format!("{seg_var}.length > 0 && __re_{idx}.test({seg_var})")
+                }
             };
             out.push_str(&format!("{inner}if ({cond}) {{\n"));
-            params.push((branch.param_name.clone(), seg_var.clone()));
+            params.push(TrieParam {
+                name: branch.param_name.clone(),
+                expr: seg_var.clone(),
+                safe_raw: branch.constraint.is_safe_raw(),
+            });
             emit_node(
                 out,
                 &branch.child,
                 depth + 1,
                 &next_pos_var,
+                false,
                 &format!("{inner}  "),
                 params,
                 emit_leaf,
@@ -257,19 +466,25 @@ fn emit_node(
     // 3. Wildcard routes at this node match any remaining path (including empty suffix)
     if !node.wildcard_routes.is_empty() {
         let route = &node.wildcard_routes[0];
-        out.push_str(&format!("{indent}{{\n"));
-        emit_leaf(out, &format!("{indent}  "), route, params);
-        out.push_str(&format!("{indent}}}\n"));
+        emit_leaf(out, indent, route, params);
     }
 }
 
-pub fn emit_params(out: &mut String, indent: &str, params: &[(String, String)]) {
+fn add_offset_expr(pos_expr: &str, delta: usize) -> String {
+    if let Ok(n) = pos_expr.parse::<usize>() {
+        (n + delta).to_string()
+    } else {
+        format!("({pos_expr} + {delta})")
+    }
+}
+
+pub fn emit_params(out: &mut String, indent: &str, params: &[TrieParam]) {
     if params.is_empty() {
         return;
     }
     let fields: Vec<String> = params
         .iter()
-        .map(|(k, v)| format!("{k:?}: {v}"))
+        .map(|p| format!("{:?}: {}", p.name, p.expr))
         .collect();
     out.push_str(&format!("{indent}c._p = {{ {} }};\n", fields.join(", ")));
 }
@@ -324,9 +539,8 @@ mod tests {
             buf.push_str(&format!("{ind}return {};\n", route.chain[0]));
         });
 
-        assert!(js.contains("switch (__s0)"));
-        assert!(js.contains("case \"api\":"));
-        assert!(js.contains("case \"v1\":"));
+        assert!(js.contains("pathname.startsWith(\"api/v1/\", 1)"));
+        assert!(js.contains("switch (__s2)"));
         assert!(js.contains("case \"users\":"));
         assert!(js.contains("case \"posts\":"));
         assert!(js.contains("case \"orgs\":"));
