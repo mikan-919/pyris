@@ -276,4 +276,30 @@ export default app;
         assert!(out.code.contains("\"x-api\": \"1\""));
         assert!(out.code.contains("__pyris_jstr_dec("));
     }
+
+    #[test]
+    fn inlines_multi_const_all_params_dead_slice_and_pure_fast_path() {
+        let src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/api/v1/users/:id", (c) => {
+  const user = { id: c.req.param("id"), role: "member" };
+  return c.json(user);
+});
+app.get("/api/v2/echo/:a/:b", (c) => c.json(c.req.param()));
+app.delete("/api/v1/ping/:unused", (c) => c.body(null, 204));
+export default app;
+"#;
+        let out = compile_source(src, "r4.ts", &CompileOptions::default()).unwrap();
+        assert!(!out.code.contains("__PyrisContext"));
+        // Pure zero-context fast path omits outer try/catch
+        assert!(!out.code.contains("catch (err)"));
+        // 2-way static prefix startsWith for v1/ and v2/
+        assert!(out.code.contains("pathname.startsWith(\"v1/\", 5)"));
+        assert!(out.code.contains("pathname.startsWith(\"v2/\", 5)"));
+        // Single-const folded into Fast-JSON template + c.req.param() zero-context
+        assert!(out.code.contains("__pyris_jstr_dec("));
+        // Dead slice elimination for unused :unused param
+        assert!(!out.code.contains("const __s3 = pathname.slice(13)"));
+    }
 }

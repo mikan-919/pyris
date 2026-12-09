@@ -276,6 +276,60 @@ fn emit_node(
         }
     }
 
+    // Optimization 12: 2-way static prefix startsWith dispatch.
+    // Avoids indexOf + slice + switch when a node splits into exactly 2 static prefix branches
+    // (e.g. `/api/v1/...` and `/api/v2/...`).
+    if node.terminal_routes.is_empty()
+        && node.wildcard_routes.is_empty()
+        && node.compound_children.is_empty()
+        && node.param_children.is_empty()
+        && node.static_children.len() == 2
+        && node.static_children.values().all(|c| {
+            c.terminal_routes.is_empty() && c.wildcard_routes.is_empty() && c.has_children()
+        })
+    {
+        let pos_guard = if pos_known_valid {
+            String::new()
+        } else {
+            format!("{pos_expr} !== -1 && ")
+        };
+        let mut iter = node.static_children.iter();
+        let (lit0, child0) = iter.next().unwrap();
+        let (lit1, child1) = iter.next().unwrap();
+        let p0 = format!("{lit0}/");
+        let p1 = format!("{lit1}/");
+        let next0 = add_offset_expr(pos_expr, p0.len());
+        let next1 = add_offset_expr(pos_expr, p1.len());
+        out.push_str(&format!(
+            "{indent}if ({pos_guard}pathname.startsWith({p0:?}, {pos_expr})) {{\n"
+        ));
+        emit_node(
+            out,
+            child0,
+            depth + 1,
+            &next0,
+            true,
+            &format!("{indent}  "),
+            params,
+            emit_leaf,
+        );
+        out.push_str(&format!(
+            "{indent}}} else if ({pos_guard}pathname.startsWith({p1:?}, {pos_expr})) {{\n"
+        ));
+        emit_node(
+            out,
+            child1,
+            depth + 1,
+            &next1,
+            true,
+            &format!("{indent}  "),
+            params,
+            emit_leaf,
+        );
+        out.push_str(&format!("{indent}}}\n"));
+        return;
+    }
+
     // If this node has terminal routes (exact end of path reached)
     if !node.terminal_routes.is_empty() {
         let route = &node.terminal_routes[0];
@@ -313,9 +367,6 @@ fn emit_node(
             "{indent}if ({guard} && pathname.indexOf(\"/\", {pos_expr}) === -1) {{\n"
         ));
         let inner = format!("{indent}  ");
-        out.push_str(&format!(
-            "{inner}const {seg_var} = pathname.slice({pos_expr});\n"
-        ));
         params.push(TrieParam {
             name: branch.param_name.clone(),
             expr: seg_var.clone(),
@@ -323,9 +374,20 @@ fn emit_node(
         });
         match &branch.constraint {
             ParamConstraint::None => {
-                emit_leaf(out, &inner, &branch.child.terminal_routes[0], params);
+                // Optimization 16: Dead slice elimination when leaf does not reference the param
+                let mut leaf_buf = String::new();
+                emit_leaf(&mut leaf_buf, &inner, &branch.child.terminal_routes[0], params);
+                if leaf_buf.contains(&seg_var) {
+                    out.push_str(&format!(
+                        "{inner}const {seg_var} = pathname.slice({pos_expr});\n"
+                    ));
+                }
+                out.push_str(&leaf_buf);
             }
             ParamConstraint::Digits => {
+                out.push_str(&format!(
+                    "{inner}const {seg_var} = pathname.slice({pos_expr});\n"
+                ));
                 out.push_str(&format!("{inner}if (__pyris_is_digits({seg_var})) {{\n"));
                 emit_leaf(
                     out,
@@ -336,6 +398,9 @@ fn emit_node(
                 out.push_str(&format!("{inner}}}\n"));
             }
             ParamConstraint::Regex { idx, .. } => {
+                out.push_str(&format!(
+                    "{inner}const {seg_var} = pathname.slice({pos_expr});\n"
+                ));
                 out.push_str(&format!("{inner}if (__re_{idx}.test({seg_var})) {{\n"));
                 emit_leaf(
                     out,
