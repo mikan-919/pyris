@@ -14,8 +14,17 @@ const scenarios: Scenario[] = [
     name: "Component SSR + XSS escape",
     url: "http://localhost/users/%3Cscript%3Ealert(1)%3C%2Fscript%3E",
   },
+  {
+    name: "Conditional + Style + Expr (/dashboard/alice/admin)",
+    url: "http://localhost/dashboard/alice/admin",
+  },
+  {
+    name: "List .map() 20 items (/list)",
+    url: "http://localhost/list",
+  },
   { name: "jsxRenderer Static (/ssr/home)", url: "http://localhost/ssr/home" },
   { name: "jsxRenderer + Dynamic Component (/ssr/posts/42/mikan)", url: "http://localhost/ssr/posts/42/mikan" },
+  { name: "jsxRenderer + Custom Props (/ssr/titled/Pyris)", url: "http://localhost/ssr/titled/Pyris" },
 ];
 
 async function verifyParity() {

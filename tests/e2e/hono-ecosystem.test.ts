@@ -44,7 +44,33 @@ describe("Pyris Ecosystem: hono/jsx, hono/streaming & hono/client", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/html");
     const html = await res.text();
-    expect(html).toContain("<html><body><h2>SSR Home</h2></body></html>");
+    expect(html).toBe("<!DOCTYPE html><html><head><title>Default</title></head><body><h2>SSR Home</h2></body></html>");
+
+    const titled = await app.request("/ssr/titled/A%3CB");
+    expect(titled.status).toBe(200);
+    expect(await titled.text()).toBe(
+      "<!DOCTYPE html><html><head><title>A&lt;B</title></head><body><p>Body</p></body></html>",
+    );
+  });
+
+  test("hono/jsx AOT handles conditionals, static style folding, compound props, and .map() loops", async () => {
+    const adminRes = await app.request("/jsx/panel/alice/admin");
+    expect(adminRes.status).toBe(200);
+    expect(await adminRes.text()).toBe(
+      '<section style="background-color:#fff;padding:8px;margin-top:0px;z-index:3"><h2>ALICE</h2><span class="b">ADMIN</span><p>yes</p></section>',
+    );
+
+    const guestRes = await app.request("/jsx/panel/bob/guest");
+    expect(guestRes.status).toBe(200);
+    expect(await guestRes.text()).toBe(
+      '<section style="background-color:#fff;padding:8px;margin-top:0px;z-index:3"><h2>BOB</h2><p>no</p></section>',
+    );
+
+    const listRes = await app.request("/jsx/list");
+    expect(listRes.status).toBe(200);
+    expect(await listRes.text()).toBe(
+      '<ul><li data-idx="0" class="on">alpha</li><li data-idx="1" class="off">&lt;beta&gt;</li></ul>',
+    );
   });
 
   test("hono/streaming streamText streams chunks", async () => {

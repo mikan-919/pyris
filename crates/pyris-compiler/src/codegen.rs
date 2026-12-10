@@ -65,7 +65,9 @@ struct RuntimeFeatures {
     needs_jstr: bool,
     needs_jstr_dec: bool,
     needs_hesc: bool,
+    needs_hesc_dec: bool,
     needs_hchild: bool,
+    needs_hmap: bool,
     inline_char_classes: HashSet<InlineCharClass>,
     needs_query_helper: bool,
     needs_compose: bool,
@@ -102,7 +104,9 @@ impl RuntimeFeatures {
             needs_jstr: true,
             needs_jstr_dec: true,
             needs_hesc: false,
+            needs_hesc_dec: false,
             needs_hchild: false,
+            needs_hmap: false,
             inline_char_classes: HashSet::new(),
             needs_query_helper: true,
             needs_compose: true,
@@ -136,7 +140,15 @@ fn can_fuse_404_middlewares(
     if !all_static_hdr {
         return false;
     }
-    app.middlewares.len() == 1
+    let all_renderer_only = app.middlewares.iter().all(|mw| {
+        mw.handlers.iter().all(|h| {
+            handler_code_map
+                .get(&h.id)
+                .is_some_and(|mc| jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some())
+        })
+    });
+    all_renderer_only
+        || app.middlewares.len() == 1
         || app
             .middlewares
             .iter()
@@ -255,7 +267,9 @@ fn analyze_runtime_features(
     let mut needs_jstr = false;
     let mut needs_jstr_dec = false;
     let mut needs_hesc = false;
+    let mut needs_hesc_dec = false;
     let mut needs_hchild = false;
+    let mut needs_hmap = false;
     let mut needs_query_helper = false;
 
     for mw in &app.middlewares {
@@ -324,9 +338,16 @@ fn analyze_runtime_features(
             if all_expr.contains("__pyris_hesc(") {
                 needs_hesc = true;
             }
+            if all_expr.contains("__pyris_hesc_dec(") {
+                needs_hesc_dec = true;
+                needs_hesc = true;
+            }
             if all_expr.contains("__pyris_hchild(") {
                 needs_hchild = true;
                 needs_hesc = true;
+            }
+            if all_expr.contains("__pyris_hmap(") {
+                needs_hmap = true;
             }
             if all_expr.contains("__pyris_query(") {
                 needs_query_helper = true;
@@ -413,7 +434,9 @@ fn analyze_runtime_features(
         let mut full = RuntimeFeatures::full(has_head_auto);
         full.inline_char_classes = inline_char_classes;
         full.needs_hesc = needs_hesc;
+        full.needs_hesc_dec = needs_hesc_dec;
         full.needs_hchild = needs_hchild;
+        full.needs_hmap = needs_hmap;
         return full;
     }
 
@@ -448,7 +471,9 @@ fn analyze_runtime_features(
             needs_jstr,
             needs_jstr_dec,
             needs_hesc,
+            needs_hesc_dec,
             needs_hchild,
+            needs_hmap,
             inline_char_classes,
             needs_query_helper,
             needs_compose: false,
@@ -520,7 +545,9 @@ fn analyze_runtime_features(
         needs_jstr,
         needs_jstr_dec,
         needs_hesc,
+        needs_hesc_dec,
         needs_hchild,
+        needs_hmap,
         inline_char_classes,
         needs_query_helper,
         needs_compose,
@@ -1703,7 +1730,14 @@ fn parse_inline_return_expr<'a>(
     if method_name == "redirect" && call.arguments.len() > 2 {
         return None;
     }
-    let status = if call.arguments.len() >= 2 {
+    let is_fused_render =
+        method_name == "render" && renderer_mw.is_some() && call.arguments.len() <= 2;
+    let status = if method_name == "render" {
+        if !is_fused_render {
+            return None;
+        }
+        pre_status.unwrap_or(200)
+    } else if call.arguments.len() >= 2 {
         parse_static_status_arg(&call.arguments[1])?
     } else if method_name == "redirect" {
         302
@@ -1711,7 +1745,7 @@ fn parse_inline_return_expr<'a>(
         pre_status.unwrap_or(200)
     };
     // Optimization 22: Support 3rd-argument static headers object `c.json(body, 202, { "x-k": "v" })`
-    if call.arguments.len() == 3 {
+    if !is_fused_render && call.arguments.len() == 3 {
         let arg_hdrs = parse_static_headers_arg(&call.arguments[2])?;
         extra_headers.extend(arg_hdrs);
     }
@@ -1759,7 +1793,6 @@ fn parse_inline_return_expr<'a>(
         });
     }
 
-    let is_fused_render = method_name == "render" && renderer_mw.is_some() && call.arguments.len() == 1;
     let kind = match method_name {
         "text" => InlineKind::Text,
         "json" => InlineKind::Json,
@@ -1824,6 +1857,7 @@ fn parse_inline_return_expr<'a>(
             })
         }
         InlineKind::Html => {
+            use oxc_ast::ast::{ObjectPropertyKind, PropertyKey};
             let safe_raw_vars: HashSet<&str> = params
                 .iter()
                 .filter(|p| p.safe_raw)
@@ -1831,12 +1865,42 @@ fn parse_inline_return_expr<'a>(
                 .collect();
             if is_fused_render {
                 let renderer = renderer_mw?;
+                let mut extra_render_props: HashMap<String, String> = HashMap::new();
+                if call.arguments.len() == 2 {
+                    let Some(Expression::ObjectExpression(pobj)) = call.arguments[1].as_expression()
+                    else {
+                        return None;
+                    };
+                    for prop in &pobj.properties {
+                        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                            return None;
+                        };
+                        let key = match &p.key {
+                            PropertyKey::StaticIdentifier(id) => id.name.as_str().to_string(),
+                            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                                s.value.as_str()?.to_string()
+                            }
+                            _ => return None,
+                        };
+                        let mut p_reps = Vec::new();
+                        if !collect_ctx_replacements(
+                            &p.value,
+                            c_name,
+                            params,
+                            &mut p_reps,
+                            has_user_call,
+                        ) {
+                            return None;
+                        }
+                        let val_js = apply_span_replacements(wrapped, p.value.span(), p_reps)?;
+                        extra_render_props.insert(key, val_js);
+                    }
+                }
                 let body_html = if let Some(compiled) =
                     jsx_aot::compile_jsx_expr(&rewritten, jsx_ctx, &safe_raw_vars)
                 {
                     compiled
                 } else {
-                    // Also allow plain string literals passed to `c.render("...")`
                     let t = rewritten.trim();
                     if t.starts_with('"') || t.starts_with('\'') {
                         jsx_aot::CompiledHtml::from_static_js_literal(t.to_string())
@@ -1844,8 +1908,9 @@ fn parse_inline_return_expr<'a>(
                         return None;
                     }
                 };
-                let fused = renderer.fuse_with_body(&body_html, jsx_ctx, &safe_raw_vars)?;
-                let user_call = if fused.is_static { false } else { *has_user_call };
+                let fused =
+                    renderer.fuse_with_body(&body_html, &extra_render_props, jsx_ctx, &safe_raw_vars)?;
+                let user_call = fused.has_user_call || (!preamble.is_empty() && *has_user_call);
                 return Some(InlineResponse {
                     kind,
                     body_expr: inline_fast_decode_calls(&fused.js_expr),
@@ -1856,9 +1921,9 @@ fn parse_inline_return_expr<'a>(
                     has_user_call: user_call,
                 });
             }
-            // Optimization 51 (Round 8): AOT-compile `hono/jsx` trees inside `c.html(<JSX>)`
+            // Optimization 51 (Round 8-9): AOT-compile `hono/jsx` trees inside `c.html(<JSX>)`
             if let Some(compiled) = jsx_aot::compile_jsx_expr(&rewritten, jsx_ctx, &safe_raw_vars) {
-                let user_call = if compiled.is_static { false } else { *has_user_call };
+                let user_call = compiled.has_user_call || (!preamble.is_empty() && *has_user_call);
                 return Some(InlineResponse {
                     kind,
                     body_expr: inline_fast_decode_calls(&compiled.js_expr),
@@ -2395,6 +2460,41 @@ fn collect_ctx_replacements(
                         collect_ctx_replacements(e, c_name, params, out, has_user_call)
                     })
                 })
+        }
+        Expression::ArrowFunctionExpression(arrow) if !arrow.r#async => {
+            use oxc_ast::ast::{ArrowFunctionBody, BindingPattern, Statement};
+            if arrow.params.rest.is_some() {
+                return false;
+            }
+            for item in &arrow.params.items {
+                let BindingPattern::BindingIdentifier(id) = &item.pattern else {
+                    return false;
+                };
+                if id.name.as_str() == c_name {
+                    return false;
+                }
+            }
+            let body_expr = match &arrow.body {
+                ArrowFunctionBody::FunctionBody(fb) => {
+                    if fb.statements.len() != 1 {
+                        return false;
+                    }
+                    let Statement::ReturnStatement(ret) = &fb.statements[0] else {
+                        return false;
+                    };
+                    let Some(arg) = ret.argument.as_ref() else {
+                        return false;
+                    };
+                    arg
+                }
+                other => {
+                    let Some(e) = other.as_expression() else {
+                        return false;
+                    };
+                    e
+                }
+            };
+            collect_ctx_replacements(body_expr, c_name, params, out, has_user_call)
         }
         // Any other complex expression (closures, assignments, await, etc.) bails out safely
         _ => false,
@@ -3602,17 +3702,23 @@ fn emit_fetch_function(
                 "    return new Response(\"404 Not Found\", __HDR_{idx});\n"
             ));
         } else {
-            let mw = &sorted_mws[0];
-            if let Some(prefix) = mw.path.raw.strip_suffix("/*") {
-                let prefix_slash = format!("{prefix}/");
-                out.push_str(&format!(
-                    "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) return new Response(\"404 Not Found\", __HDR_{idx});\n"
-                ));
-            } else {
-                out.push_str(&format!(
-                    "    if (pathname === {:?}) return new Response(\"404 Not Found\", __HDR_{idx});\n",
-                    mw.path.raw
-                ));
+            for mw in &sorted_mws {
+                if mw.path.raw == "*" || mw.path.raw == "/*" {
+                    out.push_str(&format!(
+                        "    return new Response(\"404 Not Found\", __HDR_{idx});\n"
+                    ));
+                    break;
+                } else if let Some(prefix) = mw.path.raw.strip_suffix("/*") {
+                    let prefix_slash = format!("{prefix}/");
+                    out.push_str(&format!(
+                        "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) return new Response(\"404 Not Found\", __HDR_{idx});\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "    if (pathname === {:?}) return new Response(\"404 Not Found\", __HDR_{idx});\n",
+                        mw.path.raw
+                    ));
+                }
             }
             out.push_str("    return new Response(\"404 Not Found\", __NOT_FOUND_404);\n");
         }
@@ -3751,6 +3857,30 @@ function __pyris_hchild(v) {
     return r;
   }
   return String(v);
+}
+"#);
+    }
+    if f.needs_hesc_dec {
+        out.push_str(r#"
+function __pyris_hesc_dec_slow(s) {
+  if (s.indexOf("%") !== -1) { try { s = decodeURIComponent(s); } catch {} }
+  return __pyris_hesc(s);
+}
+function __pyris_hesc_dec(s) {
+  for (let i = 0, n = s.length; i < n; i++) {
+    const c = s.charCodeAt(i);
+    if (c <= 62 && (c === 34 || c === 37 || c === 38 || c === 39 || c === 60 || c === 62)) return __pyris_hesc_dec_slow(s);
+  }
+  return s;
+}
+"#);
+    }
+    if f.needs_hmap {
+        out.push_str(r#"
+function __pyris_hmap(a, f) {
+  let r = "";
+  for (let i = 0, n = a.length; i < n; i++) r += f(a[i], i);
+  return r;
 }
 "#);
     }

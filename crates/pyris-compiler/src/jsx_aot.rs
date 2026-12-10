@@ -1,17 +1,18 @@
 //! Ahead-of-time JSX-to-HTML compiler for `hono/jsx` and `hono/jsx-renderer`.
 //!
 //! Compiles `_jsx(...)` / `_jsxs(...)` trees (including local synchronous function
-//! components and `jsxRenderer` layouts) directly into static HTML string literals
-//! or zero-allocation string concatenation expressions, preserving 100% Hono v5
-//! escaping, void-element, and boolean-attribute parity.
+//! components, conditional JSX, `.map()` list rendering, static `style` objects,
+//! `jsxRenderer` layouts with custom props, and `c.setRenderer` wrappers) directly
+//! into static HTML string literals or zero-allocation string concatenation expressions,
+//! preserving 100% Hono v5 escaping, void-element, boolean-attribute, and CSS parity.
 
 use std::collections::{HashMap, HashSet};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    ArrayExpressionElement, ArrowFunctionBody, BindingPattern, CallExpression,
-    Expression, ImportDeclarationSpecifier, ModuleExportName, ObjectPropertyKind, PropertyKey,
-    Statement,
+    ArrayExpressionElement, ArrowFunctionBody, BinaryOperator, BindingPattern, CallExpression,
+    Expression, ImportDeclarationSpecifier, LogicalOperator, ModuleExportName, ObjectPropertyKind,
+    PropertyKey, Statement, UnaryOperator,
 };
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
@@ -81,6 +82,77 @@ pub fn escape_html_static(s: &str) -> String {
     out
 }
 
+/// Matches Hono v5's unitless CSS property pattern from `styleObjectForEach`:
+/// `/^(?:a|border-im|column(?:-c|s)|flex(?:$|-[^b])|grid-(?!.*gap)(?:ar|[^a])|font-w|li|or|sca|st|ta|wido|z)|ty$/`
+fn is_unitless_css_prop(key: &str) -> bool {
+    if key.ends_with("ty") {
+        return true;
+    }
+    if key.starts_with('a')
+        || key.starts_with("border-im")
+        || key.starts_with("column-c")
+        || key.starts_with("columns")
+        || key.starts_with("font-w")
+        || key.starts_with("li")
+        || key.starts_with("or")
+        || key.starts_with("sca")
+        || key.starts_with("st")
+        || key.starts_with("ta")
+        || key.starts_with("wido")
+        || key.starts_with('z')
+    {
+        return true;
+    }
+    if key == "flex" {
+        return true;
+    }
+    if let Some(rest) = key.strip_prefix("flex-") {
+        if !rest.is_empty() && !rest.starts_with('b') {
+            return true;
+        }
+    }
+    if let Some(rest) = key.strip_prefix("grid-") {
+        if !rest.contains("gap")
+            && (rest.starts_with("ar") || (!rest.is_empty() && !rest.starts_with('a')))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn camel_to_kebab_css(k: &str) -> String {
+    if k.starts_with('-') || !k.bytes().any(|b| b.is_ascii_uppercase()) {
+        return k.to_string();
+    }
+    let mut out = String::with_capacity(k.len() + 4);
+    for ch in k.chars() {
+        if ch.is_ascii_uppercase() {
+            out.push('-');
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn is_valid_css_prop_name(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_safe_static_css_value(val: &str) -> bool {
+    !val.contains(';')
+        && !val.contains('{')
+        && !val.contains('}')
+        && !val.contains("/*")
+        && !val.contains('"')
+        && !val.contains('\'')
+}
+
 /// Parameter binding shape of a local synchronous JSX component.
 #[derive(Debug, Clone)]
 pub enum ComponentParam {
@@ -121,8 +193,14 @@ pub struct CompiledHtml {
     pub is_static: bool,
     /// Whether `__pyris_hesc` helper is referenced.
     pub needs_hesc: bool,
+    /// Whether `__pyris_hesc_dec` helper is referenced.
+    pub needs_hesc_dec: bool,
     /// Whether `__pyris_hchild` helper is referenced.
     pub needs_hchild: bool,
+    /// Whether `__pyris_hmap` helper is referenced.
+    pub needs_hmap: bool,
+    /// Whether the compiled expression still invokes non-builtin user functions that may throw.
+    pub has_user_call: bool,
     /// Local component names that were inlined during this compilation.
     pub inlined_components: HashSet<String>,
     /// Underlying merged chunks for seamless layout/children fusion without nested parens.
@@ -141,19 +219,36 @@ impl CompiledHtml {
             js_expr: js_lit,
             is_static: true,
             needs_hesc: false,
+            needs_hesc_dec: false,
             needs_hchild: false,
+            needs_hmap: false,
+            has_user_call: false,
             inlined_components: HashSet::new(),
             chunks,
         }
     }
 }
 
-/// AOT-fusable `jsxRenderer(({ children }) => <Layout>{children}</Layout>, options?)` middleware.
+/// Kind of AOT-fusable renderer middleware.
+#[derive(Debug, Clone)]
+pub enum RendererKind {
+    /// Official `jsxRenderer(({ children, ...props }) => <Layout>...</Layout>, options?)`
+    JsxLayout {
+        doc_type: String,
+        bindings: Vec<(String, String, Option<String>)>,
+        body_expr: String,
+    },
+    /// Custom `async (c, next) => { c.setRenderer((content) => c.html(`...${content}...`)); await next(); }`
+    CustomTemplate {
+        prefix: String,
+        suffix: String,
+    },
+}
+
+/// AOT-fusable renderer middleware (`jsxRenderer` or `c.setRenderer`).
 #[derive(Debug, Clone)]
 pub struct JsxRendererMw {
-    pub doc_type: String,
-    pub children_param: String,
-    pub body_expr: String,
+    pub kind: RendererKind,
 }
 
 #[derive(Debug, Clone)]
@@ -168,7 +263,6 @@ impl JsxContext {
     pub fn from_app(app: &AppIR) -> Self {
         let mut ctx = Self::default();
 
-        // 1. Collect JSX runtime & jsx-renderer import bindings
         for import_stmt in &app.passthrough_imports {
             let allocator = Allocator::default();
             let parsed = Parser::new(&allocator, import_stmt, SourceType::mjs()).parse();
@@ -212,7 +306,6 @@ impl JsxContext {
             return ctx;
         }
 
-        // 2. Collect local synchronous function components from passthrough_stmts
         for (idx, stmt_src) in app.passthrough_stmts.iter().enumerate() {
             if let Some(comp) = extract_local_component(stmt_src, idx, &ctx.jsx_fns) {
                 ctx.components.insert(comp.name.clone(), comp);
@@ -293,12 +386,10 @@ fn extract_local_component(
                 return None;
             };
             let name = id.name.as_str();
-            // Convention: JSX components start with an uppercase ASCII letter
             if !name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
                 return None;
             }
-            let init = decl.init.as_ref()?;
-            let init = unwrap_parens(init);
+            let init = unwrap_parens(decl.init.as_ref()?);
             match init {
                 Expression::ArrowFunctionExpression(arrow) => {
                     if arrow.r#async || arrow.params.rest.is_some() || arrow.params.items.len() > 1
@@ -310,18 +401,7 @@ fn extract_local_component(
                     } else {
                         extract_component_param(&arrow.params.items[0].pattern, stmt_src)?
                     };
-                    let body_expr_node = match &arrow.body {
-                        ArrowFunctionBody::FunctionBody(fb) => {
-                            if fb.statements.len() != 1 {
-                                return None;
-                            }
-                            let Statement::ReturnStatement(ret) = &fb.statements[0] else {
-                                return None;
-                            };
-                            unwrap_parens(ret.argument.as_ref()?)
-                        }
-                        other => unwrap_parens(other.as_expression()?),
-                    };
+                    let body_expr_node = extract_single_return_arrow(&arrow.body)?;
                     if !is_jsx_call(body_expr_node, jsx_fns) {
                         return None;
                     }
@@ -409,6 +489,21 @@ fn extract_local_component(
     }
 }
 
+fn extract_single_return_arrow<'a>(body: &'a ArrowFunctionBody<'a>) -> Option<&'a Expression<'a>> {
+    match body {
+        ArrowFunctionBody::FunctionBody(fb) => {
+            if fb.statements.len() != 1 {
+                return None;
+            }
+            let Statement::ReturnStatement(ret) = &fb.statements[0] else {
+                return None;
+            };
+            Some(unwrap_parens(ret.argument.as_ref()?))
+        }
+        other => Some(unwrap_parens(other.as_expression()?)),
+    }
+}
+
 fn extract_component_param(pat: &BindingPattern<'_>, src: &str) -> Option<ComponentParam> {
     match pat {
         BindingPattern::BindingIdentifier(id) => {
@@ -420,13 +515,7 @@ fn extract_component_param(pat: &BindingPattern<'_>, src: &str) -> Option<Compon
             }
             let mut bindings = Vec::new();
             for prop in &obj.properties {
-                let key = match &prop.key {
-                    PropertyKey::StaticIdentifier(id) => id.name.as_str().to_string(),
-                    PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-                        s.value.as_str()?.to_string()
-                    }
-                    _ => return None,
-                };
+                let key = prop_key_name(&prop.key)?;
                 match &prop.value {
                     BindingPattern::BindingIdentifier(id) => {
                         bindings.push((key, id.name.as_str().to_string(), None));
@@ -465,8 +554,15 @@ fn is_jsx_call(expr: &Expression<'_>, jsx_fns: &HashSet<String>) -> bool {
     jsx_fns.contains(callee.name.as_str())
 }
 
-/// Try to extract an AOT-fusable `jsxRenderer(({ children }) => <Layout>{children}</Layout>, options?)`.
+/// Try to extract an AOT-fusable `jsxRenderer(...)` OR custom `c.setRenderer((content) => c.html(...))` middleware.
 pub fn extract_jsx_renderer_middleware(js_code: &str, ctx: &JsxContext) -> Option<JsxRendererMw> {
+    if let Some(r) = extract_official_jsx_renderer(js_code, ctx) {
+        return Some(r);
+    }
+    extract_custom_set_renderer(js_code)
+}
+
+fn extract_official_jsx_renderer(js_code: &str, ctx: &JsxContext) -> Option<JsxRendererMw> {
     if ctx.jsx_renderer_ids.is_empty() || ctx.jsx_fns.is_empty() {
         return None;
     }
@@ -492,7 +588,6 @@ pub fn extract_jsx_renderer_middleware(js_code: &str, ctx: &JsxContext) -> Optio
         return None;
     }
 
-    // Parse optional 2nd argument: `{ docType?: boolean | string, stream?: false }`
     let mut doc_type = "<!DOCTYPE html>".to_string();
     if call.arguments.len() == 2 {
         let Some(Expression::ObjectExpression(obj)) = call.arguments[1].as_expression() else {
@@ -502,14 +597,8 @@ pub fn extract_jsx_renderer_middleware(js_code: &str, ctx: &JsxContext) -> Optio
             let ObjectPropertyKind::ObjectProperty(p) = prop else {
                 return None;
             };
-            let key = match &p.key {
-                PropertyKey::StaticIdentifier(id) => id.name.as_str(),
-                PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-                    s.value.as_str()?
-                }
-                _ => return None,
-            };
-            match key {
+            let key = prop_key_name(&p.key)?;
+            match key.as_str() {
                 "docType" => match unwrap_parens(&p.value) {
                     Expression::BooleanLiteral(b) => {
                         doc_type = if b.value {
@@ -532,7 +621,6 @@ pub fn extract_jsx_renderer_middleware(js_code: &str, ctx: &JsxContext) -> Optio
         }
     }
 
-    // Parse 1st argument: `({ children }) => <Layout>{children}</Layout>`
     let layout_arg = call.arguments[0].as_expression()?;
     let Expression::ArrowFunctionExpression(arrow) = unwrap_parens(layout_arg) else {
         return None;
@@ -545,84 +633,230 @@ pub fn extract_jsx_renderer_middleware(js_code: &str, ctx: &JsxContext) -> Optio
     else {
         return None;
     };
-    // Only fuse layouts that destructure solely `{ children }` (no custom props / Layout)
-    if bindings.len() != 1 || bindings[0].0 != "children" || bindings[0].2.is_some() {
+    // Disallow `Layout` prop (nested layout chaining)
+    if bindings.iter().any(|(k, _, _)| k == "Layout") {
         return None;
     }
-    let children_param = bindings[0].1.clone();
-    let body_expr_node = match &arrow.body {
-        ArrowFunctionBody::FunctionBody(fb) => {
-            if fb.statements.len() != 1 {
-                return None;
-            }
-            let Statement::ReturnStatement(ret) = &fb.statements[0] else {
-                return None;
-            };
-            unwrap_parens(ret.argument.as_ref()?)
-        }
-        other => unwrap_parens(other.as_expression()?),
-    };
+    if !bindings.iter().any(|(k, _, _)| k == "children") {
+        return None;
+    }
+    let body_expr_node = extract_single_return_arrow(&arrow.body)?;
     if !is_jsx_call(body_expr_node, &ctx.jsx_fns) {
         return None;
     }
     let span = body_expr_node.span();
     let body_expr = wrapped[span.start as usize..span.end as usize].to_string();
 
-    // Verify the layout itself compiles cleanly with a dummy children placeholder
     let probe = JsxRendererMw {
-        doc_type,
-        children_param,
-        body_expr,
+        kind: RendererKind::JsxLayout {
+            doc_type,
+            bindings,
+            body_expr,
+        },
     };
     let dummy_body = CompiledHtml::from_static_js_literal("\"\"".to_string());
-    probe.fuse_with_body(&dummy_body, ctx, &HashSet::new())?;
+    probe.fuse_with_body(&dummy_body, &HashMap::new(), ctx, &HashSet::new())?;
     Some(probe)
 }
 
+/// Detect `async (c, next) => { c.setRenderer((content) => c.html(\`prefix${content}suffix\`)); await next(); }`
+/// (or sync `(c, next) => { c.setRenderer(...); return next(); }`).
+fn extract_custom_set_renderer(js_code: &str) -> Option<JsxRendererMw> {
+    let wrapped = format!("({js_code});");
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return None;
+    }
+    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+        return None;
+    };
+    let Expression::ArrowFunctionExpression(arrow) = unwrap_parens(&stmt.expression) else {
+        return None;
+    };
+    if arrow.params.items.len() != 2 {
+        return None;
+    }
+    let BindingPattern::BindingIdentifier(c_id) = &arrow.params.items[0].pattern else {
+        return None;
+    };
+    let BindingPattern::BindingIdentifier(next_id) = &arrow.params.items[1].pattern else {
+        return None;
+    };
+    let c_name = c_id.name.as_str();
+    let next_name = next_id.name.as_str();
+
+    let ArrowFunctionBody::FunctionBody(fb) = &arrow.body else {
+        return None;
+    };
+    if fb.statements.len() != 2 {
+        return None;
+    }
+
+    // Statement 1: `c.setRenderer((content) => c.html(`prefix${content}suffix`))`
+    let Statement::ExpressionStatement(es1) = &fb.statements[0] else {
+        return None;
+    };
+    let Expression::CallExpression(set_call) = unwrap_parens(&es1.expression) else {
+        return None;
+    };
+    let Expression::StaticMemberExpression(set_mem) = &set_call.callee else {
+        return None;
+    };
+    if !matches!(&set_mem.object, Expression::Identifier(id) if id.name.as_str() == c_name)
+        || set_mem.property.name.as_str() != "setRenderer"
+        || set_call.arguments.len() != 1
+    {
+        return None;
+    }
+
+    // Statement 2: `await next();` or `return next();`
+    let is_valid_next = match &fb.statements[1] {
+        Statement::ExpressionStatement(es2) => match unwrap_parens(&es2.expression) {
+            Expression::AwaitExpression(aw) => {
+                matches!(unwrap_parens(&aw.argument), Expression::CallExpression(nc) if matches!(&nc.callee, Expression::Identifier(id) if id.name.as_str() == next_name) && nc.arguments.is_empty())
+            }
+            _ => false,
+        },
+        Statement::ReturnStatement(rs2) => rs2.argument.as_ref().is_some_and(|arg| {
+            matches!(unwrap_parens(arg), Expression::CallExpression(nc) if matches!(&nc.callee, Expression::Identifier(id) if id.name.as_str() == next_name) && nc.arguments.is_empty())
+        }),
+        _ => false,
+    };
+    if !is_valid_next {
+        return None;
+    }
+
+    // Parse renderer callback `(content) => c.html(`prefix${content}suffix`)`
+    let Expression::ArrowFunctionExpression(cb) =
+        unwrap_parens(set_call.arguments[0].as_expression()?)
+    else {
+        return None;
+    };
+    if cb.r#async || cb.params.items.len() != 1 {
+        return None;
+    }
+    let BindingPattern::BindingIdentifier(content_id) = &cb.params.items[0].pattern else {
+        return None;
+    };
+    let content_name = content_id.name.as_str();
+    let ret_expr = extract_single_return_arrow(&cb.body)?;
+    let Expression::CallExpression(html_call) = ret_expr else {
+        return None;
+    };
+    let Expression::StaticMemberExpression(html_mem) = &html_call.callee else {
+        return None;
+    };
+    if !matches!(&html_mem.object, Expression::Identifier(id) if id.name.as_str() == c_name)
+        || html_mem.property.name.as_str() != "html"
+        || html_call.arguments.len() != 1
+    {
+        return None;
+    }
+    let Expression::TemplateLiteral(tpl) =
+        unwrap_parens(html_call.arguments[0].as_expression()?)
+    else {
+        return None;
+    };
+    if tpl.expressions.len() != 1 || tpl.quasis.len() != 2 {
+        return None;
+    }
+    if !matches!(unwrap_parens(&tpl.expressions[0]), Expression::Identifier(id) if id.name.as_str() == content_name)
+    {
+        return None;
+    }
+    let prefix = tpl.quasis[0]
+        .value
+        .cooked
+        .as_ref()
+        .and_then(|s| s.as_str())?
+        .to_string();
+    let suffix = tpl.quasis[1]
+        .value
+        .cooked
+        .as_ref()
+        .and_then(|s| s.as_str())?
+        .to_string();
+
+    Some(JsxRendererMw {
+        kind: RendererKind::CustomTemplate { prefix, suffix },
+    })
+}
+
 impl JsxRendererMw {
-    /// Fuse this `jsxRenderer` layout with an already-compiled HTML body expression.
+    /// Fuse this renderer layout with an already-compiled HTML body expression and optional render props.
     pub fn fuse_with_body(
         &self,
         body: &CompiledHtml,
+        extra_props: &HashMap<String, String>,
         ctx: &JsxContext,
         safe_raw_vars: &HashSet<&str>,
     ) -> Option<CompiledHtml> {
-        let mut chunks: Vec<HtmlChunk> = Vec::new();
-        if !self.doc_type.is_empty() {
-            chunks.push(HtmlChunk::Static(self.doc_type.clone()));
+        match &self.kind {
+            RendererKind::CustomTemplate { prefix, suffix } => {
+                if !extra_props.is_empty() {
+                    return None;
+                }
+                let mut chunks = Vec::with_capacity(body.chunks.len() + 2);
+                if !prefix.is_empty() {
+                    chunks.push(HtmlChunk::Static(prefix.clone()));
+                }
+                chunks.extend(body.chunks.clone());
+                if !suffix.is_empty() {
+                    chunks.push(HtmlChunk::Static(suffix.clone()));
+                }
+                Some(finalize_chunks(chunks, body.inlined_components.clone()))
+            }
+            RendererKind::JsxLayout {
+                doc_type,
+                bindings,
+                body_expr,
+            } => {
+                let mut chunks: Vec<HtmlChunk> = Vec::new();
+                if !doc_type.is_empty() {
+                    chunks.push(HtmlChunk::Static(doc_type.clone()));
+                }
+
+                let mut env: HashMap<String, BoundProp> = HashMap::new();
+                for (prop_key, local_name, default_expr) in bindings {
+                    if prop_key == "children" {
+                        env.insert(local_name.clone(), BoundProp::CompiledRawHtml(body.clone()));
+                    } else if let Some(val_src) = extra_props.get(prop_key) {
+                        env.insert(local_name.clone(), BoundProp::Expr(val_src.clone()));
+                    } else if let Some(def) = default_expr {
+                        env.insert(local_name.clone(), BoundProp::Expr(def.clone()));
+                    } else {
+                        env.insert(
+                            local_name.clone(),
+                            BoundProp::Expr("undefined".to_string()),
+                        );
+                    }
+                }
+
+                let mut visiting = HashSet::new();
+                let mut inlined_components = body.inlined_components.clone();
+                compile_jsx_str_into_chunks(
+                    body_expr,
+                    ctx,
+                    safe_raw_vars,
+                    &env,
+                    0,
+                    &mut visiting,
+                    &mut inlined_components,
+                    &mut chunks,
+                )?;
+
+                Some(finalize_chunks(chunks, inlined_components))
+            }
         }
-
-        let mut env: HashMap<String, BoundProp> = HashMap::new();
-        env.insert(
-            self.children_param.clone(),
-            BoundProp::CompiledRawHtml(body.clone()),
-        );
-
-        let mut visiting = HashSet::new();
-        let mut inlined_components = body.inlined_components.clone();
-        compile_jsx_str_into_chunks(
-            &self.body_expr,
-            ctx,
-            safe_raw_vars,
-            &env,
-            0,
-            &mut visiting,
-            &mut inlined_components,
-            &mut chunks,
-        )?;
-
-        let mut compiled = finalize_chunks(chunks, inlined_components);
-        compiled.needs_hesc |= body.needs_hesc;
-        compiled.needs_hchild |= body.needs_hchild;
-        Some(compiled)
     }
 }
 
 #[derive(Debug, Clone)]
 enum BoundProp {
-    /// A raw JS expression from caller props (e.g. `c.req.param("name")` rewritten to `__pyris_decode(__s1)`).
+    /// A raw JS expression from caller props.
     Expr(String),
-    /// An already-compiled HTML fragment (e.g. `children` passed into a layout or component).
+    /// An already-compiled HTML fragment (e.g. `children`).
     CompiledRawHtml(CompiledHtml),
 }
 
@@ -754,7 +988,6 @@ fn compile_jsx_call(
                 return None;
             };
 
-            // Extract caller prop values into a map
             let mut caller_props: HashMap<String, BoundProp> = HashMap::new();
             for prop in &obj.properties {
                 let ObjectPropertyKind::ObjectProperty(p) = prop else {
@@ -766,7 +999,6 @@ fn compile_jsx_call(
                 }
                 let val_expr = unwrap_parens(&p.value);
                 if key == "children" {
-                    // Pre-compile children as HTML if it's a JSX tree or static text
                     let mut child_chunks = Vec::new();
                     if compile_child_expr(
                         val_expr,
@@ -790,12 +1022,10 @@ fn compile_jsx_call(
                 caller_props.insert(key, BoundProp::Expr(resolved_expr));
             }
 
-            // Build child component environment
             let mut comp_env: HashMap<String, BoundProp> = HashMap::new();
             match &comp.param {
                 ComponentParam::None => {}
                 ComponentParam::SingleIdent(props_ident) => {
-                    // Map `props.<k>` by storing `props.<k>` keys
                     for (k, v) in caller_props {
                         comp_env.insert(format!("{props_ident}.{k}"), v);
                     }
@@ -833,7 +1063,6 @@ fn compile_jsx_call(
             return Some(());
         }
 
-        // Unknown / async / imported component -> fallback
         return None;
     }
 
@@ -842,7 +1071,6 @@ fn compile_jsx_call(
         return None;
     };
     let tag = tag_lit.value.as_str()?;
-    // Guard against weird tag names
     if tag.is_empty()
         || !tag
             .bytes()
@@ -862,7 +1090,6 @@ fn compile_jsx_call(
 
     for prop in &obj.properties {
         let ObjectPropertyKind::ObjectProperty(p) = prop else {
-            // Spread properties (`...props`) -> fallback
             return None;
         };
         let raw_key = prop_key_name(&p.key)?;
@@ -890,7 +1117,6 @@ fn compile_jsx_call(
             continue;
         }
         if raw_key.starts_with("on") && raw_key.len() > 2 {
-            // Event handler prop -> fallback
             return None;
         }
 
@@ -900,14 +1126,7 @@ fn compile_jsx_call(
             raw_key
         };
 
-        compile_attr(
-            &attr_name,
-            &p.value,
-            src,
-            safe_raw_vars,
-            env,
-            chunks,
-        )?;
+        compile_attr(&attr_name, &p.value, src, safe_raw_vars, env, chunks)?;
     }
 
     if is_empty_tag(tag) {
@@ -946,6 +1165,50 @@ fn compile_jsx_call(
     Some(())
 }
 
+/// Compile a static `style={{ backgroundColor: "red", padding: 8 }}` object into ` style="..."`.
+fn compile_static_style_object(
+    obj: &oxc_ast::ast::ObjectExpression<'_>,
+    chunks: &mut Vec<HtmlChunk>,
+) -> Option<()> {
+    let mut decls: Vec<String> = Vec::with_capacity(obj.properties.len());
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+            return None;
+        };
+        let raw_key = prop_key_name(&p.key)?;
+        let css_key = camel_to_kebab_css(&raw_key);
+        if !is_valid_css_prop_name(&css_key) {
+            return None;
+        }
+        match unwrap_parens(&p.value) {
+            Expression::NullLiteral(_) => {}
+            Expression::Identifier(id) if id.name.as_str() == "undefined" => {}
+            Expression::StringLiteral(s) => {
+                let val = s.value.as_str()?;
+                if !is_safe_static_css_value(val) {
+                    return None;
+                }
+                decls.push(format!("{css_key}:{val}"));
+            }
+            Expression::NumericLiteral(n) => {
+                let raw = n.raw.as_ref().map(|r| r.as_str()).unwrap_or("");
+                if raw.is_empty() {
+                    return None;
+                }
+                if is_unitless_css_prop(&css_key) {
+                    decls.push(format!("{css_key}:{raw}"));
+                } else {
+                    decls.push(format!("{css_key}:{raw}px"));
+                }
+            }
+            _ => return None,
+        }
+    }
+    let css = escape_html_static(&decls.join(";"));
+    chunks.push(HtmlChunk::Static(format!(" style=\"{css}\"")));
+    Some(())
+}
+
 fn compile_attr(
     attr_name: &str,
     val_expr: &Expression<'_>,
@@ -956,12 +1219,11 @@ fn compile_attr(
 ) -> Option<()> {
     let val_expr = unwrap_parens(val_expr);
 
-    // If `val_expr` is a bound prop identifier/member, re-parse if it's a literal or treat as dynamic
     if let Some(bound) = lookup_bound_prop(val_expr, env) {
         return match bound {
             BoundProp::CompiledRawHtml(_) => None,
             BoundProp::Expr(e_src) => {
-                compile_attr_expr_str(attr_name, &e_src, safe_raw_vars, chunks)
+                compile_attr_expr_str(attr_name, e_src, safe_raw_vars, chunks)
             }
         };
     }
@@ -975,7 +1237,10 @@ fn compile_attr(
             Some(())
         }
         Expression::NumericLiteral(n) => {
-            chunks.push(HtmlChunk::Static(format!(" {attr_name}=\"{}\"", n.raw.as_ref().map(|r| r.as_str()).unwrap_or(""))));
+            chunks.push(HtmlChunk::Static(format!(
+                " {attr_name}=\"{}\"",
+                n.raw.as_ref().map(|r| r.as_str()).unwrap_or("")
+            )));
             Some(())
         }
         Expression::BooleanLiteral(b) => {
@@ -989,9 +1254,8 @@ fn compile_attr(
             }
             Some(())
         }
-        Expression::ObjectExpression(_) if attr_name == "style" => {
-            // Style object requires camelCase->kebab-case conversion -> fallback
-            None
+        Expression::ObjectExpression(obj) if attr_name == "style" => {
+            compile_static_style_object(obj, chunks)
         }
         Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => None,
         _ => {
@@ -1046,6 +1310,9 @@ fn compile_attr_expr_str(
             }
             return Some(());
         }
+        Expression::ObjectExpression(obj) if attr_name == "style" => {
+            return compile_static_style_object(obj, chunks);
+        }
         _ => {}
     }
 
@@ -1053,7 +1320,6 @@ fn compile_attr_expr_str(
         return None;
     }
 
-    // Only AOT-compile dynamic attribute expressions that are guaranteed non-nullish strings or numbers
     if is_safe_raw_expr(expr_src, e, safe_raw_vars) {
         chunks.push(HtmlChunk::Static(format!(" {attr_name}=\"")));
         chunks.push(HtmlChunk::DynamicRaw(expr_src.to_string()));
@@ -1065,7 +1331,6 @@ fn compile_attr_expr_str(
         chunks.push(HtmlChunk::Static("\"".to_string()));
         Some(())
     } else {
-        // Could be null/undefined/boolean/object -> fallback to runtime JSX
         None
     }
 }
@@ -1084,7 +1349,6 @@ fn compile_child_expr(
 ) -> Option<()> {
     let expr = unwrap_parens(expr);
 
-    // Check if this child is a bound prop (e.g. `name` or `children` inside a component/layout)
     if let Some(bound) = lookup_bound_prop(expr, env) {
         return match bound {
             BoundProp::CompiledRawHtml(compiled) => {
@@ -1092,7 +1356,7 @@ fn compile_child_expr(
                 Some(())
             }
             BoundProp::Expr(e_src) => {
-                compile_dynamic_child_str(&e_src, safe_raw_vars, chunks);
+                compile_dynamic_child_str(e_src, safe_raw_vars, chunks);
                 Some(())
             }
         };
@@ -1145,12 +1409,273 @@ fn compile_child_expr(
             inlined_components,
             chunks,
         ),
+        // Round 9: Conditional JSX `{cond ? <A/> : <B/>}`
+        Expression::ConditionalExpression(cond) => {
+            let cond_js = resolve_expr_with_env(&cond.test, src, env)?;
+            if let Some(b_val) = parse_boolean_literal_str(&cond_js) {
+                let branch = if b_val {
+                    &cond.consequent
+                } else {
+                    &cond.alternate
+                };
+                return compile_child_expr(
+                    branch,
+                    src,
+                    ctx,
+                    safe_raw_vars,
+                    env,
+                    depth,
+                    visiting,
+                    inlined_components,
+                    chunks,
+                );
+            }
+            let mut cons_chunks = Vec::new();
+            compile_child_expr(
+                &cond.consequent,
+                src,
+                ctx,
+                safe_raw_vars,
+                env,
+                depth + 1,
+                visiting,
+                inlined_components,
+                &mut cons_chunks,
+            )?;
+            let mut alt_chunks = Vec::new();
+            compile_child_expr(
+                &cond.alternate,
+                src,
+                ctx,
+                safe_raw_vars,
+                env,
+                depth + 1,
+                visiting,
+                inlined_components,
+                &mut alt_chunks,
+            )?;
+            let cons_html = finalize_chunks(cons_chunks, HashSet::new());
+            let alt_html = finalize_chunks(alt_chunks, HashSet::new());
+            chunks.push(HtmlChunk::DynamicRaw(format!(
+                "({cond_js}) ? ({}) : ({})",
+                cons_html.js_expr, alt_html.js_expr
+            )));
+            Some(())
+        }
+        // Round 9: Boolean-guaranteed logical AND `{cond && <JSX/>}`
+        Expression::LogicalExpression(log) if log.operator == LogicalOperator::And => {
+            let left_js = resolve_expr_with_env(&log.left, src, env)?;
+            if let Some(b_val) = parse_boolean_literal_str(&left_js) {
+                if !b_val {
+                    return Some(());
+                }
+                return compile_child_expr(
+                    &log.right,
+                    src,
+                    ctx,
+                    safe_raw_vars,
+                    env,
+                    depth,
+                    visiting,
+                    inlined_components,
+                    chunks,
+                );
+            }
+            if is_guaranteed_boolean_expr_str(&left_js) {
+                let mut right_chunks = Vec::new();
+                compile_child_expr(
+                    &log.right,
+                    src,
+                    ctx,
+                    safe_raw_vars,
+                    env,
+                    depth + 1,
+                    visiting,
+                    inlined_components,
+                    &mut right_chunks,
+                )?;
+                let right_html = finalize_chunks(right_chunks, HashSet::new());
+                chunks.push(HtmlChunk::DynamicRaw(format!(
+                    "({left_js}) ? ({}) : \"\"",
+                    right_html.js_expr
+                )));
+                return Some(());
+            }
+            // Non-boolean left (could be `0` which renders `"0"` in Hono) -> fallback if right is JSX
+            if contains_jsx_expr(&log.right, &ctx.jsx_fns) {
+                return None;
+            }
+            let resolved = resolve_expr_with_env(expr, src, env)?;
+            compile_dynamic_child_str(&resolved, safe_raw_vars, chunks);
+            Some(())
+        }
+        // Round 9: List rendering `arr.map((item, idx?) => <JSX/>)` -> `__pyris_hmap(arr, ...)`
+        Expression::CallExpression(call) => {
+            if let Some(hmap_expr) = try_compile_jsx_map_call(
+                call,
+                src,
+                ctx,
+                safe_raw_vars,
+                env,
+                depth,
+                visiting,
+                inlined_components,
+            ) {
+                chunks.push(HtmlChunk::DynamicRaw(hmap_expr));
+                return Some(());
+            }
+            let resolved = resolve_expr_with_env(expr, src, env)?;
+            compile_dynamic_child_str(&resolved, safe_raw_vars, chunks);
+            Some(())
+        }
         _ => {
             let resolved = resolve_expr_with_env(expr, src, env)?;
             compile_dynamic_child_str(&resolved, safe_raw_vars, chunks);
             Some(())
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_compile_jsx_map_call(
+    call: &CallExpression<'_>,
+    src: &str,
+    ctx: &JsxContext,
+    safe_raw_vars: &HashSet<&str>,
+    env: &HashMap<String, BoundProp>,
+    depth: usize,
+    visiting: &mut HashSet<String>,
+    inlined_components: &mut HashSet<String>,
+) -> Option<String> {
+    let Expression::StaticMemberExpression(mem) = &call.callee else {
+        return None;
+    };
+    if mem.property.name.as_str() != "map" || call.arguments.len() != 1 {
+        return None;
+    }
+    let Expression::ArrowFunctionExpression(arrow) =
+        unwrap_parens(call.arguments[0].as_expression()?)
+    else {
+        return None;
+    };
+    if arrow.r#async || arrow.params.rest.is_some() || arrow.params.items.len() > 2 {
+        return None;
+    }
+
+    // Collect loop parameter identifiers so they shadow any outer `env` bindings
+    let mut param_names: Vec<String> = Vec::with_capacity(arrow.params.items.len());
+    for item in &arrow.params.items {
+        let BindingPattern::BindingIdentifier(id) = &item.pattern else {
+            return None;
+        };
+        param_names.push(id.name.as_str().to_string());
+    }
+
+    let body_expr = extract_single_return_arrow(&arrow.body)?;
+    if !is_jsx_call(body_expr, &ctx.jsx_fns) {
+        return None;
+    }
+
+    let arr_js = resolve_expr_with_env(&mem.object, src, env)?;
+    let mut inner_env = env.clone();
+    for p in &param_names {
+        inner_env.remove(p);
+    }
+    let mut inner_safe_raw_vars: HashSet<&str> = safe_raw_vars.clone();
+    // 2nd parameter of Array.prototype.map is guaranteed to be a non-negative integer index.
+    if let Some(idx_param) = param_names.get(1) {
+        inner_safe_raw_vars.insert(idx_param.as_str());
+    }
+
+    let mut body_chunks = Vec::new();
+    let Expression::CallExpression(jsx_call) = body_expr else {
+        return None;
+    };
+    compile_jsx_call(
+        jsx_call,
+        src,
+        ctx,
+        &inner_safe_raw_vars,
+        &inner_env,
+        depth + 1,
+        visiting,
+        inlined_components,
+        &mut body_chunks,
+    )?;
+    let compiled_body = finalize_chunks(body_chunks, HashSet::new());
+    let params_str = param_names.join(", ");
+    Some(format!(
+        "__pyris_hmap({arr_js}, ({params_str}) => {})",
+        compiled_body.js_expr
+    ))
+}
+
+fn parse_boolean_literal_str(expr_src: &str) -> Option<bool> {
+    match expr_src.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => {
+            let wrapped = format!("({expr_src});");
+            let allocator = Allocator::default();
+            let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+            if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+                return None;
+            }
+            let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+                return None;
+            };
+            match unwrap_parens(&stmt.expression) {
+                Expression::BooleanLiteral(b) => Some(b.value),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn is_guaranteed_boolean_expr_str(expr_src: &str) -> bool {
+    let wrapped = format!("({expr_src});");
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return false;
+    }
+    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+        return false;
+    };
+    is_guaranteed_boolean_expr(&stmt.expression)
+}
+
+fn is_guaranteed_boolean_expr(expr: &Expression<'_>) -> bool {
+    match unwrap_parens(expr) {
+        Expression::BooleanLiteral(_) => true,
+        Expression::UnaryExpression(u) => u.operator == UnaryOperator::LogicalNot,
+        Expression::BinaryExpression(b) => matches!(
+            b.operator,
+            BinaryOperator::Equality
+                | BinaryOperator::Inequality
+                | BinaryOperator::StrictEquality
+                | BinaryOperator::StrictInequality
+                | BinaryOperator::LessThan
+                | BinaryOperator::LessEqualThan
+                | BinaryOperator::GreaterThan
+                | BinaryOperator::GreaterEqualThan
+                | BinaryOperator::In
+                | BinaryOperator::Instanceof
+        ),
+        Expression::LogicalExpression(l)
+            if matches!(l.operator, LogicalOperator::And | LogicalOperator::Or) =>
+        {
+            is_guaranteed_boolean_expr(&l.left) && is_guaranteed_boolean_expr(&l.right)
+        }
+        Expression::CallExpression(c) => {
+            matches!(&c.callee, Expression::Identifier(id) if id.name.as_str() == "Boolean")
+        }
+        _ => false,
+    }
+}
+
+fn contains_jsx_expr(expr: &Expression<'_>, jsx_fns: &HashSet<String>) -> bool {
+    is_jsx_call(expr, jsx_fns)
 }
 
 fn compile_dynamic_child_str(
@@ -1216,7 +1741,7 @@ fn lookup_bound_prop<'a>(
     }
 }
 
-/// Resolve an expression to JS source, substituting any bound props from `env`.
+/// Resolve an expression to JS source, substituting any bound props from `env` via AST span replacement.
 fn resolve_expr_with_env(
     expr: &Expression<'_>,
     src: &str,
@@ -1233,15 +1758,125 @@ fn resolve_expr_with_env(
     if env.is_empty() {
         return Some(raw.to_string());
     }
-    // If the expression references any bound identifier inside a compound expression,
-    // conservatively bail out unless it doesn't contain any bound name.
-    for key in env.keys() {
-        let base = key.split('.').next().unwrap_or(key);
-        if raw.contains(base) {
+
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    if !collect_env_replacements(expr, env, &mut replacements) {
+        return None;
+    }
+    if replacements.is_empty() {
+        return Some(raw.to_string());
+    }
+
+    let base = span.start as usize;
+    replacements.sort_by_key(|r| r.0);
+    let mut out = String::with_capacity(raw.len() + 32);
+    let mut cursor = base;
+    for (start, end, rep) in replacements {
+        if start < cursor || end > span.end as usize {
             return None;
         }
+        out.push_str(&src[cursor..start]);
+        out.push_str(&rep);
+        cursor = end;
     }
-    Some(raw.to_string())
+    out.push_str(&src[cursor..span.end as usize]);
+    Some(out)
+}
+
+fn collect_env_replacements(
+    expr: &Expression<'_>,
+    env: &HashMap<String, BoundProp>,
+    reps: &mut Vec<(usize, usize, String)>,
+) -> bool {
+    if let Some(bound) = lookup_bound_prop(expr, env) {
+        return match bound {
+            BoundProp::Expr(s) => {
+                let sp = expr.span();
+                reps.push((sp.start as usize, sp.end as usize, format!("({s})")));
+                true
+            }
+            BoundProp::CompiledRawHtml(_) => false,
+        };
+    }
+    match expr {
+        Expression::Identifier(_)
+        | Expression::StringLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::RegExpLiteral(_) => true,
+        Expression::ParenthesizedExpression(p) => collect_env_replacements(&p.expression, env, reps),
+        Expression::UnaryExpression(u) => collect_env_replacements(&u.argument, env, reps),
+        Expression::BinaryExpression(b) => {
+            collect_env_replacements(&b.left, env, reps)
+                && collect_env_replacements(&b.right, env, reps)
+        }
+        Expression::LogicalExpression(l) => {
+            collect_env_replacements(&l.left, env, reps)
+                && collect_env_replacements(&l.right, env, reps)
+        }
+        Expression::ConditionalExpression(c) => {
+            collect_env_replacements(&c.test, env, reps)
+                && collect_env_replacements(&c.consequent, env, reps)
+                && collect_env_replacements(&c.alternate, env, reps)
+        }
+        Expression::TemplateLiteral(t) => t
+            .expressions
+            .iter()
+            .all(|e| collect_env_replacements(e, env, reps)),
+        Expression::StaticMemberExpression(m) => collect_env_replacements(&m.object, env, reps),
+        Expression::ComputedMemberExpression(m) => {
+            collect_env_replacements(&m.object, env, reps)
+                && collect_env_replacements(&m.expression, env, reps)
+        }
+        Expression::CallExpression(c) => {
+            collect_env_replacements(&c.callee, env, reps)
+                && c.arguments.iter().all(|a| {
+                    a.as_expression()
+                        .is_some_and(|e| collect_env_replacements(e, env, reps))
+                })
+        }
+        Expression::ArrayExpression(arr) => arr.elements.iter().all(|el| match el {
+            ArrayExpressionElement::Elision(_) => true,
+            ArrayExpressionElement::SpreadElement(s) => {
+                collect_env_replacements(&s.argument, env, reps)
+            }
+            _ => el
+                .as_expression()
+                .is_some_and(|e| collect_env_replacements(e, env, reps)),
+        }),
+        Expression::ObjectExpression(obj) => obj.properties.iter().all(|p| match p {
+            ObjectPropertyKind::ObjectProperty(op) => {
+                let key_ok = match &op.key {
+                    PropertyKey::StaticIdentifier(_)
+                    | PropertyKey::StaticStringLiteral(_)
+                    | PropertyKey::StringLiteral(_)
+                    | PropertyKey::NumericLiteral(_) => true,
+                    other => other
+                        .as_expression()
+                        .is_some_and(|e| collect_env_replacements(e, env, reps)),
+                };
+                key_ok && collect_env_replacements(&op.value, env, reps)
+            }
+            ObjectPropertyKind::SpreadProperty(sp) => {
+                collect_env_replacements(&sp.argument, env, reps)
+            }
+            ObjectPropertyKind::MethodProperty(_) => false,
+        }),
+        _ => false,
+    }
+}
+
+fn is_safe_raw_literal(expr: &Expression<'_>) -> bool {
+    match unwrap_parens(expr) {
+        Expression::NumericLiteral(_) => true,
+        Expression::StringLiteral(s) => s.value.as_str().is_some_and(|st| {
+            !st.bytes()
+                .any(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
+        }),
+        _ => false,
+    }
 }
 
 fn is_safe_raw_expr(
@@ -1252,7 +1887,13 @@ fn is_safe_raw_expr(
     if safe_raw_vars.contains(expr_src.trim()) {
         return true;
     }
-    matches!(expr, Expression::NumericLiteral(_))
+    match unwrap_parens(expr) {
+        Expression::NumericLiteral(_) => true,
+        Expression::ConditionalExpression(c) => {
+            is_safe_raw_literal(&c.consequent) && is_safe_raw_literal(&c.alternate)
+        }
+        _ => false,
+    }
 }
 
 fn is_guaranteed_string_expr(expr_src: &str, expr: &Expression<'_>) -> bool {
@@ -1260,8 +1901,12 @@ fn is_guaranteed_string_expr(expr_src: &str, expr: &Expression<'_>) -> bool {
     if t.starts_with("__pyris_decode(") {
         return true;
     }
-    match expr {
+    match unwrap_parens(expr) {
         Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => true,
+        Expression::ConditionalExpression(c) => {
+            is_guaranteed_string_expr("", &c.consequent)
+                && is_guaranteed_string_expr("", &c.alternate)
+        }
         Expression::CallExpression(call) => {
             if let Expression::Identifier(id) = &call.callee {
                 return id.name.as_str() == "String" || id.name.as_str() == "__pyris_decode";
@@ -1275,6 +1920,16 @@ fn is_guaranteed_string_expr(expr_src: &str, expr: &Expression<'_>) -> bool {
             false
         }
         _ => false,
+    }
+}
+
+fn extract_decode_param_var(expr_src: &str) -> Option<&str> {
+    let t = expr_src.trim();
+    let inner = t.strip_prefix("__pyris_decode(")?.strip_suffix(')')?;
+    if inner.starts_with("__s") && inner[3..].bytes().all(|b| b.is_ascii_digit()) {
+        Some(inner)
+    } else {
+        None
     }
 }
 
@@ -1304,6 +1959,67 @@ fn unquote_js_string(js_lit: &str) -> Option<String> {
     s.value.as_str().map(|v| v.to_string())
 }
 
+/// Check if an emitted HTML JS expression calls any non-builtin user function (which could throw).
+fn expr_has_non_builtin_call(js_expr: &str) -> bool {
+    let wrapped = format!("({js_expr});");
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return true;
+    }
+    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+        return true;
+    };
+    check_expr_has_user_call(&stmt.expression)
+}
+
+fn check_expr_has_user_call(expr: &Expression<'_>) -> bool {
+    match expr {
+        Expression::StringLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::Identifier(_) => false,
+        Expression::ParenthesizedExpression(p) => check_expr_has_user_call(&p.expression),
+        Expression::UnaryExpression(u) => check_expr_has_user_call(&u.argument),
+        Expression::BinaryExpression(b) => {
+            check_expr_has_user_call(&b.left) || check_expr_has_user_call(&b.right)
+        }
+        Expression::LogicalExpression(l) => {
+            check_expr_has_user_call(&l.left) || check_expr_has_user_call(&l.right)
+        }
+        Expression::ConditionalExpression(c) => {
+            check_expr_has_user_call(&c.test)
+                || check_expr_has_user_call(&c.consequent)
+                || check_expr_has_user_call(&c.alternate)
+        }
+        Expression::TemplateLiteral(t) => t.expressions.iter().any(check_expr_has_user_call),
+        Expression::CallExpression(call) => {
+            let is_safe_builtin = matches!(
+                &call.callee,
+                Expression::Identifier(id)
+                    if matches!(
+                        id.name.as_str(),
+                        "__pyris_hesc"
+                            | "__pyris_hesc_dec"
+                            | "__pyris_hchild"
+                            | "__pyris_decode"
+                            | "__pyris_query"
+                            | "String"
+                            | "Boolean"
+                    )
+            );
+            if !is_safe_builtin {
+                return true;
+            }
+            call.arguments
+                .iter()
+                .any(|a| a.as_expression().is_none_or(check_expr_has_user_call))
+        }
+        _ => true,
+    }
+}
+
 /// Merge adjacent static chunks and emit the final minimal JS string expression.
 fn finalize_chunks(
     chunks: Vec<HtmlChunk>,
@@ -1331,7 +2047,10 @@ fn finalize_chunks(
             js_expr: "\"\"".to_string(),
             is_static: true,
             needs_hesc: false,
+            needs_hesc_dec: false,
             needs_hchild: false,
+            needs_hmap: false,
+            has_user_call: false,
             inlined_components,
             chunks: Vec::new(),
         };
@@ -1343,7 +2062,10 @@ fn finalize_chunks(
                 js_expr: format!("{s:?}"),
                 is_static: true,
                 needs_hesc: false,
+                needs_hesc_dec: false,
                 needs_hchild: false,
+                needs_hmap: false,
+                has_user_call: false,
                 inlined_components,
                 chunks: merged,
             };
@@ -1351,6 +2073,7 @@ fn finalize_chunks(
     }
 
     let mut needs_hesc = false;
+    let mut needs_hesc_dec = false;
     let mut needs_hchild = false;
     let mut parts: Vec<String> = Vec::with_capacity(merged.len());
     let mut has_string_prefix = false;
@@ -1369,9 +2092,15 @@ fn finalize_chunks(
                 parts.push(format!("({e})"));
             }
             HtmlChunk::DynamicEscaped(e) => {
-                needs_hesc = true;
                 has_string_prefix = true;
-                parts.push(format!("__pyris_hesc({e})"));
+                if let Some(param_var) = extract_decode_param_var(e) {
+                    needs_hesc_dec = true;
+                    needs_hesc = true;
+                    parts.push(format!("__pyris_hesc_dec({param_var})"));
+                } else {
+                    needs_hesc = true;
+                    parts.push(format!("__pyris_hesc({e})"));
+                }
             }
             HtmlChunk::DynamicChild(e) => {
                 needs_hesc = true;
@@ -1383,13 +2112,19 @@ fn finalize_chunks(
     }
 
     let js_expr = parts.join(" + ");
+    let needs_hmap = js_expr.contains("__pyris_hmap(");
     let needs_hchild = needs_hchild || js_expr.contains("__pyris_hchild(");
-    let needs_hesc = needs_hesc || needs_hchild || js_expr.contains("__pyris_hesc(");
+    let needs_hesc_dec = needs_hesc_dec || js_expr.contains("__pyris_hesc_dec(");
+    let needs_hesc = needs_hesc || needs_hchild || needs_hesc_dec || js_expr.contains("__pyris_hesc(");
+    let has_user_call = expr_has_non_builtin_call(&js_expr);
     CompiledHtml {
         js_expr,
         is_static: false,
         needs_hesc,
+        needs_hesc_dec,
         needs_hchild,
+        needs_hmap,
+        has_user_call,
         inlined_components,
         chunks: merged,
     }

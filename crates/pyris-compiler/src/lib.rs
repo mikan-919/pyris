@@ -469,10 +469,75 @@ export default app;
         assert!(!out.code.contains("class __PyrisContext"));
         // Static JSX pre-compiled to literal
         assert!(out.code.contains("<main><h1>Home</h1></main>"));
-        // Component inlined with HTML escaping helper
-        assert!(out.code.contains("__pyris_hesc("));
+        // Component inlined with fused 1-pass decode+escape helper & zero try/catch overhead
+        assert!(out.code.contains("__pyris_hesc_dec("));
+        assert!(!out.code.contains("catch (err)"));
         assert!(out.code.contains("<span class=\\\"badge\\\">pro</span><br/></div>"));
         // jsxRenderer layout fused with regex-safe numeric param (no escaping needed)
         assert!(out.code.contains("<!DOCTYPE html><html><body><article>#"));
+    }
+
+    #[test]
+    fn round9_jsx_aot_conditionals_map_style_custom_renderer_and_props() {
+        let src = r##"
+import { Hono } from "hono";
+import { jsxRenderer } from "hono/jsx-renderer";
+
+const ITEMS = [{ name: "A", ok: true }, { name: "B", ok: false }];
+const Tag = ({ label }: { label: string }) => <em>{label}</em>;
+const Panel = ({ name, isAdmin }: { name: string; isAdmin: boolean }) => (
+  <section style={{ backgroundColor: "#fff", padding: 8, marginTop: 0, zIndex: 5 }}>
+    <h2>{name.toUpperCase()}</h2>
+    {isAdmin && <Tag label="ADM" />}
+    {isAdmin ? <b>yes</b> : <i>no</i>}
+    {true ? <u>on</u> : <s>off</s>}
+  </section>
+);
+
+const app = new Hono();
+app.get("/panel/:name/:role", (c) =>
+  c.html(<Panel name={c.req.param("name")} isAdmin={c.req.param("role") === "admin"} />),
+);
+app.get("/list", (c) =>
+  c.html(
+    <ul>
+      {ITEMS.map((item, idx) => (
+        <li data-i={idx} class={item.ok ? "on" : "off"}>{item.name}</li>
+      ))}
+    </ul>,
+  ),
+);
+app.use("/custom/*", async (c, next) => {
+  c.setRenderer((content) => c.html(`<!doctype html><main>${content}</main>`));
+  await next();
+});
+app.get("/custom/p", (c) => c.render(<p>Hi</p>));
+app.use(
+  "/ssr/*",
+  jsxRenderer(({ children, title = "Def" }: { children?: any; title?: string }) => (
+    <html><head><title>{title}</title></head><body>{children}</body></html>
+  )),
+);
+app.get("/ssr/t/:title", (c) => c.render(<h1>X</h1>, { title: c.req.param("title") }));
+export default app;
+"##;
+        let out = compile_source(src, "r9.tsx", &CompileOptions::default()).unwrap();
+        // Zero hono/jsx runtime or Context left
+        assert!(!out.code.contains("hono/jsx/jsx-runtime"), "code:\n{}", out.code);
+        assert!(!out.code.contains("hono/jsx-renderer"));
+        assert!(!out.code.contains("class __PyrisContext"));
+        assert!(!out.code.contains("const Panel"));
+        assert!(!out.code.contains("const Tag"));
+        // Static style folded with Hono v5 unitless/px parity (margin-top:0px, z-index:5)
+        assert!(out.code.contains("style=\\\"background-color:#fff;padding:8px;margin-top:0px;z-index:5\\\""));
+        // Constant-folded ternary `true ? <u>on</u> : <s>off</s>`
+        assert!(out.code.contains("<u>on</u>"));
+        assert!(!out.code.contains("<s>off</s>"));
+        // `.map()` compiled to __pyris_hmap
+        assert!(out.code.contains("__pyris_hmap(ITEMS, (item, idx) =>"));
+        // Custom c.setRenderer fused to static HTML
+        assert!(out.code.contains("<!doctype html><main><p>Hi</p></main>"));
+        // jsxRenderer custom props fused with 1-pass __pyris_hesc_dec
+        assert!(out.code.contains("<!DOCTYPE html><html><head><title>\" + __pyris_hesc_dec("));
     }
 }

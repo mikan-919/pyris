@@ -2,6 +2,21 @@ import { Hono } from "hono";
 import { jsxRenderer } from "hono/jsx-renderer";
 import { streamSSE, streamText } from "hono/streaming";
 
+const TAGS = [
+  { name: "alpha", active: true },
+  { name: "<beta>", active: false },
+];
+
+const Badge = ({ label }: { label: string }) => <span class="b">{label}</span>;
+
+const Panel = ({ name, isAdmin }: { name: string; isAdmin: boolean }) => (
+  <section style={{ backgroundColor: "#fff", padding: 8, marginTop: 0, zIndex: 3 }}>
+    <h2>{name.toUpperCase()}</h2>
+    {isAdmin && <Badge label="ADMIN" />}
+    {isAdmin ? <p>yes</p> : <p>no</p>}
+  </section>
+);
+
 const Greeting = ({ name }: { name: string }) => (
   <div class="greeting">
     <h1>Hello {name}!</h1>
@@ -37,6 +52,25 @@ const app = new Hono()
   .get("/jsx/async", (c) => {
     return c.html(<AsyncCard title="Loaded via AOT" />);
   })
+  .get("/jsx/panel/:name/:role", (c) => {
+    return c.html(
+      <Panel
+        name={c.req.param("name")}
+        isAdmin={c.req.param("role") === "admin"}
+      />,
+    );
+  })
+  .get("/jsx/list", (c) => {
+    return c.html(
+      <ul>
+        {TAGS.map((item, idx) => (
+          <li data-idx={idx} class={item.active ? "on" : "off"}>
+            {item.name}
+          </li>
+        ))}
+      </ul>,
+    );
+  })
   // 2. c.setRenderer() + c.render()
   .use("/custom/*", async (c, next) => {
     c.setRenderer((content) => {
@@ -50,14 +84,20 @@ const app = new Hono()
   // 3. Official hono/jsx-renderer middleware
   .use(
     "/ssr/*",
-    jsxRenderer(({ children }) => (
+    jsxRenderer(({ children, title = "Default" }: { children?: any; title?: string }) => (
       <html>
+        <head>
+          <title>{title}</title>
+        </head>
         <body>{children}</body>
       </html>
     )),
   )
   .get("/ssr/home", (c) => {
     return c.render(<h2>SSR Home</h2>);
+  })
+  .get("/ssr/titled/:title", (c) => {
+    return c.render(<p>Body</p>, { title: c.req.param("title") } as any);
   })
   // 4. hono/streaming (streamText & streamSSE)
   .get("/stream/text", (c) => {
