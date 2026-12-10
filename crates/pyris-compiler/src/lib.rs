@@ -533,11 +533,42 @@ export default app;
         // Constant-folded ternary `true ? <u>on</u> : <s>off</s>`
         assert!(out.code.contains("<u>on</u>"));
         assert!(!out.code.contains("<s>off</s>"));
-        // `.map()` compiled to __pyris_hmap
-        assert!(out.code.contains("__pyris_hmap(ITEMS, (item, idx) =>"));
+        // `.map()` inlined directly into zero-closure `for` loop (and `__pyris_hmap` tree-shaken)
+        assert!(out.code.contains("for (let __i0 = 0, __a0 = ITEMS"));
+        assert!(!out.code.contains("function __pyris_hmap"));
+        // CSE hoisted decoded param `__dp2` for repeated `isAdmin` checks
+        assert!(out.code.contains("const __dp2 = "));
         // Custom c.setRenderer fused to static HTML
         assert!(out.code.contains("<!doctype html><main><p>Hi</p></main>"));
         // jsxRenderer custom props fused with 1-pass __pyris_hesc_dec
         assert!(out.code.contains("<!DOCTYPE html><html><head><title>\" + __pyris_hesc_dec("));
+    }
+
+    #[test]
+    fn round10_cse_hesc_dec_inline_map_and_hono_html_aot() {
+        let src = r##"
+import { Hono } from "hono";
+import { html, raw } from "hono/html";
+
+const TAGS = ["a", "<b>"];
+const app = new Hono();
+app.get("/tpl/:name", (c) =>
+  c.html(
+    html`<section><h1>${c.req.param("name")}</h1><input value="${c.req.param("name")}" />${raw("<i>ok</i>")}<ul>${TAGS.map((t) => html`<li>${t}</li>`)}</ul></section>`,
+  ),
+);
+export default app;
+"##;
+        let out = compile_source(src, "r10.ts", &CompileOptions::default()).unwrap();
+        // hono/html import & __PyrisContext & __pyris_hmap completely tree-shaken
+        assert!(!out.code.contains("hono/html"));
+        assert!(!out.code.contains("class __PyrisContext"));
+        assert!(!out.code.contains("function __pyris_hmap"));
+        // CSE hoisted repeated `__pyris_hesc_dec(__s1)` into `__hd1`
+        assert!(out.code.contains("const __hd1 = __pyris_hesc_dec(__s1);"));
+        // `.map()` inside `html` template inlined into `for` loop
+        assert!(out.code.contains("for (let __i0 = 0, __a0 = TAGS"));
+        // `raw("<i>ok</i>")` emitted unescaped
+        assert!(out.code.contains("<i>ok</i>"));
     }
 }

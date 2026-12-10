@@ -25,6 +25,7 @@ const scenarios: Scenario[] = [
   { name: "jsxRenderer Static (/ssr/home)", url: "http://localhost/ssr/home" },
   { name: "jsxRenderer + Dynamic Component (/ssr/posts/42/mikan)", url: "http://localhost/ssr/posts/42/mikan" },
   { name: "jsxRenderer + Custom Props (/ssr/titled/Pyris)", url: "http://localhost/ssr/titled/Pyris" },
+  { name: "hono/html Tagged Template + raw (/tpl/Alice)", url: "http://localhost/tpl/Alice" },
 ];
 
 async function verifyParity() {

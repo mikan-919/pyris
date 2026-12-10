@@ -1,5 +1,6 @@
 /** @jsxImportSource hono/jsx */
 import { Hono } from "hono";
+import { html, raw } from "hono/html";
 import { jsxRenderer } from "hono/jsx-renderer";
 
 const ITEMS = Array.from({ length: 20 }, (_, i) => ({
@@ -113,6 +114,11 @@ app.get("/ssr/posts/:id{[0-9]+}/:author", (c) =>
 
 app.get("/ssr/titled/:title", (c) =>
   c.render(<section><h1>Page</h1></section>, { title: c.req.param("title") } as any),
+);
+
+// 6. Official hono/html tagged template + raw() AOT compilation
+app.get("/tpl/:name", (c) =>
+  c.html(html`<article><h1>${c.req.param("name")}</h1>${raw("<em>trusted</em>")}</article>`),
 );
 
 export default app;

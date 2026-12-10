@@ -652,6 +652,7 @@ struct JsxPrunePlan {
     skipped_stmt_indices: HashSet<usize>,
     skip_jsx_runtime_import: bool,
     skip_jsx_renderer_import: bool,
+    skip_hono_html_import: bool,
     kept_imports_empty: bool,
 }
 
@@ -660,11 +661,12 @@ fn compute_jsx_prune_plan(
     inlined_only: &HashSet<String>,
     jsx_ctx: &JsxContext,
 ) -> JsxPrunePlan {
-    if !jsx_ctx.has_jsx() && jsx_ctx.jsx_renderer_ids.is_empty() {
+    if !jsx_ctx.has_jsx() && jsx_ctx.jsx_renderer_ids.is_empty() && jsx_ctx.raw_fn_ids.is_empty() {
         return JsxPrunePlan {
             skipped_stmt_indices: HashSet::new(),
             skip_jsx_runtime_import: false,
             skip_jsx_renderer_import: false,
+            skip_hono_html_import: false,
             kept_imports_empty: app.passthrough_imports.is_empty(),
         };
     }
@@ -760,19 +762,28 @@ fn compute_jsx_prune_plan(
         .jsx_renderer_ids
         .iter()
         .any(|id| jsx_aot::contains_ident(&active_code, id));
+    let hono_html_used = jsx_ctx
+        .html_tag_ids
+        .iter()
+        .chain(jsx_ctx.raw_fn_ids.iter())
+        .any(|id| jsx_aot::contains_ident(&active_code, id));
 
-    let skip_jsx_runtime_import = jsx_ctx.has_jsx() && !jsx_runtime_used;
+    let skip_jsx_runtime_import = !jsx_ctx.jsx_fns.is_empty() && !jsx_runtime_used;
     let skip_jsx_renderer_import = !jsx_ctx.jsx_renderer_ids.is_empty() && !jsx_renderer_used;
+    let skip_hono_html_import =
+        (!jsx_ctx.html_tag_ids.is_empty() || !jsx_ctx.raw_fn_ids.is_empty()) && !hono_html_used;
 
     let kept_imports_empty = app.passthrough_imports.iter().all(|imp| {
         (skip_jsx_runtime_import && jsx_aot::is_jsx_runtime_import(imp))
             || (skip_jsx_renderer_import && jsx_aot::is_jsx_renderer_only_import(imp))
+            || (skip_hono_html_import && jsx_aot::is_hono_html_only_import(imp))
     });
 
     JsxPrunePlan {
         skipped_stmt_indices,
         skip_jsx_runtime_import,
         skip_jsx_renderer_import,
+        skip_hono_html_import,
         kept_imports_empty,
     }
 }
@@ -813,6 +824,9 @@ pub fn generate_esm(app: &AppIR) -> String {
             continue;
         }
         if prune.skip_jsx_renderer_import && jsx_aot::is_jsx_renderer_only_import(imp) {
+            continue;
+        }
+        if prune.skip_hono_html_import && jsx_aot::is_hono_html_only_import(imp) {
             continue;
         }
         out.push_str(imp);
@@ -2181,7 +2195,212 @@ fn try_inline_dynamic_parts_with_jsx(
     let er_has_user = early_returns.iter().any(|e| e.res.has_user_call);
     res.early_returns = early_returns;
     res.has_user_call = res.has_user_call || er_has_user;
+    if res.early_returns.is_empty() && matches!(res.kind, InlineKind::Html | InlineKind::Text | InlineKind::Json) {
+        optimize_inlined_body(&mut res.body_expr, &mut res.preamble);
+    }
     Some(res)
+}
+
+/// Round 10: Inline top-level `__pyris_hmap(...)` calls into zero-closure `for` loops
+/// and hoist repeated `__pyris_hesc_dec(__sN)` / inline-decoded param expressions via CSE.
+fn optimize_inlined_body(body_expr: &mut String, preamble: &mut Vec<String>) {
+    // Pass A: Inline unconditional `__pyris_hmap(ARR, (p0[, p1]) => BODY)` in `+`-concat chains
+    if body_expr.contains("__pyris_hmap(") {
+        inline_top_level_hmap_loops(body_expr, preamble);
+    }
+
+    // Pass B: CSE hoist repeated `__pyris_hesc_dec(__sN)` (2+ occurrences)
+    if body_expr.contains("__pyris_hesc_dec(__s") {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let bytes = body_expr.as_bytes();
+        let needle = b"__pyris_hesc_dec(__s";
+        let mut pos = 0;
+        while let Some(rel) = body_expr[pos..].find("__pyris_hesc_dec(__s") {
+            let start = pos + rel;
+            let num_start = start + needle.len();
+            let mut end = num_start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > num_start && end < bytes.len() && bytes[end] == b')' {
+                let var_num = &body_expr[num_start..end];
+                *counts.entry(var_num.to_string()).or_insert(0) += 1;
+                pos = end + 1;
+            } else {
+                pos = start + needle.len();
+            }
+        }
+        for (var_num, cnt) in counts {
+            if cnt >= 2 {
+                let call = format!("__pyris_hesc_dec(__s{var_num})");
+                let hoisted = format!("__hd{var_num}");
+                preamble.push(format!("const {hoisted} = {call};"));
+                *body_expr = body_expr.replace(&call, &hoisted);
+            }
+        }
+    }
+
+    // Pass C: CSE hoist repeated `(__sN.indexOf("%") === -1 ? __sN : __pyris_decode(__sN))` (2+ occurrences)
+    if body_expr.contains(".indexOf(\"%\") === -1 ? __s") {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let bytes = body_expr.as_bytes();
+        let mut pos = 0;
+        while let Some(rel) = body_expr[pos..].find("(__s") {
+            let start = pos + rel;
+            let num_start = start + 4;
+            let mut end = num_start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > num_start {
+                let var_num = &body_expr[num_start..end];
+                let full = format!(
+                    "(__s{var_num}.indexOf(\"%\") === -1 ? __s{var_num} : __pyris_decode(__s{var_num}))"
+                );
+                if body_expr[start..].starts_with(&full) {
+                    *counts.entry(var_num.to_string()).or_insert(0) += 1;
+                    pos = start + full.len();
+                    continue;
+                }
+            }
+            pos = start + 4;
+        }
+        for (var_num, cnt) in counts {
+            if cnt >= 2 {
+                let full = format!(
+                    "(__s{var_num}.indexOf(\"%\") === -1 ? __s{var_num} : __pyris_decode(__s{var_num}))"
+                );
+                let hoisted = format!("__dp{var_num}");
+                preamble.push(format!(
+                    "const {hoisted} = __s{var_num}.indexOf(\"%\") === -1 ? __s{var_num} : __pyris_decode(__s{var_num});"
+                ));
+                *body_expr = body_expr.replace(&full, &hoisted);
+            }
+        }
+    }
+}
+
+fn inline_top_level_hmap_loops(body_expr: &mut String, preamble: &mut Vec<String>) {
+    use oxc_ast::ast::{ArrowFunctionBody, BinaryOperator, BindingPattern, Expression, Statement};
+    use oxc_span::GetSpan;
+
+    let wrapped = format!("({body_expr});");
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return;
+    }
+    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+        return;
+    };
+
+    fn collect_hmap_in_add<'a>(
+        expr: &'a Expression<'a>,
+        wrapped: &str,
+        out: &mut Vec<(usize, usize, String, Vec<String>, String)>,
+    ) {
+        match expr {
+            Expression::ParenthesizedExpression(p) => collect_hmap_in_add(&p.expression, wrapped, out),
+            Expression::BinaryExpression(b) if b.operator == BinaryOperator::Addition => {
+                collect_hmap_in_add(&b.left, wrapped, out);
+                collect_hmap_in_add(&b.right, wrapped, out);
+            }
+            Expression::CallExpression(call) => {
+                if !matches!(&call.callee, Expression::Identifier(id) if id.name.as_str() == "__pyris_hmap")
+                    || call.arguments.len() != 2
+                {
+                    return;
+                }
+                let Some(arr_expr) = call.arguments[0].as_expression() else {
+                    return;
+                };
+                let Some(cb_expr) = call.arguments[1].as_expression() else {
+                    return;
+                };
+                let mut cb = cb_expr;
+                while let Expression::ParenthesizedExpression(p) = cb {
+                    cb = &p.expression;
+                }
+                let Expression::ArrowFunctionExpression(arrow) = cb else {
+                    return;
+                };
+                if arrow.r#async || arrow.params.rest.is_some() || arrow.params.items.len() > 2 {
+                    return;
+                }
+                let mut pnames = Vec::with_capacity(arrow.params.items.len());
+                for item in &arrow.params.items {
+                    let BindingPattern::BindingIdentifier(id) = &item.pattern else {
+                        return;
+                    };
+                    pnames.push(id.name.as_str().to_string());
+                }
+                let body_node = match &arrow.body {
+                    ArrowFunctionBody::FunctionBody(fb) => {
+                        if fb.statements.len() != 1 {
+                            return;
+                        }
+                        let Statement::ReturnStatement(r) = &fb.statements[0] else {
+                            return;
+                        };
+                        let Some(arg) = r.argument.as_ref() else {
+                            return;
+                        };
+                        arg
+                    }
+                    other => {
+                        let Some(e) = other.as_expression() else {
+                            return;
+                        };
+                        e
+                    }
+                };
+                let cspan = call.span();
+                let aspan = arr_expr.span();
+                let bspan = body_node.span();
+                out.push((
+                    cspan.start as usize,
+                    cspan.end as usize,
+                    wrapped[aspan.start as usize..aspan.end as usize].to_string(),
+                    pnames,
+                    wrapped[bspan.start as usize..bspan.end as usize].to_string(),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    let mut found = Vec::new();
+    collect_hmap_in_add(&stmt.expression, &wrapped, &mut found);
+    if found.is_empty() {
+        return;
+    }
+
+    found.sort_by_key(|f| f.0);
+    let mut new_expr = String::with_capacity(body_expr.len());
+    let mut cursor = 1usize; // skip leading '(' in `wrapped`
+    let end_limit = wrapped.len() - 2; // exclude trailing `);`
+    for (idx, (start, end, arr_src, pnames, loop_body)) in found.into_iter().enumerate() {
+        if start < cursor || end > end_limit {
+            return;
+        }
+        let m_var = format!("__m{idx}");
+        let i_var = format!("__i{idx}");
+        let a_var = format!("__a{idx}");
+        let n_var = format!("__n{idx}");
+        let bind_stmt = match pnames.len() {
+            0 => String::new(),
+            1 => format!("const {} = {a_var}[{i_var}]; ", pnames[0]),
+            _ => format!("const {} = {a_var}[{i_var}], {} = {i_var}; ", pnames[0], pnames[1]),
+        };
+        preamble.push(format!(
+            "let {m_var} = \"\"; for (let {i_var} = 0, {a_var} = {arr_src}, {n_var} = {a_var}.length; {i_var} < {n_var}; {i_var}++) {{ {bind_stmt}{m_var} += {loop_body}; }}"
+        ));
+        new_expr.push_str(&wrapped[cursor..start]);
+        new_expr.push_str(&m_var);
+        cursor = end;
+    }
+    new_expr.push_str(&wrapped[cursor..end_limit]);
+    *body_expr = new_expr;
 }
 
 fn apply_span_replacements(
@@ -2459,6 +2678,13 @@ fn collect_ctx_replacements(
                     a.as_expression().is_some_and(|e| {
                         collect_ctx_replacements(e, c_name, params, out, has_user_call)
                     })
+                })
+        }
+        Expression::TaggedTemplateExpression(tt) => {
+            *has_user_call = true;
+            collect_ctx_replacements(&tt.tag, c_name, params, out, has_user_call)
+                && tt.quasi.expressions.iter().all(|e| {
+                    collect_ctx_replacements(e, c_name, params, out, has_user_call)
                 })
         }
         Expression::ArrowFunctionExpression(arrow) if !arrow.r#async => {
@@ -3825,10 +4051,9 @@ function __pyris_jstr_dec(s) {
     }
     if f.needs_hesc {
         out.push_str(r#"
-function __pyris_hesc(s) {
-  if (typeof s !== "string") s = String(s);
-  let r = "", l = 0;
-  for (let i = 0, n = s.length; i < n; i++) {
+function __pyris_hesc_slow(s, i) {
+  let r = s.slice(0, i), l = i;
+  for (let n = s.length; i < n; i++) {
     const c = s.charCodeAt(i);
     if (c > 62) continue;
     let e;
@@ -3841,15 +4066,29 @@ function __pyris_hesc(s) {
     r += s.slice(l, i) + e;
     l = i + 1;
   }
-  return l === 0 ? s : (l < s.length ? r + s.slice(l) : r);
+  return l < s.length ? r + s.slice(l) : r;
+}
+function __pyris_hesc(s) {
+  if (typeof s !== "string") s = String(s);
+  for (let i = 0, n = s.length; i < n; i++) {
+    const c = s.charCodeAt(i);
+    if (c <= 62 && (c === 34 || c === 38 || c === 39 || c === 60 || c === 62)) return __pyris_hesc_slow(s, i);
+  }
+  return s;
 }
 "#);
     }
     if f.needs_hchild {
         out.push_str(r#"
 function __pyris_hchild(v) {
+  if (typeof v === "string") {
+    for (let i = 0, n = v.length; i < n; i++) {
+      const c = v.charCodeAt(i);
+      if (c <= 62 && (c === 34 || c === 38 || c === 39 || c === 60 || c === 62)) return __pyris_hesc_slow(v, i);
+    }
+    return v;
+  }
   if (v == null || typeof v === "boolean") return "";
-  if (typeof v === "string") return __pyris_hesc(v);
   if (typeof v === "number") return "" + v;
   if (Array.isArray(v)) {
     let r = "";

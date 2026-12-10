@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { html, raw } from "hono/html";
 import { jsxRenderer } from "hono/jsx-renderer";
 import { streamSSE, streamText } from "hono/streaming";
 
@@ -69,6 +70,11 @@ const app = new Hono()
           </li>
         ))}
       </ul>,
+    );
+  })
+  .get("/html/tpl/:name", (c) => {
+    return c.html(
+      html`<article><h1>${c.req.param("name")}</h1><p>${c.req.param("name")}</p>${raw("<b>raw</b>")}<ul>${TAGS.map((t) => html`<li>${t.name}</li>`)}</ul></article>`,
     );
   })
   // 2. c.setRenderer() + c.render()

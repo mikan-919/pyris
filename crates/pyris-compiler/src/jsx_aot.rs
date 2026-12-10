@@ -175,12 +175,14 @@ pub struct LocalComponent {
     pub stmt_index: usize,
 }
 
-/// Extracted JSX runtime bindings & local components for an `AppIR`.
+/// Extracted JSX & `hono/html` runtime bindings + local components for an `AppIR`.
 #[derive(Debug, Default, Clone)]
 pub struct JsxContext {
     pub jsx_fns: HashSet<String>,
     pub fragment_ids: HashSet<String>,
     pub jsx_renderer_ids: HashSet<String>,
+    pub html_tag_ids: HashSet<String>,
+    pub raw_fn_ids: HashSet<String>,
     pub components: HashMap<String, LocalComponent>,
 }
 
@@ -297,6 +299,12 @@ impl JsxContext {
                         }
                     } else if src == "hono/jsx-renderer" && imported == "jsxRenderer" {
                         ctx.jsx_renderer_ids.insert(local);
+                    } else if src == "hono/html" {
+                        if imported == "html" {
+                            ctx.html_tag_ids.insert(local);
+                        } else if imported == "raw" {
+                            ctx.raw_fn_ids.insert(local);
+                        }
                     }
                 }
             }
@@ -316,8 +324,38 @@ impl JsxContext {
     }
 
     pub fn has_jsx(&self) -> bool {
-        !self.jsx_fns.is_empty()
+        !self.jsx_fns.is_empty() || !self.html_tag_ids.is_empty()
     }
+}
+
+/// Check if a passthrough import statement is solely `html` / `raw` from `hono/html`.
+pub fn is_hono_html_only_import(import_stmt: &str) -> bool {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, import_stmt, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return false;
+    }
+    let Statement::ImportDeclaration(decl) = &parsed.program.body[0] else {
+        return false;
+    };
+    if decl.source.value.as_str() != Some("hono/html") {
+        return false;
+    }
+    let Some(specs) = &decl.specifiers else {
+        return false;
+    };
+    !specs.is_empty()
+        && specs.iter().all(|s| {
+            let ImportDeclarationSpecifier::ImportSpecifier(named) = s else {
+                return false;
+            };
+            let imported = match &named.imported {
+                ModuleExportName::IdentifierName(id) => id.name.as_str(),
+                ModuleExportName::IdentifierReference(id) => id.name.as_str(),
+                ModuleExportName::StringLiteral(st) => st.value.as_str().unwrap_or(""),
+            };
+            imported == "html" || imported == "raw"
+        })
 }
 
 /// Check if a passthrough import statement is solely from `hono/jsx/jsx-runtime` (or dev runtime).
@@ -908,6 +946,21 @@ fn compile_jsx_str_into_chunks(
         return None;
     };
     let expr = unwrap_parens(&stmt.expression);
+    if let Expression::TaggedTemplateExpression(tt) = expr {
+        if is_html_tagged_template(tt, &ctx.html_tag_ids) {
+            return compile_html_tagged_template(
+                tt,
+                &wrapped,
+                ctx,
+                safe_raw_vars,
+                env,
+                depth,
+                visiting,
+                inlined_components,
+                chunks,
+            );
+        }
+    }
     if !is_jsx_call(expr, &ctx.jsx_fns) {
         return None;
     }
@@ -925,6 +978,69 @@ fn compile_jsx_str_into_chunks(
         inlined_components,
         chunks,
     )
+}
+
+fn is_html_tagged_template(
+    tt: &oxc_ast::ast::TaggedTemplateExpression<'_>,
+    html_tag_ids: &HashSet<String>,
+) -> bool {
+    matches!(unwrap_parens(&tt.tag), Expression::Identifier(id) if html_tag_ids.contains(id.name.as_str()))
+}
+
+fn is_raw_call(call: &CallExpression<'_>, raw_fn_ids: &HashSet<String>) -> bool {
+    call.arguments.len() == 1
+        && matches!(unwrap_parens(&call.callee), Expression::Identifier(id) if raw_fn_ids.contains(id.name.as_str()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_html_tagged_template(
+    tt: &oxc_ast::ast::TaggedTemplateExpression<'_>,
+    src: &str,
+    ctx: &JsxContext,
+    safe_raw_vars: &HashSet<&str>,
+    env: &HashMap<String, BoundProp>,
+    depth: usize,
+    visiting: &mut HashSet<String>,
+    inlined_components: &mut HashSet<String>,
+    chunks: &mut Vec<HtmlChunk>,
+) -> Option<()> {
+    if depth > 6 {
+        return None;
+    }
+    let tpl = &tt.quasi;
+    for (i, quasi) in tpl.quasis.iter().enumerate() {
+        let cooked = quasi.value.cooked.as_ref()?.as_str()?;
+        if !cooked.is_empty() {
+            chunks.push(HtmlChunk::Static(cooked.to_string()));
+        }
+        if let Some(expr) = tpl.expressions.get(i) {
+            let e = unwrap_parens(expr);
+            if let Expression::CallExpression(call) = e {
+                if is_raw_call(call, &ctx.raw_fn_ids) {
+                    let arg = unwrap_parens(call.arguments[0].as_expression()?);
+                    if let Expression::StringLiteral(s) = arg {
+                        chunks.push(HtmlChunk::Static(s.value.as_str()?.to_string()));
+                    } else {
+                        let resolved = resolve_expr_with_env(arg, src, env)?;
+                        chunks.push(HtmlChunk::DynamicRaw(resolved));
+                    }
+                    continue;
+                }
+            }
+            compile_child_expr(
+                e,
+                src,
+                ctx,
+                safe_raw_vars,
+                env,
+                depth + 1,
+                visiting,
+                inlined_components,
+                chunks,
+            )?;
+        }
+    }
+    Some(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1398,6 +1514,21 @@ fn compile_child_expr(
             }
             Some(())
         }
+        Expression::TaggedTemplateExpression(tt)
+            if is_html_tagged_template(tt, &ctx.html_tag_ids) =>
+        {
+            compile_html_tagged_template(
+                tt,
+                src,
+                ctx,
+                safe_raw_vars,
+                env,
+                depth + 1,
+                visiting,
+                inlined_components,
+                chunks,
+            )
+        }
         Expression::CallExpression(call) if is_jsx_call(expr, &ctx.jsx_fns) => compile_jsx_call(
             call,
             src,
@@ -1572,7 +1703,12 @@ fn try_compile_jsx_map_call(
     }
 
     let body_expr = extract_single_return_arrow(&arrow.body)?;
-    if !is_jsx_call(body_expr, &ctx.jsx_fns) {
+    let is_jsx_body = is_jsx_call(body_expr, &ctx.jsx_fns);
+    let is_html_body = matches!(
+        body_expr,
+        Expression::TaggedTemplateExpression(tt) if is_html_tagged_template(tt, &ctx.html_tag_ids)
+    );
+    if !is_jsx_body && !is_html_body {
         return None;
     }
 
@@ -1588,20 +1724,33 @@ fn try_compile_jsx_map_call(
     }
 
     let mut body_chunks = Vec::new();
-    let Expression::CallExpression(jsx_call) = body_expr else {
+    if let Expression::CallExpression(jsx_call) = body_expr {
+        compile_jsx_call(
+            jsx_call,
+            src,
+            ctx,
+            &inner_safe_raw_vars,
+            &inner_env,
+            depth + 1,
+            visiting,
+            inlined_components,
+            &mut body_chunks,
+        )?;
+    } else if let Expression::TaggedTemplateExpression(tt) = body_expr {
+        compile_html_tagged_template(
+            tt,
+            src,
+            ctx,
+            &inner_safe_raw_vars,
+            &inner_env,
+            depth + 1,
+            visiting,
+            inlined_components,
+            &mut body_chunks,
+        )?;
+    } else {
         return None;
-    };
-    compile_jsx_call(
-        jsx_call,
-        src,
-        ctx,
-        &inner_safe_raw_vars,
-        &inner_env,
-        depth + 1,
-        visiting,
-        inlined_components,
-        &mut body_chunks,
-    )?;
+    }
     let compiled_body = finalize_chunks(body_chunks, HashSet::new());
     let params_str = param_names.join(", ");
     Some(format!(

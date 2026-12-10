@@ -73,6 +73,15 @@ describe("Pyris Ecosystem: hono/jsx, hono/streaming & hono/client", () => {
     );
   });
 
+  test("hono/html tagged template + raw() + nested .map() compiles AOT with XSS escaping", async () => {
+    const res = await app.request("/html/tpl/%3Cimg%20src%3Dx%3E");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+    expect(await res.text()).toBe(
+      '<article><h1>&lt;img src=x&gt;</h1><p>&lt;img src=x&gt;</p><b>raw</b><ul><li>alpha</li><li>&lt;beta&gt;</li></ul></article>',
+    );
+  });
+
   test("hono/streaming streamText streams chunks", async () => {
     const res = await app.request("/stream/text");
     expect(res.status).toBe(200);
