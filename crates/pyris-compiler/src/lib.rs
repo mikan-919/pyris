@@ -7,6 +7,7 @@ pub mod analyzer;
 pub mod codegen;
 pub mod diagnostics;
 pub mod ir;
+pub mod jsx_aot;
 pub mod path;
 pub mod project;
 pub mod sourcemap;
@@ -434,5 +435,44 @@ export default app;
         // Exact non-terminal ParamChild `__e1 > 6` without `=== -1`
         assert!(out.code.contains("if (__e1 > 6)"));
         assert!(out.code.contains("const __n1 = __e1 + 1;"));
+    }
+
+    #[test]
+    fn round8_jsx_aot_static_component_layout_fusion_and_runtime_tree_shaking() {
+        let src = r#"
+import { Hono } from "hono";
+import { jsxRenderer } from "hono/jsx-renderer";
+
+const Badge = ({ label }: { label: string }) => <span className="badge">{label}</span>;
+const Card = ({ name }: { name: string }) => (
+  <div class="card">
+    <h1>Hello {name}</h1>
+    <Badge label="pro" />
+    <br />
+  </div>
+);
+
+const app = new Hono();
+app.get("/", (c) => c.html(<main><h1>Home</h1></main>));
+app.get("/u/:name", (c) => c.html(<Card name={c.req.param("name")} />));
+app.use("/ssr/*", jsxRenderer(({ children }) => <html><body>{children}</body></html>));
+app.get("/ssr/page/:id{[0-9]+}", (c) => c.render(<article>#{c.req.param("id")}</article>));
+export default app;
+"#;
+        let out = compile_source(src, "r8.tsx", &CompileOptions::default()).unwrap();
+        // Zero hono/jsx & hono/jsx-renderer runtime imports remain!
+        assert!(!out.code.contains("hono/jsx/jsx-runtime"));
+        assert!(!out.code.contains("hono/jsx-renderer"));
+        // Dead local components & Context runtime completely tree-shaken!
+        assert!(!out.code.contains("const Badge"));
+        assert!(!out.code.contains("const Card"));
+        assert!(!out.code.contains("class __PyrisContext"));
+        // Static JSX pre-compiled to literal
+        assert!(out.code.contains("<main><h1>Home</h1></main>"));
+        // Component inlined with HTML escaping helper
+        assert!(out.code.contains("__pyris_hesc("));
+        assert!(out.code.contains("<span class=\\\"badge\\\">pro</span><br/></div>"));
+        // jsxRenderer layout fused with regex-safe numeric param (no escaping needed)
+        assert!(out.code.contains("<!DOCTYPE html><html><body><article>#"));
     }
 }

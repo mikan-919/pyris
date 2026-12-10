@@ -18,6 +18,22 @@ const app = new Hono()
   .get("/jsx/hello/:name", (c) => {
     return c.html(<Greeting name={c.req.param("name")} />);
   })
+  .get("/jsx/edge/:val", (c) => {
+    return c.html(
+      <>
+        <div className="box" aria-hidden={true} data-flag={false}>
+          {null}
+          {false}
+          {true}
+          {0}
+          <span>{c.req.param("val")}</span>
+          <br />
+          <input type="text" disabled={true} readonly={false} />
+        </div>
+        <em dangerouslySetInnerHTML={{ __html: "<b>raw</b>" }} />
+      </>,
+    );
+  })
   .get("/jsx/async", (c) => {
     return c.html(<AsyncCard title="Loaded via AOT" />);
   })

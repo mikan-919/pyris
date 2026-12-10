@@ -12,7 +12,8 @@
     "bench": "cargo run --release -p pyris-cli -- build benchmarks/app.ts -o benchmarks/dist/app.pyris.js && bun run benchmarks/bench.ts",
     "bench:large": "cargo build --release -p pyris-cli && bun run benchmarks/bench-large.ts",
     "bench:http": "cargo run --release -p pyris-cli -- build benchmarks/app.ts -o benchmarks/dist/app.pyris.js && bun run benchmarks/bench-http.ts",
-    "bench:size": "cargo build --release -p pyris-cli && bun run benchmarks/bench-size.ts"
+    "bench:size": "cargo build --release -p pyris-cli && bun run benchmarks/bench-size.ts",
+    "bench:jsx": "cargo run --release -p pyris-cli -- build benchmarks/app-jsx.tsx -o benchmarks/dist/app-jsx.js && cargo run --release -p pyris-cli -- build benchmarks/app-jsx.tsx --minify -o benchmarks/dist/app-jsx.min.js && bun run benchmarks/bench-jsx.ts"
   },
   "devDependencies": {
     "@hono/bun": "^1.0.1",

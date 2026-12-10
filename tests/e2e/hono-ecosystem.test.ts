@@ -10,6 +10,20 @@ describe("Pyris Ecosystem: hono/jsx, hono/streaming & hono/client", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/html");
     expect(await res.text()).toBe('<div class="greeting"><h1>Hello Pyris!</h1></div>');
+
+    const xssRes = await app.request("/jsx/hello/%3Cscript%3Ealert(%22x%22)%3C%2Fscript%3E");
+    expect(xssRes.status).toBe(200);
+    expect(await xssRes.text()).toBe(
+      '<div class="greeting"><h1>Hello &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;!</h1></div>',
+    );
+  });
+
+  test("hono/jsx AOT handles Fragment, void tags, boolean/aria attrs, className, null/0 children, and dangerouslySetInnerHTML", async () => {
+    const res = await app.request("/jsx/edge/a%26b");
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(
+      '<div class="box" aria-hidden="true" data-flag="false">0<span>a&amp;b</span><br/><input type="text" disabled=""/></div><em><b>raw</b></em>',
+    );
   });
 
   test("hono/jsx SSR supports async JSX components", async () => {

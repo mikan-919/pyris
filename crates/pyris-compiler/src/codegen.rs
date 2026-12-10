@@ -15,6 +15,7 @@ use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 
 use crate::ir::{AppIR, ExportKind, HandlerExpr, HttpMethod, RouteEntry};
+use crate::jsx_aot::{self, JsxContext, JsxRendererMw};
 use crate::path::PathSegment;
 use crate::trie::{
     InlineCharClass, TrieNode, TrieParam, TrieRoute, emit_params, emit_trie, is_safe_raw_regex,
@@ -63,6 +64,8 @@ struct RuntimeFeatures {
     needs_html_const: bool,
     needs_jstr: bool,
     needs_jstr_dec: bool,
+    needs_hesc: bool,
+    needs_hchild: bool,
     inline_char_classes: HashSet<InlineCharClass>,
     needs_query_helper: bool,
     needs_compose: bool,
@@ -98,6 +101,8 @@ impl RuntimeFeatures {
             needs_html_const: true,
             needs_jstr: true,
             needs_jstr_dec: true,
+            needs_hesc: false,
+            needs_hchild: false,
             inline_char_classes: HashSet::new(),
             needs_query_helper: true,
             needs_compose: true,
@@ -113,6 +118,7 @@ fn can_fuse_404_middlewares(
     app: &AppIR,
     handler_code_map: &HashMap<String, String>,
     official_mw: &OfficialMwBindings,
+    jsx_ctx: &JsxContext,
 ) -> bool {
     if app.not_found.is_some() || !app.dynamic_stmts.is_empty() || app.middlewares.is_empty() {
         return false;
@@ -120,10 +126,11 @@ fn can_fuse_404_middlewares(
     let all_static_hdr = app.middlewares.iter().all(|mw| {
         !mw.handlers.is_empty()
             && mw.handlers.iter().all(|h| {
-                handler_code_map
-                    .get(&h.id)
-                    .and_then(|mc| extract_static_header_middleware(mc, official_mw))
-                    .is_some_and(|m| !m.non_options_only && m.bearer_tokens.is_empty())
+                handler_code_map.get(&h.id).is_some_and(|mc| {
+                    extract_static_header_middleware(mc, official_mw)
+                        .is_some_and(|m| !m.non_options_only && m.bearer_tokens.is_empty())
+                        || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
+                })
             })
     });
     if !all_static_hdr {
@@ -136,12 +143,12 @@ fn can_fuse_404_middlewares(
             .all(|m| m.path.raw == "*" || m.path.raw == "/*")
 }
 
-fn can_inline_not_found(app: &AppIR) -> Option<InlineResponse> {
+fn can_inline_not_found(app: &AppIR, jsx_ctx: &JsxContext) -> Option<InlineResponse> {
     if !app.middlewares.is_empty() || !app.dynamic_stmts.is_empty() {
         return None;
     }
     let nf = app.not_found.as_ref()?;
-    let inlined = try_inline_dynamic_parts(&nf.js_code, &[])?;
+    let inlined = try_inline_dynamic_parts_with_jsx(&nf.js_code, &[], jsx_ctx, None)?;
     if !inlined.preamble.is_empty() || matches!(inlined.kind, InlineKind::RedirectDynamic) {
         return None;
     }
@@ -149,7 +156,7 @@ fn can_inline_not_found(app: &AppIR) -> Option<InlineResponse> {
 }
 
 // Optimization 39: Zero-context inlining for simple `(err, c) => c.json(...)` / `c.text(...)` onError handlers
-fn can_inline_on_error(app: &AppIR) -> Option<InlineResponse> {
+fn can_inline_on_error(app: &AppIR, jsx_ctx: &JsxContext) -> Option<InlineResponse> {
     use oxc_ast::ast::{BindingPattern, Expression, Statement};
     let oe = app.on_error.as_ref()?;
     let wrapped = format!("({});", oe.js_code);
@@ -183,7 +190,7 @@ fn can_inline_on_error(app: &AppIR) -> Option<InlineResponse> {
         return None;
     }
     let synthetic = format!("({}) => {body_src}", c_id.name.as_str());
-    let inlined = try_inline_dynamic_parts(&synthetic, &[])?;
+    let inlined = try_inline_dynamic_parts_with_jsx(&synthetic, &[], jsx_ctx, None)?;
     if !inlined.preamble.is_empty() || matches!(inlined.kind, InlineKind::RedirectDynamic) {
         return None;
     }
@@ -194,6 +201,8 @@ fn analyze_runtime_features(
     app: &AppIR,
     handler_code_map: &HashMap<String, String>,
     inlined_only_handlers: &HashSet<String>,
+    jsx_ctx: &JsxContext,
+    kept_imports_empty: bool,
 ) -> RuntimeFeatures {
     let has_get = app.routes.iter().any(|r| r.method == HttpMethod::Get);
     let has_head = app.routes.iter().any(|r| r.method == HttpMethod::Head);
@@ -213,14 +222,8 @@ fn analyze_runtime_features(
         }
     }
 
-    // Conservative fallback when external imports or dynamic fallback registrations exist,
-    // since imported middlewares/helpers (e.g. hono/cors, hono/cookie, hono/validator)
-    // may call arbitrary Context/HonoRequest methods.
-    if !app.passthrough_imports.is_empty() || !app.dynamic_stmts.is_empty() {
-        let mut full = RuntimeFeatures::full(has_head_auto);
-        full.inline_char_classes = inline_char_classes;
-        return full;
-    }
+    let official_mw = collect_official_mw_bindings(app);
+    let fuse_404_mw = can_fuse_404_middlewares(app, handler_code_map, &official_mw, jsx_ctx);
 
     let mut all_non_inlined_code = String::new();
     for s in &app.passthrough_stmts {
@@ -240,9 +243,6 @@ fn analyze_runtime_features(
         }
     }
 
-    let official_mw = collect_official_mw_bindings(app);
-    let fuse_404_mw = can_fuse_404_middlewares(app, handler_code_map, &official_mw);
-
     let mut has_non_inlined_route = false;
     let mut needs_compose = !app.middlewares.is_empty() && !fuse_404_mw;
     let mut needs_compose2 = false;
@@ -254,6 +254,8 @@ fn analyze_runtime_features(
     let mut needs_decode_inline = false;
     let mut needs_jstr = false;
     let mut needs_jstr_dec = false;
+    let mut needs_hesc = false;
+    let mut needs_hchild = false;
     let mut needs_query_helper = false;
 
     for mw in &app.middlewares {
@@ -271,33 +273,22 @@ fn analyze_runtime_features(
         }
         let chain = build_route_chain(app, &[route]);
         let dummy_params = route_dummy_params(route);
-        let inline_parts = chain.last().and_then(|last_id| {
-            let code = handler_code_map.get(last_id)?;
-            if chain.len() == 1 {
-                try_inline_dynamic_parts(code, &dummy_params)
-            } else {
-                let allow_non_options =
-                    route.method != HttpMethod::Options && route.method != HttpMethod::All;
-                let all_fusable = chain[..chain.len() - 1].iter().all(|mw_id| {
-                    handler_code_map
-                        .get(mw_id)
-                        .and_then(|mc| extract_static_header_middleware(mc, &official_mw))
-                        .is_some_and(|m| !m.non_options_only || allow_non_options)
-                });
-                if all_fusable {
-                    try_inline_dynamic_parts(code, &dummy_params)
-                        .filter(|r| !matches!(r.kind, InlineKind::RedirectDynamic))
-                } else {
-                    None
-                }
-            }
-        });
+        let allow_non_options =
+            route.method != HttpMethod::Options && route.method != HttpMethod::All;
+        let inline_parts = try_inline_chain(
+            &chain,
+            &dummy_params,
+            allow_non_options,
+            handler_code_map,
+            &official_mw,
+            jsx_ctx,
+        );
 
-        if let Some(inlined) = inline_parts {
+        if let Some((inlined, static_mws)) = inline_parts {
             if inlined.has_user_call {
                 has_user_call = true;
             }
-            if chain.len() == 1 && inlined.status == 200 && inlined.extra_headers.is_empty() {
+            if static_mws.is_empty() && inlined.status == 200 && inlined.extra_headers.is_empty() {
                 match inlined.kind {
                     InlineKind::Json => needs_json_const = true,
                     InlineKind::Html => needs_html_const = true,
@@ -306,7 +297,10 @@ fn analyze_runtime_features(
             }
             let mut all_expr = format!("{} {}", inlined.preamble.join(" "), inlined.body_expr);
             for er in &inlined.early_returns {
-                if chain.len() == 1 && er.res.status == 200 && er.res.extra_headers.is_empty() {
+                if static_mws.is_empty()
+                    && er.res.status == 200
+                    && er.res.extra_headers.is_empty()
+                {
                     match er.res.kind {
                         InlineKind::Json => needs_json_const = true,
                         InlineKind::Html => needs_html_const = true,
@@ -327,6 +321,13 @@ fn analyze_runtime_features(
             if all_expr.contains("__pyris_jstr_dec(") {
                 needs_jstr_dec = true;
             }
+            if all_expr.contains("__pyris_hesc(") {
+                needs_hesc = true;
+            }
+            if all_expr.contains("__pyris_hchild(") {
+                needs_hchild = true;
+                needs_hesc = true;
+            }
             if all_expr.contains("__pyris_query(") {
                 needs_query_helper = true;
             }
@@ -346,7 +347,7 @@ fn analyze_runtime_features(
         }
     }
 
-    let inlined_nf = can_inline_not_found(app);
+    let inlined_nf = can_inline_not_found(app, jsx_ctx);
     if let Some(nf_inlined) = &inlined_nf {
         if nf_inlined.has_user_call {
             has_user_call = true;
@@ -361,6 +362,13 @@ fn analyze_runtime_features(
         if nf_inlined.body_expr.contains("__pyris_jstr(") {
             needs_jstr = true;
         }
+        if nf_inlined.body_expr.contains("__pyris_hesc(") {
+            needs_hesc = true;
+        }
+        if nf_inlined.body_expr.contains("__pyris_hchild(") {
+            needs_hchild = true;
+            needs_hesc = true;
+        }
         if nf_inlined.body_expr.contains("__pyris_query(") {
             needs_query_helper = true;
         }
@@ -368,7 +376,7 @@ fn analyze_runtime_features(
         all_non_inlined_code.push_str(&nf.js_code);
         all_non_inlined_code.push('\n');
     }
-    let inlined_oe = can_inline_on_error(app);
+    let inlined_oe = can_inline_on_error(app, jsx_ctx);
     if let Some(oe_inlined) = &inlined_oe {
         if oe_inlined.has_user_call {
             has_user_call = true;
@@ -383,12 +391,30 @@ fn analyze_runtime_features(
         if oe_inlined.body_expr.contains("__pyris_jstr(") {
             needs_jstr = true;
         }
+        if oe_inlined.body_expr.contains("__pyris_hesc(") {
+            needs_hesc = true;
+        }
+        if oe_inlined.body_expr.contains("__pyris_hchild(") {
+            needs_hchild = true;
+            needs_hesc = true;
+        }
         if oe_inlined.body_expr.contains("__pyris_query(") {
             needs_query_helper = true;
         }
     } else if let Some(oe) = &app.on_error {
         all_non_inlined_code.push_str(&oe.js_code);
         all_non_inlined_code.push('\n');
+    }
+
+    // Conservative fallback when external imports remain or dynamic fallback registrations exist,
+    // since imported middlewares/helpers (e.g. hono/cors, hono/cookie, hono/validator)
+    // may call arbitrary Context/HonoRequest methods.
+    if !kept_imports_empty || !app.dynamic_stmts.is_empty() {
+        let mut full = RuntimeFeatures::full(has_head_auto);
+        full.inline_char_classes = inline_char_classes;
+        full.needs_hesc = needs_hesc;
+        full.needs_hchild = needs_hchild;
+        return full;
     }
 
     let needs_context = has_non_inlined_route
@@ -421,6 +447,8 @@ fn analyze_runtime_features(
             needs_html_const,
             needs_jstr,
             needs_jstr_dec,
+            needs_hesc,
+            needs_hchild,
             inline_char_classes,
             needs_query_helper,
             needs_compose: false,
@@ -491,6 +519,8 @@ fn analyze_runtime_features(
         needs_html_const: needs_html_const || ctx_html,
         needs_jstr,
         needs_jstr_dec,
+        needs_hesc,
+        needs_hchild,
         inline_char_classes,
         needs_query_helper,
         needs_compose,
@@ -533,9 +563,10 @@ fn route_dummy_params(route: &RouteEntry) -> Vec<TrieParam> {
 fn find_inlined_only_handlers(
     app: &AppIR,
     handler_code_map: &HashMap<String, String>,
+    jsx_ctx: &JsxContext,
 ) -> HashSet<String> {
     let official_mw = collect_official_mw_bindings(app);
-    let fuse_404_mw = can_fuse_404_middlewares(app, handler_code_map, &official_mw);
+    let fuse_404_mw = can_fuse_404_middlewares(app, handler_code_map, &official_mw, jsx_ctx);
     let mut used_directly = HashSet::<String>::new();
     let mut inlined_ids = HashSet::<String>::new();
 
@@ -549,7 +580,7 @@ fn find_inlined_only_handlers(
         }
     }
     if let Some(nf) = &app.not_found {
-        if can_inline_not_found(app).is_some() {
+        if can_inline_not_found(app, jsx_ctx).is_some() {
             inlined_ids.insert(nf.id.clone());
         } else {
             used_directly.insert(nf.id.clone());
@@ -562,24 +593,17 @@ fn find_inlined_only_handlers(
     for route in &app.routes {
         let chain = build_route_chain(app, &[route]);
         let dummy_params = route_dummy_params(route);
-        let can_inline = chain.last().is_some_and(|last_id| {
-            let Some(code) = handler_code_map.get(last_id) else {
-                return false;
-            };
-            let Some(inlined) = try_inline_dynamic_parts(code, &dummy_params) else {
-                return false;
-            };
-            let allow_non_options =
-                route.method != HttpMethod::Options && route.method != HttpMethod::All;
-            chain.len() == 1
-                || (!matches!(inlined.kind, InlineKind::RedirectDynamic)
-                    && chain[..chain.len() - 1].iter().all(|mw_id| {
-                        handler_code_map
-                            .get(mw_id)
-                            .and_then(|mc| extract_static_header_middleware(mc, &official_mw))
-                            .is_some_and(|m| !m.non_options_only || allow_non_options)
-                    }))
-        });
+        let allow_non_options =
+            route.method != HttpMethod::Options && route.method != HttpMethod::All;
+        let can_inline = try_inline_chain(
+            &chain,
+            &dummy_params,
+            allow_non_options,
+            handler_code_map,
+            &official_mw,
+            jsx_ctx,
+        )
+        .is_some();
         if can_inline {
             if let Some(last_id) = chain.last() {
                 inlined_ids.insert(last_id.clone());
@@ -597,26 +621,192 @@ fn find_inlined_only_handlers(
         .collect()
 }
 
+struct JsxPrunePlan {
+    skipped_stmt_indices: HashSet<usize>,
+    skip_jsx_runtime_import: bool,
+    skip_jsx_renderer_import: bool,
+    kept_imports_empty: bool,
+}
+
+fn compute_jsx_prune_plan(
+    app: &AppIR,
+    inlined_only: &HashSet<String>,
+    jsx_ctx: &JsxContext,
+) -> JsxPrunePlan {
+    if !jsx_ctx.has_jsx() && jsx_ctx.jsx_renderer_ids.is_empty() {
+        return JsxPrunePlan {
+            skipped_stmt_indices: HashSet::new(),
+            skip_jsx_runtime_import: false,
+            skip_jsx_renderer_import: false,
+            kept_imports_empty: app.passthrough_imports.is_empty(),
+        };
+    }
+
+    // Collect all non-inlined code outside of local JSX components
+    let comp_indices: HashSet<usize> = jsx_ctx.components.values().map(|c| c.stmt_index).collect();
+    let mut active_code = String::new();
+    for (idx, stmt) in app.passthrough_stmts.iter().enumerate() {
+        if !comp_indices.contains(&idx) || stmt.trim_start().starts_with("export ") {
+            active_code.push_str(stmt);
+            active_code.push('\n');
+        }
+    }
+    for scope in &app.module_scopes {
+        for s in &scope.stmts {
+            active_code.push_str(s);
+            active_code.push('\n');
+        }
+        for h in &scope.handlers {
+            if !inlined_only.contains(&h.id) {
+                active_code.push_str(&h.js_code);
+                active_code.push('\n');
+            }
+        }
+    }
+    for mw in &app.middlewares {
+        for h in &mw.handlers {
+            if !inlined_only.contains(&h.id) {
+                active_code.push_str(&h.js_code);
+                active_code.push('\n');
+            }
+        }
+    }
+    for route in &app.routes {
+        for h in &route.handlers {
+            if !inlined_only.contains(&h.id) {
+                active_code.push_str(&h.js_code);
+                active_code.push('\n');
+            }
+        }
+    }
+    if let Some(nf) = &app.not_found {
+        if !inlined_only.contains(&nf.id) {
+            active_code.push_str(&nf.js_code);
+            active_code.push('\n');
+        }
+    }
+    if let Some(oe) = &app.on_error {
+        if !inlined_only.contains(&oe.id) {
+            active_code.push_str(&oe.js_code);
+            active_code.push('\n');
+        }
+    }
+    for s in &app.dynamic_stmts {
+        active_code.push_str(s);
+        active_code.push('\n');
+    }
+
+    // Fixed-point reachability for local JSX components
+    let mut live_comps: HashSet<String> = HashSet::new();
+    loop {
+        let mut changed = false;
+        for (name, comp) in &jsx_ctx.components {
+            if live_comps.contains(name) {
+                continue;
+            }
+            let stmt = &app.passthrough_stmts[comp.stmt_index];
+            if stmt.trim_start().starts_with("export ") || jsx_aot::contains_ident(&active_code, name) {
+                live_comps.insert(name.clone());
+                active_code.push_str(stmt);
+                active_code.push('\n');
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let skipped_stmt_indices: HashSet<usize> = jsx_ctx
+        .components
+        .iter()
+        .filter(|(name, _)| !live_comps.contains(*name))
+        .map(|(_, comp)| comp.stmt_index)
+        .collect();
+
+    let jsx_runtime_used = jsx_ctx
+        .jsx_fns
+        .iter()
+        .chain(jsx_ctx.fragment_ids.iter())
+        .any(|id| jsx_aot::contains_ident(&active_code, id));
+    let jsx_renderer_used = jsx_ctx
+        .jsx_renderer_ids
+        .iter()
+        .any(|id| jsx_aot::contains_ident(&active_code, id));
+
+    let skip_jsx_runtime_import = jsx_ctx.has_jsx() && !jsx_runtime_used;
+    let skip_jsx_renderer_import = !jsx_ctx.jsx_renderer_ids.is_empty() && !jsx_renderer_used;
+
+    let kept_imports_empty = app.passthrough_imports.iter().all(|imp| {
+        (skip_jsx_runtime_import && jsx_aot::is_jsx_runtime_import(imp))
+            || (skip_jsx_renderer_import && jsx_aot::is_jsx_renderer_only_import(imp))
+    });
+
+    JsxPrunePlan {
+        skipped_stmt_indices,
+        skip_jsx_runtime_import,
+        skip_jsx_renderer_import,
+        kept_imports_empty,
+    }
+}
+
 /// Emit a standalone, runnable ESM module from a statically analyzed `AppIR`.
 pub fn generate_esm(app: &AppIR) -> String {
     let mut out = String::with_capacity(8192);
     out.push_str("// Generated by Pyris AOT compiler\n");
 
-    // 1. Passthrough imports
+    let jsx_ctx = JsxContext::from_app(app);
+
+    let mut handler_code_map = HashMap::<String, String>::new();
+    for mw in &app.middlewares {
+        for h in &mw.handlers {
+            handler_code_map.insert(h.id.clone(), h.js_code.clone());
+        }
+    }
+    for route in &app.routes {
+        for h in &route.handlers {
+            handler_code_map.insert(h.id.clone(), h.js_code.clone());
+        }
+    }
+
+    let inlined_only = find_inlined_only_handlers(app, &handler_code_map, &jsx_ctx);
+    let prune = compute_jsx_prune_plan(app, &inlined_only, &jsx_ctx);
+    let features = analyze_runtime_features(
+        app,
+        &handler_code_map,
+        &inlined_only,
+        &jsx_ctx,
+        prune.kept_imports_empty,
+    );
+
+    // 1. Passthrough imports (pruning unused hono/jsx & hono/jsx-renderer imports)
+    let mut emitted_any_import = false;
     for imp in &app.passthrough_imports {
+        if prune.skip_jsx_runtime_import && jsx_aot::is_jsx_runtime_import(imp) {
+            continue;
+        }
+        if prune.skip_jsx_renderer_import && jsx_aot::is_jsx_renderer_only_import(imp) {
+            continue;
+        }
         out.push_str(imp);
         out.push('\n');
+        emitted_any_import = true;
     }
-    if !app.passthrough_imports.is_empty() {
+    if emitted_any_import {
         out.push('\n');
     }
 
-    // 2. Passthrough top-level statements (helper functions, constants, etc.)
-    for stmt in &app.passthrough_stmts {
+    // 2. Passthrough top-level statements (pruning fully-inlined local JSX components)
+    let mut emitted_any_stmt = false;
+    for (idx, stmt) in app.passthrough_stmts.iter().enumerate() {
+        if prune.skipped_stmt_indices.contains(&idx) {
+            continue;
+        }
         out.push_str(stmt);
         out.push('\n');
+        emitted_any_stmt = true;
     }
-    if !app.passthrough_stmts.is_empty() {
+    if emitted_any_stmt {
         out.push('\n');
     }
 
@@ -643,20 +833,6 @@ pub fn generate_esm(app: &AppIR) -> String {
     }
 
     // 3. Hoisted handler & middleware functions
-    let mut handler_code_map = HashMap::<String, String>::new();
-    for mw in &app.middlewares {
-        for h in &mw.handlers {
-            handler_code_map.insert(h.id.clone(), h.js_code.clone());
-        }
-    }
-    for route in &app.routes {
-        for h in &route.handlers {
-            handler_code_map.insert(h.id.clone(), h.js_code.clone());
-        }
-    }
-
-    let inlined_only = find_inlined_only_handlers(app, &handler_code_map);
-    let features = analyze_runtime_features(app, &handler_code_map, &inlined_only);
 
     let mut emitted_handlers = HashMap::<String, ()>::new();
     for mw in &app.middlewares {
@@ -715,7 +891,7 @@ pub fn generate_esm(app: &AppIR) -> String {
             || features.needs_compose
             || features.needs_compose2
             || features.ctx_not_found
-            || (app.not_found.is_some() && can_inline_not_found(app).is_none());
+            || (app.not_found.is_some() && can_inline_not_found(app, &jsx_ctx).is_none());
         if needs_nf_fn {
             if let Some(nf) = &app.not_found {
                 out.push_str(&format!(
@@ -730,7 +906,7 @@ pub fn generate_esm(app: &AppIR) -> String {
         let needs_oe_fn = features.needs_single
             || features.needs_compose
             || features.needs_compose2
-            || (features.needs_fetch_try && can_inline_on_error(app).is_none());
+            || (features.needs_fetch_try && can_inline_on_error(app, &jsx_ctx).is_none());
         if needs_oe_fn {
             if let Some(oe) = &app.on_error {
                 out.push_str(&format!(
@@ -760,6 +936,7 @@ pub fn generate_esm(app: &AppIR) -> String {
         &regex_map,
         &handler_code_map,
         &features,
+        &jsx_ctx,
         &mut header_pool,
         &mut chain_pool,
     );
@@ -1425,6 +1602,8 @@ fn parse_inline_return_expr<'a>(
     mut extra_headers: Vec<(String, String)>,
     mut const_bindings: Vec<(String, String)>,
     has_user_call: &mut bool,
+    jsx_ctx: &JsxContext,
+    renderer_mw: Option<&JsxRendererMw>,
 ) -> Option<InlineResponse> {
     use oxc_ast::ast::Expression;
 
@@ -1580,11 +1759,13 @@ fn parse_inline_return_expr<'a>(
         });
     }
 
+    let is_fused_render = method_name == "render" && renderer_mw.is_some() && call.arguments.len() == 1;
     let kind = match method_name {
         "text" => InlineKind::Text,
         "json" => InlineKind::Json,
         "html" => InlineKind::Html,
         "body" => InlineKind::Body,
+        "render" if is_fused_render => InlineKind::Html,
         _ => return None,
     };
 
@@ -1643,6 +1824,51 @@ fn parse_inline_return_expr<'a>(
             })
         }
         InlineKind::Html => {
+            let safe_raw_vars: HashSet<&str> = params
+                .iter()
+                .filter(|p| p.safe_raw)
+                .map(|p| p.expr.as_str())
+                .collect();
+            if is_fused_render {
+                let renderer = renderer_mw?;
+                let body_html = if let Some(compiled) =
+                    jsx_aot::compile_jsx_expr(&rewritten, jsx_ctx, &safe_raw_vars)
+                {
+                    compiled
+                } else {
+                    // Also allow plain string literals passed to `c.render("...")`
+                    let t = rewritten.trim();
+                    if t.starts_with('"') || t.starts_with('\'') {
+                        jsx_aot::CompiledHtml::from_static_js_literal(t.to_string())
+                    } else {
+                        return None;
+                    }
+                };
+                let fused = renderer.fuse_with_body(&body_html, jsx_ctx, &safe_raw_vars)?;
+                let user_call = if fused.is_static { false } else { *has_user_call };
+                return Some(InlineResponse {
+                    kind,
+                    body_expr: inline_fast_decode_calls(&fused.js_expr),
+                    status,
+                    extra_headers,
+                    preamble,
+                    early_returns: Vec::new(),
+                    has_user_call: user_call,
+                });
+            }
+            // Optimization 51 (Round 8): AOT-compile `hono/jsx` trees inside `c.html(<JSX>)`
+            if let Some(compiled) = jsx_aot::compile_jsx_expr(&rewritten, jsx_ctx, &safe_raw_vars) {
+                let user_call = if compiled.is_static { false } else { *has_user_call };
+                return Some(InlineResponse {
+                    kind,
+                    body_expr: inline_fast_decode_calls(&compiled.js_expr),
+                    status,
+                    extra_headers,
+                    preamble,
+                    early_returns: Vec::new(),
+                    has_user_call: user_call,
+                });
+            }
             // Optimization 30: Allow arbitrary safe string expressions in `c.html(...)`
             // (Skip JSX/Promise-like expressions by requiring non-async safe expressions)
             let t = rewritten.trim();
@@ -1671,7 +1897,12 @@ fn parse_inline_return_expr<'a>(
 /// AST-verified zero-context inlining for dynamic (and static) handlers, including
 /// single-expression arrows, FunctionExpressions (#44), and multi-statement blocks with
 /// leading `const` declarations, `c.status`/`c.header`, and early-return `if` guards (#43).
-fn try_inline_dynamic_parts(js_code: &str, params: &[TrieParam]) -> Option<InlineResponse> {
+fn try_inline_dynamic_parts_with_jsx(
+    js_code: &str,
+    params: &[TrieParam],
+    jsx_ctx: &JsxContext,
+    renderer_mw: Option<&JsxRendererMw>,
+) -> Option<InlineResponse> {
     use oxc_ast::ast::{
         ArrowFunctionBody, BindingPattern, Expression, Statement, VariableDeclarationKind,
     };
@@ -1847,6 +2078,8 @@ fn try_inline_dynamic_parts(js_code: &str, params: &[TrieParam]) -> Option<Inlin
                         extra_headers.clone(),
                         Vec::new(),
                         &mut has_user_call,
+                        jsx_ctx,
+                        renderer_mw,
                     )?;
                     if matches!(er_res.kind, InlineKind::RedirectDynamic) {
                         return None;
@@ -1877,9 +2110,12 @@ fn try_inline_dynamic_parts(js_code: &str, params: &[TrieParam]) -> Option<Inlin
         extra_headers,
         const_bindings,
         &mut has_user_call,
+        jsx_ctx,
+        renderer_mw,
     )?;
+    let er_has_user = early_returns.iter().any(|e| e.res.has_user_call);
     res.early_returns = early_returns;
-    res.has_user_call = has_user_call;
+    res.has_user_call = res.has_user_call || er_has_user;
     Some(res)
 }
 
@@ -2832,36 +3068,52 @@ fn build_inlined_return_stmt(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_inlined_response(
-    out: &mut String,
-    indent: &str,
-    inlined: &InlineResponse,
+fn try_inline_chain(
     chain: &[String],
-    head_aware: bool,
+    params: &[TrieParam],
     allow_non_options_mw: bool,
     handler_code_map: &HashMap<String, String>,
-    header_pool: &mut FusedHeaderPool,
     official_mw: &OfficialMwBindings,
-) -> bool {
-    let mut mws = Vec::with_capacity(chain.len().saturating_sub(1));
-    if chain.len() >= 2 {
-        if matches!(inlined.kind, InlineKind::RedirectDynamic) {
-            return false;
-        }
-        for mw_id in &chain[..chain.len() - 1] {
-            let Some(mw_code) = handler_code_map.get(mw_id) else {
-                return false;
-            };
-            let Some(parsed_mw) = extract_static_header_middleware(mw_code, official_mw) else {
-                return false;
-            };
+    jsx_ctx: &JsxContext,
+) -> Option<(InlineResponse, Vec<StaticHeaderMw>)> {
+    let last_code = chain.last().and_then(|id| handler_code_map.get(id))?;
+    let mut static_mws = Vec::with_capacity(chain.len().saturating_sub(1));
+    let mut active_renderer: Option<JsxRendererMw> = None;
+
+    for mw_id in &chain[..chain.len().saturating_sub(1)] {
+        let mw_code = handler_code_map.get(mw_id)?;
+        if let Some(parsed_mw) = extract_static_header_middleware(mw_code, official_mw) {
             if parsed_mw.non_options_only && !allow_non_options_mw {
-                return false;
+                return None;
             }
-            mws.push(parsed_mw);
+            static_mws.push(parsed_mw);
+        } else if let Some(r) = jsx_aot::extract_jsx_renderer_middleware(mw_code, jsx_ctx) {
+            if active_renderer.is_some() {
+                return None;
+            }
+            active_renderer = Some(r);
+        } else {
+            return None;
         }
     }
 
+    let inlined =
+        try_inline_dynamic_parts_with_jsx(last_code, params, jsx_ctx, active_renderer.as_ref())?;
+    if !static_mws.is_empty() && matches!(inlined.kind, InlineKind::RedirectDynamic) {
+        return None;
+    }
+    Some((inlined, static_mws))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_inlined_response_with_mws(
+    out: &mut String,
+    indent: &str,
+    inlined: &InlineResponse,
+    mws: &[StaticHeaderMw],
+    head_aware: bool,
+    header_pool: &mut FusedHeaderPool,
+) -> bool {
     let mut auth_guards = Vec::new();
     for (mw_idx, mw) in mws.iter().enumerate() {
         for tok in &mw.bearer_tokens {
@@ -2886,13 +3138,13 @@ fn emit_inlined_response(
 
     let mut early_stmts = Vec::with_capacity(inlined.early_returns.len());
     for er in &inlined.early_returns {
-        let Some(er_ret) = build_inlined_return_stmt(&er.res, &mws, head_aware, header_pool) else {
+        let Some(er_ret) = build_inlined_return_stmt(&er.res, mws, head_aware, header_pool) else {
             return false;
         };
         early_stmts.push(format!("if ({}) {er_ret}", er.cond));
     }
 
-    let Some(ret_stmt) = build_inlined_return_stmt(inlined, &mws, head_aware, header_pool) else {
+    let Some(ret_stmt) = build_inlined_return_stmt(inlined, mws, head_aware, header_pool) else {
         return false;
     };
 
@@ -2921,22 +3173,18 @@ fn emit_static_chain_return(
     header_pool: &mut FusedHeaderPool,
     chain_pool: &mut ChainPool,
     official_mw: &OfficialMwBindings,
+    jsx_ctx: &JsxContext,
 ) {
-    if let Some(last_code) = chain.last().and_then(|id| handler_code_map.get(id)) {
-        if let Some(inlined) = try_inline_dynamic_parts(last_code, &[]) {
-            if emit_inlined_response(
-                out,
-                "",
-                &inlined,
-                chain,
-                head_aware,
-                allow_non_options_mw,
-                handler_code_map,
-                header_pool,
-                official_mw,
-            ) {
-                return;
-            }
+    if let Some((inlined, mws)) = try_inline_chain(
+        chain,
+        &[],
+        allow_non_options_mw,
+        handler_code_map,
+        official_mw,
+        jsx_ctx,
+    ) {
+        if emit_inlined_response_with_mws(out, "", &inlined, &mws, head_aware, header_pool) {
+            return;
         }
     }
     emit_chain_return(
@@ -2976,12 +3224,14 @@ fn fuse_static_mws_headers(
     headers
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_fetch_function(
     out: &mut String,
     app: &AppIR,
     regex_map: &HashMap<String, usize>,
     handler_code_map: &HashMap<String, String>,
     features: &RuntimeFeatures,
+    jsx_ctx: &JsxContext,
     header_pool: &mut FusedHeaderPool,
     chain_pool: &mut ChainPool,
 ) {
@@ -3080,21 +3330,23 @@ fn emit_fetch_function(
                               header_pool: &mut FusedHeaderPool,
                               chain_pool: &mut ChainPool| {
         emit_trie(out, root, body_ind, &mut |buf, ind, route, params| {
-            if let Some(last_code) = handler_code_map.get(&route.chain[route.chain.len() - 1]) {
-                if let Some(inlined) = try_inline_dynamic_parts(last_code, params) {
-                    if emit_inlined_response(
-                        buf,
-                        ind,
-                        &inlined,
-                        &route.chain,
-                        route.head_aware,
-                        allow_non_options_mw,
-                        handler_code_map,
-                        header_pool,
-                        &official_mw,
-                    ) {
-                        return;
-                    }
+            if let Some((inlined, mws)) = try_inline_chain(
+                &route.chain,
+                params,
+                allow_non_options_mw,
+                handler_code_map,
+                &official_mw,
+                jsx_ctx,
+            ) {
+                if emit_inlined_response_with_mws(
+                    buf,
+                    ind,
+                    &inlined,
+                    &mws,
+                    route.head_aware,
+                    header_pool,
+                ) {
+                    return;
                 }
             }
             buf.push_str(&format!(
@@ -3179,6 +3431,7 @@ fn emit_fetch_function(
                             header_pool,
                             chain_pool,
                             &official_mw,
+                            jsx_ctx,
                         );
                     }
                 } else {
@@ -3198,6 +3451,7 @@ fn emit_fetch_function(
                             header_pool,
                             chain_pool,
                             &official_mw,
+                            jsx_ctx,
                         );
                     }
                     out.push_str(&format!("{body_ind}}}\n"));
@@ -3257,6 +3511,7 @@ fn emit_fetch_function(
                         header_pool,
                         chain_pool,
                         &official_mw,
+                        jsx_ctx,
                     );
                 }
                 out.push_str("        }\n");
@@ -3312,25 +3567,14 @@ fn emit_fetch_function(
         out.push_str("    if (__dynRes !== null) return __dynRes;\n");
     }
 
-    let fuse_404_mw = can_fuse_404_middlewares(app, handler_code_map, &official_mw);
+    let fuse_404_mw = can_fuse_404_middlewares(app, handler_code_map, &official_mw, jsx_ctx);
     let nf_head_suffix = if features.needs_head_helper { ", false" } else { "" };
     if global_mw_ids.is_empty() && app.middlewares.is_empty() {
         if app.not_found.is_none() {
             out.push_str("    return new Response(\"404 Not Found\", __NOT_FOUND_404);\n");
-        } else if let Some(nf_inlined) = can_inline_not_found(app) {
+        } else if let Some(nf_inlined) = can_inline_not_found(app, jsx_ctx) {
             // Optimization 30: Zero-context custom notFound handler inlining
-            let dummy_chain = vec!["__nf".to_string()];
-            emit_inlined_response(
-                out,
-                "    ",
-                &nf_inlined,
-                &dummy_chain,
-                false,
-                false,
-                handler_code_map,
-                header_pool,
-                &official_mw,
-            );
+            emit_inlined_response_with_mws(out, "    ", &nf_inlined, &[], false, header_pool);
         } else {
             out.push_str("    return __pyris_not_found(new __PyrisContext(request, pathname, env, executionCtx));\n");
         }
@@ -3416,19 +3660,8 @@ fn emit_fetch_function(
 
     if features.needs_fetch_try {
         out.push_str("  } catch (err) {\n");
-        if let Some(oe_inlined) = can_inline_on_error(app) {
-            let dummy_chain = vec!["__oe".to_string()];
-            emit_inlined_response(
-                out,
-                "    ",
-                &oe_inlined,
-                &dummy_chain,
-                false,
-                false,
-                handler_code_map,
-                header_pool,
-                &official_mw,
-            );
+        if let Some(oe_inlined) = can_inline_on_error(app, jsx_ctx) {
+            emit_inlined_response_with_mws(out, "    ", &oe_inlined, &[], false, header_pool);
         } else if features.needs_context {
             out.push_str("    return __pyris_on_error(err, new __PyrisContext(request, pathname, env, executionCtx));\n");
         } else {
@@ -3481,6 +3714,43 @@ function __pyris_jstr_dec(s) {
     if (c <= 92 && (c < 32 || c === 34 || c === 37 || c === 92)) return __pyris_jstr_dec_slow(s);
   }
   return '"' + s + '"';
+}
+"#);
+    }
+    if f.needs_hesc {
+        out.push_str(r#"
+function __pyris_hesc(s) {
+  if (typeof s !== "string") s = String(s);
+  let r = "", l = 0;
+  for (let i = 0, n = s.length; i < n; i++) {
+    const c = s.charCodeAt(i);
+    if (c > 62) continue;
+    let e;
+    if (c === 38) e = "&amp;";
+    else if (c === 60) e = "&lt;";
+    else if (c === 62) e = "&gt;";
+    else if (c === 34) e = "&quot;";
+    else if (c === 39) e = "&#39;";
+    else continue;
+    r += s.slice(l, i) + e;
+    l = i + 1;
+  }
+  return l === 0 ? s : (l < s.length ? r + s.slice(l) : r);
+}
+"#);
+    }
+    if f.needs_hchild {
+        out.push_str(r#"
+function __pyris_hchild(v) {
+  if (v == null || typeof v === "boolean") return "";
+  if (typeof v === "string") return __pyris_hesc(v);
+  if (typeof v === "number") return "" + v;
+  if (Array.isArray(v)) {
+    let r = "";
+    for (let i = 0; i < v.length; i++) r += __pyris_hchild(v[i]);
+    return r;
+  }
+  return String(v);
 }
 "#);
     }
