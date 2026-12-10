@@ -533,11 +533,11 @@ export default app;
         // Constant-folded ternary `true ? <u>on</u> : <s>off</s>`
         assert!(out.code.contains("<u>on</u>"));
         assert!(!out.code.contains("<s>off</s>"));
-        // `.map()` inlined directly into zero-closure `for` loop (and `__pyris_hmap` tree-shaken)
-        assert!(out.code.contains("for (let __i0 = 0, __a0 = ITEMS"));
+        // `.map()` inlined directly into zero-closure `for` loop with fused prefix (and `__pyris_hmap` tree-shaken)
+        assert!(out.code.contains("let __m0 = \"<ul>\"; for (let __i0 = 0, __a0 = ITEMS"));
         assert!(!out.code.contains("function __pyris_hmap"));
-        // CSE hoisted decoded param `__dp2` for repeated `isAdmin` checks
-        assert!(out.code.contains("const __dp2 = "));
+        // Adjacent same-condition ternaries (`isAdmin && <Tag/>` + `isAdmin ? <b> : <i>`) fused into 1 ternary!
+        assert!(out.code.contains("<em>ADM</em><b>yes</b>"));
         // Custom c.setRenderer fused to static HTML
         assert!(out.code.contains("<!doctype html><main><p>Hi</p></main>"));
         // jsxRenderer custom props fused with 1-pass __pyris_hesc_dec

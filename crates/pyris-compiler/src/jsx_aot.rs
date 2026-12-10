@@ -259,6 +259,11 @@ enum HtmlChunk {
     DynamicRaw(String),
     DynamicEscaped(String),
     DynamicChild(String),
+    Conditional {
+        cond: String,
+        cons: Vec<HtmlChunk>,
+        alt: Vec<HtmlChunk>,
+    },
 }
 
 impl JsxContext {
@@ -1585,15 +1590,14 @@ fn compile_child_expr(
                 inlined_components,
                 &mut alt_chunks,
             )?;
-            let cons_html = finalize_chunks(cons_chunks, HashSet::new());
-            let alt_html = finalize_chunks(alt_chunks, HashSet::new());
-            chunks.push(HtmlChunk::DynamicRaw(format!(
-                "({cond_js}) ? ({}) : ({})",
-                cons_html.js_expr, alt_html.js_expr
-            )));
+            chunks.push(HtmlChunk::Conditional {
+                cond: cond_js,
+                cons: cons_chunks,
+                alt: alt_chunks,
+            });
             Some(())
         }
-        // Round 9: Boolean-guaranteed logical AND `{cond && <JSX/>}`
+        // Round 9-11: Boolean-guaranteed logical AND `{cond && <JSX/>}` (fusible with adjacent ternaries)
         Expression::LogicalExpression(log) if log.operator == LogicalOperator::And => {
             let left_js = resolve_expr_with_env(&log.left, src, env)?;
             if let Some(b_val) = parse_boolean_literal_str(&left_js) {
@@ -1625,11 +1629,11 @@ fn compile_child_expr(
                     inlined_components,
                     &mut right_chunks,
                 )?;
-                let right_html = finalize_chunks(right_chunks, HashSet::new());
-                chunks.push(HtmlChunk::DynamicRaw(format!(
-                    "({left_js}) ? ({}) : \"\"",
-                    right_html.js_expr
-                )));
+                chunks.push(HtmlChunk::Conditional {
+                    cond: left_js,
+                    cons: right_chunks,
+                    alt: Vec::new(),
+                });
                 return Some(());
             }
             // Non-boolean left (could be `0` which renders `"0"` in Hono) -> fallback if right is JSX
@@ -2187,6 +2191,21 @@ fn finalize_chunks(
                     merged.push(HtmlChunk::Static(s));
                 }
             }
+            HtmlChunk::Conditional { cond, cons, alt } => {
+                if let Some(HtmlChunk::Conditional {
+                    cond: prev_cond,
+                    cons: prev_cons,
+                    alt: prev_alt,
+                }) = merged.last_mut()
+                {
+                    if prev_cond == &cond {
+                        prev_cons.extend(cons);
+                        prev_alt.extend(alt);
+                        continue;
+                    }
+                }
+                merged.push(HtmlChunk::Conditional { cond, cons, alt });
+            }
             other => merged.push(other),
         }
     }
@@ -2256,6 +2275,15 @@ fn finalize_chunks(
                 needs_hchild = true;
                 has_string_prefix = true;
                 parts.push(format!("__pyris_hchild({e})"));
+            }
+            HtmlChunk::Conditional { cond, cons, alt } => {
+                let cons_html = finalize_chunks(cons.clone(), HashSet::new());
+                let alt_html = finalize_chunks(alt.clone(), HashSet::new());
+                has_string_prefix = true;
+                parts.push(format!(
+                    "(({cond}) ? ({}) : ({}))",
+                    cons_html.js_expr, alt_html.js_expr
+                ));
             }
         }
     }

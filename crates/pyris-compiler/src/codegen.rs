@@ -2392,12 +2392,56 @@ fn inline_top_level_hmap_loops(body_expr: &mut String, preamble: &mut Vec<String
             1 => format!("const {} = {a_var}[{i_var}]; ", pnames[0]),
             _ => format!("const {} = {a_var}[{i_var}], {} = {i_var}; ", pnames[0], pnames[1]),
         };
+        // Round 11: Fuse a leading static string literal `"<ul ...>" + (__pyris_hmap(...))`
+        // directly into `let __m0 = "<ul ...>";` to eliminate an extra rope concatenation.
+        let seg = &wrapped[cursor..start];
+        let mut init_val = "\"\"".to_string();
+        let mut fused_prefix = false;
+        if idx == 0 {
+            let trimmed = seg.trim();
+            if let Some(lit_part) = trimmed.strip_suffix("+ (").or_else(|| trimmed.strip_suffix('+'))
+            {
+                let lit_trim = lit_part.trim();
+                if lit_trim.starts_with('"')
+                    && lit_trim.ends_with('"')
+                    && lit_trim.len() >= 2
+                    && {
+                        let b = lit_trim.as_bytes();
+                        let mut i = 1;
+                        let mut ok = true;
+                        while i < b.len() - 1 {
+                            if b[i] == b'\\' {
+                                i += 2;
+                                continue;
+                            }
+                            if b[i] == b'"' {
+                                ok = false;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        ok
+                    }
+                {
+                    // Also check if `(` was opened before `__pyris_hmap` and closed right after
+                    let had_open_paren = trimmed.ends_with("+ (");
+                    if !had_open_paren || wrapped[end..end_limit].starts_with(')') {
+                        init_val = lit_trim.to_string();
+                        fused_prefix = true;
+                        new_expr.push_str(&m_var);
+                        cursor = if had_open_paren { end + 1 } else { end };
+                    }
+                }
+            }
+        }
         preamble.push(format!(
-            "let {m_var} = \"\"; for (let {i_var} = 0, {a_var} = {arr_src}, {n_var} = {a_var}.length; {i_var} < {n_var}; {i_var}++) {{ {bind_stmt}{m_var} += {loop_body}; }}"
+            "let {m_var} = {init_val}; for (let {i_var} = 0, {a_var} = {arr_src}, {n_var} = {a_var}.length; {i_var} < {n_var}; {i_var}++) {{ {bind_stmt}{m_var} += {loop_body}; }}"
         ));
-        new_expr.push_str(&wrapped[cursor..start]);
-        new_expr.push_str(&m_var);
-        cursor = end;
+        if !fused_prefix {
+            new_expr.push_str(seg);
+            new_expr.push_str(&m_var);
+            cursor = end;
+        }
     }
     new_expr.push_str(&wrapped[cursor..end_limit]);
     *body_expr = new_expr;
@@ -3125,12 +3169,15 @@ fn try_compile_fast_json_template(js_expr: &str, safe_raw_vars: &HashSet<&str>) 
                 Some(())
             }
             _ if is_guaranteed_string(val, safe_raw_vars) => {
-                chunks.push(Chunk::Lit(std::mem::take(cur_lit)));
                 if let Some(inner_arg) = extract_decode_arg(val) {
                     let aspan = inner_arg.span();
                     let asrc = &wrapped[aspan.start as usize..aspan.end as usize];
+                    cur_lit.push('"');
+                    chunks.push(Chunk::Lit(std::mem::take(cur_lit)));
                     chunks.push(Chunk::Dyn(format!("__pyris_jstr_dec({asrc})")));
+                    cur_lit.push('"');
                 } else {
+                    chunks.push(Chunk::Lit(std::mem::take(cur_lit)));
                     chunks.push(Chunk::Dyn(format!("__pyris_jstr({vsrc})")));
                 }
                 *has_dyn = true;
@@ -4038,14 +4085,14 @@ function __pyris_jstr(s) {
         out.push_str(r#"
 function __pyris_jstr_dec_slow(s) {
   if (s.indexOf("%") !== -1) { try { s = decodeURIComponent(s); } catch {} }
-  return JSON.stringify(s);
+  return JSON.stringify(s).slice(1, -1);
 }
 function __pyris_jstr_dec(s) {
   for (let i = 0, n = s.length; i < n; i++) {
     const c = s.charCodeAt(i);
     if (c <= 92 && (c < 32 || c === 34 || c === 37 || c === 92)) return __pyris_jstr_dec_slow(s);
   }
-  return '"' + s + '"';
+  return s;
 }
 "#);
     }
