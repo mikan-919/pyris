@@ -28,7 +28,7 @@ pub struct AnalyzeResult {
 }
 
 /// Strip TypeScript types and JSX (if any) into clean ESM JavaScript using `oxc`.
-fn transpile_to_js(source: &str, filename: &str) -> Result<String, Vec<Diagnostic>> {
+pub(crate) fn transpile_to_js(source: &str, filename: &str) -> Result<String, Vec<Diagnostic>> {
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(filename).unwrap_or_else(|_| SourceType::ts());
 

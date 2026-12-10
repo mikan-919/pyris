@@ -571,4 +571,48 @@ export default app;
         // `raw("<i>ok</i>")` emitted unescaped
         assert!(out.code.contains("<i>ok</i>"));
     }
+
+    #[test]
+    fn round12_cross_file_jsx_component_aot_inlining_and_import_pruning() {
+        let dir = std::env::temp_dir().join(format!("pyris_r12_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let comp_path = dir.join("ui.tsx");
+        let entry_path = dir.join("index.tsx");
+
+        std::fs::write(
+            &comp_path,
+            r#"
+const Chip = ({ label }: { label: string }) => <span class="chip">{label}</span>;
+export const Card = ({ title, tag = "v1" }: { title: string; tag?: string }) => (
+  <article><h2>{title}</h2><Chip label={tag} /></article>
+);
+export default ({ children }: { children?: any }) => <main>{children}</main>;
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            &entry_path,
+            r#"
+import { Hono } from "hono";
+import Shell, { Card as MyCard } from "./ui";
+
+const app = new Hono();
+app.get("/p/:name", (c) => c.html(<Shell><MyCard title={c.req.param("name")} tag="aot" /></Shell>));
+export default app;
+"#,
+        )
+        .unwrap();
+
+        let out = compile_file(&entry_path, &CompileOptions::default()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Zero imports (neither `./ui` nor `hono/jsx/jsx-runtime`) and zero `__PyrisContext`!
+        assert!(!out.code.contains("./ui"), "code:\n{}", out.code);
+        assert!(!out.code.contains("hono/jsx/jsx-runtime"));
+        assert!(!out.code.contains("class __PyrisContext"));
+        assert!(out.code.contains("<main><article><h2>\" + __pyris_hesc_dec(__s1) + \"</h2><span class=\\\"chip\\\">aot</span></article></main>"));
+    }
 }

@@ -650,6 +650,7 @@ fn find_inlined_only_handlers(
 
 struct JsxPrunePlan {
     skipped_stmt_indices: HashSet<usize>,
+    skipped_import_indices: HashSet<usize>,
     skip_jsx_runtime_import: bool,
     skip_jsx_renderer_import: bool,
     skip_hono_html_import: bool,
@@ -664,6 +665,7 @@ fn compute_jsx_prune_plan(
     if !jsx_ctx.has_jsx() && jsx_ctx.jsx_renderer_ids.is_empty() && jsx_ctx.raw_fn_ids.is_empty() {
         return JsxPrunePlan {
             skipped_stmt_indices: HashSet::new(),
+            skipped_import_indices: HashSet::new(),
             skip_jsx_runtime_import: false,
             skip_jsx_renderer_import: false,
             skip_hono_html_import: false,
@@ -730,7 +732,7 @@ fn compute_jsx_prune_plan(
     loop {
         let mut changed = false;
         for (name, comp) in &jsx_ctx.components {
-            if live_comps.contains(name) {
+            if live_comps.contains(name) || comp.stmt_index >= app.passthrough_stmts.len() {
                 continue;
             }
             let stmt = &app.passthrough_stmts[comp.stmt_index];
@@ -773,14 +775,27 @@ fn compute_jsx_prune_plan(
     let skip_hono_html_import =
         (!jsx_ctx.html_tag_ids.is_empty() || !jsx_ctx.raw_fn_ids.is_empty()) && !hono_html_used;
 
-    let kept_imports_empty = app.passthrough_imports.iter().all(|imp| {
-        (skip_jsx_runtime_import && jsx_aot::is_jsx_runtime_import(imp))
+    let mut skipped_import_indices: HashSet<usize> = HashSet::new();
+    for (idx, imp) in app.passthrough_imports.iter().enumerate() {
+        if jsx_aot::is_prunable_imported_jsx_import(
+            imp,
+            &jsx_ctx.imported_component_locals,
+            &active_code,
+        ) {
+            skipped_import_indices.insert(idx);
+        }
+    }
+
+    let kept_imports_empty = app.passthrough_imports.iter().enumerate().all(|(idx, imp)| {
+        skipped_import_indices.contains(&idx)
+            || (skip_jsx_runtime_import && jsx_aot::is_jsx_runtime_import(imp))
             || (skip_jsx_renderer_import && jsx_aot::is_jsx_renderer_only_import(imp))
             || (skip_hono_html_import && jsx_aot::is_hono_html_only_import(imp))
     });
 
     JsxPrunePlan {
         skipped_stmt_indices,
+        skipped_import_indices,
         skip_jsx_runtime_import,
         skip_jsx_renderer_import,
         skip_hono_html_import,
@@ -817,9 +832,12 @@ pub fn generate_esm(app: &AppIR) -> String {
         prune.kept_imports_empty,
     );
 
-    // 1. Passthrough imports (pruning unused hono/jsx & hono/jsx-renderer imports)
+    // 1. Passthrough imports (pruning unused hono/jsx, hono/jsx-renderer, hono/html, and inlined cross-file JSX imports)
     let mut emitted_any_import = false;
-    for imp in &app.passthrough_imports {
+    for (idx, imp) in app.passthrough_imports.iter().enumerate() {
+        if prune.skipped_import_indices.contains(&idx) {
+            continue;
+        }
         if prune.skip_jsx_runtime_import && jsx_aot::is_jsx_runtime_import(imp) {
             continue;
         }

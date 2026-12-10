@@ -4,9 +4,11 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::analyzer::analyze_source_with_options;
+use crate::analyzer::{analyze_source_with_options, transpile_to_js};
 use crate::diagnostics::Diagnostic;
-use crate::ir::{AppIR, HandlerExpr, ImportedName, MiddlewareEntry, ModuleScope, RouteEntry};
+use crate::ir::{
+    AppIR, HandlerExpr, ImportedJsxModule, ImportedName, MiddlewareEntry, ModuleScope, RouteEntry,
+};
 use crate::path::{join_paths, parse_path};
 
 pub struct ProjectAnalyzeResult {
@@ -110,8 +112,10 @@ impl ProjectResolver {
                     }
                 }
 
-                // Merge any nested module scopes created by the sub-app
+                // Merge any nested module scopes & imported JSX modules created by the sub-app
                 app.module_scopes.extend(sub_app.module_scopes.drain(..));
+                app.imported_jsx_modules
+                    .extend(sub_app.imported_jsx_modules.drain(..));
 
                 // If the sub-app has local top-level statements (helpers/constants), wrap its
                 // own handlers in a lexically isolated IIFE ModuleScope to prevent collisions.
@@ -223,9 +227,100 @@ impl ProjectResolver {
             }
         }
 
+        // Round 12: Load relative `.tsx`/`.jsx` component modules referenced by passthrough imports
+        // so `jsx_aot` can inline cross-file JSX components at compile time.
+        let base_dir = file_path.parent().unwrap_or_else(|| Path::new("."));
+        let jsx_mods = collect_imported_jsx_modules(base_dir, &app.passthrough_imports);
+        app.imported_jsx_modules.extend(jsx_mods);
+
         self.visiting.pop();
         Ok(app)
     }
+}
+
+/// Inspect relative passthrough imports (`./...`, `../...`) for PascalCase component bindings,
+/// resolve matching `.tsx`/`.jsx` files, and transpile them to ESM JS for AOT component inlining.
+fn collect_imported_jsx_modules(
+    base_dir: &Path,
+    passthrough_imports: &[String],
+) -> Vec<ImportedJsxModule> {
+    use oxc_allocator::Allocator;
+    use oxc_ast::ast::{ImportDeclarationSpecifier, ModuleExportName, Statement};
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+
+    let mut out = Vec::new();
+    for imp in passthrough_imports {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, imp, SourceType::mjs()).parse();
+        if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+            continue;
+        }
+        let Statement::ImportDeclaration(decl) = &parsed.program.body[0] else {
+            continue;
+        };
+        let Some(src) = decl.source.value.as_str() else {
+            continue;
+        };
+        if !src.starts_with("./") && !src.starts_with("../") {
+            continue;
+        }
+        let Some(specs) = &decl.specifiers else {
+            continue;
+        };
+        let mut bindings: Vec<(String, String)> = Vec::new();
+        for spec in specs {
+            match spec {
+                ImportDeclarationSpecifier::ImportSpecifier(named) => {
+                    let imported = match &named.imported {
+                        ModuleExportName::IdentifierName(id) => id.name.as_str(),
+                        ModuleExportName::IdentifierReference(id) => id.name.as_str(),
+                        ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or(""),
+                    };
+                    let local = named.local.name.as_str();
+                    if local.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                        bindings.push((imported.to_string(), local.to_string()));
+                    }
+                }
+                ImportDeclarationSpecifier::ImportDefaultSpecifier(def) => {
+                    let local = def.local.name.as_str();
+                    if local.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                        bindings.push(("default".to_string(), local.to_string()));
+                    }
+                }
+                ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => {}
+            }
+        }
+        if bindings.is_empty() {
+            continue;
+        }
+        let Some(resolved) = resolve_module_path(base_dir, src) else {
+            continue;
+        };
+        let ext = resolved
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
+        if !matches!(ext, "tsx" | "jsx" | "ts" | "js" | "mts" | "mjs") {
+            continue;
+        }
+        let Ok(file_src) = fs::read_to_string(&resolved) else {
+            continue;
+        };
+        let filename = resolved.to_string_lossy().to_string();
+        let Ok(js_source) = transpile_to_js(&file_src, &filename) else {
+            continue;
+        };
+        if !js_source.contains("hono/jsx") {
+            continue;
+        }
+        out.push(ImportedJsxModule {
+            import_source: src.to_string(),
+            js_source,
+            bindings,
+        });
+    }
+    out
 }
 
 /// Resolve a relative TypeScript/JavaScript import specifier against `base_dir`.

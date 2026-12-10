@@ -175,7 +175,7 @@ pub struct LocalComponent {
     pub stmt_index: usize,
 }
 
-/// Extracted JSX & `hono/html` runtime bindings + local components for an `AppIR`.
+/// Extracted JSX & `hono/html` runtime bindings + local/imported components for an `AppIR`.
 #[derive(Debug, Default, Clone)]
 pub struct JsxContext {
     pub jsx_fns: HashSet<String>,
@@ -184,6 +184,8 @@ pub struct JsxContext {
     pub html_tag_ids: HashSet<String>,
     pub raw_fn_ids: HashSet<String>,
     pub components: HashMap<String, LocalComponent>,
+    /// Local binding names of cross-file JSX components imported from relative modules.
+    pub imported_component_locals: HashSet<String>,
 }
 
 /// Result of AOT-compiling a JSX expression into a JS string expression.
@@ -315,14 +317,17 @@ impl JsxContext {
             }
         }
 
-        if ctx.jsx_fns.is_empty() {
-            return ctx;
+        if !ctx.jsx_fns.is_empty() {
+            for (idx, stmt_src) in app.passthrough_stmts.iter().enumerate() {
+                if let Some(comp) = extract_local_component(stmt_src, idx, &ctx.jsx_fns) {
+                    ctx.components.insert(comp.name.clone(), comp);
+                }
+            }
         }
 
-        for (idx, stmt_src) in app.passthrough_stmts.iter().enumerate() {
-            if let Some(comp) = extract_local_component(stmt_src, idx, &ctx.jsx_fns) {
-                ctx.components.insert(comp.name.clone(), comp);
-            }
+        // Round 12: Register verified self-contained cross-file JSX components
+        for ext_mod in &app.imported_jsx_modules {
+            register_imported_jsx_module(ext_mod, &mut ctx);
         }
 
         ctx
@@ -330,6 +335,345 @@ impl JsxContext {
 
     pub fn has_jsx(&self) -> bool {
         !self.jsx_fns.is_empty() || !self.html_tag_ids.is_empty()
+    }
+}
+
+/// Check if a relative component import can be completely tree-shaken because every imported
+/// binding was registered as an AOT-inlinable JSX component and is unused in `active_code`.
+pub fn is_prunable_imported_jsx_import(
+    import_stmt: &str,
+    imported_locals: &HashSet<String>,
+    active_code: &str,
+) -> bool {
+    if imported_locals.is_empty() {
+        return false;
+    }
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, import_stmt, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return false;
+    }
+    let Statement::ImportDeclaration(decl) = &parsed.program.body[0] else {
+        return false;
+    };
+    let Some(src) = decl.source.value.as_str() else {
+        return false;
+    };
+    if !src.starts_with("./") && !src.starts_with("../") {
+        return false;
+    }
+    let Some(specs) = &decl.specifiers else {
+        return false;
+    };
+    !specs.is_empty()
+        && specs.iter().all(|s| {
+            let local = match s {
+                ImportDeclarationSpecifier::ImportSpecifier(named) => named.local.name.as_str(),
+                ImportDeclarationSpecifier::ImportDefaultSpecifier(def) => def.local.name.as_str(),
+                ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => return false,
+            };
+            imported_locals.contains(local) && !contains_ident(active_code, local)
+        })
+}
+
+fn register_imported_jsx_module(ext_mod: &crate::ir::ImportedJsxModule, ctx: &mut JsxContext) {
+    use oxc_ast::ast::{Declaration, ExportDefaultDeclarationKind};
+
+    let src = &ext_mod.js_source;
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, src, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return;
+    }
+
+    let mut mod_jsx_fns = HashSet::new();
+    let mut mod_frag_ids = HashSet::new();
+    for stmt in &parsed.program.body {
+        let Statement::ImportDeclaration(decl) = stmt else {
+            continue;
+        };
+        let Some(imp_src) = decl.source.value.as_str() else {
+            continue;
+        };
+        if imp_src != "hono/jsx/jsx-runtime" && imp_src != "hono/jsx/jsx-dev-runtime" {
+            continue;
+        }
+        let Some(specs) = &decl.specifiers else {
+            continue;
+        };
+        for spec in specs {
+            let ImportDeclarationSpecifier::ImportSpecifier(named) = spec else {
+                continue;
+            };
+            let imported = match &named.imported {
+                ModuleExportName::IdentifierName(id) => id.name.as_str(),
+                ModuleExportName::IdentifierReference(id) => id.name.as_str(),
+                ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or(""),
+            };
+            let local = named.local.name.as_str().to_string();
+            if imported == "jsx" || imported == "jsxs" || imported == "jsxDEV" {
+                mod_jsx_fns.insert(local);
+            } else if imported == "Fragment" {
+                mod_frag_ids.insert(local);
+            }
+        }
+    }
+    if mod_jsx_fns.is_empty() {
+        return;
+    }
+
+    // Extract all local & exported pure JSX components in this module
+    let mut mod_components: HashMap<String, LocalComponent> = HashMap::new();
+    let mut exports_map: HashMap<String, String> = HashMap::new(); // exported_name -> internal_name
+
+    for stmt in &parsed.program.body {
+        match stmt {
+            Statement::VariableDeclaration(_) | Statement::FunctionDeclaration(_) => {
+                let sp = stmt.span();
+                let s_src = &src[sp.start as usize..sp.end as usize];
+                if let Some(comp) = extract_local_component(s_src, usize::MAX, &mod_jsx_fns) {
+                    mod_components.insert(comp.name.clone(), comp);
+                }
+            }
+            Statement::ExportDeclaration(ed) => {
+                let sp = match &ed.declaration {
+                    Declaration::VariableDeclaration(v) => v.span(),
+                    Declaration::FunctionDeclaration(f) => f.span(),
+                    _ => continue,
+                };
+                let d_src = &src[sp.start as usize..sp.end as usize];
+                if let Some(comp) = extract_local_component(d_src, usize::MAX, &mod_jsx_fns) {
+                    exports_map.insert(comp.name.clone(), comp.name.clone());
+                    mod_components.insert(comp.name.clone(), comp);
+                }
+            }
+            Statement::ExportNamedDeclaration(en) => {
+                for spec in &en.specifiers {
+                    let local = match &spec.local {
+                        ModuleExportName::IdentifierName(id) => id.name.as_str(),
+                        ModuleExportName::IdentifierReference(id) => id.name.as_str(),
+                        ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or(""),
+                    };
+                    let exported = match &spec.exported {
+                        ModuleExportName::IdentifierName(id) => id.name.as_str(),
+                        ModuleExportName::IdentifierReference(id) => id.name.as_str(),
+                        ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or(""),
+                    };
+                    exports_map.insert(exported.to_string(), local.to_string());
+                }
+            }
+            Statement::ExportDefaultDeclaration(ed) => match &ed.declaration {
+                ExportDefaultDeclarationKind::Identifier(id) => {
+                    exports_map.insert("default".to_string(), id.name.as_str().to_string());
+                }
+                ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                    let sp = f.span();
+                    let d_src = &src[sp.start as usize..sp.end as usize];
+                    let synthetic = if f.id.is_some() {
+                        d_src.to_string()
+                    } else {
+                        d_src.replacen("function", "function PyrisDefaultComp", 1)
+                    };
+                    if let Some(comp) =
+                        extract_local_component(&synthetic, usize::MAX, &mod_jsx_fns)
+                    {
+                        exports_map.insert("default".to_string(), comp.name.clone());
+                        mod_components.insert(comp.name.clone(), comp);
+                    }
+                }
+                other => {
+                    if let Some(expr) = other.as_expression() {
+                        let sp = expr.span();
+                        let e_src = &src[sp.start as usize..sp.end as usize];
+                        let synthetic = format!("const PyrisDefaultComp = {e_src};");
+                        if let Some(comp) =
+                            extract_local_component(&synthetic, usize::MAX, &mod_jsx_fns)
+                        {
+                            exports_map.insert("default".to_string(), comp.name.clone());
+                            mod_components.insert(comp.name.clone(), comp);
+                        }
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+
+    if mod_components.is_empty() {
+        return;
+    }
+
+    // Fixpoint check: keep only self-contained components whose free identifiers are
+    // bound props, JSX runtime fns, safe JS globals, or other verified components in this module.
+    let mut verified: HashSet<String> = HashSet::new();
+    for _ in 0..5 {
+        let prev_len = verified.len();
+        for (name, comp) in &mod_components {
+            if verified.contains(name) {
+                continue;
+            }
+            if is_component_self_contained(comp, &mod_jsx_fns, &mod_frag_ids, &verified) {
+                verified.insert(name.clone());
+            }
+        }
+        if verified.len() == prev_len {
+            break;
+        }
+    }
+
+    if verified.is_empty() {
+        return;
+    }
+
+    // Merge module's JSX runtime fns/fragments so inlined bodies compile cleanly
+    ctx.jsx_fns.extend(mod_jsx_fns);
+    ctx.fragment_ids.extend(mod_frag_ids);
+
+    let mut registered_any = false;
+    for (imported_name, local_name) in &ext_mod.bindings {
+        let Some(internal_name) = exports_map.get(imported_name) else {
+            continue;
+        };
+        if !verified.contains(internal_name) {
+            continue;
+        }
+        if let Some(comp) = mod_components.get(internal_name) {
+            if !ctx.components.contains_key(local_name) {
+                let mut cloned = comp.clone();
+                cloned.name = local_name.clone();
+                cloned.stmt_index = usize::MAX;
+                ctx.components.insert(local_name.clone(), cloned);
+                ctx.imported_component_locals.insert(local_name.clone());
+                registered_any = true;
+            }
+        }
+    }
+
+    // Also register verified internal helper components from this module (e.g. `Badge` called by `Card`)
+    if registered_any {
+        for name in &verified {
+            if !ctx.components.contains_key(name) {
+                if let Some(comp) = mod_components.get(name) {
+                    ctx.components.insert(name.clone(), comp.clone());
+                }
+            }
+        }
+    }
+}
+
+fn is_component_self_contained(
+    comp: &LocalComponent,
+    jsx_fns: &HashSet<String>,
+    frag_ids: &HashSet<String>,
+    verified_comps: &HashSet<String>,
+) -> bool {
+    let mut allowed: HashSet<&str> = HashSet::new();
+    for f in jsx_fns {
+        allowed.insert(f.as_str());
+    }
+    for f in frag_ids {
+        allowed.insert(f.as_str());
+    }
+    for c in verified_comps {
+        allowed.insert(c.as_str());
+    }
+    for g in ["undefined", "String", "Number", "Boolean", "Math", "JSON", "Array"] {
+        allowed.insert(g);
+    }
+    match &comp.param {
+        ComponentParam::None => {}
+        ComponentParam::SingleIdent(id) => {
+            allowed.insert(id.as_str());
+        }
+        ComponentParam::Destructured(bindings) => {
+            for (_, local, _) in bindings {
+                allowed.insert(local.as_str());
+            }
+        }
+    }
+
+    let wrapped = format!("({});", comp.body_expr);
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return false;
+    }
+    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+        return false;
+    };
+    expr_refs_only_allowed(&stmt.expression, &allowed)
+}
+
+fn expr_refs_only_allowed(expr: &Expression<'_>, allowed: &HashSet<&str>) -> bool {
+    match expr {
+        Expression::StringLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_) => true,
+        Expression::Identifier(id) => allowed.contains(id.name.as_str()),
+        Expression::ParenthesizedExpression(p) => expr_refs_only_allowed(&p.expression, allowed),
+        Expression::UnaryExpression(u) => expr_refs_only_allowed(&u.argument, allowed),
+        Expression::BinaryExpression(b) => {
+            expr_refs_only_allowed(&b.left, allowed) && expr_refs_only_allowed(&b.right, allowed)
+        }
+        Expression::LogicalExpression(l) => {
+            expr_refs_only_allowed(&l.left, allowed) && expr_refs_only_allowed(&l.right, allowed)
+        }
+        Expression::ConditionalExpression(c) => {
+            expr_refs_only_allowed(&c.test, allowed)
+                && expr_refs_only_allowed(&c.consequent, allowed)
+                && expr_refs_only_allowed(&c.alternate, allowed)
+        }
+        Expression::TemplateLiteral(t) => t
+            .expressions
+            .iter()
+            .all(|e| expr_refs_only_allowed(e, allowed)),
+        Expression::StaticMemberExpression(m) => expr_refs_only_allowed(&m.object, allowed),
+        Expression::ComputedMemberExpression(m) => {
+            expr_refs_only_allowed(&m.object, allowed)
+                && expr_refs_only_allowed(&m.expression, allowed)
+        }
+        Expression::CallExpression(c) => {
+            expr_refs_only_allowed(&c.callee, allowed)
+                && c.arguments
+                    .iter()
+                    .all(|a| a.as_expression().is_some_and(|e| expr_refs_only_allowed(e, allowed)))
+        }
+        Expression::ArrayExpression(arr) => arr.elements.iter().all(|el| match el {
+            ArrayExpressionElement::Elision(_) => true,
+            ArrayExpressionElement::SpreadElement(s) => expr_refs_only_allowed(&s.argument, allowed),
+            _ => el
+                .as_expression()
+                .is_some_and(|e| expr_refs_only_allowed(e, allowed)),
+        }),
+        Expression::ObjectExpression(obj) => obj.properties.iter().all(|p| match p {
+            ObjectPropertyKind::ObjectProperty(op) => {
+                let key_ok = match &op.key {
+                    PropertyKey::StaticIdentifier(_)
+                    | PropertyKey::StaticStringLiteral(_)
+                    | PropertyKey::StringLiteral(_)
+                    | PropertyKey::NumericLiteral(_) => true,
+                    other => other
+                        .as_expression()
+                        .is_some_and(|e| expr_refs_only_allowed(e, allowed)),
+                };
+                key_ok && expr_refs_only_allowed(&op.value, allowed)
+            }
+            ObjectPropertyKind::SpreadProperty(sp) => expr_refs_only_allowed(&sp.argument, allowed),
+            ObjectPropertyKind::MethodProperty(_) => false,
+        }),
+        Expression::ArrowFunctionExpression(arrow) if !arrow.r#async && arrow.params.rest.is_none() => {
+            let mut inner = allowed.clone();
+            for item in &arrow.params.items {
+                let BindingPattern::BindingIdentifier(id) = &item.pattern else {
+                    return false;
+                };
+                inner.insert(id.name.as_str());
+            }
+            extract_single_return_arrow(&arrow.body)
+                .is_some_and(|b| expr_refs_only_allowed(b, &inner))
+        }
+        _ => false,
     }
 }
 

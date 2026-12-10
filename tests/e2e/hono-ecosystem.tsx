@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { html, raw } from "hono/html";
 import { jsxRenderer } from "hono/jsx-renderer";
 import { streamSSE, streamText } from "hono/streaming";
+import PageShell, { UserCard as ImportedCard } from "./jsx-components";
 
 const TAGS = [
   { name: "alpha", active: true },
@@ -75,6 +76,13 @@ const app = new Hono()
   .get("/html/tpl/:name", (c) => {
     return c.html(
       html`<article><h1>${c.req.param("name")}</h1><p>${c.req.param("name")}</p>${raw("<b>raw</b>")}<ul>${TAGS.map((t) => html`<li>${t.name}</li>`)}</ul></article>`,
+    );
+  })
+  .get("/jsx/cross-file/:name", (c) => {
+    return c.html(
+      <PageShell title="Cross">
+        <ImportedCard name={c.req.param("name")} role="pro" />
+      </PageShell>,
     );
   })
   // 2. c.setRenderer() + c.render()

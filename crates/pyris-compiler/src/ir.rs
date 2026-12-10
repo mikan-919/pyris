@@ -119,6 +119,16 @@ pub enum ExportKind {
 }
 
 #[derive(Debug, Clone)]
+pub struct ImportedJsxModule {
+    /// Original relative import specifier (e.g. `"./components/ui"`).
+    pub import_source: String,
+    /// Transpiled ESM JavaScript of the imported component file (TSX -> `_jsx`/`_jsxs`).
+    pub js_source: String,
+    /// `(imported_name, local_name)` pairs (`imported_name == "default"` for default imports).
+    pub bindings: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
 pub struct AppIR {
     pub app_name: String,
     pub strict: bool,
@@ -133,6 +143,8 @@ pub struct AppIR {
     pub module_scopes: Vec<ModuleScope>,
     /// Cross-file `app.route(prefix, subApp)` calls pending resolution by the project loader.
     pub pending_route_imports: Vec<PendingRouteImport>,
+    /// Cross-file JSX component modules loaded for AOT component inlining.
+    pub imported_jsx_modules: Vec<ImportedJsxModule>,
     /// Runtime statements that dynamically mutate the Hono app (hybrid fallback tier).
     pub dynamic_stmts: Vec<String>,
     pub export_kind: ExportKind,
@@ -151,6 +163,7 @@ impl AppIR {
             passthrough_stmts: Vec::new(),
             module_scopes: Vec::new(),
             pending_route_imports: Vec::new(),
+            imported_jsx_modules: Vec::new(),
             dynamic_stmts: Vec::new(),
             export_kind: ExportKind::None,
         }

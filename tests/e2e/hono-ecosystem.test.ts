@@ -82,6 +82,16 @@ describe("Pyris Ecosystem: hono/jsx, hono/streaming & hono/client", () => {
     );
   });
 
+  test("cross-file JSX components (default + aliased named + internal helper) inline AOT and prune imports", async () => {
+    const res = await app.request("/jsx/cross-file/Mikan%3C1%3E");
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(
+      '<main data-title="Cross"><div class="content"><div class="user-card"><h3>Mikan&lt;1&gt;</h3><span class="pill">pro</span></div></div></main>',
+    );
+    const compiled = await Bun.file(new URL("./dist/hono-ecosystem.js", import.meta.url)).text();
+    expect(compiled).not.toContain("./jsx-components");
+  });
+
   test("hono/streaming streamText streams chunks", async () => {
     const res = await app.request("/stream/text");
     expect(res.status).toBe(200);
