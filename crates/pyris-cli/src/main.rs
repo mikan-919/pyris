@@ -91,31 +91,44 @@ fn run_build(args: &[String]) {
     };
 
     let options = CompileOptions { strict, minify, sourcemap };
-    let ok = build_once(&entry_path, out_path.as_deref(), &options, inspect, json_output);
+    let initial_deps = build_once(&entry_path, out_path.as_deref(), &options, inspect, json_output);
     if !watch {
-        if !ok {
+        if initial_deps.is_none() {
             process::exit(1);
         }
         return;
     }
 
+    let mut tracked_deps = initial_deps.unwrap_or_default();
     let watch_root = entry_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
-    println!(
-        "pyris: watching `{}` for changes (Ctrl+C to stop)...",
-        watch_root.display()
-    );
+    let ext_count = count_external_deps(&watch_root, &tracked_deps);
+    if ext_count > 0 {
+        println!(
+            "pyris: watching `{}` (+{ext_count} external dependencies) for changes (Ctrl+C to stop)...",
+            watch_root.display()
+        );
+    } else {
+        println!(
+            "pyris: watching `{}` for changes (Ctrl+C to stop)...",
+            watch_root.display()
+        );
+    }
 
-    let mut prev = snapshot_mtimes(&watch_root);
+    let mut prev = snapshot_mtimes_with_deps(&watch_root, &tracked_deps);
     loop {
         thread::sleep(Duration::from_millis(200));
-        let next = snapshot_mtimes(&watch_root);
+        let next = snapshot_mtimes_with_deps(&watch_root, &tracked_deps);
         if next != prev {
-            prev = next;
-            let _ = build_once(&entry_path, out_path.as_deref(), &options, inspect, json_output);
+            if let Some(new_deps) =
+                build_once(&entry_path, out_path.as_deref(), &options, inspect, json_output)
+            {
+                tracked_deps = new_deps;
+            }
+            prev = snapshot_mtimes_with_deps(&watch_root, &tracked_deps);
         }
     }
 }
@@ -146,7 +159,7 @@ fn build_once(
     options: &CompileOptions,
     inspect: bool,
     json_output: bool,
-) -> bool {
+) -> Option<Vec<PathBuf>> {
     match compile_file(entry_path, options) {
         Ok(result) => {
             if json_output {
@@ -167,7 +180,7 @@ fn build_once(
                     deps_json.join(","),
                     diags_json.join(",")
                 );
-                return true;
+                return Some(result.dependencies);
             }
 
             for diag in &result.diagnostics {
@@ -203,7 +216,7 @@ fn build_once(
                                 "error: failed to create output directory `{}`: {err}",
                                 parent.display()
                             );
-                            return false;
+                            return None;
                         }
                     }
                 }
@@ -218,13 +231,13 @@ fn build_once(
                     let map_path = out.with_file_name(&map_filename);
                     if let Err(err) = fs::write(&map_path, map_json) {
                         eprintln!("error: failed to write `{}`: {err}", map_path.display());
-                        return false;
+                        return None;
                     }
                     final_code.push_str(&format!("\n//# sourceMappingURL={map_filename}\n"));
                 }
                 if let Err(err) = fs::write(out, &final_code) {
                     eprintln!("error: failed to write `{}`: {err}", out.display());
-                    return false;
+                    return None;
                 }
                 println!(
                     "pyris: compiled `{}` -> `{}` ({} routes, {} middlewares)",
@@ -236,13 +249,13 @@ fn build_once(
             } else if !inspect {
                 print!("{}", result.code);
             }
-            true
+            Some(result.dependencies)
         }
         Err(diags) => {
             for diag in diags {
                 eprintln!("{diag}");
             }
-            false
+            None
         }
     }
 }
@@ -251,6 +264,28 @@ fn snapshot_mtimes(root: &Path) -> HashMap<PathBuf, SystemTime> {
     let mut map = HashMap::new();
     collect_mtimes(root, &mut map);
     map
+}
+
+fn snapshot_mtimes_with_deps(root: &Path, deps: &[PathBuf]) -> HashMap<PathBuf, SystemTime> {
+    let mut map = snapshot_mtimes(root);
+    for dep in deps {
+        if let Ok(meta) = fs::metadata(dep) {
+            if let Ok(mtime) = meta.modified() {
+                map.insert(dep.clone(), mtime);
+            }
+        }
+    }
+    map
+}
+
+fn count_external_deps(watch_root: &Path, deps: &[PathBuf]) -> usize {
+    let canon_root = fs::canonicalize(watch_root).unwrap_or_else(|_| watch_root.to_path_buf());
+    deps.iter()
+        .filter(|dep| {
+            let canon_dep = fs::canonicalize(dep).unwrap_or_else(|_| (*dep).clone());
+            !canon_dep.starts_with(&canon_root)
+        })
+        .count()
 }
 
 fn collect_mtimes(dir: &Path, out: &mut HashMap<PathBuf, SystemTime>) {
@@ -375,49 +410,62 @@ if (typeof Bun !== "undefined") {{
     let runtime = detect_js_runtime();
     let mut child: Option<Child> = None;
 
-    if build_once(&entry_path, Some(&out_js), &options, false, false) {
-        child = spawn_dev_server(&runtime, &runner_js);
-    }
+    let mut tracked_deps = match build_once(&entry_path, Some(&out_js), &options, false, false) {
+        Some(deps) => {
+            child = spawn_dev_server(&runtime, &runner_js);
+            deps
+        }
+        None => Vec::new(),
+    };
 
     let watch_root = entry_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
-    println!(
-        "pyris dev: watching `{}` (Ctrl+C to stop)...",
-        watch_root.display()
-    );
+    let ext_count = count_external_deps(&watch_root, &tracked_deps);
+    if ext_count > 0 {
+        println!(
+            "pyris dev: watching `{}` (+{ext_count} external dependencies) (Ctrl+C to stop)...",
+            watch_root.display()
+        );
+    } else {
+        println!(
+            "pyris dev: watching `{}` (Ctrl+C to stop)...",
+            watch_root.display()
+        );
+    }
 
-    let mut prev = snapshot_dev_mtimes(&watch_root);
+    let mut prev = snapshot_dev_mtimes(&watch_root, &tracked_deps);
     loop {
         thread::sleep(Duration::from_millis(200));
-        let mut next = snapshot_dev_mtimes(&watch_root);
+        let mut next = snapshot_dev_mtimes(&watch_root, &tracked_deps);
         if next != prev {
             // Debounce rapid multi-file saves (150ms quiet window)
             loop {
                 thread::sleep(Duration::from_millis(150));
-                let settled = snapshot_dev_mtimes(&watch_root);
+                let settled = snapshot_dev_mtimes(&watch_root, &tracked_deps);
                 if settled == next {
                     break;
                 }
                 next = settled;
             }
-            prev = next;
             println!("pyris dev: change detected, rebuilding...");
-            if build_once(&entry_path, Some(&out_js), &options, false, false) {
+            if let Some(new_deps) = build_once(&entry_path, Some(&out_js), &options, false, false) {
+                tracked_deps = new_deps;
                 if let Some(mut c) = child.take() {
                     let _ = c.kill();
                     let _ = c.wait();
                 }
                 child = spawn_dev_server(&runtime, &runner_js);
             }
+            prev = snapshot_dev_mtimes(&watch_root, &tracked_deps);
         }
     }
 }
 
-fn snapshot_dev_mtimes(watch_root: &Path) -> HashMap<PathBuf, SystemTime> {
-    let mut map = snapshot_mtimes(watch_root);
+fn snapshot_dev_mtimes(watch_root: &Path, deps: &[PathBuf]) -> HashMap<PathBuf, SystemTime> {
+    let mut map = snapshot_mtimes_with_deps(watch_root, deps);
     let dotenv = Path::new(".env");
     if let Ok(meta) = fs::metadata(dotenv) {
         if let Ok(mtime) = meta.modified() {
@@ -480,5 +528,82 @@ fn spawn_dev_server(runtime: &str, runner_js: &Path) -> Option<Child> {
             eprintln!("error: failed to start dev server with `{runtime}`: {err}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn snapshot_mtimes_with_deps_tracks_out_of_tree_files() {
+        let base = env::temp_dir().join(format!(
+            "pyris_cli_watch_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let app_dir = base.join("app");
+        let shared_dir = base.join("shared");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+
+        let entry = app_dir.join("index.tsx");
+        let shared_component = shared_dir.join("badge.tsx");
+        fs::write(
+            &shared_component,
+            "export const Badge = ({ label }: { label: string }) => <span>{label}</span>;\n",
+        )
+        .unwrap();
+        fs::write(
+            &entry,
+            r#"import { Hono } from "hono";
+import { Badge } from "../shared/badge";
+const app = new Hono();
+app.get("/", (c) => c.html(<Badge label="hi" />));
+export default app;
+"#,
+        )
+        .unwrap();
+
+        let compiled = compile_file(&entry, &CompileOptions::default()).expect("compile failed");
+        let canon_shared = fs::canonicalize(&shared_component).unwrap();
+        assert!(
+            compiled.dependencies.iter().any(|d| {
+                fs::canonicalize(d).map(|c| c == canon_shared).unwrap_or(false)
+            }),
+            "expected compiler dependencies to include out-of-tree JSX component: {:?}",
+            compiled.dependencies
+        );
+        assert_eq!(count_external_deps(&app_dir, &compiled.dependencies), 1);
+
+        let root_only = snapshot_mtimes(&app_dir);
+        assert!(
+            !root_only.keys().any(|k| {
+                fs::canonicalize(k).map(|c| c == canon_shared).unwrap_or(false)
+            }),
+            "root-only snapshot should not contain out-of-tree file"
+        );
+
+        let snap1 = snapshot_mtimes_with_deps(&app_dir, &compiled.dependencies);
+        assert!(
+            snap1.keys().any(|k| {
+                fs::canonicalize(k).map(|c| c == canon_shared).unwrap_or(false)
+            }),
+            "dependency-aware snapshot must track out-of-tree file"
+        );
+
+        // Bump mtime of the out-of-tree dependency and verify change detection
+        let bumped = SystemTime::now() + Duration::from_secs(5);
+        let file = fs::File::options().write(true).open(&shared_component).unwrap();
+        file.set_modified(bumped).unwrap();
+
+        let snap2 = snapshot_mtimes_with_deps(&app_dir, &compiled.dependencies);
+        assert_ne!(snap1, snap2, "out-of-tree dependency edit must invalidate snapshot");
+
+        // Ensure deterministic mtime comparison doesn't depend on sub-second sleep
+        assert!(snap2.values().any(|t| *t > UNIX_EPOCH));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
