@@ -144,4 +144,35 @@ describe("Pyris Ecosystem: hono/jsx, hono/streaming & hono/client", () => {
     expect(sumRes.status).toBe(201);
     expect(await sumRes.json()).toEqual({ sum: 42 });
   });
+
+  test("Round 17 JSX AOT: early if-return, spread props, and .filter().map() single-loop fusion", async () => {
+    // Early return null
+    const empty = await app.request("/jsx/r17/badge");
+    expect(empty.status).toBe(200);
+    expect(await empty.text()).toBe("");
+
+    // Early return JSX
+    const err = await app.request("/jsx/r17/badge?s=err");
+    expect(await err.text()).toBe('<span class="err">ERR</span>');
+
+    // Spread props + default value when label is undefined
+    const def = await app.request("/jsx/r17/badge?s=live");
+    expect(await def.text()).toBe('<span class="ok">LIVE:ok</span>');
+
+    // Spread props with explicit value
+    const custom = await app.request("/jsx/r17/badge?s=live&l=v2");
+    expect(await custom.text()).toBe('<span class="ok">LIVE:v2</span>');
+
+    // Static override after spread
+    const pinned = await app.request("/jsx/r17/badge-pinned?s=go");
+    expect(await pinned.text()).toBe('<span class="ok">GO:pinned</span>');
+
+    // .filter().map() single-loop fusion with XSS escaping
+    const list = await app.request("/jsx/r17/filter-map");
+    expect(await list.text()).toBe("<ul><li>alpha</li><li>gamma&lt;1&gt;</li></ul>");
+
+    const compiled = await Bun.file(new URL("./dist/hono-ecosystem.js", import.meta.url)).text();
+    expect(compiled).not.toContain("filterItems.filter(");
+    expect(compiled).not.toContain("const GuardBadge =");
+  });
 });

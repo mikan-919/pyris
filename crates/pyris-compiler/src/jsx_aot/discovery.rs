@@ -432,6 +432,16 @@ fn is_component_self_contained(
                     return false;
                 }
             }
+            ComponentStmt::IfReturn {
+                cond_expr,
+                ret_expr,
+            } => {
+                if !check_expr_str(cond_expr, &allowed, comp.is_async)
+                    || !check_expr_str(ret_expr, &allowed, comp.is_async)
+                {
+                    return false;
+                }
+            }
         }
     }
 
@@ -648,6 +658,36 @@ fn extract_component_body(
                 leading_stmts.push(ComponentStmt::AwaitExpr(
                     stmt_src[sp.start as usize..sp.end as usize].to_string(),
                 ));
+            }
+            Statement::IfStatement(if_stmt) if if_stmt.alternate.is_none() => {
+                let ret_arg = match &if_stmt.consequent {
+                    Statement::ReturnStatement(rs) => rs.argument.as_ref()?,
+                    Statement::BlockStatement(blk) if blk.body.len() == 1 => {
+                        let Statement::ReturnStatement(rs) = &blk.body[0] else {
+                            return None;
+                        };
+                        rs.argument.as_ref()?
+                    }
+                    _ => return None,
+                };
+                let ret_node = unwrap_parens(ret_arg);
+                let is_valid_early = is_jsx_call(ret_node, jsx_fns)
+                    || matches!(
+                        ret_node,
+                        Expression::NullLiteral(_)
+                            | Expression::BooleanLiteral(_)
+                            | Expression::StringLiteral(_)
+                    )
+                    || matches!(ret_node, Expression::Identifier(id) if id.name.as_str() == "undefined");
+                if !is_valid_early {
+                    return None;
+                }
+                let cond_sp = if_stmt.test.span();
+                let ret_sp = ret_node.span();
+                leading_stmts.push(ComponentStmt::IfReturn {
+                    cond_expr: stmt_src[cond_sp.start as usize..cond_sp.end as usize].to_string(),
+                    ret_expr: stmt_src[ret_sp.start as usize..ret_sp.end as usize].to_string(),
+                });
             }
             _ => return None,
         }

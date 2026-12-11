@@ -171,6 +171,7 @@ pub enum ComponentParam {
 pub enum ComponentStmt {
     Const { name: String, init_expr: String },
     AwaitExpr(String),
+    IfReturn { cond_expr: String, ret_expr: String },
 }
 
 /// A local or imported function component eligible for AOT inlining.

@@ -31,6 +31,19 @@ const AsyncCard = async ({ title }: { title: string }) => {
   return <section data-async="true">{title}</section>;
 };
 
+const GuardBadge = ({ status, label = "ok" }: { status: string; label?: string }) => {
+  if (!status) return null;
+  if (status === "err") return <span class="err">ERR</span>;
+  const upper = status.toUpperCase();
+  return <span class="ok">{upper}:{label}</span>;
+};
+
+const filterItems = [
+  { name: "alpha", active: true },
+  { name: "beta", active: false },
+  { name: "gamma<1>", active: true },
+];
+
 const app = new Hono()
   // 1. hono/jsx direct SSR & async component
   .get("/jsx/hello/:name", (c) => {
@@ -143,7 +156,19 @@ const app = new Hono()
   .post("/rpc/sum", async (c) => {
     const body = (await c.req.json()) as { a: number; b: number };
     return c.json({ sum: body.a + body.b }, 201);
-  });
+  })
+  // 6. Round 17 JSX AOT: early `if` return, `<Comp {...props} />`, and `.filter().map()` fusion
+  .get("/jsx/r17/badge", (c) => {
+    const props = { status: c.req.query("s") ?? "", label: c.req.query("l") };
+    return c.html(<GuardBadge {...props} />);
+  })
+  .get("/jsx/r17/badge-pinned", (c) => {
+    const props = { status: c.req.query("s") ?? "ready", label: "ignored" };
+    return c.html(<GuardBadge {...props} label="pinned" />);
+  })
+  .get("/jsx/r17/filter-map", (c) =>
+    c.html(<ul>{filterItems.filter((x) => x.active).map((it) => <li>{it.name}</li>)}</ul>)
+  );
 
 export type AppType = typeof app;
 export default app;

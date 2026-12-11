@@ -201,65 +201,209 @@ fn compile_jsx_call(
                 return None;
             };
 
-            let mut caller_props: HashMap<String, BoundProp> = HashMap::new();
+            enum PropItem {
+                Explicit(String, BoundProp),
+                Spread(String),
+            }
+
+            let mut prop_items: Vec<PropItem> = Vec::with_capacity(obj.properties.len());
+            let mut has_dynamic_spread = false;
             for prop in &obj.properties {
-                let ObjectPropertyKind::ObjectProperty(p) = prop else {
-                    return None;
-                };
-                let key = prop_key_name(&p.key)?;
-                if key == "key" {
-                    continue;
-                }
-                let val_expr = unwrap_parens(&p.value);
-                if key == "children" {
-                    let mut child_chunks = Vec::new();
-                    if compile_child_expr(
-                        val_expr,
-                        src,
-                        ctx,
-                        safe_raw_vars,
-                        env,
-                        depth + 1,
-                        visiting,
-                        inlined_components,
-                        &mut child_chunks,
-                    )
-                    .is_some()
-                    {
-                        let compiled_child = finalize_chunks(child_chunks, HashSet::new());
-                        caller_props.insert(key, BoundProp::CompiledRawHtml(compiled_child));
-                        continue;
+                match prop {
+                    ObjectPropertyKind::ObjectProperty(p) => {
+                        let key = prop_key_name(&p.key)?;
+                        if key == "key" {
+                            continue;
+                        }
+                        let val_expr = unwrap_parens(&p.value);
+                        if key == "children" {
+                            let mut child_chunks = Vec::new();
+                            if compile_child_expr(
+                                val_expr,
+                                src,
+                                ctx,
+                                safe_raw_vars,
+                                env,
+                                depth + 1,
+                                visiting,
+                                inlined_components,
+                                &mut child_chunks,
+                            )
+                            .is_some()
+                            {
+                                let compiled_child = finalize_chunks(child_chunks, HashSet::new());
+                                prop_items.push(PropItem::Explicit(
+                                    key,
+                                    BoundProp::CompiledRawHtml(compiled_child),
+                                ));
+                                continue;
+                            }
+                        }
+                        let resolved_expr = resolve_expr_with_env(val_expr, src, env)?;
+                        prop_items.push(PropItem::Explicit(key, BoundProp::Expr(resolved_expr)));
                     }
+                    ObjectPropertyKind::SpreadProperty(sp) => {
+                        let sp_arg = unwrap_parens(&sp.argument);
+                        // Flatten inline object literal spreads (`<Comp {...{ a: 1 }} />`) statically
+                        if let Expression::ObjectExpression(inner_obj) = sp_arg {
+                            for inner_prop in &inner_obj.properties {
+                                let ObjectPropertyKind::ObjectProperty(ip) = inner_prop else {
+                                    let resolved_spread = resolve_expr_with_env(sp_arg, src, env)?;
+                                    prop_items.push(PropItem::Spread(resolved_spread));
+                                    has_dynamic_spread = true;
+                                    break;
+                                };
+                                let key = prop_key_name(&ip.key)?;
+                                if key == "key" {
+                                    continue;
+                                }
+                                let resolved_expr =
+                                    resolve_expr_with_env(unwrap_parens(&ip.value), src, env)?;
+                                prop_items
+                                    .push(PropItem::Explicit(key, BoundProp::Expr(resolved_expr)));
+                            }
+                        } else {
+                            let resolved_spread = resolve_expr_with_env(sp_arg, src, env)?;
+                            prop_items.push(PropItem::Spread(resolved_spread));
+                            has_dynamic_spread = true;
+                        }
+                    }
+                    ObjectPropertyKind::MethodProperty(_) => return None,
                 }
-                let resolved_expr = resolve_expr_with_env(val_expr, src, env)?;
-                caller_props.insert(key, BoundProp::Expr(resolved_expr));
             }
 
             let mut comp_env: HashMap<String, BoundProp> = HashMap::new();
-            match &comp.param {
-                ComponentParam::None => {}
-                ComponentParam::SingleIdent(props_ident) => {
-                    for (k, v) in caller_props {
-                        comp_env.insert(format!("{props_ident}.{k}"), v);
+            let mut stmt_parts: Vec<String> = Vec::new();
+
+            if !has_dynamic_spread {
+                let mut caller_props: HashMap<String, BoundProp> = HashMap::new();
+                for item in prop_items {
+                    if let PropItem::Explicit(k, v) = item {
+                        caller_props.insert(k, v);
                     }
                 }
-                ComponentParam::Destructured(bindings) => {
-                    for (prop_key, local_name, default_expr) in bindings {
-                        if let Some(v) = caller_props.get(prop_key) {
-                            comp_env.insert(local_name.clone(), v.clone());
-                        } else if let Some(def) = default_expr {
-                            comp_env.insert(local_name.clone(), BoundProp::Expr(def.clone()));
-                        } else {
-                            comp_env.insert(
-                                local_name.clone(),
-                                BoundProp::Expr("undefined".to_string()),
+                match &comp.param {
+                    ComponentParam::None => {}
+                    ComponentParam::SingleIdent(props_ident) => {
+                        for (k, v) in caller_props {
+                            comp_env.insert(format!("{props_ident}.{k}"), v);
+                        }
+                    }
+                    ComponentParam::Destructured(bindings) => {
+                        for (prop_key, local_name, default_expr) in bindings {
+                            if let Some(v) = caller_props.get(prop_key) {
+                                comp_env.insert(local_name.clone(), v.clone());
+                            } else if let Some(def) = default_expr {
+                                comp_env.insert(local_name.clone(), BoundProp::Expr(def.clone()));
+                            } else {
+                                comp_env.insert(
+                                    local_name.clone(),
+                                    BoundProp::Expr("undefined".to_string()),
+                                );
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Round 17: Dynamic spread props (`<Comp {...props} />`) with single-eval spread bindings
+                let mut spread_vars: Vec<(usize, String)> = Vec::new();
+                for (idx, item) in prop_items.iter().enumerate() {
+                    if let PropItem::Spread(expr) = item {
+                        let var_name = format!("__sp{depth}_{}", spread_vars.len());
+                        stmt_parts.push(format!("const {var_name} = ({expr});"));
+                        spread_vars.push((idx, var_name));
+                    }
+                }
+                let last_spread_idx = spread_vars.last().map(|(i, _)| *i).unwrap_or(0);
+                match &comp.param {
+                    ComponentParam::None => {}
+                    ComponentParam::SingleIdent(props_ident) => {
+                        let mut obj_fields: Vec<String> = Vec::new();
+                        let mut spread_cursor = 0usize;
+                        let mut trailing_children: Option<BoundProp> = None;
+                        for (idx, item) in prop_items.iter().enumerate() {
+                            match item {
+                                PropItem::Spread(_) => {
+                                    let var_name = &spread_vars[spread_cursor].1;
+                                    spread_cursor += 1;
+                                    obj_fields.push(format!("...{var_name}"));
+                                }
+                                PropItem::Explicit(k, BoundProp::Expr(e)) => {
+                                    obj_fields.push(format!("{k:?}: ({e})"));
+                                }
+                                PropItem::Explicit(k, BoundProp::CompiledRawHtml(ch)) => {
+                                    if k == "children" && idx > last_spread_idx {
+                                        trailing_children =
+                                            Some(BoundProp::CompiledRawHtml(ch.clone()));
+                                    } else {
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                        stmt_parts.push(format!(
+                            "const {props_ident} = {{ {} }};",
+                            obj_fields.join(", ")
+                        ));
+                        if let Some(ch) = trailing_children {
+                            comp_env.insert(format!("{props_ident}.children"), ch);
+                        }
+                    }
+                    ComponentParam::Destructured(bindings) => {
+                        for (prop_key, local_name, default_expr) in bindings {
+                            // Find latest explicit assignment for `prop_key`
+                            let last_explicit = prop_items.iter().enumerate().rev().find_map(
+                                |(idx, item)| match item {
+                                    PropItem::Explicit(k, v) if k == prop_key => Some((idx, v)),
+                                    _ => None,
+                                },
                             );
+                            if let Some((exp_idx, exp_val)) = last_explicit {
+                                if exp_idx > last_spread_idx {
+                                    // Explicit prop appears AFTER all spreads -> static bind!
+                                    comp_env.insert(local_name.clone(), exp_val.clone());
+                                    continue;
+                                }
+                            }
+                            // Otherwise build lookup from spreads after any earlier explicit prop
+                            let base_expr = match last_explicit {
+                                Some((_, BoundProp::Expr(e))) => Some((last_explicit.unwrap().0, e.clone())),
+                                Some((_, BoundProp::CompiledRawHtml(_))) => return None,
+                                None => None,
+                            };
+                            let relevant_spreads: Vec<&String> = spread_vars
+                                .iter()
+                                .filter(|(sp_idx, _)| base_expr.as_ref().is_none_or(|(ei, _)| sp_idx > ei))
+                                .map(|(_, v)| v)
+                                .collect();
+                            let lookup_expr = if base_expr.is_none() && relevant_spreads.len() == 1
+                            {
+                                format!("{}?.[{prop_key:?}]", relevant_spreads[0])
+                            } else {
+                                let mut acc = base_expr
+                                    .map(|(_, e)| format!("({e})"))
+                                    .unwrap_or_else(|| "undefined".to_string());
+                                for sp_var in relevant_spreads {
+                                    acc = format!(
+                                        "({sp_var} != null && Object.prototype.hasOwnProperty.call({sp_var}, {prop_key:?}) ? {sp_var}[{prop_key:?}] : {acc})"
+                                    );
+                                }
+                                acc
+                            };
+                            if let Some(def) = default_expr {
+                                let tmp = format!("__v{depth}_{local_name}");
+                                stmt_parts.push(format!(
+                                    "const {tmp} = {lookup_expr}; const {local_name} = {tmp} !== undefined ? {tmp} : ({def});"
+                                ));
+                            } else {
+                                stmt_parts.push(format!("const {local_name} = {lookup_expr};"));
+                            }
                         }
                     }
                 }
             }
 
-            if comp.leading_stmts.is_empty() && !comp.is_async {
+            if !has_dynamic_spread && comp.leading_stmts.is_empty() && !comp.is_async {
                 visiting.insert(comp_name.to_string());
                 let res = compile_jsx_str_into_chunks(
                     &comp.body_expr,
@@ -277,8 +421,9 @@ fn compile_jsx_call(
                 return Some(());
             }
 
-            // Round 14: Multi-statement (`const` / `await`) and/or `async` JSX component inlining via IIFE
-            let mut stmt_parts = Vec::with_capacity(comp.leading_stmts.len());
+            // Round 14 + Round 17: Multi-statement (`const` / `await` / early `if` return),
+            // dynamic spread props, and/or `async` JSX component inlining via IIFE
+            let mut any_async = comp.is_async;
             for stmt in &comp.leading_stmts {
                 match stmt {
                     ComponentStmt::Const { name, init_expr } => {
@@ -291,6 +436,47 @@ fn compile_jsx_call(
                         let resolved_expr =
                             resolve_expr_str_with_env(expr_src, &comp_env, true)?;
                         stmt_parts.push(format!("{resolved_expr};"));
+                    }
+                    ComponentStmt::IfReturn {
+                        cond_expr,
+                        ret_expr,
+                    } => {
+                        let resolved_cond =
+                            resolve_expr_str_with_env(cond_expr, &comp_env, comp.is_async)?;
+                        let trimmed_ret = ret_expr.trim();
+                        let ret_js = if matches!(
+                            trimmed_ret,
+                            "null" | "false" | "true" | "undefined"
+                        ) {
+                            "\"\"".to_string()
+                        } else if (trimmed_ret.starts_with('"') && trimmed_ret.ends_with('"'))
+                            || (trimmed_ret.starts_with('\'') && trimmed_ret.ends_with('\''))
+                        {
+                            let mut er_chunks = Vec::new();
+                            compile_dynamic_child_str(trimmed_ret, safe_raw_vars, &mut er_chunks);
+                            finalize_chunks(er_chunks, HashSet::new()).js_expr
+                        } else {
+                            let mut er_chunks = Vec::new();
+                            visiting.insert(comp_name.to_string());
+                            let er_res = compile_jsx_str_into_chunks(
+                                ret_expr,
+                                ctx,
+                                safe_raw_vars,
+                                &comp_env,
+                                depth + 1,
+                                visiting,
+                                inlined_components,
+                                &mut er_chunks,
+                            );
+                            visiting.remove(comp_name);
+                            er_res?;
+                            let er_compiled = finalize_chunks(er_chunks, HashSet::new());
+                            if er_compiled.is_async {
+                                any_async = true;
+                            }
+                            er_compiled.js_expr
+                        };
+                        stmt_parts.push(format!("if ({resolved_cond}) return {ret_js};"));
                     }
                 }
             }
@@ -310,7 +496,7 @@ fn compile_jsx_call(
             res?;
             let inner_compiled = finalize_chunks(inner_chunks, HashSet::new());
             let stmts = stmt_parts.join(" ");
-            if comp.is_async || inner_compiled.is_async {
+            if any_async || inner_compiled.is_async {
                 chunks.push(HtmlChunk::AsyncRaw(format!(
                     "(await (async () => {{ {stmts} return {}; }})())",
                     inner_compiled.js_expr
@@ -857,7 +1043,91 @@ fn try_compile_jsx_map_call(
         return None;
     }
 
-    let arr_js = resolve_expr_with_env(&mem.object, src, env)?;
+    // Round 17: Detect `items.filter(pred).map(fn)` and fuse into a single zero-allocation loop!
+    let mut fused_filter: Option<(String, Vec<String>, String)> = None;
+    if param_names.len() <= 1 {
+        if let Expression::CallExpression(filter_call) = unwrap_parens(&mem.object) {
+            if let Expression::StaticMemberExpression(f_mem) = &filter_call.callee {
+                if f_mem.property.name.as_str() == "filter" && filter_call.arguments.len() == 1 {
+                    if let Some(Expression::ArrowFunctionExpression(f_arrow)) = filter_call
+                        .arguments[0]
+                        .as_expression()
+                        .map(unwrap_parens)
+                    {
+                        if !f_arrow.r#async
+                            && f_arrow.params.rest.is_none()
+                            && !f_arrow.params.items.is_empty()
+                            && f_arrow.params.items.len() <= 2
+                        {
+                            let mut f_params = Vec::with_capacity(f_arrow.params.items.len());
+                            let mut all_ident = true;
+                            for item in &f_arrow.params.items {
+                                if let BindingPattern::BindingIdentifier(id) = &item.pattern {
+                                    f_params.push(id.name.as_str().to_string());
+                                } else {
+                                    all_ident = false;
+                                    break;
+                                }
+                            }
+                            if all_ident {
+                                if let Some(pred_expr) = extract_single_return_arrow(&f_arrow.body)
+                                {
+                                    if let Some(base_arr_js) =
+                                        resolve_expr_with_env(&f_mem.object, src, env)
+                                    {
+                                        // Use map's item param name if present, else filter's item param name
+                                        let loop_item = param_names
+                                            .first()
+                                            .cloned()
+                                            .unwrap_or_else(|| f_params[0].clone());
+                                        let mut loop_params = vec![loop_item.clone()];
+                                        let mut f_env = env.clone();
+                                        if f_params[0] != loop_item {
+                                            f_env.insert(
+                                                f_params[0].clone(),
+                                                BoundProp::Expr(loop_item.clone()),
+                                            );
+                                        } else {
+                                            f_env.remove(&f_params[0]);
+                                        }
+                                        if let Some(f_idx) = f_params.get(1) {
+                                            // Avoid colliding with loop_item
+                                            let idx_name = if f_idx == &loop_item {
+                                                "__fidx".to_string()
+                                            } else {
+                                                f_idx.clone()
+                                            };
+                                            if &idx_name != f_idx {
+                                                f_env.insert(
+                                                    f_idx.clone(),
+                                                    BoundProp::Expr(idx_name.clone()),
+                                                );
+                                            } else {
+                                                f_env.remove(f_idx);
+                                            }
+                                            loop_params.push(idx_name);
+                                        }
+                                        if let Some(pred_js) =
+                                            resolve_expr_with_env(pred_expr, src, &f_env)
+                                        {
+                                            fused_filter =
+                                                Some((base_arr_js, loop_params, pred_js));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let arr_js = if let Some((ref base_arr, _, _)) = fused_filter {
+        base_arr.clone()
+    } else {
+        resolve_expr_with_env(&mem.object, src, env)?
+    };
     let mut inner_env = env.clone();
     for p in &param_names {
         inner_env.remove(p);
@@ -899,6 +1169,13 @@ fn try_compile_jsx_map_call(
     let compiled_body = finalize_chunks(body_chunks, HashSet::new());
     if compiled_body.is_async {
         return None;
+    }
+    if let Some((_, loop_params, pred_js)) = fused_filter {
+        let params_str = loop_params.join(", ");
+        return Some(format!(
+            "__pyris_hmap({arr_js}, ({params_str}) => (({pred_js}) ? ({}) : \"\"))",
+            compiled_body.js_expr
+        ));
     }
     let params_str = param_names.join(", ");
     Some(format!(

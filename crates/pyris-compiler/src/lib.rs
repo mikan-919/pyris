@@ -830,4 +830,56 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round17_jsx_aot_early_return_filter_map_and_spread_props() {
+        let src = r#"
+import { Hono } from "hono";
+
+const StatusBadge = ({ status, label = "ok" }: { status: string; label?: string }) => {
+  if (!status) return null;
+  if (status === "error") return <span class="err">FAIL</span>;
+  const upper = status.toUpperCase();
+  return <span class="ok">{upper}:{label}</span>;
+};
+
+const app = new Hono();
+const items = [
+  { name: "alpha", active: true },
+  { name: "beta", active: false },
+  { name: "gamma", active: true },
+];
+
+app.get("/badge", (c) => {
+  const props = { status: c.req.query("s") ?? "", label: c.req.query("l") };
+  return c.html(<StatusBadge {...props} />);
+});
+
+app.get("/badge-override", (c) => {
+  const props = { status: c.req.query("s") ?? "ok", label: "ignored" };
+  return c.html(<StatusBadge {...props} label="pinned" />);
+});
+
+app.get("/list", (c) =>
+  c.html(<ul>{items.filter((x) => x.active).map((it) => <li>{it.name}</li>)}</ul>)
+);
+
+export default app;
+"#;
+        let out = compile_source(src, "app.tsx", &CompileOptions::default()).unwrap();
+        // Zero-Context, zero JSX runtime, zero StatusBadge definition left over
+        assert!(!out.code.contains("class __PyrisContext"), "code:\n{}", out.code);
+        assert!(!out.code.contains("hono/jsx"), "code:\n{}", out.code);
+        assert!(!out.code.contains("const StatusBadge ="), "code:\n{}", out.code);
+        // Early return `if` inside component IIFE
+        assert!(out.code.contains("if (!status) return \"\";"), "code:\n{}", out.code);
+        assert!(out.code.contains(r#"<span class=\"err\">FAIL</span>"#), "code:\n{}", out.code);
+        // Spread props single-eval binding & static override folding
+        assert!(out.code.contains("const __sp"), "code:\n{}", out.code);
+        assert!(out.code.contains(":pinned</span>"), "code:\n{}", out.code);
+        // `.filter().map()` fused into single loop with NO `.filter(` call!
+        assert!(!out.code.contains(".filter("), "code:\n{}", out.code);
+        assert!(out.code.contains("(it).active"), "code:\n{}", out.code);
+        assert!(out.code.contains("for (let __i0 = 0"), "code:\n{}", out.code);
+    }
 }
