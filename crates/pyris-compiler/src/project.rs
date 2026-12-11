@@ -239,88 +239,211 @@ impl ProjectResolver {
 }
 
 /// Inspect relative passthrough imports (`./...`, `../...`) for PascalCase component bindings,
-/// resolve matching `.tsx`/`.jsx` files, and transpile them to ESM JS for AOT component inlining.
+/// resolve matching `.tsx`/`.jsx` files (including transitive imports and barrel re-exports),
+/// and transpile them to ESM JS in post-order (dependencies before dependents) for AOT inlining.
 fn collect_imported_jsx_modules(
     base_dir: &Path,
     passthrough_imports: &[String],
 ) -> Vec<ImportedJsxModule> {
+    let mut out = Vec::new();
+    let mut visited = HashSet::<PathBuf>::new();
+    for imp in passthrough_imports {
+        let Some((src, bindings)) = parse_relative_component_import(imp) else {
+            continue;
+        };
+        load_jsx_module_recursive(base_dir, &src, bindings, true, &mut visited, &mut out);
+    }
+    out
+}
+
+fn parse_relative_component_import(imp: &str) -> Option<(String, Vec<(String, String)>)> {
     use oxc_allocator::Allocator;
     use oxc_ast::ast::{ImportDeclarationSpecifier, ModuleExportName, Statement};
     use oxc_parser::Parser;
     use oxc_span::SourceType;
 
-    let mut out = Vec::new();
-    for imp in passthrough_imports {
-        let allocator = Allocator::default();
-        let parsed = Parser::new(&allocator, imp, SourceType::mjs()).parse();
-        if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
-            continue;
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, imp, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return None;
+    }
+    let Statement::ImportDeclaration(decl) = &parsed.program.body[0] else {
+        return None;
+    };
+    let src = decl.source.value.as_str()?;
+    if !src.starts_with("./") && !src.starts_with("../") {
+        return None;
+    }
+    let specs = decl.specifiers.as_ref()?;
+    let mut bindings: Vec<(String, String)> = Vec::new();
+    for spec in specs {
+        match spec {
+            ImportDeclarationSpecifier::ImportSpecifier(named) => {
+                let imported = match &named.imported {
+                    ModuleExportName::IdentifierName(id) => id.name.as_str(),
+                    ModuleExportName::IdentifierReference(id) => id.name.as_str(),
+                    ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or(""),
+                };
+                let local = named.local.name.as_str();
+                if local.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                    bindings.push((imported.to_string(), local.to_string()));
+                }
+            }
+            ImportDeclarationSpecifier::ImportDefaultSpecifier(def) => {
+                let local = def.local.name.as_str();
+                if local.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                    bindings.push(("default".to_string(), local.to_string()));
+                }
+            }
+            ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => {}
         }
-        let Statement::ImportDeclaration(decl) = &parsed.program.body[0] else {
-            continue;
-        };
-        let Some(src) = decl.source.value.as_str() else {
-            continue;
-        };
-        if !src.starts_with("./") && !src.starts_with("../") {
-            continue;
-        }
-        let Some(specs) = &decl.specifiers else {
-            continue;
-        };
-        let mut bindings: Vec<(String, String)> = Vec::new();
-        for spec in specs {
-            match spec {
-                ImportDeclarationSpecifier::ImportSpecifier(named) => {
-                    let imported = match &named.imported {
+    }
+    if bindings.is_empty() {
+        None
+    } else {
+        Some((src.to_string(), bindings))
+    }
+}
+
+/// Extract child relative component imports & barrel re-exports from a transpiled JS module.
+fn extract_child_component_refs(js_source: &str) -> Vec<(String, Vec<(String, String)>)> {
+    use oxc_allocator::Allocator;
+    use oxc_ast::ast::{ImportDeclarationSpecifier, ModuleExportName, Statement};
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, js_source, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return Vec::new();
+    }
+    let mut refs = Vec::new();
+    for stmt in &parsed.program.body {
+        match stmt {
+            Statement::ImportDeclaration(decl) => {
+                let Some(src) = decl.source.value.as_str() else {
+                    continue;
+                };
+                if !src.starts_with("./") && !src.starts_with("../") {
+                    continue;
+                }
+                let Some(specs) = &decl.specifiers else {
+                    continue;
+                };
+                let mut bindings = Vec::new();
+                for spec in specs {
+                    match spec {
+                        ImportDeclarationSpecifier::ImportSpecifier(named) => {
+                            let imported = match &named.imported {
+                                ModuleExportName::IdentifierName(id) => id.name.as_str(),
+                                ModuleExportName::IdentifierReference(id) => id.name.as_str(),
+                                ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or(""),
+                            };
+                            let local = named.local.name.as_str();
+                            if local.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                                bindings.push((imported.to_string(), local.to_string()));
+                            }
+                        }
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(def) => {
+                            let local = def.local.name.as_str();
+                            if local.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                                bindings.push(("default".to_string(), local.to_string()));
+                            }
+                        }
+                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => {}
+                    }
+                }
+                if !bindings.is_empty() {
+                    refs.push((src.to_string(), bindings));
+                }
+            }
+            Statement::ExportFromDeclaration(ef) => {
+                let Some(src) = ef.source.value.as_str() else {
+                    continue;
+                };
+                if !src.starts_with("./") && !src.starts_with("../") {
+                    continue;
+                }
+                let mut bindings = Vec::new();
+                for spec in &ef.specifiers {
+                    let imported = match &spec.local {
                         ModuleExportName::IdentifierName(id) => id.name.as_str(),
                         ModuleExportName::IdentifierReference(id) => id.name.as_str(),
                         ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or(""),
                     };
-                    let local = named.local.name.as_str();
-                    if local.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-                        bindings.push((imported.to_string(), local.to_string()));
+                    let exported = match &spec.exported {
+                        ModuleExportName::IdentifierName(id) => id.name.as_str(),
+                        ModuleExportName::IdentifierReference(id) => id.name.as_str(),
+                        ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or(""),
+                    };
+                    if exported.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                        bindings.push((imported.to_string(), exported.to_string()));
                     }
                 }
-                ImportDeclarationSpecifier::ImportDefaultSpecifier(def) => {
-                    let local = def.local.name.as_str();
-                    if local.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-                        bindings.push(("default".to_string(), local.to_string()));
-                    }
+                if !bindings.is_empty() {
+                    refs.push((src.to_string(), bindings));
                 }
-                ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => {}
             }
+            _ => {}
         }
-        if bindings.is_empty() {
-            continue;
-        }
-        let Some(resolved) = resolve_module_path(base_dir, src) else {
-            continue;
-        };
-        let ext = resolved
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("");
-        if !matches!(ext, "tsx" | "jsx" | "ts" | "js" | "mts" | "mjs") {
-            continue;
-        }
-        let Ok(file_src) = fs::read_to_string(&resolved) else {
-            continue;
-        };
-        let filename = resolved.to_string_lossy().to_string();
-        let Ok(js_source) = transpile_to_js(&file_src, &filename) else {
-            continue;
-        };
-        if !js_source.contains("hono/jsx") {
-            continue;
-        }
-        out.push(ImportedJsxModule {
-            import_source: src.to_string(),
-            js_source,
-            bindings,
-        });
     }
-    out
+    refs
+}
+
+fn load_jsx_module_recursive(
+    base_dir: &Path,
+    specifier: &str,
+    bindings: Vec<(String, String)>,
+    is_direct_import: bool,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<ImportedJsxModule>,
+) {
+    let Some(resolved) = resolve_module_path(base_dir, specifier) else {
+        return;
+    };
+    let ext = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    if !matches!(ext, "tsx" | "jsx" | "ts" | "js" | "mts" | "mjs") {
+        return;
+    }
+    let canonical = fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+    let first_visit = visited.insert(canonical);
+    let Ok(file_src) = fs::read_to_string(&resolved) else {
+        return;
+    };
+    let filename = resolved.to_string_lossy().to_string();
+    let Ok(js_source) = transpile_to_js(&file_src, &filename) else {
+        return;
+    };
+
+    let child_refs = extract_child_component_refs(&js_source);
+    let has_jsx_or_reexports = js_source.contains("hono/jsx") || !child_refs.is_empty();
+    if !has_jsx_or_reexports {
+        return;
+    }
+
+    if first_visit {
+        let child_base = resolved.parent().unwrap_or_else(|| Path::new("."));
+        for (child_spec, child_bindings) in child_refs {
+            load_jsx_module_recursive(
+                child_base,
+                &child_spec,
+                child_bindings,
+                false,
+                visited,
+                out,
+            );
+        }
+    }
+
+    out.push(ImportedJsxModule {
+        import_source: specifier.to_string(),
+        js_source,
+        bindings,
+        is_direct_import,
+    });
 }
 
 /// Resolve a relative TypeScript/JavaScript import specifier against `base_dir`.

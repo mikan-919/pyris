@@ -228,7 +228,10 @@ fn can_inline_on_error(app: &AppIR, jsx_ctx: &JsxContext) -> Option<InlineRespon
     }
     let synthetic = format!("({}) => {body_src}", c_id.name.as_str());
     let inlined = try_inline_dynamic_parts_with_jsx(&synthetic, &[], jsx_ctx, None)?;
-    if !inlined.preamble.is_empty() || matches!(inlined.kind, InlineKind::RedirectDynamic) {
+    if inlined.is_async
+        || !inlined.preamble.is_empty()
+        || matches!(inlined.kind, InlineKind::RedirectDynamic)
+    {
         return None;
     }
     Some(inlined)
@@ -2412,7 +2415,7 @@ fn parse_inline_return_expr<'a>(
                     preamble,
                     early_returns: Vec::new(),
                     has_user_call: user_call,
-                    is_async: false,
+                    is_async: fused.is_async,
                 });
             }
             // Optimization 51 (Round 8-9): AOT-compile `hono/jsx` trees inside `c.html(<JSX>)`
@@ -2426,7 +2429,7 @@ fn parse_inline_return_expr<'a>(
                     preamble,
                     early_returns: Vec::new(),
                     has_user_call: user_call,
-                    is_async: false,
+                    is_async: compiled.is_async,
                 });
             }
             // Optimization 30: Allow arbitrary safe string expressions in `c.html(...)`
@@ -2675,9 +2678,10 @@ fn try_inline_dynamic_parts_with_jsx(
         has_early_returns,
     )?;
     let er_has_user = early_returns.iter().any(|e| e.res.has_user_call);
+    let er_is_async = early_returns.iter().any(|e| e.res.is_async);
     res.early_returns = early_returns;
     res.has_user_call = res.has_user_call || er_has_user;
-    res.is_async = is_async;
+    res.is_async = is_async || res.is_async || er_is_async;
     if res.early_returns.is_empty() && matches!(res.kind, InlineKind::Html | InlineKind::Text | InlineKind::Json) {
         optimize_inlined_body(&mut res.body_expr, &mut res.preamble);
     }

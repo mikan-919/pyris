@@ -92,6 +92,24 @@ describe("Pyris Ecosystem: hono/jsx, hono/streaming & hono/client", () => {
     expect(compiled).not.toContain("./jsx-components");
   });
 
+  test("transitive barrel re-export + multi-const + async cross-file JSX components inline AOT and prune imports", async () => {
+    const cardRes = await app.request("/jsx/barrel/Pyris%3Cv0.4%3E");
+    expect(cardRes.status).toBe(200);
+    expect(await cardRes.text()).toBe(
+      '<article class="barrel-card"><h4>[Pyris&lt;v0.4&gt;]</h4><span class="tag">AOT</span></article>',
+    );
+
+    const asyncRes = await app.request("/jsx/async-profile/mikan%3Cdev%3E");
+    expect(asyncRes.status).toBe(200);
+    expect(await asyncRes.text()).toBe(
+      '<div class="async-profile">User: MIKAN&lt;DEV&gt;</div>',
+    );
+
+    const compiled = await Bun.file(new URL("./dist/hono-ecosystem.js", import.meta.url)).text();
+    expect(compiled).not.toContain("./jsx-barrel");
+    expect(compiled).not.toContain("hono/jsx/jsx-runtime");
+  });
+
   test("hono/streaming streamText streams chunks", async () => {
     const res = await app.request("/stream/text");
     expect(res.status).toBe(200);

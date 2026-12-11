@@ -164,11 +164,22 @@ pub enum ComponentParam {
     Destructured(Vec<(String, String, Option<String>)>),
 }
 
-/// A local synchronous function component eligible for AOT inlining.
+/// A leading statement inside a multi-statement JSX component before `return <JSX>;`.
+#[derive(Debug, Clone)]
+pub enum ComponentStmt {
+    Const { name: String, init_expr: String },
+    AwaitExpr(String),
+}
+
+/// A local or imported function component eligible for AOT inlining.
 #[derive(Debug, Clone)]
 pub struct LocalComponent {
     pub name: String,
     pub param: ComponentParam,
+    /// Optional leading `const <ident> = <expr>;` or `await <expr>;` statements before `return <JSX>;`.
+    pub leading_stmts: Vec<ComponentStmt>,
+    /// True if the component is declared `async`.
+    pub is_async: bool,
     /// Raw JS expression of the returned JSX tree.
     pub body_expr: String,
     /// Index into `app.passthrough_stmts` where this component was declared.
@@ -205,6 +216,8 @@ pub struct CompiledHtml {
     pub needs_hmap: bool,
     /// Whether the compiled expression still invokes non-builtin user functions that may throw.
     pub has_user_call: bool,
+    /// Whether the compiled expression contains `await` (from an inlined `async` JSX component).
+    pub is_async: bool,
     /// Local component names that were inlined during this compilation.
     pub inlined_components: HashSet<String>,
     /// Underlying merged chunks for seamless layout/children fusion without nested parens.
@@ -227,6 +240,7 @@ impl CompiledHtml {
             needs_hchild: false,
             needs_hmap: false,
             has_user_call: false,
+            is_async: false,
             inlined_components: HashSet::new(),
             chunks,
         }
@@ -259,6 +273,8 @@ pub struct JsxRendererMw {
 enum HtmlChunk {
     Static(String),
     DynamicRaw(String),
+    /// Dynamic HTML expression containing `await` (from an inlined `async` JSX component).
+    AsyncRaw(String),
     DynamicEscaped(String),
     DynamicChild(String),
     Conditional {
@@ -388,41 +404,65 @@ fn register_imported_jsx_module(ext_mod: &crate::ir::ImportedJsxModule, ctx: &mu
 
     let mut mod_jsx_fns = HashSet::new();
     let mut mod_frag_ids = HashSet::new();
+    // Round 14: Seed `external_verified` with already-registered transitive child components
+    // imported by this module (registered earlier via post-order DFS in `project.rs`).
+    let mut external_verified: HashSet<String> = HashSet::new();
+    let mut has_barrel_reexports = false;
+
     for stmt in &parsed.program.body {
-        let Statement::ImportDeclaration(decl) = stmt else {
-            continue;
-        };
-        let Some(imp_src) = decl.source.value.as_str() else {
-            continue;
-        };
-        if imp_src != "hono/jsx/jsx-runtime" && imp_src != "hono/jsx/jsx-dev-runtime" {
-            continue;
-        }
-        let Some(specs) = &decl.specifiers else {
-            continue;
-        };
-        for spec in specs {
-            let ImportDeclarationSpecifier::ImportSpecifier(named) = spec else {
-                continue;
-            };
-            let imported = match &named.imported {
-                ModuleExportName::IdentifierName(id) => id.name.as_str(),
-                ModuleExportName::IdentifierReference(id) => id.name.as_str(),
-                ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or(""),
-            };
-            let local = named.local.name.as_str().to_string();
-            if imported == "jsx" || imported == "jsxs" || imported == "jsxDEV" {
-                mod_jsx_fns.insert(local);
-            } else if imported == "Fragment" {
-                mod_frag_ids.insert(local);
+        match stmt {
+            Statement::ImportDeclaration(decl) => {
+                let Some(imp_src) = decl.source.value.as_str() else {
+                    continue;
+                };
+                let Some(specs) = &decl.specifiers else {
+                    continue;
+                };
+                if imp_src == "hono/jsx/jsx-runtime" || imp_src == "hono/jsx/jsx-dev-runtime" {
+                    for spec in specs {
+                        let ImportDeclarationSpecifier::ImportSpecifier(named) = spec else {
+                            continue;
+                        };
+                        let imported = match &named.imported {
+                            ModuleExportName::IdentifierName(id) => id.name.as_str(),
+                            ModuleExportName::IdentifierReference(id) => id.name.as_str(),
+                            ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or(""),
+                        };
+                        let local = named.local.name.as_str().to_string();
+                        if imported == "jsx" || imported == "jsxs" || imported == "jsxDEV" {
+                            mod_jsx_fns.insert(local);
+                        } else if imported == "Fragment" {
+                            mod_frag_ids.insert(local);
+                        }
+                    }
+                } else if imp_src.starts_with("./") || imp_src.starts_with("../") {
+                    for spec in specs {
+                        let local = match spec {
+                            ImportDeclarationSpecifier::ImportSpecifier(named) => {
+                                named.local.name.as_str()
+                            }
+                            ImportDeclarationSpecifier::ImportDefaultSpecifier(def) => {
+                                def.local.name.as_str()
+                            }
+                            ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => continue,
+                        };
+                        if ctx.components.contains_key(local) {
+                            external_verified.insert(local.to_string());
+                        }
+                    }
+                }
             }
+            Statement::ExportFromDeclaration(_) => {
+                has_barrel_reexports = true;
+            }
+            _ => {}
         }
     }
-    if mod_jsx_fns.is_empty() {
+    if mod_jsx_fns.is_empty() && !has_barrel_reexports {
         return;
     }
 
-    // Extract all local & exported pure JSX components in this module
+    // Extract all local, exported, and barrel re-exported pure JSX components in this module
     let mut mod_components: HashMap<String, LocalComponent> = HashMap::new();
     let mut exports_map: HashMap<String, String> = HashMap::new(); // exported_name -> internal_name
 
@@ -445,6 +485,22 @@ fn register_imported_jsx_module(ext_mod: &crate::ir::ImportedJsxModule, ctx: &mu
                 if let Some(comp) = extract_local_component(d_src, usize::MAX, &mod_jsx_fns) {
                     exports_map.insert(comp.name.clone(), comp.name.clone());
                     mod_components.insert(comp.name.clone(), comp);
+                }
+            }
+            Statement::ExportFromDeclaration(ef) => {
+                // Round 14: Barrel re-export `export { Foo, Bar as Baz } from "./..."`.
+                // Post-order DFS already registered the child component under `exported`.
+                for spec in &ef.specifiers {
+                    let exported = match &spec.exported {
+                        ModuleExportName::IdentifierName(id) => id.name.as_str(),
+                        ModuleExportName::IdentifierReference(id) => id.name.as_str(),
+                        ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or(""),
+                    };
+                    if let Some(comp) = ctx.components.get(exported) {
+                        mod_components.insert(exported.to_string(), comp.clone());
+                        exports_map.insert(exported.to_string(), exported.to_string());
+                        external_verified.insert(exported.to_string());
+                    }
                 }
             }
             Statement::ExportNamedDeclaration(en) => {
@@ -504,8 +560,9 @@ fn register_imported_jsx_module(ext_mod: &crate::ir::ImportedJsxModule, ctx: &mu
     }
 
     // Fixpoint check: keep only self-contained components whose free identifiers are
-    // bound props, JSX runtime fns, safe JS globals, or other verified components in this module.
-    let mut verified: HashSet<String> = HashSet::new();
+    // bound props, JSX runtime fns, safe JS globals, already-verified transitive imports,
+    // or other verified components in this module.
+    let mut verified: HashSet<String> = external_verified;
     for _ in 0..5 {
         let prev_len = verified.len();
         for (name, comp) in &mod_components {
@@ -543,9 +600,11 @@ fn register_imported_jsx_module(ext_mod: &crate::ir::ImportedJsxModule, ctx: &mu
                 cloned.name = local_name.clone();
                 cloned.stmt_index = usize::MAX;
                 ctx.components.insert(local_name.clone(), cloned);
-                ctx.imported_component_locals.insert(local_name.clone());
-                registered_any = true;
             }
+            if ext_mod.is_direct_import {
+                ctx.imported_component_locals.insert(local_name.clone());
+            }
+            registered_any = true;
         }
     }
 
@@ -577,7 +636,16 @@ fn is_component_self_contained(
     for c in verified_comps {
         allowed.insert(c.as_str());
     }
-    for g in ["undefined", "String", "Number", "Boolean", "Math", "JSON", "Array"] {
+    for g in [
+        "undefined",
+        "String",
+        "Number",
+        "Boolean",
+        "Math",
+        "JSON",
+        "Array",
+        "Promise",
+    ] {
         allowed.insert(g);
     }
     match &comp.param {
@@ -592,59 +660,117 @@ fn is_component_self_contained(
         }
     }
 
-    let wrapped = format!("({});", comp.body_expr);
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
-    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
-        return false;
-    }
-    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
-        return false;
+    let check_expr_str = |expr_src: &str, allowed_set: &HashSet<&str>, allow_await: bool| -> bool {
+        let wrapped = if allow_await {
+            format!("async () => ({expr_src});")
+        } else {
+            format!("({expr_src});")
+        };
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+        if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+            return false;
+        }
+        let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+            return false;
+        };
+        let target_expr = if allow_await {
+            let Expression::ArrowFunctionExpression(arrow) = &stmt.expression else {
+                return false;
+            };
+            let Some(e) = arrow.body.as_expression() else {
+                return false;
+            };
+            e
+        } else {
+            &stmt.expression
+        };
+        expr_refs_only_allowed(target_expr, allowed_set, allow_await)
     };
-    expr_refs_only_allowed(&stmt.expression, &allowed)
+
+    for stmt in &comp.leading_stmts {
+        match stmt {
+            ComponentStmt::Const { name, init_expr } => {
+                if !check_expr_str(init_expr, &allowed, comp.is_async) {
+                    return false;
+                }
+                allowed.insert(name.as_str());
+            }
+            ComponentStmt::AwaitExpr(expr_src) => {
+                if !comp.is_async || !check_expr_str(expr_src, &allowed, true) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    check_expr_str(&comp.body_expr, &allowed, comp.is_async)
 }
 
-fn expr_refs_only_allowed(expr: &Expression<'_>, allowed: &HashSet<&str>) -> bool {
+fn expr_refs_only_allowed(
+    expr: &Expression<'_>,
+    allowed: &HashSet<&str>,
+    allow_await: bool,
+) -> bool {
     match expr {
         Expression::StringLiteral(_)
         | Expression::NumericLiteral(_)
         | Expression::BooleanLiteral(_)
         | Expression::NullLiteral(_) => true,
         Expression::Identifier(id) => allowed.contains(id.name.as_str()),
-        Expression::ParenthesizedExpression(p) => expr_refs_only_allowed(&p.expression, allowed),
-        Expression::UnaryExpression(u) => expr_refs_only_allowed(&u.argument, allowed),
+        Expression::ParenthesizedExpression(p) => {
+            expr_refs_only_allowed(&p.expression, allowed, allow_await)
+        }
+        Expression::UnaryExpression(u) => expr_refs_only_allowed(&u.argument, allowed, allow_await),
+        Expression::AwaitExpression(a) if allow_await => {
+            expr_refs_only_allowed(&a.argument, allowed, allow_await)
+        }
         Expression::BinaryExpression(b) => {
-            expr_refs_only_allowed(&b.left, allowed) && expr_refs_only_allowed(&b.right, allowed)
+            expr_refs_only_allowed(&b.left, allowed, allow_await)
+                && expr_refs_only_allowed(&b.right, allowed, allow_await)
         }
         Expression::LogicalExpression(l) => {
-            expr_refs_only_allowed(&l.left, allowed) && expr_refs_only_allowed(&l.right, allowed)
+            expr_refs_only_allowed(&l.left, allowed, allow_await)
+                && expr_refs_only_allowed(&l.right, allowed, allow_await)
         }
         Expression::ConditionalExpression(c) => {
-            expr_refs_only_allowed(&c.test, allowed)
-                && expr_refs_only_allowed(&c.consequent, allowed)
-                && expr_refs_only_allowed(&c.alternate, allowed)
+            expr_refs_only_allowed(&c.test, allowed, allow_await)
+                && expr_refs_only_allowed(&c.consequent, allowed, allow_await)
+                && expr_refs_only_allowed(&c.alternate, allowed, allow_await)
         }
         Expression::TemplateLiteral(t) => t
             .expressions
             .iter()
-            .all(|e| expr_refs_only_allowed(e, allowed)),
-        Expression::StaticMemberExpression(m) => expr_refs_only_allowed(&m.object, allowed),
+            .all(|e| expr_refs_only_allowed(e, allowed, allow_await)),
+        Expression::StaticMemberExpression(m) => {
+            expr_refs_only_allowed(&m.object, allowed, allow_await)
+        }
         Expression::ComputedMemberExpression(m) => {
-            expr_refs_only_allowed(&m.object, allowed)
-                && expr_refs_only_allowed(&m.expression, allowed)
+            expr_refs_only_allowed(&m.object, allowed, allow_await)
+                && expr_refs_only_allowed(&m.expression, allowed, allow_await)
         }
         Expression::CallExpression(c) => {
-            expr_refs_only_allowed(&c.callee, allowed)
-                && c.arguments
-                    .iter()
-                    .all(|a| a.as_expression().is_some_and(|e| expr_refs_only_allowed(e, allowed)))
+            expr_refs_only_allowed(&c.callee, allowed, allow_await)
+                && c.arguments.iter().all(|a| {
+                    a.as_expression()
+                        .is_some_and(|e| expr_refs_only_allowed(e, allowed, allow_await))
+                })
+        }
+        Expression::NewExpression(n) => {
+            expr_refs_only_allowed(&n.callee, allowed, allow_await)
+                && n.arguments.iter().all(|a| {
+                    a.as_expression()
+                        .is_some_and(|e| expr_refs_only_allowed(e, allowed, allow_await))
+                })
         }
         Expression::ArrayExpression(arr) => arr.elements.iter().all(|el| match el {
             ArrayExpressionElement::Elision(_) => true,
-            ArrayExpressionElement::SpreadElement(s) => expr_refs_only_allowed(&s.argument, allowed),
+            ArrayExpressionElement::SpreadElement(s) => {
+                expr_refs_only_allowed(&s.argument, allowed, allow_await)
+            }
             _ => el
                 .as_expression()
-                .is_some_and(|e| expr_refs_only_allowed(e, allowed)),
+                .is_some_and(|e| expr_refs_only_allowed(e, allowed, allow_await)),
         }),
         Expression::ObjectExpression(obj) => obj.properties.iter().all(|p| match p {
             ObjectPropertyKind::ObjectProperty(op) => {
@@ -655,14 +781,18 @@ fn expr_refs_only_allowed(expr: &Expression<'_>, allowed: &HashSet<&str>) -> boo
                     | PropertyKey::NumericLiteral(_) => true,
                     other => other
                         .as_expression()
-                        .is_some_and(|e| expr_refs_only_allowed(e, allowed)),
+                        .is_some_and(|e| expr_refs_only_allowed(e, allowed, allow_await)),
                 };
-                key_ok && expr_refs_only_allowed(&op.value, allowed)
+                key_ok && expr_refs_only_allowed(&op.value, allowed, allow_await)
             }
-            ObjectPropertyKind::SpreadProperty(sp) => expr_refs_only_allowed(&sp.argument, allowed),
+            ObjectPropertyKind::SpreadProperty(sp) => {
+                expr_refs_only_allowed(&sp.argument, allowed, allow_await)
+            }
             ObjectPropertyKind::MethodProperty(_) => false,
         }),
-        Expression::ArrowFunctionExpression(arrow) if !arrow.r#async && arrow.params.rest.is_none() => {
+        Expression::ArrowFunctionExpression(arrow)
+            if !arrow.r#async && arrow.params.rest.is_none() =>
+        {
             let mut inner = allowed.clone();
             for item in &arrow.params.items {
                 let BindingPattern::BindingIdentifier(id) = &item.pattern else {
@@ -671,7 +801,7 @@ fn expr_refs_only_allowed(expr: &Expression<'_>, allowed: &HashSet<&str>) -> boo
                 inner.insert(id.name.as_str());
             }
             extract_single_return_arrow(&arrow.body)
-                .is_some_and(|b| expr_refs_only_allowed(b, &inner))
+                .is_some_and(|b| expr_refs_only_allowed(b, &inner, false))
         }
         _ => false,
     }
@@ -753,6 +883,58 @@ pub fn is_jsx_renderer_only_import(import_stmt: &str) -> bool {
         })
 }
 
+fn extract_component_body(
+    fb: &oxc_ast::ast::FunctionBody<'_>,
+    stmt_src: &str,
+    jsx_fns: &HashSet<String>,
+    is_async: bool,
+) -> Option<(Vec<ComponentStmt>, String)> {
+    use oxc_ast::ast::VariableDeclarationKind;
+
+    if fb.statements.is_empty() {
+        return None;
+    }
+    let mut leading_stmts = Vec::new();
+    for stmt in &fb.statements[..fb.statements.len() - 1] {
+        match stmt {
+            Statement::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Const => {
+                for decl in &vd.declarations {
+                    let BindingPattern::BindingIdentifier(id) = &decl.id else {
+                        return None;
+                    };
+                    let init = decl.init.as_ref()?;
+                    let sp = init.span();
+                    leading_stmts.push(ComponentStmt::Const {
+                        name: id.name.as_str().to_string(),
+                        init_expr: stmt_src[sp.start as usize..sp.end as usize].to_string(),
+                    });
+                }
+            }
+            Statement::ExpressionStatement(es)
+                if is_async && matches!(es.expression, Expression::AwaitExpression(_)) =>
+            {
+                let sp = es.expression.span();
+                leading_stmts.push(ComponentStmt::AwaitExpr(
+                    stmt_src[sp.start as usize..sp.end as usize].to_string(),
+                ));
+            }
+            _ => return None,
+        }
+    }
+    let Statement::ReturnStatement(ret) = fb.statements.last()? else {
+        return None;
+    };
+    let body_expr_node = unwrap_parens(ret.argument.as_ref()?);
+    if !is_jsx_call(body_expr_node, jsx_fns) {
+        return None;
+    }
+    let span = body_expr_node.span();
+    Some((
+        leading_stmts,
+        stmt_src[span.start as usize..span.end as usize].to_string(),
+    ))
+}
+
 fn extract_local_component(
     stmt_src: &str,
     stmt_index: usize,
@@ -779,8 +961,7 @@ fn extract_local_component(
             let init = unwrap_parens(decl.init.as_ref()?);
             match init {
                 Expression::ArrowFunctionExpression(arrow) => {
-                    if arrow.r#async || arrow.params.rest.is_some() || arrow.params.items.len() > 1
-                    {
+                    if arrow.params.rest.is_some() || arrow.params.items.len() > 1 {
                         return None;
                     }
                     let param = if arrow.params.items.is_empty() {
@@ -788,24 +969,33 @@ fn extract_local_component(
                     } else {
                         extract_component_param(&arrow.params.items[0].pattern, stmt_src)?
                     };
-                    let body_expr_node = extract_single_return_arrow(&arrow.body)?;
-                    if !is_jsx_call(body_expr_node, jsx_fns) {
-                        return None;
-                    }
-                    let span = body_expr_node.span();
+                    let (leading_stmts, body_expr) = match &arrow.body {
+                        ArrowFunctionBody::FunctionBody(fb) => {
+                            extract_component_body(fb, stmt_src, jsx_fns, arrow.r#async)?
+                        }
+                        other => {
+                            let body_expr_node = unwrap_parens(other.as_expression()?);
+                            if !is_jsx_call(body_expr_node, jsx_fns) {
+                                return None;
+                            }
+                            let span = body_expr_node.span();
+                            (
+                                Vec::new(),
+                                stmt_src[span.start as usize..span.end as usize].to_string(),
+                            )
+                        }
+                    };
                     Some(LocalComponent {
                         name: name.to_string(),
                         param,
-                        body_expr: stmt_src[span.start as usize..span.end as usize].to_string(),
+                        leading_stmts,
+                        is_async: arrow.r#async,
+                        body_expr,
                         stmt_index,
                     })
                 }
                 Expression::FunctionExpression(func) => {
-                    if func.r#async
-                        || func.generator
-                        || func.params.rest.is_some()
-                        || func.params.items.len() > 1
-                    {
+                    if func.generator || func.params.rest.is_some() || func.params.items.len() > 1 {
                         return None;
                     }
                     let param = if func.params.items.is_empty() {
@@ -814,21 +1004,14 @@ fn extract_local_component(
                         extract_component_param(&func.params.items[0].pattern, stmt_src)?
                     };
                     let fb = func.body.as_deref()?;
-                    if fb.statements.len() != 1 {
-                        return None;
-                    }
-                    let Statement::ReturnStatement(ret) = &fb.statements[0] else {
-                        return None;
-                    };
-                    let body_expr_node = unwrap_parens(ret.argument.as_ref()?);
-                    if !is_jsx_call(body_expr_node, jsx_fns) {
-                        return None;
-                    }
-                    let span = body_expr_node.span();
+                    let (leading_stmts, body_expr) =
+                        extract_component_body(fb, stmt_src, jsx_fns, func.r#async)?;
                     Some(LocalComponent {
                         name: name.to_string(),
                         param,
-                        body_expr: stmt_src[span.start as usize..span.end as usize].to_string(),
+                        leading_stmts,
+                        is_async: func.r#async,
+                        body_expr,
                         stmt_index,
                     })
                 }
@@ -836,11 +1019,7 @@ fn extract_local_component(
             }
         }
         Statement::FunctionDeclaration(func) => {
-            if func.r#async
-                || func.generator
-                || func.params.rest.is_some()
-                || func.params.items.len() > 1
-            {
+            if func.generator || func.params.rest.is_some() || func.params.items.len() > 1 {
                 return None;
             }
             let id = func.id.as_ref()?;
@@ -854,21 +1033,14 @@ fn extract_local_component(
                 extract_component_param(&func.params.items[0].pattern, stmt_src)?
             };
             let fb = func.body.as_deref()?;
-            if fb.statements.len() != 1 {
-                return None;
-            }
-            let Statement::ReturnStatement(ret) = &fb.statements[0] else {
-                return None;
-            };
-            let body_expr_node = unwrap_parens(ret.argument.as_ref()?);
-            if !is_jsx_call(body_expr_node, jsx_fns) {
-                return None;
-            }
-            let span = body_expr_node.span();
+            let (leading_stmts, body_expr) =
+                extract_component_body(fb, stmt_src, jsx_fns, func.r#async)?;
             Some(LocalComponent {
                 name: name.to_string(),
                 param,
-                body_expr: stmt_src[span.start as usize..span.end as usize].to_string(),
+                leading_stmts,
+                is_async: func.r#async,
+                body_expr,
                 stmt_index,
             })
         }
@@ -1511,6 +1683,42 @@ fn compile_jsx_call(
                 }
             }
 
+            if comp.leading_stmts.is_empty() && !comp.is_async {
+                visiting.insert(comp_name.to_string());
+                let res = compile_jsx_str_into_chunks(
+                    &comp.body_expr,
+                    ctx,
+                    safe_raw_vars,
+                    &comp_env,
+                    depth + 1,
+                    visiting,
+                    inlined_components,
+                    chunks,
+                );
+                visiting.remove(comp_name);
+                res?;
+                inlined_components.insert(comp_name.to_string());
+                return Some(());
+            }
+
+            // Round 14: Multi-statement (`const` / `await`) and/or `async` JSX component inlining via IIFE
+            let mut stmt_parts = Vec::with_capacity(comp.leading_stmts.len());
+            for stmt in &comp.leading_stmts {
+                match stmt {
+                    ComponentStmt::Const { name, init_expr } => {
+                        let resolved_init =
+                            resolve_expr_str_with_env(init_expr, &comp_env, comp.is_async)?;
+                        stmt_parts.push(format!("const {name} = {resolved_init};"));
+                        comp_env.remove(name);
+                    }
+                    ComponentStmt::AwaitExpr(expr_src) => {
+                        let resolved_expr =
+                            resolve_expr_str_with_env(expr_src, &comp_env, true)?;
+                        stmt_parts.push(format!("{resolved_expr};"));
+                    }
+                }
+            }
+            let mut inner_chunks = Vec::new();
             visiting.insert(comp_name.to_string());
             let res = compile_jsx_str_into_chunks(
                 &comp.body_expr,
@@ -1520,10 +1728,23 @@ fn compile_jsx_call(
                 depth + 1,
                 visiting,
                 inlined_components,
-                chunks,
+                &mut inner_chunks,
             );
             visiting.remove(comp_name);
             res?;
+            let inner_compiled = finalize_chunks(inner_chunks, HashSet::new());
+            let stmts = stmt_parts.join(" ");
+            if comp.is_async || inner_compiled.is_async {
+                chunks.push(HtmlChunk::AsyncRaw(format!(
+                    "(await (async () => {{ {stmts} return {}; }})())",
+                    inner_compiled.js_expr
+                )));
+            } else {
+                chunks.push(HtmlChunk::DynamicRaw(format!(
+                    "(() => {{ {stmts} return {}; }})()",
+                    inner_compiled.js_expr
+                )));
+            }
             inlined_components.insert(comp_name.to_string());
             return Some(());
         }
@@ -2100,6 +2321,9 @@ fn try_compile_jsx_map_call(
         return None;
     }
     let compiled_body = finalize_chunks(body_chunks, HashSet::new());
+    if compiled_body.is_async {
+        return None;
+    }
     let params_str = param_names.join(", ");
     Some(format!(
         "__pyris_hmap({arr_js}, ({params_str}) => {})",
@@ -2238,6 +2462,36 @@ fn lookup_bound_prop<'a>(
     }
 }
 
+/// Parse an expression string and substitute bound props from `env`.
+fn resolve_expr_str_with_env(
+    expr_src: &str,
+    env: &HashMap<String, BoundProp>,
+    allow_await: bool,
+) -> Option<String> {
+    let wrapped = if allow_await {
+        format!("async () => ({expr_src});")
+    } else {
+        format!("({expr_src});")
+    };
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return None;
+    }
+    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+        return None;
+    };
+    let target = if allow_await {
+        let Expression::ArrowFunctionExpression(arrow) = &stmt.expression else {
+            return None;
+        };
+        unwrap_parens(arrow.body.as_expression()?)
+    } else {
+        unwrap_parens(&stmt.expression)
+    };
+    resolve_expr_with_env(target, &wrapped, env)
+}
+
 /// Resolve an expression to JS source, substituting any bound props from `env` via AST span replacement.
 fn resolve_expr_with_env(
     expr: &Expression<'_>,
@@ -2305,6 +2559,14 @@ fn collect_env_replacements(
         | Expression::RegExpLiteral(_) => true,
         Expression::ParenthesizedExpression(p) => collect_env_replacements(&p.expression, env, reps),
         Expression::UnaryExpression(u) => collect_env_replacements(&u.argument, env, reps),
+        Expression::AwaitExpression(a) => collect_env_replacements(&a.argument, env, reps),
+        Expression::NewExpression(n) => {
+            collect_env_replacements(&n.callee, env, reps)
+                && n.arguments.iter().all(|a| {
+                    a.as_expression()
+                        .is_some_and(|e| collect_env_replacements(e, env, reps))
+                })
+        }
         Expression::BinaryExpression(b) => {
             collect_env_replacements(&b.left, env, reps)
                 && collect_env_replacements(&b.right, env, reps)
@@ -2563,6 +2825,7 @@ fn finalize_chunks(
             needs_hchild: false,
             needs_hmap: false,
             has_user_call: false,
+            is_async: false,
             inlined_components,
             chunks: Vec::new(),
         };
@@ -2578,6 +2841,7 @@ fn finalize_chunks(
                 needs_hchild: false,
                 needs_hmap: false,
                 has_user_call: false,
+                is_async: false,
                 inlined_components,
                 chunks: merged,
             };
@@ -2587,6 +2851,7 @@ fn finalize_chunks(
     let mut needs_hesc = false;
     let mut needs_hesc_dec = false;
     let mut needs_hchild = false;
+    let mut is_async = false;
     let mut parts: Vec<String> = Vec::with_capacity(merged.len());
     let mut has_string_prefix = false;
 
@@ -2597,6 +2862,14 @@ fn finalize_chunks(
                 parts.push(format!("{s:?}"));
             }
             HtmlChunk::DynamicRaw(e) => {
+                if !has_string_prefix {
+                    parts.push("\"\"".to_string());
+                    has_string_prefix = true;
+                }
+                parts.push(format!("({e})"));
+            }
+            HtmlChunk::AsyncRaw(e) => {
+                is_async = true;
                 if !has_string_prefix {
                     parts.push("\"\"".to_string());
                     has_string_prefix = true;
@@ -2623,6 +2896,9 @@ fn finalize_chunks(
             HtmlChunk::Conditional { cond, cons, alt } => {
                 let cons_html = finalize_chunks(cons.clone(), HashSet::new());
                 let alt_html = finalize_chunks(alt.clone(), HashSet::new());
+                if cons_html.is_async || alt_html.is_async {
+                    is_async = true;
+                }
                 has_string_prefix = true;
                 parts.push(format!(
                     "(({cond}) ? ({}) : ({}))",
@@ -2646,6 +2922,7 @@ fn finalize_chunks(
         needs_hchild,
         needs_hmap,
         has_user_call,
+        is_async,
         inlined_components,
         chunks: merged,
     }

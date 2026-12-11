@@ -663,4 +663,83 @@ export default app;
         assert!(out.code.contains("await request.json()"), "code:\n{}", out.code);
         assert!(out.code.contains("await request.text()"), "code:\n{}", out.code);
     }
+
+    #[test]
+    fn round14_transitive_cross_file_barrel_and_async_jsx_aot() {
+        let dir = std::env::temp_dir().join(format!(
+            "pyris_round14_jsx_barrel_{}",
+            std::process::id()
+        ));
+        let barrel_dir = dir.join("barrel");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&barrel_dir).unwrap();
+
+        std::fs::write(
+            barrel_dir.join("Badge.tsx"),
+            r#"
+export const Badge = ({ label }: { label: string }) => {
+  const upper = label.toUpperCase();
+  return <span class="badge">{upper}</span>;
+};
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            barrel_dir.join("Card.tsx"),
+            r#"
+import { Badge } from "./Badge";
+
+export const Card = ({ title, tag }: { title: string; tag: string }) => {
+  const heading = `Card: ${title}`;
+  return (
+    <article>
+      <h2>{heading}</h2>
+      <Badge label={tag} />
+    </article>
+  );
+};
+
+export const AsyncBanner = async ({ name }: { name: string }) => {
+  const resolved = await Promise.resolve(name.trim());
+  return <p class="banner">Hi {resolved}</p>;
+};
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            barrel_dir.join("index.ts"),
+            r#"
+export { Card as UiCard, AsyncBanner } from "./Card";
+"#,
+        )
+        .unwrap();
+
+        let entry_path = dir.join("index.tsx");
+        std::fs::write(
+            &entry_path,
+            r#"
+import { Hono } from "hono";
+import { UiCard, AsyncBanner } from "./barrel";
+
+const app = new Hono();
+app.get("/card/:name", (c) => c.html(<UiCard title={c.req.param("name")} tag="beta" />));
+app.get("/banner/:name", (c) => c.html(<AsyncBanner name={c.req.param("name")} />));
+export default app;
+"#,
+        )
+        .unwrap();
+
+        let out = compile_file(&entry_path, &CompileOptions::default()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Transitive 3-hop barrel + multi-const + async JSX all compiled AOT with zero runtime imports!
+        assert!(!out.code.contains("./barrel"), "code:\n{}", out.code);
+        assert!(!out.code.contains("hono/jsx/jsx-runtime"), "code:\n{}", out.code);
+        assert!(!out.code.contains("class __PyrisContext"), "code:\n{}", out.code);
+        assert!(out.code.contains("const heading ="), "code:\n{}", out.code);
+        assert!(out.code.contains("const upper ="), "code:\n{}", out.code);
+        assert!(out.code.contains("await (async () =>"), "code:\n{}", out.code);
+    }
 }

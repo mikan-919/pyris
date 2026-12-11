@@ -3,6 +3,7 @@ import { html, raw } from "hono/html";
 import { jsxRenderer } from "hono/jsx-renderer";
 import { streamSSE, streamText } from "hono/streaming";
 import PageShell, { UserCard as ImportedCard } from "./jsx-components";
+import { UiCard, AsyncProfile } from "./jsx-barrel";
 
 const TAGS = [
   { name: "alpha", active: true },
@@ -84,6 +85,12 @@ const app = new Hono()
         <ImportedCard name={c.req.param("name")} role="pro" />
       </PageShell>,
     );
+  })
+  .get("/jsx/barrel/:name", (c) => {
+    return c.html(<UiCard title={c.req.param("name")} tag="aot" />);
+  })
+  .get("/jsx/async-profile/:name", (c) => {
+    return c.html(<AsyncProfile name={c.req.param("name")} />);
   })
   // 2. c.setRenderer() + c.render()
   .use("/custom/*", async (c, next) => {

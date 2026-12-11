@@ -126,6 +126,8 @@ pub struct ImportedJsxModule {
     pub js_source: String,
     /// `(imported_name, local_name)` pairs (`imported_name == "default"` for default imports).
     pub bindings: Vec<(String, String)>,
+    /// True if directly imported by an app/sub-app entry file (eligible for entry import pruning).
+    pub is_direct_import: bool,
 }
 
 #[derive(Debug, Clone)]
