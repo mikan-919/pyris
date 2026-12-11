@@ -212,6 +212,72 @@ function __pyris_query(url, qs, key) {
 }
 "#);
     }
+    if f.needs_query_obj_helper {
+        out.push_str(r#"
+function __pyris_query_obj(url, qs) {
+  if (qs === -1) return {};
+  const out = {};
+  const len = url.length;
+  let pos = qs + 1;
+  while (pos <= len) {
+    let amp = url.indexOf("&", pos);
+    if (amp === -1) amp = len;
+    if (amp > pos) {
+      const eq = url.indexOf("=", pos);
+      let rawK, rawV;
+      if (eq !== -1 && eq < amp) {
+        rawK = url.slice(pos, eq);
+        rawV = url.slice(eq + 1, amp);
+      } else {
+        rawK = url.slice(pos, amp);
+        rawV = "";
+      }
+      let k = rawK;
+      if (rawK.indexOf("%") !== -1 || rawK.indexOf("+") !== -1) {
+        try { k = decodeURIComponent(rawK.replace(/\+/g, " ")); } catch {}
+      }
+      let v = rawV;
+      if (rawV.indexOf("%") !== -1 || rawV.indexOf("+") !== -1) {
+        try { v = decodeURIComponent(rawV.replace(/\+/g, " ")); } catch {}
+      }
+      if (Object.prototype.hasOwnProperty.call(out, k)) {
+        const cur = out[k];
+        if (Array.isArray(cur)) cur.push(v);
+        else out[k] = [cur, v];
+      } else {
+        out[k] = v;
+      }
+    }
+    pos = amp + 1;
+  }
+  return out;
+}
+"#);
+    }
+    if f.needs_cookie_helper {
+        out.push_str(r#"
+function __pyris_get_cookie(req, name) {
+  const header = req.headers.get("cookie");
+  if (!header) return undefined;
+  const parts = header.split(";");
+  for (let i = 0; i < parts.length; i++) {
+    const pair = parts[i].trim();
+    const eq = pair.indexOf("=");
+    if (eq === -1) continue;
+    if (pair.slice(0, eq).trim() !== name) continue;
+    let v = pair.slice(eq + 1).trim();
+    if (v.length >= 2 && v.charCodeAt(0) === 34 && v.charCodeAt(v.length - 1) === 34) {
+      v = v.slice(1, -1);
+    }
+    if (v.indexOf("%") !== -1) {
+      try { return decodeURIComponent(v); } catch {}
+    }
+    return v;
+  }
+  return undefined;
+}
+"#);
+    }
 
     if f.needs_context {
         if f.needs_request {

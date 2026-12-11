@@ -755,4 +755,79 @@ export default app;
         assert!(dep_names.contains(&"Card.tsx".to_string()), "deps: {dep_names:?}");
         assert!(dep_names.contains(&"Badge.tsx".to_string()), "deps: {dep_names:?}");
     }
+
+    #[test]
+    fn round16_zod_validator_fusion_and_zero_context_cookie() {
+        let src = r#"
+import { Hono } from "hono";
+import { z } from "zod";
+import { zValidator } from "@hono/zod-validator";
+import { getCookie, setCookie, deleteCookie } from "hono/cookie";
+
+const app = new Hono();
+const userSchema = z.object({ name: z.string() });
+const querySchema = z.object({ q: z.string() });
+const paramSchema = z.object({ id: z.string() });
+
+app.post("/users", zValidator("json", userSchema), (c) => {
+  const data = c.req.valid("json");
+  return c.json({ ok: true, name: data.name }, 201);
+});
+
+app.get("/search", zValidator("query", querySchema), (c) => {
+  const { q } = c.req.valid("query");
+  return c.json({ q });
+});
+
+app.get("/items/:id", zValidator("param", paramSchema), (c) => {
+  const { id } = c.req.valid("param");
+  return c.text(id);
+});
+
+app.get("/cookie/set", (c) => {
+  setCookie(c, "sid", "v 1", { httpOnly: true, secure: true, sameSite: "Lax", maxAge: 3600, prefix: "secure" });
+  return c.text("set");
+});
+
+app.get("/cookie/read", (c) => {
+  const sid = getCookie(c, "sid", "secure");
+  return c.json({ sid });
+});
+
+app.get("/cookie/del", (c) => {
+  deleteCookie(c, "sid", { path: "/" });
+  return c.text("del");
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "test.ts", &CompileOptions::default()).unwrap();
+        // Zero-Context: no __PyrisContext, no __pyris_compose, both middleware/helper imports pruned!
+        assert!(!out.code.contains("class __PyrisContext"), "code:\n{}", out.code);
+        assert!(!out.code.contains("@hono/zod-validator"), "code:\n{}", out.code);
+        assert!(!out.code.contains("hono/cookie"), "code:\n{}", out.code);
+        assert!(!out.code.contains("__pyris_compose"), "code:\n{}", out.code);
+        // Fused zValidator guards & query object helper
+        assert!(out.code.contains("safeParseAsync"), "code:\n{}", out.code);
+        assert!(out.code.contains("__pyris_query_obj("), "code:\n{}", out.code);
+        assert!(out.code.contains("__pyris_valid_json"), "code:\n{}", out.code);
+        assert!(out.code.contains("__pyris_valid_query"), "code:\n{}", out.code);
+        assert!(out.code.contains("__pyris_valid_param"), "code:\n{}", out.code);
+        // Zero-Context cookie serialization & lookup
+        assert!(
+            out.code.contains("__Secure-sid=v%201; Max-Age=3600; Path=/; HttpOnly; Secure; SameSite=Lax"),
+            "code:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("sid=; Max-Age=0; Path=/"),
+            "code:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("__pyris_get_cookie(request, \"__Secure-sid\")"),
+            "code:\n{}",
+            out.code
+        );
+    }
 }

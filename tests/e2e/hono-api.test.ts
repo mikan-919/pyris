@@ -34,6 +34,11 @@ describe("Pyris Step 1: Real-world Hono API compatibility", () => {
     const d = await app.request("/cookie/delete");
     expect(d.status).toBe(200);
     expect(d.headers.get("set-cookie")).toContain("Max-Age=0");
+
+    // Round 16: hono/cookie inlined Zero-Context & import pruned
+    const compiled = await Bun.file(new URL("./dist/hono-api.js", import.meta.url)).text();
+    expect(compiled).not.toContain("hono/cookie");
+    expect(compiled).toContain("__pyris_get_cookie");
   });
 
   test("c.req.parseBody() parses application/x-www-form-urlencoded", async () => {

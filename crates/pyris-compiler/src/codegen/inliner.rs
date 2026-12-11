@@ -10,6 +10,229 @@ use crate::jsx_aot::{self, JsxContext, JsxRendererMw};
 use crate::trie::TrieParam;
 
 use super::json_aot::{try_compile_fast_json_template, try_pre_serialize_json_expr};
+use super::middleware_fusion::OfficialMwBindings;
+
+#[derive(Clone, Copy)]
+struct InlineCtx<'a> {
+    c_name: &'a str,
+    params: &'a [TrieParam],
+    allow_await: bool,
+    valid_targets: &'a [&'a str],
+    official_mw: Option<&'a OfficialMwBindings>,
+}
+
+fn encode_uri_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.as_bytes() {
+        let keep = matches!(
+            b,
+            b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'0'..=b'9'
+                | b'-'
+                | b'_'
+                | b'.'
+                | b'!'
+                | b'~'
+                | b'*'
+                | b'\''
+                | b'('
+                | b')'
+        );
+        if keep {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn is_valid_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            matches!(
+                b,
+                b'!' | b'#'..=b'\'' | b'*' | b'+' | b'-' | b'.' | b'0'..=b'9' | b'A'..=b'Z' | b'^'..=b'z' | b'|' | b'~'
+            )
+        })
+}
+
+/// Compile-time serializer matching Hono v5 `hono/cookie` (`generateCookie` + `serialize`).
+fn serialize_static_cookie(
+    name: &str,
+    value: &str,
+    opt_arg: Option<&oxc_ast::ast::Argument<'_>>,
+    is_delete: bool,
+) -> Option<String> {
+    use oxc_ast::ast::{Expression, ObjectPropertyKind, PropertyKey};
+    if !is_valid_cookie_name(name) {
+        return None;
+    }
+    let mut prefix: Option<String> = None;
+    let mut path: Option<String> = Some("/".to_string());
+    let mut domain: Option<String> = None;
+    let mut max_age: Option<i64> = if is_delete { Some(0) } else { None };
+    let mut http_only = false;
+    let mut secure = false;
+    let mut same_site: Option<&'static str> = None;
+    let mut priority: Option<&'static str> = None;
+    let mut partitioned = false;
+
+    if let Some(arg) = opt_arg {
+        let Expression::ObjectExpression(obj) = arg.as_expression()? else {
+            return None;
+        };
+        for prop in &obj.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                return None;
+            };
+            if p.shorthand {
+                return None;
+            }
+            let key = match &p.key {
+                PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                    s.value.as_str()?
+                }
+                _ => return None,
+            };
+            match key {
+                "prefix" => {
+                    let Expression::StringLiteral(s) = &p.value else {
+                        return None;
+                    };
+                    let v = s.value.as_str()?;
+                    if v != "secure" && v != "host" {
+                        return None;
+                    }
+                    prefix = Some(v.to_string());
+                }
+                "path" => {
+                    let Expression::StringLiteral(s) = &p.value else {
+                        return None;
+                    };
+                    let v = s.value.as_str()?;
+                    path = if v.is_empty() {
+                        None
+                    } else {
+                        Some(v.to_string())
+                    };
+                }
+                "domain" => {
+                    let Expression::StringLiteral(s) = &p.value else {
+                        return None;
+                    };
+                    let v = s.value.as_str()?;
+                    domain = if v.is_empty() {
+                        None
+                    } else {
+                        Some(v.to_string())
+                    };
+                }
+                "maxAge" => {
+                    let Expression::NumericLiteral(n) = &p.value else {
+                        return None;
+                    };
+                    if !n.value.is_finite() || n.value < 0.0 || n.value > 34560000.0 {
+                        return None;
+                    }
+                    if !is_delete {
+                        max_age = Some(n.value.floor() as i64);
+                    }
+                }
+                "httpOnly" => {
+                    let Expression::BooleanLiteral(b) = &p.value else {
+                        return None;
+                    };
+                    http_only = b.value;
+                }
+                "secure" => {
+                    let Expression::BooleanLiteral(b) = &p.value else {
+                        return None;
+                    };
+                    secure = b.value;
+                }
+                "sameSite" => {
+                    let Expression::StringLiteral(s) = &p.value else {
+                        return None;
+                    };
+                    same_site = match s.value.as_str()?.to_ascii_lowercase().as_str() {
+                        "strict" => Some("Strict"),
+                        "lax" => Some("Lax"),
+                        "none" => Some("None"),
+                        _ => return None,
+                    };
+                }
+                "priority" => {
+                    let Expression::StringLiteral(s) = &p.value else {
+                        return None;
+                    };
+                    priority = match s.value.as_str()?.to_ascii_lowercase().as_str() {
+                        "low" => Some("Low"),
+                        "medium" => Some("Medium"),
+                        "high" => Some("High"),
+                        _ => return None,
+                    };
+                }
+                "partitioned" => {
+                    let Expression::BooleanLiteral(b) = &p.value else {
+                        return None;
+                    };
+                    partitioned = b.value;
+                }
+                // Any other option (e.g. `expires: new Date(...)`) bails out safely
+                _ => return None,
+            }
+        }
+    }
+
+    if partitioned && !secure {
+        return None;
+    }
+    let final_name = match prefix.as_deref() {
+        Some("secure") => {
+            if !secure {
+                return None;
+            }
+            format!("__Secure-{name}")
+        }
+        Some("host") => {
+            if !secure || domain.is_some() || path.as_deref() != Some("/") {
+                return None;
+            }
+            format!("__Host-{name}")
+        }
+        _ => name.to_string(),
+    };
+
+    let mut cookie = format!("{final_name}={}", encode_uri_component(value));
+    if let Some(ma) = max_age {
+        cookie.push_str(&format!("; Max-Age={ma}"));
+    }
+    if let Some(d) = domain {
+        cookie.push_str(&format!("; Domain={d}"));
+    }
+    if let Some(p) = path {
+        cookie.push_str(&format!("; Path={p}"));
+    }
+    if http_only {
+        cookie.push_str("; HttpOnly");
+    }
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    if let Some(ss) = same_site {
+        cookie.push_str(&format!("; SameSite={ss}"));
+    }
+    if let Some(pr) = priority {
+        cookie.push_str(&format!("; Priority={pr}"));
+    }
+    if partitioned {
+        cookie.push_str("; Partitioned");
+    }
+    Some(cookie)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum InlineKind {
@@ -245,8 +468,7 @@ fn parse_static_response_init(
 #[allow(clippy::too_many_arguments)]
 fn parse_inline_return_expr<'a>(
     ret_expr: &'a oxc_ast::ast::Expression<'a>,
-    c_name: &str,
-    params: &[TrieParam],
+    ctx: InlineCtx<'_>,
     wrapped: &str,
     pre_status: Option<u16>,
     mut extra_headers: Vec<(String, String)>,
@@ -254,10 +476,11 @@ fn parse_inline_return_expr<'a>(
     has_user_call: &mut bool,
     jsx_ctx: &JsxContext,
     renderer_mw: Option<&JsxRendererMw>,
-    allow_await: bool,
     has_early_returns: bool,
 ) -> Option<InlineResponse> {
     use oxc_ast::ast::Expression;
+    let c_name = ctx.c_name;
+    let params = ctx.params;
 
     // Optimization 48: Support `new Response(body, init?)` and `Response.json(data, init?)`
     if let Expression::NewExpression(ne) = ret_expr {
@@ -278,11 +501,9 @@ fn parse_inline_return_expr<'a>(
                 let mut replacements = Vec::new();
                 if !collect_ctx_replacements(
                     arg_expr,
-                    c_name,
-                    params,
+                    ctx,
                     &mut replacements,
                     has_user_call,
-                    allow_await,
                 ) {
                     return None;
                 }
@@ -330,11 +551,9 @@ fn parse_inline_return_expr<'a>(
         let mut replacements = Vec::new();
         if !collect_ctx_replacements(
             arg_expr,
-            c_name,
-            params,
+            ctx,
             &mut replacements,
             has_user_call,
-            allow_await,
         ) {
             return None;
         }
@@ -413,11 +632,9 @@ fn parse_inline_return_expr<'a>(
         let mut replacements: Vec<(usize, usize, String)> = Vec::new();
         if !collect_ctx_replacements(
             arg_expr,
-            c_name,
-            params,
+            ctx,
             &mut replacements,
             has_user_call,
-            allow_await,
         ) {
             return None;
         }
@@ -462,11 +679,9 @@ fn parse_inline_return_expr<'a>(
         let mut replacements: Vec<(usize, usize, String)> = Vec::new();
         if !collect_ctx_replacements(
             arg_expr,
-            c_name,
-            params,
+            ctx,
             &mut replacements,
             has_user_call,
-            allow_await,
         ) {
             return None;
         }
@@ -544,11 +759,9 @@ fn parse_inline_return_expr<'a>(
                         let mut p_reps = Vec::new();
                         if !collect_ctx_replacements(
                             &p.value,
-                            c_name,
-                            params,
+                            ctx,
                             &mut p_reps,
                             has_user_call,
-                            allow_await,
                         ) {
                             return None;
                         }
@@ -622,14 +835,26 @@ fn parse_inline_return_expr<'a>(
     }
 }
 
-/// AST-verified zero-context inlining for dynamic (and static) handlers, including
-/// single-expression arrows, FunctionExpressions (#44), and multi-statement blocks with
-/// leading `const` declarations, `c.status`/`c.header`, and early-return `if` guards (#43).
 pub(super) fn try_inline_dynamic_parts_with_jsx(
     js_code: &str,
     params: &[TrieParam],
     jsx_ctx: &JsxContext,
     renderer_mw: Option<&JsxRendererMw>,
+) -> Option<InlineResponse> {
+    try_inline_dynamic_parts_full(js_code, params, jsx_ctx, renderer_mw, &[], None)
+}
+
+/// AST-verified zero-context inlining for dynamic (and static) handlers, including
+/// single-expression arrows, FunctionExpressions (#44), multi-statement blocks with
+/// leading `const` declarations, `c.status`/`c.header`, `setCookie`/`deleteCookie`,
+/// `getCookie`, `c.req.valid(...)` (Round 16), and early-return `if` guards (#43).
+pub(super) fn try_inline_dynamic_parts_full(
+    js_code: &str,
+    params: &[TrieParam],
+    jsx_ctx: &JsxContext,
+    renderer_mw: Option<&JsxRendererMw>,
+    valid_targets: &[&str],
+    official_mw: Option<&OfficialMwBindings>,
 ) -> Option<InlineResponse> {
     use oxc_ast::ast::{
         ArrowFunctionBody, BindingPattern, Expression, Statement, VariableDeclarationKind,
@@ -684,6 +909,14 @@ pub(super) fn try_inline_dynamic_parts_with_jsx(
         _ => return None,
     };
 
+    let ctx = InlineCtx {
+        c_name,
+        params,
+        allow_await: is_async,
+        valid_targets,
+        official_mw,
+    };
+
     let mut has_user_call = false;
     let mut const_bindings: Vec<(String, String)> = Vec::new();
     let mut pre_status: Option<u16> = None;
@@ -696,9 +929,9 @@ pub(super) fn try_inline_dynamic_parts_with_jsx(
         if body.statements.is_empty() {
             return None;
         }
-        // Optimization 15, 21 & 43 + Round 13: Support leading `const x = <safe_expr>;`
+        // Optimization 15, 21 & 43 + Round 13 + Round 16: Support leading `const x = <safe_expr>;`
         // (including destructuring patterns), `c.status(N);`, `c.header("k", "v");`,
-        // and early-return `if (<cond>) return c.xxx(...);`
+        // `setCookie(c, ...)` / `deleteCookie(c, ...)`, and early-return `if (<cond>) return c.xxx(...);`
         for stmt in &body.statements[..body.statements.len() - 1] {
             match stmt {
                 Statement::VariableDeclaration(vd) => {
@@ -715,11 +948,9 @@ pub(super) fn try_inline_dynamic_parts_with_jsx(
                         let mut reps = Vec::new();
                         if !collect_ctx_replacements(
                             init_expr,
-                            c_name,
-                            params,
+                            ctx,
                             &mut reps,
                             &mut has_user_call,
-                            is_async,
                         ) {
                             return None;
                         }
@@ -732,6 +963,53 @@ pub(super) fn try_inline_dynamic_parts_with_jsx(
                     let Expression::CallExpression(call) = &es.expression else {
                         return None;
                     };
+                    // Round 16: Zero-context `setCookie(c, name, val, opt?)` & `deleteCookie(c, name, opt?)`
+                    if let Expression::Identifier(fn_id) = &call.callee {
+                        let fn_name = fn_id.name.as_str();
+                        let is_set = official_mw.is_some_and(|m| m.cookie_set.contains(fn_name));
+                        let is_del = official_mw.is_some_and(|m| m.cookie_delete.contains(fn_name));
+                        if is_set && (call.arguments.len() == 3 || call.arguments.len() == 4) {
+                            if !matches!(call.arguments[0].as_expression(), Some(Expression::Identifier(id)) if id.name.as_str() == c_name) {
+                                return None;
+                            }
+                            let Some(Expression::StringLiteral(n_lit)) = call.arguments[1].as_expression() else {
+                                return None;
+                            };
+                            let Some(Expression::StringLiteral(v_lit)) = call.arguments[2].as_expression() else {
+                                return None;
+                            };
+                            if extra_headers.iter().any(|(k, _)| k == "set-cookie") {
+                                return None;
+                            }
+                            let cookie = serialize_static_cookie(
+                                n_lit.value.as_str()?,
+                                v_lit.value.as_str()?,
+                                call.arguments.get(3),
+                                false,
+                            )?;
+                            extra_headers.push(("set-cookie".to_string(), cookie));
+                            continue;
+                        } else if is_del && (call.arguments.len() == 2 || call.arguments.len() == 3) {
+                            if !matches!(call.arguments[0].as_expression(), Some(Expression::Identifier(id)) if id.name.as_str() == c_name) {
+                                return None;
+                            }
+                            let Some(Expression::StringLiteral(n_lit)) = call.arguments[1].as_expression() else {
+                                return None;
+                            };
+                            if extra_headers.iter().any(|(k, _)| k == "set-cookie") {
+                                return None;
+                            }
+                            let cookie = serialize_static_cookie(
+                                n_lit.value.as_str()?,
+                                "",
+                                call.arguments.get(2),
+                                true,
+                            )?;
+                            extra_headers.push(("set-cookie".to_string(), cookie));
+                            continue;
+                        }
+                        return None;
+                    }
                     let Expression::StaticMemberExpression(mem) = &call.callee else {
                         return None;
                     };
@@ -779,11 +1057,9 @@ pub(super) fn try_inline_dynamic_parts_with_jsx(
                     let mut cond_reps = Vec::new();
                     if !collect_ctx_replacements(
                         &if_stmt.test,
-                        c_name,
-                        params,
+                        ctx,
                         &mut cond_reps,
                         &mut has_user_call,
-                        is_async,
                     ) {
                         return None;
                     }
@@ -794,8 +1070,7 @@ pub(super) fn try_inline_dynamic_parts_with_jsx(
                     )?);
                     let er_res = parse_inline_return_expr(
                         er_expr,
-                        c_name,
-                        params,
+                        ctx,
                         &wrapped,
                         pre_status,
                         extra_headers.clone(),
@@ -803,7 +1078,6 @@ pub(super) fn try_inline_dynamic_parts_with_jsx(
                         &mut has_user_call,
                         jsx_ctx,
                         renderer_mw,
-                        is_async,
                         false,
                     )?;
                     if matches!(er_res.kind, InlineKind::RedirectDynamic) {
@@ -829,8 +1103,7 @@ pub(super) fn try_inline_dynamic_parts_with_jsx(
     let has_early_returns = !early_returns.is_empty();
     let mut res = parse_inline_return_expr(
         ret_expr,
-        c_name,
-        params,
+        ctx,
         &wrapped,
         pre_status,
         extra_headers,
@@ -838,7 +1111,6 @@ pub(super) fn try_inline_dynamic_parts_with_jsx(
         &mut has_user_call,
         jsx_ctx,
         renderer_mw,
-        is_async,
         has_early_returns,
     )?;
     let er_has_user = early_returns.iter().any(|e| e.res.has_user_call);
@@ -1151,13 +1423,14 @@ fn match_c_param_call<'a>(
 
 fn collect_ctx_replacements(
     expr: &oxc_ast::ast::Expression<'_>,
-    c_name: &str,
-    params: &[TrieParam],
+    ctx: InlineCtx<'_>,
     out: &mut Vec<(usize, usize, String)>,
     has_user_call: &mut bool,
-    allow_await: bool,
 ) -> bool {
     use oxc_ast::ast::{ArrayExpressionElement, Expression, LogicalOperator, ObjectPropertyKind};
+    let c_name = ctx.c_name;
+    let params = ctx.params;
+    let allow_await = ctx.allow_await;
 
     match expr {
         Expression::Identifier(id) => id.name.as_str() != c_name,
@@ -1168,25 +1441,18 @@ fn collect_ctx_replacements(
         | Expression::BigIntLiteral(_)
         | Expression::RegExpLiteral(_) => true,
         Expression::ParenthesizedExpression(p) => {
-            collect_ctx_replacements(&p.expression, c_name, params, out, has_user_call, allow_await)
+            collect_ctx_replacements(&p.expression, ctx, out, has_user_call)
         }
         Expression::UnaryExpression(u) => {
-            collect_ctx_replacements(&u.argument, c_name, params, out, has_user_call, allow_await)
+            collect_ctx_replacements(&u.argument, ctx, out, has_user_call)
         }
         Expression::AwaitExpression(aw) if allow_await => {
             *has_user_call = true;
-            collect_ctx_replacements(&aw.argument, c_name, params, out, has_user_call, allow_await)
+            collect_ctx_replacements(&aw.argument, ctx, out, has_user_call)
         }
         Expression::BinaryExpression(b) => {
-            collect_ctx_replacements(&b.left, c_name, params, out, has_user_call, allow_await)
-                && collect_ctx_replacements(
-                    &b.right,
-                    c_name,
-                    params,
-                    out,
-                    has_user_call,
-                    allow_await,
-                )
+            collect_ctx_replacements(&b.left, ctx, out, has_user_call)
+                && collect_ctx_replacements(&b.right, ctx, out, has_user_call)
         }
         Expression::LogicalExpression(l) => {
             // Optimization 10: Fold `c.req.param("k") ?? fallback` at compile time
@@ -1204,14 +1470,7 @@ fn collect_ctx_replacements(
                         return true;
                     } else {
                         // Param is guaranteed undefined -> drop `left ??` and keep `right`
-                        if !collect_ctx_replacements(
-                            &l.right,
-                            c_name,
-                            params,
-                            out,
-                            has_user_call,
-                            allow_await,
-                        ) {
+                        if !collect_ctx_replacements(&l.right, ctx, out, has_user_call) {
                             return false;
                         }
                         let lsp = l.span();
@@ -1221,51 +1480,26 @@ fn collect_ctx_replacements(
                     }
                 }
             }
-            collect_ctx_replacements(&l.left, c_name, params, out, has_user_call, allow_await)
-                && collect_ctx_replacements(
-                    &l.right,
-                    c_name,
-                    params,
-                    out,
-                    has_user_call,
-                    allow_await,
-                )
+            collect_ctx_replacements(&l.left, ctx, out, has_user_call)
+                && collect_ctx_replacements(&l.right, ctx, out, has_user_call)
         }
         Expression::ConditionalExpression(cond) => {
-            collect_ctx_replacements(&cond.test, c_name, params, out, has_user_call, allow_await)
-                && collect_ctx_replacements(
-                    &cond.consequent,
-                    c_name,
-                    params,
-                    out,
-                    has_user_call,
-                    allow_await,
-                )
-                && collect_ctx_replacements(
-                    &cond.alternate,
-                    c_name,
-                    params,
-                    out,
-                    has_user_call,
-                    allow_await,
-                )
+            collect_ctx_replacements(&cond.test, ctx, out, has_user_call)
+                && collect_ctx_replacements(&cond.consequent, ctx, out, has_user_call)
+                && collect_ctx_replacements(&cond.alternate, ctx, out, has_user_call)
         }
-        Expression::TemplateLiteral(tpl) => tpl.expressions.iter().all(|e| {
-            collect_ctx_replacements(e, c_name, params, out, has_user_call, allow_await)
-        }),
+        Expression::TemplateLiteral(tpl) => tpl
+            .expressions
+            .iter()
+            .all(|e| collect_ctx_replacements(e, ctx, out, has_user_call)),
         Expression::ArrayExpression(arr) => arr.elements.iter().all(|el| match el {
-            ArrayExpressionElement::SpreadElement(sp) => collect_ctx_replacements(
-                &sp.argument,
-                c_name,
-                params,
-                out,
-                has_user_call,
-                allow_await,
-            ),
+            ArrayExpressionElement::SpreadElement(sp) => {
+                collect_ctx_replacements(&sp.argument, ctx, out, has_user_call)
+            }
             ArrayExpressionElement::Elision(_) => true,
-            other => other.as_expression().is_some_and(|e| {
-                collect_ctx_replacements(e, c_name, params, out, has_user_call, allow_await)
-            }),
+            other => other
+                .as_expression()
+                .is_some_and(|e| collect_ctx_replacements(e, ctx, out, has_user_call)),
         }),
         Expression::ObjectExpression(obj) => obj.properties.iter().all(|prop| match prop {
             ObjectPropertyKind::ObjectProperty(p) => {
@@ -1276,16 +1510,11 @@ fn collect_ctx_replacements(
                         }
                     }
                 }
-                collect_ctx_replacements(&p.value, c_name, params, out, has_user_call, allow_await)
+                collect_ctx_replacements(&p.value, ctx, out, has_user_call)
             }
-            ObjectPropertyKind::SpreadProperty(sp) => collect_ctx_replacements(
-                &sp.argument,
-                c_name,
-                params,
-                out,
-                has_user_call,
-                allow_await,
-            ),
+            ObjectPropertyKind::SpreadProperty(sp) => {
+                collect_ctx_replacements(&sp.argument, ctx, out, has_user_call)
+            }
             ObjectPropertyKind::MethodProperty(_) => false,
         }),
         Expression::StaticMemberExpression(mem) => {
@@ -1326,10 +1555,52 @@ fn collect_ctx_replacements(
                     return false;
                 }
             }
-            collect_ctx_replacements(&mem.object, c_name, params, out, has_user_call, allow_await)
+            collect_ctx_replacements(&mem.object, ctx, out, has_user_call)
         }
         Expression::CallExpression(call) => {
+            // Round 16: Zero-context `getCookie(c, "name", prefix?)`
+            if let Expression::Identifier(fn_id) = &call.callee {
+                if ctx
+                    .official_mw
+                    .is_some_and(|m| m.cookie_get.contains(fn_id.name.as_str()))
+                {
+                    if (call.arguments.len() == 2 || call.arguments.len() == 3)
+                        && matches!(call.arguments[0].as_expression(), Some(Expression::Identifier(id)) if id.name.as_str() == c_name)
+                    {
+                        if let Some(Expression::StringLiteral(k_lit)) =
+                            call.arguments[1].as_expression()
+                        {
+                            if let Some(key) = k_lit.value.as_str() {
+                                let final_key = if call.arguments.len() == 3 {
+                                    let Some(Expression::StringLiteral(p_lit)) =
+                                        call.arguments[2].as_expression()
+                                    else {
+                                        return false;
+                                    };
+                                    match p_lit.value.as_str() {
+                                        Some("secure") => format!("__Secure-{key}"),
+                                        Some("host") => format!("__Host-{key}"),
+                                        _ => return false,
+                                    }
+                                } else {
+                                    key.to_string()
+                                };
+                                let sp = call.span();
+                                out.push((
+                                    sp.start as usize,
+                                    sp.end as usize,
+                                    format!("__pyris_get_cookie(request, {final_key:?})"),
+                                ));
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }
+            }
+
             // Check `c.req.param(...)`, `c.param(...)`, `c.req.header("name")`, `c.req.query("key")`,
+            // `c.req.valid("json"|"query"|"param")` (Round 16),
             // and Round 13 body methods `c.req.json()` / `text()` / `arrayBuffer()` / `blob()` / `formData()`
             if let Expression::StaticMemberExpression(mem) = &call.callee {
                 let prop_name = mem.property.name.as_str();
@@ -1380,6 +1651,31 @@ fn collect_ctx_replacements(
                                 let sp = call.span();
                                 out.push((sp.start as usize, sp.end as usize, rep));
                                 return true;
+                            }
+                        }
+                        return false;
+                    }
+                } else if prop_name == "valid" && call.arguments.len() == 1 {
+                    let is_c_req = matches!(
+                        &mem.object,
+                        Expression::StaticMemberExpression(inner)
+                            if inner.property.name.as_str() == "req"
+                                && matches!(&inner.object, Expression::Identifier(id) if id.name.as_str() == c_name)
+                    );
+                    if is_c_req {
+                        if let Some(Expression::StringLiteral(lit)) =
+                            call.arguments[0].as_expression()
+                        {
+                            if let Some(target) = lit.value.as_str() {
+                                if ctx.valid_targets.contains(&target) {
+                                    let sp = call.span();
+                                    out.push((
+                                        sp.start as usize,
+                                        sp.end as usize,
+                                        format!("__pyris_valid_{target}"),
+                                    ));
+                                    return true;
+                                }
                             }
                         }
                         return false;
@@ -1439,25 +1735,20 @@ fn collect_ctx_replacements(
                 }
             }
             *has_user_call = true;
-            collect_ctx_replacements(
-                &call.callee,
-                c_name,
-                params,
-                out,
-                has_user_call,
-                allow_await,
-            ) && call.arguments.iter().all(|a| {
-                a.as_expression().is_some_and(|e| {
-                    collect_ctx_replacements(e, c_name, params, out, has_user_call, allow_await)
+            collect_ctx_replacements(&call.callee, ctx, out, has_user_call)
+                && call.arguments.iter().all(|a| {
+                    a.as_expression()
+                        .is_some_and(|e| collect_ctx_replacements(e, ctx, out, has_user_call))
                 })
-            })
         }
         Expression::TaggedTemplateExpression(tt) => {
             *has_user_call = true;
-            collect_ctx_replacements(&tt.tag, c_name, params, out, has_user_call, allow_await)
-                && tt.quasi.expressions.iter().all(|e| {
-                    collect_ctx_replacements(e, c_name, params, out, has_user_call, allow_await)
-                })
+            collect_ctx_replacements(&tt.tag, ctx, out, has_user_call)
+                && tt
+                    .quasi
+                    .expressions
+                    .iter()
+                    .all(|e| collect_ctx_replacements(e, ctx, out, has_user_call))
         }
         Expression::ArrowFunctionExpression(arrow) if !arrow.r#async => {
             use oxc_ast::ast::{ArrowFunctionBody, BindingPattern, Statement};
@@ -1492,7 +1783,11 @@ fn collect_ctx_replacements(
                     e
                 }
             };
-            collect_ctx_replacements(body_expr, c_name, params, out, has_user_call, false)
+            let nested_ctx = InlineCtx {
+                allow_await: false,
+                ..ctx
+            };
+            collect_ctx_replacements(body_expr, nested_ctx, out, has_user_call)
         }
         // Any other complex expression (closures, assignments, etc.) bails out safely
         _ => false,

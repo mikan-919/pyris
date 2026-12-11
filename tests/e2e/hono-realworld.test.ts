@@ -21,6 +21,19 @@ describe("Pyris Real-World Ecosystem: @hono/zod-validator, serveStatic & WebSock
       body: JSON.stringify({ name: "A", age: -5 }),
     });
     expect(bad.status).toBe(400);
+
+    const malformed = await app.request("/zod/users", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{not-json",
+    });
+    expect(malformed.status).toBe(400);
+    expect(await malformed.text()).toBe("Malformed JSON in request body");
+
+    // Round 16: @hono/zod-validator fused AOT & import pruned
+    const compiled = await Bun.file(new URL("./dist/hono-realworld.js", import.meta.url)).text();
+    expect(compiled).not.toContain("@hono/zod-validator");
+    expect(compiled).toContain("safeParseAsync");
   });
 
   test("@hono/zod-validator validates query parameters", async () => {

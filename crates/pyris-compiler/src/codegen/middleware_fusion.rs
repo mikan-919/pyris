@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
-use oxc_span::SourceType;
+use oxc_span::{GetSpan, SourceType};
 
 use crate::ir::AppIR;
 use crate::jsx_aot;
@@ -15,6 +15,11 @@ pub(super) struct BasicAuthGuard {
     pub(super) invalid_message: String,
 }
 
+pub(super) struct ZodValidatorGuard {
+    pub(super) target: String,
+    pub(super) schema_expr: String,
+}
+
 pub(super) struct StaticHeaderMw {
     pub(super) pre: Vec<(String, String)>,
     pub(super) post: Vec<(String, String)>,
@@ -22,6 +27,7 @@ pub(super) struct StaticHeaderMw {
     pub(super) non_options_only: bool,
     pub(super) bearer_tokens: Vec<String>,
     pub(super) basic_auths: Vec<BasicAuthGuard>,
+    pub(super) z_validators: Vec<ZodValidatorGuard>,
 }
 
 #[derive(Default)]
@@ -31,6 +37,10 @@ pub(super) struct OfficialMwBindings {
     cors: HashSet<String>,
     bearer_auth: HashSet<String>,
     basic_auth: HashSet<String>,
+    zod_validator: HashSet<String>,
+    pub(super) cookie_get: HashSet<String>,
+    pub(super) cookie_set: HashSet<String>,
+    pub(super) cookie_delete: HashSet<String>,
 }
 
 fn encode_base64(input: &[u8]) -> String {
@@ -77,6 +87,8 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/cors"
             | "hono/bearer-auth"
             | "hono/basic-auth"
+            | "hono/cookie"
+            | "@hono/zod-validator"
     ) {
         return false;
     }
@@ -194,6 +206,19 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                     && app.on_error.is_none()
                 {
                     out.basic_auth.insert(local);
+                } else if src == "@hono/zod-validator"
+                    && imported == "zValidator"
+                    && app.on_error.is_none()
+                {
+                    out.zod_validator.insert(local);
+                } else if src == "hono/cookie" {
+                    if imported == "getCookie" {
+                        out.cookie_get.insert(local);
+                    } else if imported == "setCookie" {
+                        out.cookie_set.insert(local);
+                    } else if imported == "deleteCookie" {
+                        out.cookie_delete.insert(local);
+                    }
                 }
             }
         }
@@ -241,6 +266,7 @@ pub(super) fn extract_static_header_middleware(
                         non_options_only: false,
                         bearer_tokens: Vec::new(),
                         basic_auths: Vec::new(),
+                        z_validators: Vec::new(),
                     });
                 }
                 if call.arguments.len() == 1 {
@@ -285,6 +311,7 @@ pub(super) fn extract_static_header_middleware(
                                 non_options_only: false,
                                 bearer_tokens: Vec::new(),
                                 basic_auths: Vec::new(),
+                        z_validators: Vec::new(),
                             });
                         }
                     }
@@ -433,6 +460,7 @@ pub(super) fn extract_static_header_middleware(
                         non_options_only: false,
                         bearer_tokens: Vec::new(),
                         basic_auths: Vec::new(),
+                        z_validators: Vec::new(),
                     });
                 }
                 return None;
@@ -447,6 +475,7 @@ pub(super) fn extract_static_header_middleware(
                         non_options_only: true,
                         bearer_tokens: Vec::new(),
                         basic_auths: Vec::new(),
+                        z_validators: Vec::new(),
                     });
                 }
                 if call.arguments.len() == 1 {
@@ -478,6 +507,7 @@ pub(super) fn extract_static_header_middleware(
                                                 non_options_only: true,
                                                 bearer_tokens: Vec::new(),
                                                 basic_auths: Vec::new(),
+                        z_validators: Vec::new(),
                                             });
                                         }
                                     }
@@ -509,6 +539,7 @@ pub(super) fn extract_static_header_middleware(
                                             non_options_only: false,
                                             bearer_tokens: vec![tok.to_string()],
                                             basic_auths: Vec::new(),
+                        z_validators: Vec::new(),
                                         });
                                     }
                                 }
@@ -575,11 +606,39 @@ pub(super) fn extract_static_header_middleware(
                                     invalid_message: invalid_message
                                         .unwrap_or_else(|| "Unauthorized".to_string()),
                                 }],
+                                z_validators: Vec::new(),
                             });
                         }
                     }
                 }
-                return None;
+            } else if official.zod_validator.contains(name) {
+                if call.arguments.len() != 2 {
+                    return None;
+                }
+                let Some(Expression::StringLiteral(target_lit)) =
+                    call.arguments[0].as_expression()
+                else {
+                    return None;
+                };
+                let target = target_lit.value.as_str()?;
+                if !matches!(target, "json" | "query" | "param") {
+                    return None;
+                }
+                let schema_arg = call.arguments[1].as_expression()?;
+                let sp = schema_arg.span();
+                let schema_expr = wrapped.get(sp.start as usize..sp.end as usize)?.to_string();
+                return Some(StaticHeaderMw {
+                    pre: Vec::new(),
+                    post: Vec::new(),
+                    post_delete: Vec::new(),
+                    non_options_only: false,
+                    bearer_tokens: Vec::new(),
+                    basic_auths: Vec::new(),
+                    z_validators: vec![ZodValidatorGuard {
+                        target: target.to_string(),
+                        schema_expr,
+                    }],
+                });
             }
         }
         return None;
@@ -667,6 +726,7 @@ pub(super) fn extract_static_header_middleware(
         non_options_only: false,
         bearer_tokens: Vec::new(),
         basic_auths: Vec::new(),
+        z_validators: Vec::new(),
     })
 }
 

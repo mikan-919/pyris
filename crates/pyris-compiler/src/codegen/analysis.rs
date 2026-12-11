@@ -51,6 +51,8 @@ pub(super) struct RuntimeFeatures {
     pub(super) needs_hmap: bool,
     pub(super) inline_char_classes: HashSet<InlineCharClass>,
     pub(super) needs_query_helper: bool,
+    pub(super) needs_query_obj_helper: bool,
+    pub(super) needs_cookie_helper: bool,
     pub(super) needs_compose: bool,
     pub(super) needs_compose2: bool,
     pub(super) needs_single: bool,
@@ -90,6 +92,8 @@ impl RuntimeFeatures {
             needs_hmap: false,
             inline_char_classes: HashSet::new(),
             needs_query_helper: true,
+            needs_query_obj_helper: false,
+            needs_cookie_helper: false,
             needs_compose: true,
             needs_compose2: true,
             needs_single: true,
@@ -113,7 +117,10 @@ pub(super) fn can_fuse_404_middlewares(
             && mw.handlers.iter().all(|h| {
                 handler_code_map.get(&h.id).is_some_and(|mc| {
                     extract_static_header_middleware(mc, official_mw).is_some_and(|m| {
-                        !m.non_options_only && m.bearer_tokens.is_empty() && m.basic_auths.is_empty()
+                        !m.non_options_only
+                            && m.bearer_tokens.is_empty()
+                            && m.basic_auths.is_empty()
+                            && m.z_validators.is_empty()
                     }) || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
                 })
             })
@@ -141,7 +148,7 @@ pub(super) fn can_fuse_404_middlewares(
             mw.handlers.iter().all(|h| {
                 handler_code_map.get(&h.id).is_some_and(|mc| {
                     if let Some(m) = extract_static_header_middleware(mc, official_mw) {
-                        if m.non_options_only {
+                        if m.non_options_only || !m.z_validators.is_empty() {
                             return false;
                         }
                         let is_auth_only = m.pre.is_empty()
@@ -280,6 +287,8 @@ pub(super) fn analyze_runtime_features(
     let mut needs_hchild = false;
     let mut needs_hmap = false;
     let mut needs_query_helper = false;
+    let mut needs_query_obj_helper = false;
+    let mut needs_cookie_helper = false;
 
     for mw in &app.middlewares {
         for h in &mw.handlers {
@@ -361,6 +370,22 @@ pub(super) fn analyze_runtime_features(
             if all_expr.contains("__pyris_query(") {
                 needs_query_helper = true;
             }
+            if all_expr.contains("__pyris_get_cookie(") {
+                needs_cookie_helper = true;
+            }
+            if static_mws
+                .iter()
+                .any(|m| m.z_validators.iter().any(|z| z.target == "query"))
+            {
+                needs_query_obj_helper = true;
+            }
+            if static_mws
+                .iter()
+                .any(|m| m.z_validators.iter().any(|z| z.target == "param"))
+                && dummy_params.iter().any(|p| !p.safe_raw)
+            {
+                needs_decode_inline = true;
+            }
         } else {
             has_non_inlined_route = true;
             if chain.len() == 2 {
@@ -436,25 +461,12 @@ pub(super) fn analyze_runtime_features(
         all_non_inlined_code.push('\n');
     }
 
-    // Conservative fallback when external imports remain or dynamic fallback registrations exist,
-    // since imported middlewares/helpers (e.g. hono/cors, hono/cookie, hono/validator)
-    // may call arbitrary Context/HonoRequest methods.
-    if !kept_imports_empty || !app.dynamic_stmts.is_empty() {
-        let mut full = RuntimeFeatures::full(has_head_auto);
-        full.inline_char_classes = inline_char_classes;
-        full.needs_hesc = needs_hesc;
-        full.needs_hesc_dec = needs_hesc_dec;
-        full.needs_hchild = needs_hchild;
-        full.needs_hmap = needs_hmap;
-        return full;
-    }
-
     let needs_context = has_non_inlined_route
         || (!app.middlewares.is_empty() && !fuse_404_mw)
         || (app.not_found.is_some() && inlined_nf.is_none())
         || (app.on_error.is_some() && inlined_oe.is_none());
 
-    if !needs_context {
+    if !needs_context && app.dynamic_stmts.is_empty() {
         return RuntimeFeatures {
             needs_context: false,
             needs_request: false,
@@ -485,12 +497,29 @@ pub(super) fn analyze_runtime_features(
             needs_hmap,
             inline_char_classes,
             needs_query_helper,
+            needs_query_obj_helper,
+            needs_cookie_helper,
             needs_compose: false,
             needs_compose2: false,
             needs_single: false,
             needs_head_helper: false,
             needs_fetch_try: has_user_call || app.on_error.is_some(),
         };
+    }
+
+    // Conservative fallback when external imports remain or dynamic fallback registrations exist,
+    // since imported middlewares/helpers (e.g. hono/cors, hono/cookie, hono/validator)
+    // may call arbitrary Context/HonoRequest methods.
+    if !kept_imports_empty || !app.dynamic_stmts.is_empty() {
+        let mut full = RuntimeFeatures::full(has_head_auto);
+        full.inline_char_classes = inline_char_classes;
+        full.needs_hesc = needs_hesc;
+        full.needs_hesc_dec = needs_hesc_dec;
+        full.needs_hchild = needs_hchild;
+        full.needs_hmap = needs_hmap;
+        full.needs_query_obj_helper = needs_query_obj_helper;
+        full.needs_cookie_helper = needs_cookie_helper;
+        return full;
     }
 
     let src = &all_non_inlined_code;
@@ -559,6 +588,8 @@ pub(super) fn analyze_runtime_features(
         needs_hmap,
         inline_char_classes,
         needs_query_helper,
+        needs_query_obj_helper,
+        needs_cookie_helper,
         needs_compose,
         needs_compose2,
         needs_single,
@@ -641,8 +672,8 @@ pub(super) fn find_inlined_only_handlers(
         )
         .is_some();
         if can_inline {
-            if let Some(last_id) = chain.last() {
-                inlined_ids.insert(last_id.clone());
+            for id in chain {
+                inlined_ids.insert(id);
             }
         } else {
             for id in chain {

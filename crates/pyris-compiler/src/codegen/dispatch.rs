@@ -1,6 +1,6 @@
 //! Route dispatch codegen: static O(1) switch tables, Segment Trie emission, and `fetch()` assembly.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ir::{AppIR, HttpMethod, RouteEntry};
 use crate::jsx_aot::{self, JsxContext, JsxRendererMw};
@@ -8,7 +8,7 @@ use crate::trie::{TrieNode, TrieParam, TrieRoute, emit_params, emit_trie};
 
 use super::{ChainPool, FusedHeaderPool, build_route_chain};
 use super::analysis::{RuntimeFeatures, can_fuse_404_middlewares, can_inline_not_found, can_inline_on_error};
-use super::inliner::{InlineKind, InlineResponse, try_inline_dynamic_parts_with_jsx};
+use super::inliner::{InlineKind, InlineResponse, try_inline_dynamic_parts_full};
 use super::middleware_fusion::{
     OfficialMwBindings, StaticHeaderMw, collect_official_mw_bindings,
     extract_static_header_middleware, fuse_static_mws_headers,
@@ -247,10 +247,29 @@ pub(super) fn try_inline_chain(
         }
     }
 
-    let inlined =
-        try_inline_dynamic_parts_with_jsx(last_code, params, jsx_ctx, active_renderer.as_ref())?;
+    let mut valid_targets: Vec<&str> = Vec::new();
+    for mw in &static_mws {
+        for zv in &mw.z_validators {
+            if valid_targets.contains(&zv.target.as_str()) {
+                return None;
+            }
+            valid_targets.push(zv.target.as_str());
+        }
+    }
+
+    let mut inlined = try_inline_dynamic_parts_full(
+        last_code,
+        params,
+        jsx_ctx,
+        active_renderer.as_ref(),
+        &valid_targets,
+        Some(official_mw),
+    )?;
     if !static_mws.is_empty() && matches!(inlined.kind, InlineKind::RedirectDynamic) {
         return None;
+    }
+    if !valid_targets.is_empty() {
+        inlined.is_async = true;
     }
     Some((inlined, static_mws))
 }
@@ -261,11 +280,13 @@ fn emit_inlined_response_with_mws(
     indent: &str,
     inlined: &InlineResponse,
     mws: &[StaticHeaderMw],
+    params: &[TrieParam],
     head_aware: bool,
     header_pool: &mut FusedHeaderPool,
     async_catch: &str,
 ) -> bool {
     let mut auth_guards = Vec::new();
+    let mut async_guards = Vec::new();
     for (mw_idx, mw) in mws.iter().enumerate() {
         for tok in &mw.bearer_tokens {
             let mut h = BTreeMap::new();
@@ -309,6 +330,74 @@ fn emit_inlined_response_with_mws(
                 "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !/^ *basic +[^ ]+ *$/i.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, __HDR_{idx}); }}"
             ));
         }
+        for zv in &mw.z_validators {
+            let mut h_json = BTreeMap::new();
+            for outer in &mws[..mw_idx] {
+                for (k, v) in &outer.pre {
+                    h_json.insert(k.to_ascii_lowercase(), v.clone());
+                }
+            }
+            h_json
+                .entry("content-type".to_string())
+                .or_insert_with(|| "application/json; charset=UTF-8".to_string());
+            for outer in mws[..mw_idx].iter().rev() {
+                for (k, v) in &outer.post {
+                    h_json.insert(k.to_ascii_lowercase(), v.clone());
+                }
+                for k in &outer.post_delete {
+                    h_json.remove(&k.to_ascii_lowercase());
+                }
+            }
+            let json_idx = header_pool.intern(400, h_json);
+            let schema = &zv.schema_expr;
+            match zv.target.as_str() {
+                "json" => {
+                    let mut h_bad = BTreeMap::new();
+                    for outer in &mws[..mw_idx] {
+                        for (k, v) in &outer.pre {
+                            h_bad.insert(k.to_ascii_lowercase(), v.clone());
+                        }
+                    }
+                    for outer in mws[..mw_idx].iter().rev() {
+                        for (k, v) in &outer.post {
+                            h_bad.insert(k.to_ascii_lowercase(), v.clone());
+                        }
+                        for k in &outer.post_delete {
+                            h_bad.remove(&k.to_ascii_lowercase());
+                        }
+                    }
+                    let bad_idx = header_pool.intern(400, h_bad);
+                    async_guards.push(format!(
+                        "let __pyris_valid_json; {{ const __ct = request.headers.get(\"content-type\"); let __zv_in; if (!/^application\\/([\\w.-]+\\+)?json$/i.test(__ct ? __ct.split(\";\")[0].trim().toLowerCase() : \"\")) {{ __zv_in = {{}}; }} else {{ try {{ __zv_in = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", __HDR_{bad_idx}); }} }} const __zv_res = await ({schema}).safeParseAsync(__zv_in); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), __HDR_{json_idx}); __pyris_valid_json = __zv_res.data; }}"
+                    ));
+                }
+                "query" => {
+                    async_guards.push(format!(
+                        "let __pyris_valid_query; {{ const __zv_res = await ({schema}).safeParseAsync(__pyris_query_obj(__url, __queryStart)); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), __HDR_{json_idx}); __pyris_valid_query = __zv_res.data; }}"
+                    ));
+                }
+                "param" => {
+                    let mut seen = HashSet::<&str>::new();
+                    let mut fields: Vec<String> = Vec::new();
+                    for p in params.iter().rev() {
+                        if seen.insert(p.name.as_str()) {
+                            let val = if p.safe_raw {
+                                p.expr.clone()
+                            } else {
+                                format!("__pyris_decode({})", p.expr)
+                            };
+                            fields.push(format!("{:?}: {val}", p.name));
+                        }
+                    }
+                    fields.reverse();
+                    let param_obj = format!("{{ {} }}", fields.join(", "));
+                    async_guards.push(format!(
+                        "let __pyris_valid_param; {{ const __zv_res = await ({schema}).safeParseAsync({param_obj}); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), __HDR_{json_idx}); __pyris_valid_param = __zv_res.data; }}"
+                    ));
+                }
+                _ => return false,
+            }
+        }
     }
 
     let mut early_stmts = Vec::with_capacity(inlined.early_returns.len());
@@ -325,6 +414,7 @@ fn emit_inlined_response_with_mws(
 
     if inlined.is_async {
         let mut inner = Vec::new();
+        inner.extend(async_guards);
         inner.extend(inlined.preamble.iter().cloned());
         inner.extend(early_stmts);
         inner.push(ret_stmt);
@@ -380,6 +470,7 @@ fn emit_static_chain_return(
             "",
             &inlined,
             &mws,
+            &[],
             head_aware,
             header_pool,
             async_catch,
@@ -412,7 +503,7 @@ pub(super) fn emit_fetch_function(
     let official_mw = collect_official_mw_bindings(app);
     let async_catch = if let Some(oe_inlined) = can_inline_on_error(app, jsx_ctx) {
         let mut s = String::new();
-        emit_inlined_response_with_mws(&mut s, "", &oe_inlined, &[], false, header_pool, "");
+        emit_inlined_response_with_mws(&mut s, "", &oe_inlined, &[], &[], false, header_pool, "");
         s.trim().to_string()
     } else if features.needs_context {
         "return __pyris_on_error(err, new __PyrisContext(request, pathname, env, executionCtx));"
@@ -425,7 +516,7 @@ pub(super) fn emit_fetch_function(
     out.push_str("  const __url = request.url;\n");
     out.push_str("  const __pathStart = __url.charCodeAt(4) === 58 || __url.charCodeAt(5) === 58 ? __url.indexOf(\"/\", 8) : __url.indexOf(\"/\", __url.indexOf(\"://\") + 3);\n");
     let path_decl = if app.strict { "const" } else { "let" };
-    if features.needs_query_helper {
+    if features.needs_query_helper || features.needs_query_obj_helper {
         out.push_str("  const __queryStart = __pathStart === -1 ? -1 : __url.indexOf(\"?\", __pathStart);\n");
         out.push_str(&format!(
             "  {path_decl} pathname = __pathStart === -1 ? \"/\" : (__queryStart === -1 ? __url.slice(__pathStart) : __url.slice(__pathStart, __queryStart));\n"
@@ -528,6 +619,7 @@ pub(super) fn emit_fetch_function(
                     ind,
                     &inlined,
                     &mws,
+                    params,
                     route.head_aware,
                     header_pool,
                     &async_catch,
@@ -763,7 +855,7 @@ pub(super) fn emit_fetch_function(
             out.push_str("    return new Response(\"404 Not Found\", __NOT_FOUND_404);\n");
         } else if let Some(nf_inlined) = can_inline_not_found(app, jsx_ctx) {
             // Optimization 30: Zero-context custom notFound handler inlining
-            emit_inlined_response_with_mws(out, "    ", &nf_inlined, &[], false, header_pool, "");
+            emit_inlined_response_with_mws(out, "    ", &nf_inlined, &[], &[], false, header_pool, "");
         } else {
             out.push_str("    return __pyris_not_found(new __PyrisContext(request, pathname, env, executionCtx));\n");
         }
@@ -942,7 +1034,7 @@ pub(super) fn emit_fetch_function(
     if features.needs_fetch_try {
         out.push_str("  } catch (err) {\n");
         if let Some(oe_inlined) = can_inline_on_error(app, jsx_ctx) {
-            emit_inlined_response_with_mws(out, "    ", &oe_inlined, &[], false, header_pool, "");
+            emit_inlined_response_with_mws(out, "    ", &oe_inlined, &[], &[], false, header_pool, "");
         } else if features.needs_context {
             out.push_str("    return __pyris_on_error(err, new __PyrisContext(request, pathname, env, executionCtx));\n");
         } else {
