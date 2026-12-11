@@ -465,6 +465,24 @@ fn parse_static_response_init(
     Some((status, headers))
 }
 
+#[derive(Debug, Clone)]
+enum PreambleItem {
+    Const { lhs: String, init: String },
+    Stmt(String),
+}
+
+fn render_preamble_items(items: Vec<PreambleItem>) -> Vec<String> {
+    items
+        .into_iter()
+        .map(|item| match item {
+            PreambleItem::Const { lhs, init } => {
+                format!("const {lhs} = {};", inline_fast_decode_calls(&init))
+            }
+            PreambleItem::Stmt(s) => format!("{};", inline_fast_decode_calls(&s)),
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_inline_return_expr<'a>(
     ret_expr: &'a oxc_ast::ast::Expression<'a>,
@@ -472,7 +490,7 @@ fn parse_inline_return_expr<'a>(
     wrapped: &str,
     pre_status: Option<u16>,
     mut extra_headers: Vec<(String, String)>,
-    mut const_bindings: Vec<(String, String)>,
+    mut preamble_items: Vec<PreambleItem>,
     has_user_call: &mut bool,
     jsx_ctx: &JsxContext,
     renderer_mw: Option<&JsxRendererMw>,
@@ -486,7 +504,7 @@ fn parse_inline_return_expr<'a>(
     if let Expression::NewExpression(ne) = ret_expr {
         if matches!(&ne.callee, Expression::Identifier(id) if id.name.as_str() == "Response")
             && ne.arguments.len() <= 2
-            && const_bindings.is_empty()
+            && preamble_items.is_empty()
         {
             let mut status = pre_status.unwrap_or(200);
             if ne.arguments.len() == 2 {
@@ -539,7 +557,7 @@ fn parse_inline_return_expr<'a>(
     if obj.name.as_str() == "Response"
         && mem.property.name.as_str() == "json"
         && (1..=2).contains(&call.arguments.len())
-        && const_bindings.is_empty()
+        && preamble_items.is_empty()
     {
         let mut status = pre_status.unwrap_or(200);
         if call.arguments.len() == 2 {
@@ -611,7 +629,7 @@ fn parse_inline_return_expr<'a>(
     let arg_expr = call.arguments[0].as_expression()?;
 
     if method_name == "redirect" {
-        if const_bindings.is_empty() {
+        if preamble_items.is_empty() {
             if let Expression::StringLiteral(s) = arg_expr {
                 let loc = s.value.as_str()?.to_string();
                 return Some(InlineResponse {
@@ -643,10 +661,7 @@ fn parse_inline_return_expr<'a>(
             arg_expr.span(),
             replacements,
         )?);
-        let preamble = const_bindings
-            .into_iter()
-            .map(|(k, v)| format!("const {k} = {};", inline_fast_decode_calls(&v)))
-            .collect();
+        let preamble = render_preamble_items(preamble_items);
         return Some(InlineResponse {
             kind: InlineKind::RedirectDynamic,
             body_expr: rewritten,
@@ -671,10 +686,16 @@ fn parse_inline_return_expr<'a>(
     // If there is a single `const x = <expr>; return c.xxx(x);` (with no early returns),
     // fold `x` directly into arg so Fast-JSON template & constant pre-serialization still trigger!
     let (rewritten, preamble): (String, Vec<String>) = if !has_early_returns
-        && const_bindings.len() == 1
-        && matches!(arg_expr, Expression::Identifier(id) if id.name.as_str() == const_bindings[0].0)
+        && preamble_items.len() == 1
+        && matches!(
+            (&preamble_items[0], arg_expr),
+            (PreambleItem::Const { lhs, .. }, Expression::Identifier(id)) if id.name.as_str() == lhs
+        )
     {
-        (const_bindings.remove(0).1, Vec::new())
+        let PreambleItem::Const { init, .. } = preamble_items.remove(0) else {
+            unreachable!();
+        };
+        (init, Vec::new())
     } else {
         let mut replacements: Vec<(usize, usize, String)> = Vec::new();
         if !collect_ctx_replacements(
@@ -686,10 +707,7 @@ fn parse_inline_return_expr<'a>(
             return None;
         }
         let rw = apply_span_replacements(wrapped, arg_expr.span(), replacements)?;
-        let pre = const_bindings
-            .into_iter()
-            .map(|(k, v)| format!("const {k} = {};", inline_fast_decode_calls(&v)))
-            .collect();
+        let pre = render_preamble_items(preamble_items);
         (rw, pre)
     };
 
@@ -918,7 +936,7 @@ pub(super) fn try_inline_dynamic_parts_full(
     };
 
     let mut has_user_call = false;
-    let mut const_bindings: Vec<(String, String)> = Vec::new();
+    let mut preamble_items: Vec<PreambleItem> = Vec::new();
     let mut pre_status: Option<u16> = None;
     let mut extra_headers: Vec<(String, String)> = Vec::new();
     let mut early_returns: Vec<EarlyReturn> = Vec::new();
@@ -929,9 +947,10 @@ pub(super) fn try_inline_dynamic_parts_full(
         if body.statements.is_empty() {
             return None;
         }
-        // Optimization 15, 21 & 43 + Round 13 + Round 16: Support leading `const x = <safe_expr>;`
-        // (including destructuring patterns), `c.status(N);`, `c.header("k", "v");`,
-        // `setCookie(c, ...)` / `deleteCookie(c, ...)`, and early-return `if (<cond>) return c.xxx(...);`
+        // Optimization 15, 21 & 43 + Round 13 + Round 16 + Round 18: Support leading `const x = <safe_expr>;`
+        // (including destructuring patterns), `await <safe_expr>;`, `c.executionCtx.waitUntil(...)`,
+        // `c.status(N);`, `c.header("k", "v");`, `setCookie(c, ...)` / `deleteCookie(c, ...)`,
+        // and early-return `if (<cond>) return c.xxx(...);`
         for stmt in &body.statements[..body.statements.len() - 1] {
             match stmt {
                 Statement::VariableDeclaration(vd) => {
@@ -956,10 +975,31 @@ pub(super) fn try_inline_dynamic_parts_full(
                         }
                         let rewritten_init =
                             apply_span_replacements(&wrapped, init_expr.span(), reps)?;
-                        const_bindings.push((lhs_src.to_string(), rewritten_init));
+                        preamble_items.push(PreambleItem::Const {
+                            lhs: lhs_src.to_string(),
+                            init: rewritten_init,
+                        });
                     }
                 }
                 Statement::ExpressionStatement(es) => {
+                    // Round 18: Standalone `await <safe_expr>;` in async handlers (e.g. `await c.env.KV.put(...)`)
+                    if is_async && early_returns.is_empty() {
+                        if let Expression::AwaitExpression(_) = &es.expression {
+                            let mut reps = Vec::new();
+                            if !collect_ctx_replacements(
+                                &es.expression,
+                                ctx,
+                                &mut reps,
+                                &mut has_user_call,
+                            ) {
+                                return None;
+                            }
+                            let rewritten =
+                                apply_span_replacements(&wrapped, es.expression.span(), reps)?;
+                            preamble_items.push(PreambleItem::Stmt(rewritten));
+                            continue;
+                        }
+                    }
                     let Expression::CallExpression(call) = &es.expression else {
                         return None;
                     };
@@ -1013,6 +1053,36 @@ pub(super) fn try_inline_dynamic_parts_full(
                     let Expression::StaticMemberExpression(mem) = &call.callee else {
                         return None;
                     };
+                    // Round 18: Zero-context `c.executionCtx.waitUntil(...)` / `passThroughOnException()`
+                    if early_returns.is_empty()
+                        && matches!(
+                            mem.property.name.as_str(),
+                            "waitUntil" | "passThroughOnException"
+                        )
+                    {
+                        if let Expression::StaticMemberExpression(inner) = &mem.object {
+                            if inner.property.name.as_str() == "executionCtx"
+                                && matches!(&inner.object, Expression::Identifier(id) if id.name.as_str() == c_name)
+                            {
+                                let mut reps = Vec::new();
+                                if !collect_ctx_replacements(
+                                    &es.expression,
+                                    ctx,
+                                    &mut reps,
+                                    &mut has_user_call,
+                                ) {
+                                    return None;
+                                }
+                                let rewritten = apply_span_replacements(
+                                    &wrapped,
+                                    es.expression.span(),
+                                    reps,
+                                )?;
+                                preamble_items.push(PreambleItem::Stmt(rewritten));
+                                continue;
+                            }
+                        }
+                    }
                     let Expression::Identifier(obj) = &mem.object else {
                         return None;
                     };
@@ -1107,7 +1177,7 @@ pub(super) fn try_inline_dynamic_parts_full(
         &wrapped,
         pre_status,
         extra_headers,
-        const_bindings,
+        preamble_items,
         &mut has_user_call,
         jsx_ctx,
         renderer_mw,
