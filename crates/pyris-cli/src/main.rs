@@ -12,7 +12,7 @@ fn print_help() {
     println!("pyris {}", env!("CARGO_PKG_VERSION"));
     println!("Ahead-of-time compiler for Hono-compatible applications\n");
     println!("USAGE:");
-    println!("  pyris build <entry> [-o|--out <file>] [--minify] [--sourcemap] [--strict] [--inspect] [--watch]");
+    println!("  pyris build <entry> [-o|--out <file>] [--minify] [--sourcemap] [--strict] [--inspect] [--watch] [--json]");
     println!("  pyris dev <entry> [-p|--port <port>] [--strict]");
     println!("  pyris --version");
     println!("  pyris --help");
@@ -50,6 +50,7 @@ fn run_build(args: &[String]) {
     let mut sourcemap = false;
     let mut inspect = false;
     let mut watch = false;
+    let mut json_output = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -67,6 +68,7 @@ fn run_build(args: &[String]) {
             "--sourcemap" => sourcemap = true,
             "--inspect" => inspect = true,
             "-w" | "--watch" => watch = true,
+            "--json" => json_output = true,
             arg if arg.starts_with('-') => {
                 eprintln!("error: unknown option `{arg}`");
                 process::exit(1);
@@ -89,7 +91,7 @@ fn run_build(args: &[String]) {
     };
 
     let options = CompileOptions { strict, minify, sourcemap };
-    let ok = build_once(&entry_path, out_path.as_deref(), &options, inspect);
+    let ok = build_once(&entry_path, out_path.as_deref(), &options, inspect, json_output);
     if !watch {
         if !ok {
             process::exit(1);
@@ -113,9 +115,29 @@ fn run_build(args: &[String]) {
         let next = snapshot_mtimes(&watch_root);
         if next != prev {
             prev = next;
-            let _ = build_once(&entry_path, out_path.as_deref(), &options, inspect);
+            let _ = build_once(&entry_path, out_path.as_deref(), &options, inspect, json_output);
         }
     }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn build_once(
@@ -123,9 +145,31 @@ fn build_once(
     out_path: Option<&Path>,
     options: &CompileOptions,
     inspect: bool,
+    json_output: bool,
 ) -> bool {
     match compile_file(entry_path, options) {
         Ok(result) => {
+            if json_output {
+                let code_json = json_escape(&result.code);
+                let map_json = result.sourcemap.as_deref().unwrap_or("null");
+                let deps_json: Vec<String> = result
+                    .dependencies
+                    .iter()
+                    .map(|p| json_escape(&p.to_string_lossy()))
+                    .collect();
+                let diags_json: Vec<String> = result
+                    .diagnostics
+                    .iter()
+                    .map(|d| json_escape(&d.to_string()))
+                    .collect();
+                println!(
+                    "{{\"code\":{code_json},\"map\":{map_json},\"dependencies\":[{}],\"diagnostics\":[{}]}}",
+                    deps_json.join(","),
+                    diags_json.join(",")
+                );
+                return true;
+            }
+
             for diag in &result.diagnostics {
                 eprintln!("{diag}");
             }
@@ -331,7 +375,7 @@ if (typeof Bun !== "undefined") {{
     let runtime = detect_js_runtime();
     let mut child: Option<Child> = None;
 
-    if build_once(&entry_path, Some(&out_js), &options, false) {
+    if build_once(&entry_path, Some(&out_js), &options, false, false) {
         child = spawn_dev_server(&runtime, &runner_js);
     }
 
@@ -361,7 +405,7 @@ if (typeof Bun !== "undefined") {{
             }
             prev = next;
             println!("pyris dev: change detected, rebuilding...");
-            if build_once(&entry_path, Some(&out_js), &options, false) {
+            if build_once(&entry_path, Some(&out_js), &options, false, false) {
                 if let Some(mut c) = child.take() {
                     let _ = c.kill();
                     let _ = c.wait();

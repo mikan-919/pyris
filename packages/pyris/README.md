@@ -8,10 +8,14 @@ Pyris lets you write standard [Hono](https://hono.dev/) TypeScript/TSX/JavaScrip
 
 - **Drop-in Hono Compatibility**: Parses `import { Hono } from "hono"` (or `"pyris"`), transpiles TypeScript & `hono/jsx` via `oxc`, preserves exact onion-model middleware order, `HTTPException`, `notFound`, `onError`, `basePath`, cross-file `route()`, chained `new Hono().get(...).post(...)` RPC apps, `c.req.routePath`/`matchedRoutes`, and compound params (`:id{[0-9]+}`, `:type?`, `:name.:ext`, `*`).
 - **Ahead-of-Time Compiled Dispatch**:
-  - Static routes compile into O(1) `switch (pathname)` tables with **Zero-Context inlining** and **compile-time JSON pre-serialization** for constant `c.json(...)` literals.
+  - Static routes compile into O(1) `switch (pathname)` tables with **Zero-Context inlining** (including `async` handlers with `await c.req.json()`/`text()`, destructuring, and early returns) and **compile-time JSON pre-serialization** for constant `c.json(...)` literals.
   - Dynamic routes compile into a zero-allocation `indexOf` + nested `switch` **Segment Trie** (O(depth), independent of route count).
+  - Official middleware AOT fusion folds `poweredBy()`, `secureHeaders({ ... })`, `cors()`, `bearerAuth()`, and `basicAuth()` directly into dispatch paths and prunes unused middleware imports.
   - Sync-first `fetch()` and sync-first middleware dispatch avoid `Promise` allocation on synchronous paths.
-- **Ultra-Small Output (Tree-Shaking + `oxc_minifier` + Source Maps)**: Static usage analysis strips unused `Context`/`HonoRequest` helpers automatically (emitting zero context runtime for trivial workers), `--minify` compresses output via `oxc_minifier` (< 1 KB for minimal Workers, ~3.3 KB for full dynamic Workers), and `--sourcemap` emits Source Map v3 (`.js.map`) files.
+- **JSX & `hono/html` AOT SSR Compiler**:
+  - Compiles `hono/jsx` trees, `jsxRenderer` layouts, `hono/html` tagged templates + `raw()`, conditionals, static `style` objects, `.map()` loops, `async` & multi-`const` components, and **transitive cross-file + barrel re-export components** into direct string concatenation with automatic XSS escaping and dead `hono/jsx/jsx-runtime` pruning.
+- **Ultra-Small Output (Tree-Shaking + `oxc_minifier` + Source Maps)**: Static usage analysis strips unused `Context`/`HonoRequest` helpers automatically (emitting zero context runtime for trivial workers), `--minify` compresses output via `oxc_minifier` (< 1 KB for minimal Workers, ~4.7 KB / 1.82 KB gz for full JSX SSR apps), and `--sourcemap` emits Source Map v3 (`.js.map`) files.
+- **First-Class Vite & Bun Plugin Integration**: `pyris/vite` and `pyris/bun` invoke `pyris build --json --sourcemap` to forward Source Map v3 directly and register all resolved cross-file `app.route()` sub-apps & JSX/barrel files via `addWatchFile` / `watchFiles` for instant HMR rebuilds.
 - **Zero-Config CLI via npm**: Installing `pyris` provides the `pyris` CLI binary (`npx pyris` / `bunx pyris`) with automatic on-demand caching of the native prebuilt binary from GitHub Releases.
 - **Static-First with Safe Dynamic Fallback**: Dynamic/control-flow route registrations emit a `W001` diagnostic (error under `--strict`) and route safely via a minimal hybrid fallback without breaking compatibility.
 - **Zero-Overhead Multi-File Composition**: Cross-file `app.route()` flattens sub-apps at build time with IIFE lexical scope isolation so local helpers never collide.
@@ -50,13 +54,28 @@ Both Hono and Pyris run the exact same TypeScript source with full status/body p
 | `GET /posts/98765` (regex) | 44,978 (2.51ms) | 44,260 (2.90ms) | 0.98x |
 | `GET /does-not-exist` (404) | 37,759 (2.72ms) | **50,139** (2.39ms) | **1.33x** |
 
-### Bundle Size Comparison (`bun run bench:size`, minified ESM + gzip)
+### JSX & `hono/html` SSR (`benchmarks/bench-jsx.ts`, 100,000 req/scenario)
+
+| Scenario | Pyris AOT (ops/s) | Speedup vs Hono v5 |
+|---|---:|---:|
+| Static JSX | **2,214,978** | **15.12x** |
+| Nested Component | **1,277,695** | **9.59x** |
+| XSS Escape | **720,145** | **6.26x** |
+| Conditional + Style + Expr | **896,715** | **7.58x** |
+| List `.map()` (20 items) | **245,420** | **6.21x** |
+| `jsxRenderer` Static | **1,983,820** | **24.63x** |
+| `jsxRenderer` + Dynamic | **825,779** | **12.50x** |
+| `jsxRenderer` + Custom Props | **915,961** | **11.15x** |
+| `hono/html` + `raw()` | **1,176,398** | **3.11x** |
+
+### Bundle Size Comparison (`bun run bench:size` / `bun run bench:jsx`, minified ESM + gzip)
 
 | App | Hono v5 (raw / gzip) | Pyris `--minify` (raw / gzip) | Gzip Reduction |
 |---|---:|---:|---:|
 | Minimal Worker (2 routes) | 19.16 KB / 7.92 KB | **0.91 KB / 0.50 KB** | **-93.7%** |
 | Cloudflare Worker Example | 19.25 KB / 7.97 KB | **3.32 KB / 1.32 KB** | **-83.4%** |
 | 20-Route Mixed App (`app.ts`) | 20.13 KB / 8.19 KB | **7.91 KB / 2.30 KB** | **-71.9%** |
+| JSX SSR App (`app-jsx.tsx`) | 54.01 KB / 20.67 KB | **4.72 KB / 1.82 KB** | **-91.2%** |
 
 ## CLI & Integrations
 
@@ -109,6 +128,7 @@ bun run bench            # 20-route in-process benchmark vs Hono v5
 bun run bench:large      # 120-dynamic-route Segment Trie benchmark vs Hono v5
 bun run bench:http       # Real HTTP server benchmark (Bun.serve) vs Hono v5
 bun run bench:size       # Minified raw & gzip bundle size comparison vs Hono v5
+bun run bench:jsx        # JSX & hono/html SSR benchmark + bundle size vs Hono v5
 ```
 
 ## License

@@ -14,12 +14,15 @@ use crate::path::{join_paths, parse_path};
 pub struct ProjectAnalyzeResult {
     pub app: AppIR,
     pub diagnostics: Vec<Diagnostic>,
+    /// Canonical paths of all resolved cross-file dependencies (sub-apps & JSX/barrel modules).
+    pub dependencies: Vec<PathBuf>,
 }
 
 struct ProjectResolver {
     module_counter: usize,
     visiting: Vec<PathBuf>,
     diagnostics: Vec<Diagnostic>,
+    dependencies: HashSet<PathBuf>,
 }
 
 impl ProjectResolver {
@@ -28,6 +31,7 @@ impl ProjectResolver {
             module_counter: 0,
             visiting: Vec::new(),
             diagnostics: Vec::new(),
+            dependencies: HashSet::new(),
         }
     }
 
@@ -47,6 +51,9 @@ impl ProjectResolver {
                 ),
                 None,
             )]);
+        }
+        if target_export.is_some() {
+            self.dependencies.insert(canonical.clone());
         }
         self.visiting.push(canonical);
 
@@ -227,11 +234,12 @@ impl ProjectResolver {
             }
         }
 
-        // Round 12: Load relative `.tsx`/`.jsx` component modules referenced by passthrough imports
-        // so `jsx_aot` can inline cross-file JSX components at compile time.
+        // Round 12 + Round 15: Load relative `.tsx`/`.jsx` component modules referenced by
+        // passthrough imports and record their canonical paths for bundler watch tracking.
         let base_dir = file_path.parent().unwrap_or_else(|| Path::new("."));
-        let jsx_mods = collect_imported_jsx_modules(base_dir, &app.passthrough_imports);
+        let (jsx_mods, jsx_deps) = collect_imported_jsx_modules(base_dir, &app.passthrough_imports);
         app.imported_jsx_modules.extend(jsx_mods);
+        self.dependencies.extend(jsx_deps);
 
         self.visiting.pop();
         Ok(app)
@@ -244,7 +252,7 @@ impl ProjectResolver {
 fn collect_imported_jsx_modules(
     base_dir: &Path,
     passthrough_imports: &[String],
-) -> Vec<ImportedJsxModule> {
+) -> (Vec<ImportedJsxModule>, HashSet<PathBuf>) {
     let mut out = Vec::new();
     let mut visited = HashSet::<PathBuf>::new();
     for imp in passthrough_imports {
@@ -253,7 +261,7 @@ fn collect_imported_jsx_modules(
         };
         load_jsx_module_recursive(base_dir, &src, bindings, true, &mut visited, &mut out);
     }
-    out
+    (out, visited)
 }
 
 fn parse_relative_component_import(imp: &str) -> Option<(String, Vec<(String, String)>)> {
@@ -475,10 +483,15 @@ fn resolve_module_path(base_dir: &Path, specifier: &str) -> Option<PathBuf> {
 
 /// Analyze an entry file and statically resolve all cross-file `app.route()` imports.
 pub fn analyze_project(entry_path: &Path) -> Result<ProjectAnalyzeResult, Vec<Diagnostic>> {
+    let entry_canonical = fs::canonicalize(entry_path).unwrap_or_else(|_| entry_path.to_path_buf());
     let mut resolver = ProjectResolver::new();
     let app = resolver.load_and_flatten(entry_path, "", None)?;
+    resolver.dependencies.remove(&entry_canonical);
+    let mut dependencies: Vec<PathBuf> = resolver.dependencies.into_iter().collect();
+    dependencies.sort();
     Ok(ProjectAnalyzeResult {
         app,
         diagnostics: resolver.diagnostics,
+        dependencies,
     })
 }

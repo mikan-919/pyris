@@ -14,7 +14,7 @@ pub mod sourcemap;
 pub mod trie;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use diagnostics::{Diagnostic, Severity};
 
@@ -36,6 +36,8 @@ pub struct CompileOutput {
     pub sourcemap: Option<String>,
     pub app: ir::AppIR,
     pub diagnostics: Vec<Diagnostic>,
+    /// Resolved cross-file dependency paths (sub-apps, JSX components, barrel files).
+    pub dependencies: Vec<PathBuf>,
 }
 
 /// Compile a single TypeScript or JavaScript Hono-compatible source file into pre-compiled ESM.
@@ -72,6 +74,7 @@ pub fn compile_source(
         sourcemap,
         app: analyzed.app,
         diagnostics: analyzed.diagnostics,
+        dependencies: Vec::new(),
     })
 }
 
@@ -113,6 +116,7 @@ pub fn compile_file(
         sourcemap,
         app: analyzed.app,
         diagnostics: analyzed.diagnostics,
+        dependencies: analyzed.dependencies,
     })
 }
 
@@ -741,5 +745,14 @@ export default app;
         assert!(out.code.contains("const heading ="), "code:\n{}", out.code);
         assert!(out.code.contains("const upper ="), "code:\n{}", out.code);
         assert!(out.code.contains("await (async () =>"), "code:\n{}", out.code);
+        // Round 15: Dependency tracking includes barrel + transitive JSX files
+        let dep_names: Vec<String> = out
+            .dependencies
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(String::from))
+            .collect();
+        assert!(dep_names.contains(&"index.ts".to_string()), "deps: {dep_names:?}");
+        assert!(dep_names.contains(&"Card.tsx".to_string()), "deps: {dep_names:?}");
+        assert!(dep_names.contains(&"Badge.tsx".to_string()), "deps: {dep_names:?}");
     }
 }
