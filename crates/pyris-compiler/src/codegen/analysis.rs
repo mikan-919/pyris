@@ -1,0 +1,818 @@
+//! Static runtime feature analysis, zero-context eligibility, and dead JSX/middleware import pruning.
+
+use std::collections::{HashMap, HashSet};
+
+use oxc_allocator::Allocator;
+use oxc_parser::Parser;
+use oxc_span::{GetSpan, SourceType};
+
+use crate::ir::{AppIR, HttpMethod, RouteEntry};
+use crate::jsx_aot::{self, JsxContext};
+use crate::path::PathSegment;
+use crate::trie::{InlineCharClass, TrieParam, is_safe_raw_regex, match_inline_char_class};
+
+use super::build_route_chain;
+use super::dispatch::try_inline_chain;
+use super::inliner::{InlineKind, InlineResponse, try_inline_dynamic_parts_with_jsx};
+use super::middleware_fusion::{
+    OfficialMwBindings, collect_official_mw_bindings, extract_static_header_middleware,
+    is_prunable_official_mw_import,
+};
+
+/// Static analysis of which runtime helpers/methods the compiled app actually uses.
+#[derive(Debug, Clone)]
+pub(super) struct RuntimeFeatures {
+    pub(super) needs_context: bool,
+    pub(super) needs_request: bool,
+    pub(super) req_param: bool,
+    pub(super) req_query: bool,
+    pub(super) req_header: bool,
+    pub(super) req_body: bool,
+    pub(super) req_parse_body: bool,
+    pub(super) req_validated: bool,
+    pub(super) req_route_meta: bool,
+    pub(super) ctx_header_merge: bool,
+    pub(super) ctx_var: bool,
+    pub(super) ctx_text: bool,
+    pub(super) ctx_json: bool,
+    pub(super) ctx_html: bool,
+    pub(super) ctx_body: bool,
+    pub(super) ctx_redirect: bool,
+    pub(super) ctx_new_response: bool,
+    pub(super) ctx_not_found: bool,
+    pub(super) ctx_render: bool,
+    pub(super) needs_json_const: bool,
+    pub(super) needs_html_const: bool,
+    pub(super) needs_jstr: bool,
+    pub(super) needs_jstr_dec: bool,
+    pub(super) needs_hesc: bool,
+    pub(super) needs_hesc_dec: bool,
+    pub(super) needs_hchild: bool,
+    pub(super) needs_hmap: bool,
+    pub(super) inline_char_classes: HashSet<InlineCharClass>,
+    pub(super) needs_query_helper: bool,
+    pub(super) needs_compose: bool,
+    pub(super) needs_compose2: bool,
+    pub(super) needs_single: bool,
+    pub(super) needs_head_helper: bool,
+    pub(super) needs_fetch_try: bool,
+}
+
+impl RuntimeFeatures {
+    fn full(has_head_auto: bool) -> Self {
+        Self {
+            needs_context: true,
+            needs_request: true,
+            req_param: true,
+            req_query: true,
+            req_header: true,
+            req_body: true,
+            req_parse_body: true,
+            req_validated: true,
+            req_route_meta: true,
+            ctx_header_merge: true,
+            ctx_var: true,
+            ctx_text: true,
+            ctx_json: true,
+            ctx_html: true,
+            ctx_body: true,
+            ctx_redirect: true,
+            ctx_new_response: true,
+            ctx_not_found: true,
+            ctx_render: true,
+            needs_json_const: true,
+            needs_html_const: true,
+            needs_jstr: true,
+            needs_jstr_dec: true,
+            needs_hesc: false,
+            needs_hesc_dec: false,
+            needs_hchild: false,
+            needs_hmap: false,
+            inline_char_classes: HashSet::new(),
+            needs_query_helper: true,
+            needs_compose: true,
+            needs_compose2: true,
+            needs_single: true,
+            needs_head_helper: has_head_auto,
+            needs_fetch_try: true,
+        }
+    }
+}
+
+pub(super) fn can_fuse_404_middlewares(
+    app: &AppIR,
+    handler_code_map: &HashMap<String, String>,
+    official_mw: &OfficialMwBindings,
+    jsx_ctx: &JsxContext,
+) -> bool {
+    if app.not_found.is_some() || !app.dynamic_stmts.is_empty() || app.middlewares.is_empty() {
+        return false;
+    }
+    let all_pure_static = app.middlewares.iter().all(|mw| {
+        !mw.handlers.is_empty()
+            && mw.handlers.iter().all(|h| {
+                handler_code_map.get(&h.id).is_some_and(|mc| {
+                    extract_static_header_middleware(mc, official_mw).is_some_and(|m| {
+                        !m.non_options_only && m.bearer_tokens.is_empty() && m.basic_auths.is_empty()
+                    }) || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
+                })
+            })
+    });
+    if all_pure_static {
+        let all_renderer_only = app.middlewares.iter().all(|mw| {
+            mw.handlers.iter().all(|h| {
+                handler_code_map
+                    .get(&h.id)
+                    .is_some_and(|mc| jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some())
+            })
+        });
+        return all_renderer_only
+            || app.middlewares.len() == 1
+            || app
+                .middlewares
+                .iter()
+                .all(|m| m.path.raw == "*" || m.path.raw == "/*");
+    }
+    // Round 13: Also fuse 404 when all middlewares are global static-header/renderer
+    // plus pure auth-guard middlewares (bearerAuth / basicAuth) on any path!
+    app.middlewares.iter().all(|mw| {
+        !mw.handlers.is_empty() && {
+            let is_global = mw.path.raw == "*" || mw.path.raw == "/*";
+            mw.handlers.iter().all(|h| {
+                handler_code_map.get(&h.id).is_some_and(|mc| {
+                    if let Some(m) = extract_static_header_middleware(mc, official_mw) {
+                        if m.non_options_only {
+                            return false;
+                        }
+                        let is_auth_only = m.pre.is_empty()
+                            && m.post.is_empty()
+                            && m.post_delete.is_empty()
+                            && (!m.bearer_tokens.is_empty() || !m.basic_auths.is_empty());
+                        is_global || is_auth_only
+                    } else {
+                        is_global && jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
+                    }
+                })
+            })
+        }
+    })
+}
+
+pub(super) fn can_inline_not_found(app: &AppIR, jsx_ctx: &JsxContext) -> Option<InlineResponse> {
+    if !app.middlewares.is_empty() || !app.dynamic_stmts.is_empty() {
+        return None;
+    }
+    let nf = app.not_found.as_ref()?;
+    let inlined = try_inline_dynamic_parts_with_jsx(&nf.js_code, &[], jsx_ctx, None)?;
+    if inlined.is_async
+        || !inlined.preamble.is_empty()
+        || matches!(inlined.kind, InlineKind::RedirectDynamic)
+    {
+        return None;
+    }
+    Some(inlined)
+}
+
+// Optimization 39: Zero-context inlining for simple `(err, c) => c.json(...)` / `c.text(...)` onError handlers
+pub(super) fn can_inline_on_error(app: &AppIR, jsx_ctx: &JsxContext) -> Option<InlineResponse> {
+    use oxc_ast::ast::{BindingPattern, Expression, Statement};
+    let oe = app.on_error.as_ref()?;
+    let wrapped = format!("({});", oe.js_code);
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return None;
+    }
+    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+        return None;
+    };
+    let expr = match &stmt.expression {
+        Expression::ParenthesizedExpression(p) => &p.expression,
+        other => other,
+    };
+    let Expression::ArrowFunctionExpression(arrow) = expr else {
+        return None;
+    };
+    if arrow.r#async || arrow.params.items.len() != 2 {
+        return None;
+    }
+    let BindingPattern::BindingIdentifier(err_id) = &arrow.params.items[0].pattern else {
+        return None;
+    };
+    let BindingPattern::BindingIdentifier(c_id) = &arrow.params.items[1].pattern else {
+        return None;
+    };
+    let body_src = &wrapped[arrow.body.span().start as usize..arrow.body.span().end as usize];
+    let err_name = err_id.name.as_str();
+    if err_name != "err" && body_src.contains(err_name) {
+        return None;
+    }
+    let synthetic = format!("({}) => {body_src}", c_id.name.as_str());
+    let inlined = try_inline_dynamic_parts_with_jsx(&synthetic, &[], jsx_ctx, None)?;
+    if inlined.is_async
+        || !inlined.preamble.is_empty()
+        || matches!(inlined.kind, InlineKind::RedirectDynamic)
+    {
+        return None;
+    }
+    Some(inlined)
+}
+
+pub(super) fn analyze_runtime_features(
+    app: &AppIR,
+    handler_code_map: &HashMap<String, String>,
+    inlined_only_handlers: &HashSet<String>,
+    jsx_ctx: &JsxContext,
+    kept_imports_empty: bool,
+) -> RuntimeFeatures {
+    let has_get = app.routes.iter().any(|r| r.method == HttpMethod::Get);
+    let has_head = app.routes.iter().any(|r| r.method == HttpMethod::Head);
+    let has_head_auto = has_get && !has_head;
+
+    let mut inline_char_classes = HashSet::new();
+    for route in &app.routes {
+        for seg in &route.path.segments {
+            if let PathSegment::Param {
+                regex: Some(re), ..
+            } = seg
+            {
+                if let Some(cls) = match_inline_char_class(re) {
+                    inline_char_classes.insert(cls);
+                }
+            }
+        }
+    }
+
+    let official_mw = collect_official_mw_bindings(app);
+    let fuse_404_mw = can_fuse_404_middlewares(app, handler_code_map, &official_mw, jsx_ctx);
+
+    let mut all_non_inlined_code = String::new();
+    for s in &app.passthrough_stmts {
+        all_non_inlined_code.push_str(s);
+        all_non_inlined_code.push('\n');
+    }
+    for scope in &app.module_scopes {
+        for s in &scope.stmts {
+            all_non_inlined_code.push_str(s);
+            all_non_inlined_code.push('\n');
+        }
+        for h in &scope.handlers {
+            if !inlined_only_handlers.contains(&h.id) {
+                all_non_inlined_code.push_str(&h.js_code);
+                all_non_inlined_code.push('\n');
+            }
+        }
+    }
+
+    let mut has_non_inlined_route = false;
+    let mut needs_compose = !app.middlewares.is_empty() && !fuse_404_mw;
+    let mut needs_compose2 = false;
+    let mut needs_single = false;
+    let mut has_dynamic_route = false;
+    let mut has_user_call = false;
+    let mut needs_json_const = false;
+    let mut needs_html_const = false;
+    let mut needs_decode_inline = false;
+    let mut needs_jstr = false;
+    let mut needs_jstr_dec = false;
+    let mut needs_hesc = false;
+    let mut needs_hesc_dec = false;
+    let mut needs_hchild = false;
+    let mut needs_hmap = false;
+    let mut needs_query_helper = false;
+
+    for mw in &app.middlewares {
+        for h in &mw.handlers {
+            if !inlined_only_handlers.contains(&h.id) {
+                all_non_inlined_code.push_str(&h.js_code);
+                all_non_inlined_code.push('\n');
+            }
+        }
+    }
+
+    for route in &app.routes {
+        if !route.path.is_static() {
+            has_dynamic_route = true;
+        }
+        let chain = build_route_chain(app, &[route]);
+        let dummy_params = route_dummy_params(route);
+        let allow_non_options =
+            route.method != HttpMethod::Options && route.method != HttpMethod::All;
+        let inline_parts = try_inline_chain(
+            &chain,
+            &dummy_params,
+            allow_non_options,
+            handler_code_map,
+            &official_mw,
+            jsx_ctx,
+        );
+
+        if let Some((inlined, static_mws)) = inline_parts {
+            if inlined.has_user_call && !inlined.is_async {
+                has_user_call = true;
+            }
+            if static_mws.is_empty() && inlined.status == 200 && inlined.extra_headers.is_empty() {
+                match inlined.kind {
+                    InlineKind::Json => needs_json_const = true,
+                    InlineKind::Html => needs_html_const = true,
+                    _ => {}
+                }
+            }
+            let mut all_expr = format!("{} {}", inlined.preamble.join(" "), inlined.body_expr);
+            for er in &inlined.early_returns {
+                if static_mws.is_empty()
+                    && er.res.status == 200
+                    && er.res.extra_headers.is_empty()
+                {
+                    match er.res.kind {
+                        InlineKind::Json => needs_json_const = true,
+                        InlineKind::Html => needs_html_const = true,
+                        _ => {}
+                    }
+                }
+                all_expr.push(' ');
+                all_expr.push_str(&er.cond);
+                all_expr.push(' ');
+                all_expr.push_str(&er.res.body_expr);
+            }
+            if all_expr.contains("__pyris_decode(") {
+                needs_decode_inline = true;
+            }
+            if all_expr.contains("__pyris_jstr(") {
+                needs_jstr = true;
+            }
+            if all_expr.contains("__pyris_jstr_dec(") {
+                needs_jstr_dec = true;
+            }
+            if all_expr.contains("__pyris_hesc(") {
+                needs_hesc = true;
+            }
+            if all_expr.contains("__pyris_hesc_dec(") {
+                needs_hesc_dec = true;
+                needs_hesc = true;
+            }
+            if all_expr.contains("__pyris_hchild(") {
+                needs_hchild = true;
+                needs_hesc = true;
+            }
+            if all_expr.contains("__pyris_hmap(") {
+                needs_hmap = true;
+            }
+            if all_expr.contains("__pyris_query(") {
+                needs_query_helper = true;
+            }
+        } else {
+            has_non_inlined_route = true;
+            if chain.len() == 2 {
+                needs_compose2 = true;
+            } else if chain.len() > 2 {
+                needs_compose = true;
+            } else {
+                needs_single = true;
+            }
+            for h in &route.handlers {
+                all_non_inlined_code.push_str(&h.js_code);
+                all_non_inlined_code.push('\n');
+            }
+        }
+    }
+
+    let inlined_nf = can_inline_not_found(app, jsx_ctx);
+    if let Some(nf_inlined) = &inlined_nf {
+        if nf_inlined.has_user_call {
+            has_user_call = true;
+        }
+        if nf_inlined.status == 200 && nf_inlined.extra_headers.is_empty() {
+            match nf_inlined.kind {
+                InlineKind::Json => needs_json_const = true,
+                InlineKind::Html => needs_html_const = true,
+                _ => {}
+            }
+        }
+        if nf_inlined.body_expr.contains("__pyris_jstr(") {
+            needs_jstr = true;
+        }
+        if nf_inlined.body_expr.contains("__pyris_hesc(") {
+            needs_hesc = true;
+        }
+        if nf_inlined.body_expr.contains("__pyris_hchild(") {
+            needs_hchild = true;
+            needs_hesc = true;
+        }
+        if nf_inlined.body_expr.contains("__pyris_query(") {
+            needs_query_helper = true;
+        }
+    } else if let Some(nf) = &app.not_found {
+        all_non_inlined_code.push_str(&nf.js_code);
+        all_non_inlined_code.push('\n');
+    }
+    let inlined_oe = can_inline_on_error(app, jsx_ctx);
+    if let Some(oe_inlined) = &inlined_oe {
+        if oe_inlined.has_user_call {
+            has_user_call = true;
+        }
+        if oe_inlined.status == 200 && oe_inlined.extra_headers.is_empty() {
+            match oe_inlined.kind {
+                InlineKind::Json => needs_json_const = true,
+                InlineKind::Html => needs_html_const = true,
+                _ => {}
+            }
+        }
+        if oe_inlined.body_expr.contains("__pyris_jstr(") {
+            needs_jstr = true;
+        }
+        if oe_inlined.body_expr.contains("__pyris_hesc(") {
+            needs_hesc = true;
+        }
+        if oe_inlined.body_expr.contains("__pyris_hchild(") {
+            needs_hchild = true;
+            needs_hesc = true;
+        }
+        if oe_inlined.body_expr.contains("__pyris_query(") {
+            needs_query_helper = true;
+        }
+    } else if let Some(oe) = &app.on_error {
+        all_non_inlined_code.push_str(&oe.js_code);
+        all_non_inlined_code.push('\n');
+    }
+
+    // Conservative fallback when external imports remain or dynamic fallback registrations exist,
+    // since imported middlewares/helpers (e.g. hono/cors, hono/cookie, hono/validator)
+    // may call arbitrary Context/HonoRequest methods.
+    if !kept_imports_empty || !app.dynamic_stmts.is_empty() {
+        let mut full = RuntimeFeatures::full(has_head_auto);
+        full.inline_char_classes = inline_char_classes;
+        full.needs_hesc = needs_hesc;
+        full.needs_hesc_dec = needs_hesc_dec;
+        full.needs_hchild = needs_hchild;
+        full.needs_hmap = needs_hmap;
+        return full;
+    }
+
+    let needs_context = has_non_inlined_route
+        || (!app.middlewares.is_empty() && !fuse_404_mw)
+        || (app.not_found.is_some() && inlined_nf.is_none())
+        || (app.on_error.is_some() && inlined_oe.is_none());
+
+    if !needs_context {
+        return RuntimeFeatures {
+            needs_context: false,
+            needs_request: false,
+            req_param: needs_decode_inline,
+            req_query: false,
+            req_header: false,
+            req_body: false,
+            req_parse_body: false,
+            req_validated: false,
+            req_route_meta: false,
+            ctx_header_merge: false,
+            ctx_var: false,
+            ctx_text: false,
+            ctx_json: false,
+            ctx_html: false,
+            ctx_body: false,
+            ctx_redirect: false,
+            ctx_new_response: false,
+            ctx_not_found: false,
+            ctx_render: false,
+            needs_json_const,
+            needs_html_const,
+            needs_jstr,
+            needs_jstr_dec,
+            needs_hesc,
+            needs_hesc_dec,
+            needs_hchild,
+            needs_hmap,
+            inline_char_classes,
+            needs_query_helper,
+            needs_compose: false,
+            needs_compose2: false,
+            needs_single: false,
+            needs_head_helper: false,
+            needs_fetch_try: has_user_call || app.on_error.is_some(),
+        };
+    }
+
+    let src = &all_non_inlined_code;
+    let req_param = has_dynamic_route || needs_decode_inline || src.contains(".param(");
+    let req_query = src.contains(".query(") || src.contains(".queries(");
+    let req_header = src.contains(".header(");
+    let req_body = src.contains(".json(")
+        || src.contains(".text(")
+        || src.contains(".arrayBuffer(")
+        || src.contains(".blob(")
+        || src.contains(".formData(");
+    let req_parse_body = src.contains(".parseBody(");
+    let req_validated =
+        src.contains(".valid(") || src.contains(".addValidatedData(") || src.contains("bodyCache");
+    let req_route_meta = src.contains(".routePath") || src.contains(".matchedRoutes");
+    let needs_request = src.contains(".req")
+        || src.contains(".param(")
+        || req_parse_body
+        || req_validated
+        || req_route_meta;
+
+    let ctx_header_merge = !app.middlewares.is_empty()
+        || src.contains(".header(")
+        || src.contains(".res")
+        || src.contains(".newResponse(");
+    let ctx_var = src.contains(".set(") || src.contains(".get(") || src.contains(".var");
+    let ctx_json = src.contains(".json(");
+    let ctx_body = src.contains(".body(");
+    let ctx_redirect = src.contains(".redirect(");
+    let ctx_new_response = src.contains(".newResponse(");
+    let ctx_not_found = src.contains(".notFound(");
+    let ctx_render = src.contains(".render(")
+        || src.contains(".setRenderer(")
+        || src.contains(".setLayout(")
+        || src.contains(".getLayout(");
+    let ctx_html = src.contains(".html(") || ctx_render;
+    let ctx_text = true; // default notFound / onError use c.text()
+
+    RuntimeFeatures {
+        needs_context: true,
+        needs_request,
+        req_param,
+        req_query,
+        req_header,
+        req_body,
+        req_parse_body,
+        req_validated,
+        req_route_meta,
+        ctx_header_merge,
+        ctx_var,
+        ctx_text,
+        ctx_json,
+        ctx_html,
+        ctx_body,
+        ctx_redirect,
+        ctx_new_response,
+        ctx_not_found,
+        ctx_render,
+        needs_json_const: needs_json_const || ctx_json,
+        needs_html_const: needs_html_const || ctx_html,
+        needs_jstr,
+        needs_jstr_dec,
+        needs_hesc,
+        needs_hesc_dec,
+        needs_hchild,
+        needs_hmap,
+        inline_char_classes,
+        needs_query_helper,
+        needs_compose,
+        needs_compose2,
+        needs_single,
+        needs_head_helper: has_head_auto,
+        needs_fetch_try: true,
+    }
+}
+
+fn route_dummy_params(route: &RouteEntry) -> Vec<TrieParam> {
+    let mut out = Vec::new();
+    for seg in &route.path.segments {
+        match seg {
+            PathSegment::Param { name, regex, .. } => {
+                let safe_raw = regex.as_deref().is_some_and(is_safe_raw_regex);
+                out.push(TrieParam {
+                    name: name.clone(),
+                    expr: "__s".to_string(),
+                    safe_raw,
+                });
+            }
+            PathSegment::Compound { param_names, .. } => {
+                for name in param_names {
+                    out.push(TrieParam {
+                        name: name.clone(),
+                        expr: "__s".to_string(),
+                        safe_raw: false,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Collect handler IDs that are ONLY used in Zero-Context inlined / fused routes,
+/// so their `const __h_N = ...;` declarations can be omitted completely.
+pub(super) fn find_inlined_only_handlers(
+    app: &AppIR,
+    handler_code_map: &HashMap<String, String>,
+    jsx_ctx: &JsxContext,
+) -> HashSet<String> {
+    let official_mw = collect_official_mw_bindings(app);
+    let fuse_404_mw = can_fuse_404_middlewares(app, handler_code_map, &official_mw, jsx_ctx);
+    let mut used_directly = HashSet::<String>::new();
+    let mut inlined_ids = HashSet::<String>::new();
+
+    for mw in &app.middlewares {
+        for h in &mw.handlers {
+            if fuse_404_mw {
+                inlined_ids.insert(h.id.clone());
+            } else {
+                used_directly.insert(h.id.clone());
+            }
+        }
+    }
+    if let Some(nf) = &app.not_found {
+        if can_inline_not_found(app, jsx_ctx).is_some() {
+            inlined_ids.insert(nf.id.clone());
+        } else {
+            used_directly.insert(nf.id.clone());
+        }
+    }
+    if let Some(oe) = &app.on_error {
+        used_directly.insert(oe.id.clone());
+    }
+
+    for route in &app.routes {
+        let chain = build_route_chain(app, &[route]);
+        let dummy_params = route_dummy_params(route);
+        let allow_non_options =
+            route.method != HttpMethod::Options && route.method != HttpMethod::All;
+        let can_inline = try_inline_chain(
+            &chain,
+            &dummy_params,
+            allow_non_options,
+            handler_code_map,
+            &official_mw,
+            jsx_ctx,
+        )
+        .is_some();
+        if can_inline {
+            if let Some(last_id) = chain.last() {
+                inlined_ids.insert(last_id.clone());
+            }
+        } else {
+            for id in chain {
+                used_directly.insert(id);
+            }
+        }
+    }
+
+    inlined_ids
+        .into_iter()
+        .filter(|id| !used_directly.contains(id))
+        .collect()
+}
+
+pub(super) struct JsxPrunePlan {
+    pub(super) skipped_stmt_indices: HashSet<usize>,
+    pub(super) skipped_import_indices: HashSet<usize>,
+    pub(super) skip_jsx_runtime_import: bool,
+    pub(super) skip_jsx_renderer_import: bool,
+    pub(super) skip_hono_html_import: bool,
+    pub(super) kept_imports_empty: bool,
+}
+
+pub(super) fn compute_jsx_prune_plan(
+    app: &AppIR,
+    inlined_only: &HashSet<String>,
+    jsx_ctx: &JsxContext,
+) -> JsxPrunePlan {
+    if !jsx_ctx.has_jsx()
+        && jsx_ctx.jsx_renderer_ids.is_empty()
+        && jsx_ctx.raw_fn_ids.is_empty()
+        && app.passthrough_imports.is_empty()
+    {
+        return JsxPrunePlan {
+            skipped_stmt_indices: HashSet::new(),
+            skipped_import_indices: HashSet::new(),
+            skip_jsx_runtime_import: false,
+            skip_jsx_renderer_import: false,
+            skip_hono_html_import: false,
+            kept_imports_empty: app.passthrough_imports.is_empty(),
+        };
+    }
+
+    // Collect all non-inlined code outside of local JSX components
+    let comp_indices: HashSet<usize> = jsx_ctx.components.values().map(|c| c.stmt_index).collect();
+    let mut active_code = String::new();
+    for (idx, stmt) in app.passthrough_stmts.iter().enumerate() {
+        if !comp_indices.contains(&idx) || stmt.trim_start().starts_with("export ") {
+            active_code.push_str(stmt);
+            active_code.push('\n');
+        }
+    }
+    for scope in &app.module_scopes {
+        for s in &scope.stmts {
+            active_code.push_str(s);
+            active_code.push('\n');
+        }
+        for h in &scope.handlers {
+            if !inlined_only.contains(&h.id) {
+                active_code.push_str(&h.js_code);
+                active_code.push('\n');
+            }
+        }
+    }
+    for mw in &app.middlewares {
+        for h in &mw.handlers {
+            if !inlined_only.contains(&h.id) {
+                active_code.push_str(&h.js_code);
+                active_code.push('\n');
+            }
+        }
+    }
+    for route in &app.routes {
+        for h in &route.handlers {
+            if !inlined_only.contains(&h.id) {
+                active_code.push_str(&h.js_code);
+                active_code.push('\n');
+            }
+        }
+    }
+    if let Some(nf) = &app.not_found {
+        if !inlined_only.contains(&nf.id) {
+            active_code.push_str(&nf.js_code);
+            active_code.push('\n');
+        }
+    }
+    if let Some(oe) = &app.on_error {
+        if !inlined_only.contains(&oe.id) {
+            active_code.push_str(&oe.js_code);
+            active_code.push('\n');
+        }
+    }
+    for s in &app.dynamic_stmts {
+        active_code.push_str(s);
+        active_code.push('\n');
+    }
+
+    // Fixed-point reachability for local JSX components
+    let mut live_comps: HashSet<String> = HashSet::new();
+    loop {
+        let mut changed = false;
+        for (name, comp) in &jsx_ctx.components {
+            if live_comps.contains(name) || comp.stmt_index >= app.passthrough_stmts.len() {
+                continue;
+            }
+            let stmt = &app.passthrough_stmts[comp.stmt_index];
+            if stmt.trim_start().starts_with("export ") || jsx_aot::contains_ident(&active_code, name) {
+                live_comps.insert(name.clone());
+                active_code.push_str(stmt);
+                active_code.push('\n');
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let skipped_stmt_indices: HashSet<usize> = jsx_ctx
+        .components
+        .iter()
+        .filter(|(name, _)| !live_comps.contains(*name))
+        .map(|(_, comp)| comp.stmt_index)
+        .collect();
+
+    let jsx_runtime_used = jsx_ctx
+        .jsx_fns
+        .iter()
+        .chain(jsx_ctx.fragment_ids.iter())
+        .any(|id| jsx_aot::contains_ident(&active_code, id));
+    let jsx_renderer_used = jsx_ctx
+        .jsx_renderer_ids
+        .iter()
+        .any(|id| jsx_aot::contains_ident(&active_code, id));
+    let hono_html_used = jsx_ctx
+        .html_tag_ids
+        .iter()
+        .chain(jsx_ctx.raw_fn_ids.iter())
+        .any(|id| jsx_aot::contains_ident(&active_code, id));
+
+    let skip_jsx_runtime_import = !jsx_ctx.jsx_fns.is_empty() && !jsx_runtime_used;
+    let skip_jsx_renderer_import = !jsx_ctx.jsx_renderer_ids.is_empty() && !jsx_renderer_used;
+    let skip_hono_html_import =
+        (!jsx_ctx.html_tag_ids.is_empty() || !jsx_ctx.raw_fn_ids.is_empty()) && !hono_html_used;
+
+    let mut skipped_import_indices: HashSet<usize> = HashSet::new();
+    for (idx, imp) in app.passthrough_imports.iter().enumerate() {
+        if jsx_aot::is_prunable_imported_jsx_import(
+            imp,
+            &jsx_ctx.imported_component_locals,
+            &active_code,
+        ) || is_prunable_official_mw_import(imp, &active_code)
+        {
+            skipped_import_indices.insert(idx);
+        }
+    }
+
+    let kept_imports_empty = app.passthrough_imports.iter().enumerate().all(|(idx, imp)| {
+        skipped_import_indices.contains(&idx)
+            || (skip_jsx_runtime_import && jsx_aot::is_jsx_runtime_import(imp))
+            || (skip_jsx_renderer_import && jsx_aot::is_jsx_renderer_only_import(imp))
+            || (skip_hono_html_import && jsx_aot::is_hono_html_only_import(imp))
+    });
+
+    JsxPrunePlan {
+        skipped_stmt_indices,
+        skipped_import_indices,
+        skip_jsx_runtime_import,
+        skip_jsx_renderer_import,
+        skip_hono_html_import,
+        kept_imports_empty,
+    }
+}

@@ -1,0 +1,697 @@
+//! Compile-time AOT fusion for official and custom header, auth, and CORS middlewares.
+
+use std::collections::{BTreeMap, HashSet};
+
+use oxc_allocator::Allocator;
+use oxc_parser::Parser;
+use oxc_span::SourceType;
+
+use crate::ir::AppIR;
+use crate::jsx_aot;
+
+pub(super) struct BasicAuthGuard {
+    pub(super) expected_b64: String,
+    pub(super) realm: String,
+    pub(super) invalid_message: String,
+}
+
+pub(super) struct StaticHeaderMw {
+    pub(super) pre: Vec<(String, String)>,
+    pub(super) post: Vec<(String, String)>,
+    pub(super) post_delete: Vec<String>,
+    pub(super) non_options_only: bool,
+    pub(super) bearer_tokens: Vec<String>,
+    pub(super) basic_auths: Vec<BasicAuthGuard>,
+}
+
+#[derive(Default)]
+pub(super) struct OfficialMwBindings {
+    powered_by: HashSet<String>,
+    secure_headers: HashSet<String>,
+    cors: HashSet<String>,
+    bearer_auth: HashSet<String>,
+    basic_auth: HashSet<String>,
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &str) -> bool {
+    use oxc_ast::ast::{ImportDeclarationSpecifier, Statement};
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, import_stmt, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return false;
+    }
+    let Statement::ImportDeclaration(decl) = &parsed.program.body[0] else {
+        return false;
+    };
+    let Some(src) = decl.source.value.as_str() else {
+        return false;
+    };
+    if !matches!(
+        src,
+        "hono/powered-by"
+            | "hono/secure-headers"
+            | "hono/cors"
+            | "hono/bearer-auth"
+            | "hono/basic-auth"
+    ) {
+        return false;
+    }
+    let Some(specifiers) = &decl.specifiers else {
+        return false;
+    };
+    if specifiers.is_empty() {
+        return false;
+    }
+    specifiers.iter().all(|spec| {
+        let local = match spec {
+            ImportDeclarationSpecifier::ImportSpecifier(s) => s.local.name.as_str(),
+            ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => s.local.name.as_str(),
+            ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => s.local.name.as_str(),
+        };
+        !jsx_aot::contains_ident(active_code, local)
+    })
+}
+
+fn camel_to_kebab_csp(directive: &str) -> String {
+    let bytes = directive.as_bytes();
+    let mut out = String::with_capacity(directive.len() + 4);
+    for (i, &b) in bytes.iter().enumerate() {
+        if b.is_ascii_uppercase() {
+            let next_is_lower = bytes.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
+            let prev_is_upper = i > 0 && bytes[i - 1].is_ascii_uppercase();
+            if i > 0 && (!prev_is_upper || next_is_lower) {
+                out.push('-');
+            }
+            out.push((b + 32) as char);
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
+}
+
+fn parse_static_csp_object(obj: &oxc_ast::ast::ObjectExpression<'_>) -> Option<String> {
+    use oxc_ast::ast::{ArrayExpressionElement, Expression, ObjectPropertyKind, PropertyKey};
+    let mut parts: Vec<String> = Vec::new();
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+            return None;
+        };
+        let key = match &p.key {
+            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                s.value.as_str()?
+            }
+            _ => return None,
+        };
+        let dir_name = camel_to_kebab_csp(key);
+        let mut dir_val = dir_name;
+        match &p.value {
+            Expression::StringLiteral(s) => {
+                dir_val.push(' ');
+                dir_val.push_str(s.value.as_str()?);
+            }
+            Expression::ArrayExpression(arr) => {
+                for el in &arr.elements {
+                    let ArrayExpressionElement::StringLiteral(s) = el else {
+                        return None;
+                    };
+                    dir_val.push(' ');
+                    dir_val.push_str(s.value.as_str()?);
+                }
+            }
+            _ => return None,
+        }
+        parts.push(dir_val);
+    }
+    Some(parts.join("; "))
+}
+
+pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
+    use oxc_ast::ast::{ImportDeclarationSpecifier, ModuleExportName, Statement};
+
+    let mut out = OfficialMwBindings::default();
+    for import_stmt in &app.passthrough_imports {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, import_stmt, SourceType::mjs()).parse();
+        if !parsed.diagnostics.is_empty() {
+            continue;
+        }
+        for stmt in &parsed.program.body {
+            let Statement::ImportDeclaration(decl) = stmt else {
+                continue;
+            };
+            let Some(src) = decl.source.value.as_str() else {
+                continue;
+            };
+            let Some(specifiers) = &decl.specifiers else {
+                continue;
+            };
+            for spec in specifiers {
+                let ImportDeclarationSpecifier::ImportSpecifier(named) = spec else {
+                    continue;
+                };
+                let imported = match &named.imported {
+                    ModuleExportName::IdentifierName(id) => id.name.as_str(),
+                    ModuleExportName::IdentifierReference(id) => id.name.as_str(),
+                    ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or(""),
+                };
+                let local = named.local.name.as_str().to_string();
+                if src == "hono/powered-by" && imported == "poweredBy" {
+                    out.powered_by.insert(local);
+                } else if src == "hono/secure-headers" && imported == "secureHeaders" {
+                    out.secure_headers.insert(local);
+                } else if src == "hono/cors" && imported == "cors" {
+                    out.cors.insert(local);
+                } else if src == "hono/bearer-auth" && imported == "bearerAuth" {
+                    out.bearer_auth.insert(local);
+                } else if src == "hono/basic-auth"
+                    && imported == "basicAuth"
+                    && app.on_error.is_none()
+                {
+                    out.basic_auth.insert(local);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Detect pure static-header middlewares:
+/// 1. Official `poweredBy()` / `poweredBy({ serverName: "..." })` from `hono/powered-by`
+/// 2. Official `secureHeaders()` (default options) from `hono/secure-headers`
+/// 3. Inline `async (c, next) => { [c.header("k", "v");]* await next(); [c.header("k", "v");]* }`
+/// so they can be fused into pre-allocated ResponseInit objects at compile time.
+pub(super) fn extract_static_header_middleware(
+    js_code: &str,
+    official: &OfficialMwBindings,
+) -> Option<StaticHeaderMw> {
+    use oxc_ast::ast::{
+        ArrowFunctionBody, BindingPattern, Expression, ObjectPropertyKind, PropertyKey, Statement,
+    };
+
+    let wrapped = format!("({js_code});");
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return None;
+    }
+    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+        return None;
+    };
+    let expr = match &stmt.expression {
+        Expression::ParenthesizedExpression(p) => &p.expression,
+        other => other,
+    };
+
+    // Official middleware factory calls: poweredBy(...) / secureHeaders()
+    if let Expression::CallExpression(call) = expr {
+        if let Expression::Identifier(callee) = &call.callee {
+            let name = callee.name.as_str();
+            if official.powered_by.contains(name) {
+                if call.arguments.is_empty() {
+                    return Some(StaticHeaderMw {
+                        pre: Vec::new(),
+                        post: vec![("x-powered-by".to_string(), "Hono".to_string())],
+                        post_delete: Vec::new(),
+                        non_options_only: false,
+                        bearer_tokens: Vec::new(),
+                        basic_auths: Vec::new(),
+                    });
+                }
+                if call.arguments.len() == 1 {
+                    if let Some(Expression::ObjectExpression(obj)) =
+                        call.arguments[0].as_expression()
+                    {
+                        let mut server_name: Option<String> = None;
+                        let mut valid = true;
+                        for prop in &obj.properties {
+                            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                                valid = false;
+                                break;
+                            };
+                            let key = match &p.key {
+                                PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                                PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => s.value.as_str().unwrap_or(""),
+                                _ => {
+                                    valid = false;
+                                    break;
+                                }
+                            };
+                            if key == "serverName" {
+                                if let Expression::StringLiteral(s) = &p.value {
+                                    server_name = s.value.as_str().map(|v| v.to_string());
+                                } else {
+                                    valid = false;
+                                    break;
+                                }
+                            } else {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        if valid {
+                            return Some(StaticHeaderMw {
+                                pre: Vec::new(),
+                                post: vec![(
+                                    "x-powered-by".to_string(),
+                                    server_name.unwrap_or_else(|| "Hono".to_string()),
+                                )],
+                                post_delete: Vec::new(),
+                                non_options_only: false,
+                                bearer_tokens: Vec::new(),
+                                basic_auths: Vec::new(),
+                            });
+                        }
+                    }
+                }
+                return None;
+            }
+            // Official `secureHeaders()` and `secureHeaders({ ... })` from `hono/secure-headers`
+            if official.secure_headers.contains(name) && call.arguments.len() <= 1 {
+                const HEADERS_SPEC: [(&str, &str, &str, bool); 12] = [
+                    ("crossOriginEmbedderPolicy", "cross-origin-embedder-policy", "require-corp", false),
+                    ("crossOriginResourcePolicy", "cross-origin-resource-policy", "same-origin", true),
+                    ("crossOriginOpenerPolicy", "cross-origin-opener-policy", "same-origin", true),
+                    ("originAgentCluster", "origin-agent-cluster", "?1", true),
+                    ("referrerPolicy", "referrer-policy", "no-referrer", true),
+                    ("strictTransportSecurity", "strict-transport-security", "max-age=15552000; includeSubDomains", true),
+                    ("xContentTypeOptions", "x-content-type-options", "nosniff", true),
+                    ("xDnsPrefetchControl", "x-dns-prefetch-control", "off", true),
+                    ("xDownloadOptions", "x-download-options", "noopen", true),
+                    ("xFrameOptions", "x-frame-options", "SAMEORIGIN", true),
+                    ("xPermittedCrossDomainPolicies", "x-permitted-cross-domain-policies", "none", true),
+                    ("xXssProtection", "x-xss-protection", "0", true),
+                ];
+                let mut hdr_vals: Vec<Option<String>> = HEADERS_SPEC
+                    .iter()
+                    .map(|(_, _, def_val, enabled)| {
+                        if *enabled {
+                            Some((*def_val).to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let mut remove_powered_by = true;
+                let mut csp: Option<String> = None;
+                let mut csp_ro: Option<String> = None;
+                let mut valid = true;
+
+                if call.arguments.len() == 1 {
+                    if let Some(Expression::ObjectExpression(obj)) =
+                        call.arguments[0].as_expression()
+                    {
+                        for prop in &obj.properties {
+                            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                                valid = false;
+                                break;
+                            };
+                            let key = match &p.key {
+                                PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                                PropertyKey::StaticStringLiteral(s)
+                                | PropertyKey::StringLiteral(s) => s.value.as_str().unwrap_or(""),
+                                _ => {
+                                    valid = false;
+                                    break;
+                                }
+                            };
+                            if let Some(idx) =
+                                HEADERS_SPEC.iter().position(|(opt, _, _, _)| *opt == key)
+                            {
+                                match &p.value {
+                                    Expression::BooleanLiteral(b) => {
+                                        hdr_vals[idx] = if b.value {
+                                            Some(HEADERS_SPEC[idx].2.to_string())
+                                        } else {
+                                            None
+                                        };
+                                    }
+                                    Expression::StringLiteral(s) => {
+                                        if let Some(v) = s.value.as_str() {
+                                            hdr_vals[idx] = Some(v.to_string());
+                                        } else {
+                                            valid = false;
+                                            break;
+                                        }
+                                    }
+                                    _ => {
+                                        valid = false;
+                                        break;
+                                    }
+                                }
+                            } else if key == "removePoweredBy" {
+                                if let Expression::BooleanLiteral(b) = &p.value {
+                                    remove_powered_by = b.value;
+                                } else {
+                                    valid = false;
+                                    break;
+                                }
+                            } else if key == "overwrite" {
+                                if !matches!(&p.value, Expression::BooleanLiteral(b) if b.value) {
+                                    valid = false;
+                                    break;
+                                }
+                            } else if key == "contentSecurityPolicy" {
+                                if let Expression::ObjectExpression(csp_obj) = &p.value {
+                                    if let Some(val) = parse_static_csp_object(csp_obj) {
+                                        csp = Some(val);
+                                    } else {
+                                        valid = false;
+                                        break;
+                                    }
+                                } else {
+                                    valid = false;
+                                    break;
+                                }
+                            } else if key == "contentSecurityPolicyReportOnly" {
+                                if let Expression::ObjectExpression(csp_obj) = &p.value {
+                                    if let Some(val) = parse_static_csp_object(csp_obj) {
+                                        csp_ro = Some(val);
+                                    } else {
+                                        valid = false;
+                                        break;
+                                    }
+                                } else {
+                                    valid = false;
+                                    break;
+                                }
+                            } else {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        valid = false;
+                    }
+                }
+                if valid {
+                    let mut post = Vec::new();
+                    for (idx, val_opt) in hdr_vals.into_iter().enumerate() {
+                        if let Some(v) = val_opt {
+                            post.push((HEADERS_SPEC[idx].1.to_string(), v));
+                        }
+                    }
+                    if let Some(v) = csp {
+                        post.push(("content-security-policy".to_string(), v));
+                    }
+                    if let Some(v) = csp_ro {
+                        post.push(("content-security-policy-report-only".to_string(), v));
+                    }
+                    return Some(StaticHeaderMw {
+                        pre: Vec::new(),
+                        post,
+                        post_delete: if remove_powered_by {
+                            vec!["x-powered-by".into()]
+                        } else {
+                            Vec::new()
+                        },
+                        non_options_only: false,
+                        bearer_tokens: Vec::new(),
+                        basic_auths: Vec::new(),
+                    });
+                }
+                return None;
+            }
+            // Optimization 23 & 38: Official `cors()` / `cors({ origin: "..." })` from `hono/cors` fuses on non-OPTIONS routes
+            if official.cors.contains(name) {
+                if call.arguments.is_empty() {
+                    return Some(StaticHeaderMw {
+                        pre: vec![("access-control-allow-origin".into(), "*".into())],
+                        post: Vec::new(),
+                        post_delete: Vec::new(),
+                        non_options_only: true,
+                        bearer_tokens: Vec::new(),
+                        basic_auths: Vec::new(),
+                    });
+                }
+                if call.arguments.len() == 1 {
+                    if let Some(Expression::ObjectExpression(obj)) =
+                        call.arguments[0].as_expression()
+                    {
+                        if obj.properties.len() == 1 {
+                            if let ObjectPropertyKind::ObjectProperty(p) = &obj.properties[0] {
+                                let key = match &p.key {
+                                    PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                                    PropertyKey::StaticStringLiteral(s)
+                                    | PropertyKey::StringLiteral(s) => s.value.as_str().unwrap_or(""),
+                                    _ => "",
+                                };
+                                if key == "origin" {
+                                    if let Expression::StringLiteral(s) = &p.value {
+                                        if let Some(origin) = s.value.as_str() {
+                                            let mut pre = vec![(
+                                                "access-control-allow-origin".into(),
+                                                origin.to_string(),
+                                            )];
+                                            if origin != "*" {
+                                                pre.push(("vary".into(), "Origin".into()));
+                                            }
+                                            return Some(StaticHeaderMw {
+                                                pre,
+                                                post: Vec::new(),
+                                                post_delete: Vec::new(),
+                                                non_options_only: true,
+                                                bearer_tokens: Vec::new(),
+                                                basic_auths: Vec::new(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+            // Optimization 45: Official `bearerAuth({ token: "..." })` from `hono/bearer-auth`
+            if official.bearer_auth.contains(name) && call.arguments.len() == 1 {
+                if let Some(Expression::ObjectExpression(obj)) = call.arguments[0].as_expression() {
+                    if obj.properties.len() == 1 {
+                        if let ObjectPropertyKind::ObjectProperty(p) = &obj.properties[0] {
+                            let key = match &p.key {
+                                PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                                PropertyKey::StaticStringLiteral(s)
+                                | PropertyKey::StringLiteral(s) => s.value.as_str().unwrap_or(""),
+                                _ => "",
+                            };
+                            if key == "token" {
+                                if let Expression::StringLiteral(s) = &p.value {
+                                    if let Some(tok) = s.value.as_str() {
+                                        return Some(StaticHeaderMw {
+                                            pre: Vec::new(),
+                                            post: Vec::new(),
+                                            post_delete: Vec::new(),
+                                            non_options_only: false,
+                                            bearer_tokens: vec![tok.to_string()],
+                                            basic_auths: Vec::new(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+            // Round 13: Official `basicAuth({ username, password, realm?, invalidUserMessage? })` from `hono/basic-auth`
+            if official.basic_auth.contains(name) && call.arguments.len() == 1 {
+                if let Some(Expression::ObjectExpression(obj)) = call.arguments[0].as_expression() {
+                    let mut username: Option<String> = None;
+                    let mut password: Option<String> = None;
+                    let mut realm: Option<String> = None;
+                    let mut invalid_message: Option<String> = None;
+                    let mut valid = true;
+                    for prop in &obj.properties {
+                        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                            valid = false;
+                            break;
+                        };
+                        let key = match &p.key {
+                            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                                s.value.as_str().unwrap_or("")
+                            }
+                            _ => {
+                                valid = false;
+                                break;
+                            }
+                        };
+                        let Expression::StringLiteral(s) = &p.value else {
+                            valid = false;
+                            break;
+                        };
+                        let Some(val) = s.value.as_str() else {
+                            valid = false;
+                            break;
+                        };
+                        match key {
+                            "username" => username = Some(val.to_string()),
+                            "password" => password = Some(val.to_string()),
+                            "realm" => realm = Some(val.to_string()),
+                            "invalidUserMessage" => invalid_message = Some(val.to_string()),
+                            _ => {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if valid {
+                        if let (Some(u), Some(p)) = (username, password) {
+                            let expected_b64 = encode_base64(format!("{u}:{p}").as_bytes());
+                            return Some(StaticHeaderMw {
+                                pre: Vec::new(),
+                                post: Vec::new(),
+                                post_delete: Vec::new(),
+                                non_options_only: false,
+                                bearer_tokens: Vec::new(),
+                                basic_auths: vec![BasicAuthGuard {
+                                    expected_b64,
+                                    realm: realm.unwrap_or_else(|| "Secure Area".to_string()),
+                                    invalid_message: invalid_message
+                                        .unwrap_or_else(|| "Unauthorized".to_string()),
+                                }],
+                            });
+                        }
+                    }
+                }
+                return None;
+            }
+        }
+        return None;
+    }
+
+    let Expression::ArrowFunctionExpression(arrow) = expr else {
+        return None;
+    };
+    if arrow.params.items.len() != 2 {
+        return None;
+    }
+    let ArrowFunctionBody::FunctionBody(body) = &arrow.body else {
+        return None;
+    };
+    let BindingPattern::BindingIdentifier(c_id) = &arrow.params.items[0].pattern else {
+        return None;
+    };
+    let BindingPattern::BindingIdentifier(next_id) = &arrow.params.items[1].pattern else {
+        return None;
+    };
+    let c_name = c_id.name.as_str();
+    let next_name = next_id.name.as_str();
+
+    let mut pre = Vec::new();
+    let mut post = Vec::new();
+    let mut seen_next = false;
+
+    for s in &body.statements {
+        let Statement::ExpressionStatement(es) = s else {
+            return None;
+        };
+        match &es.expression {
+            Expression::AwaitExpression(aw) => {
+                if seen_next {
+                    return None;
+                }
+                let Expression::CallExpression(call) = &aw.argument else {
+                    return None;
+                };
+                let Expression::Identifier(id) = &call.callee else {
+                    return None;
+                };
+                if id.name.as_str() != next_name || !call.arguments.is_empty() {
+                    return None;
+                }
+                seen_next = true;
+            }
+            Expression::CallExpression(call) => {
+                let Expression::StaticMemberExpression(mem) = &call.callee else {
+                    return None;
+                };
+                let Expression::Identifier(obj) = &mem.object else {
+                    return None;
+                };
+                if obj.name.as_str() != c_name
+                    || mem.property.name.as_str() != "header"
+                    || call.arguments.len() != 2
+                {
+                    return None;
+                }
+                let Some(Expression::StringLiteral(k)) = call.arguments[0].as_expression() else {
+                    return None;
+                };
+                let Some(Expression::StringLiteral(v)) = call.arguments[1].as_expression() else {
+                    return None;
+                };
+                let pair = (k.value.as_str()?.to_string(), v.value.as_str()?.to_string());
+                if seen_next {
+                    post.push(pair);
+                } else {
+                    pre.push(pair);
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    if !seen_next {
+        return None;
+    }
+    Some(StaticHeaderMw {
+        pre,
+        post,
+        post_delete: Vec::new(),
+        non_options_only: false,
+        bearer_tokens: Vec::new(),
+        basic_auths: Vec::new(),
+    })
+}
+
+pub(super) fn fuse_static_mws_headers(
+    mws: &[StaticHeaderMw],
+    default_ct: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+    for mw in mws {
+        for (k, v) in &mw.pre {
+            headers.insert(k.to_ascii_lowercase(), v.clone());
+        }
+    }
+    if let Some(ct) = default_ct {
+        headers
+            .entry("content-type".to_string())
+            .or_insert_with(|| ct.to_string());
+    }
+    for mw in mws.iter().rev() {
+        for (k, v) in &mw.post {
+            headers.insert(k.to_ascii_lowercase(), v.clone());
+        }
+        for k in &mw.post_delete {
+            headers.remove(&k.to_ascii_lowercase());
+        }
+    }
+    headers
+}

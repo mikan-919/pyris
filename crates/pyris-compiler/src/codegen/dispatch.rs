@@ -1,0 +1,954 @@
+//! Route dispatch codegen: static O(1) switch tables, Segment Trie emission, and `fetch()` assembly.
+
+use std::collections::{BTreeMap, HashMap};
+
+use crate::ir::{AppIR, HttpMethod, RouteEntry};
+use crate::jsx_aot::{self, JsxContext, JsxRendererMw};
+use crate::trie::{TrieNode, TrieParam, TrieRoute, emit_params, emit_trie};
+
+use super::{ChainPool, FusedHeaderPool, build_route_chain};
+use super::analysis::{RuntimeFeatures, can_fuse_404_middlewares, can_inline_not_found, can_inline_on_error};
+use super::inliner::{InlineKind, InlineResponse, try_inline_dynamic_parts_with_jsx};
+use super::middleware_fusion::{
+    OfficialMwBindings, StaticHeaderMw, collect_official_mw_bindings,
+    extract_static_header_middleware, fuse_static_mws_headers,
+};
+
+fn emit_chain_return_with_ctx(
+    out: &mut String,
+    indent: &str,
+    chain: &[String],
+    head_aware: bool,
+    needs_head_helper: bool,
+    chain_pool: &mut ChainPool,
+) {
+    let head_arg = if head_aware { "__isHead" } else { "false" };
+    let head_suffix = if needs_head_helper {
+        format!(", {head_arg}")
+    } else {
+        String::new()
+    };
+    if chain.len() == 1 {
+        let h = &chain[0];
+        out.push_str(&format!(
+            "{indent}return __pyris_single({h}(c, __pyris_noop_next), c{head_suffix});\n"
+        ));
+    } else if chain.len() == 2 {
+        out.push_str(&format!(
+            "{indent}return __pyris_compose2({}, {}, c{head_suffix});\n",
+            chain[0], chain[1]
+        ));
+    } else {
+        let idx = chain_pool.intern(chain);
+        out.push_str(&format!(
+            "{indent}return __pyris_compose_head(__CH_{idx}, c{head_suffix});\n"
+        ));
+    }
+}
+
+fn emit_chain_return(
+    out: &mut String,
+    indent: &str,
+    chain: &[String],
+    head_aware: bool,
+    needs_head_helper: bool,
+    route_path: Option<&str>,
+    chain_pool: &mut ChainPool,
+) {
+    let head_arg = if head_aware { "__isHead" } else { "false" };
+    let head_suffix = if needs_head_helper {
+        format!(", {head_arg}")
+    } else {
+        String::new()
+    };
+    let rp_stmt = match route_path {
+        Some(rp) => format!(" c._routePath = {rp:?};"),
+        None => String::new(),
+    };
+    if chain.len() == 1 {
+        let h = &chain[0];
+        out.push_str(&format!(
+            "{indent}{{ const c = new __PyrisContext(request, pathname, env, executionCtx);{rp_stmt} return __pyris_single({h}(c, __pyris_noop_next), c{head_suffix}); }}\n"
+        ));
+    } else if chain.len() == 2 {
+        out.push_str(&format!(
+            "{indent}{{ const c = new __PyrisContext(request, pathname, env, executionCtx);{rp_stmt} return __pyris_compose2({}, {}, c{head_suffix}); }}\n",
+            chain[0], chain[1]
+        ));
+    } else {
+        let idx = chain_pool.intern(chain);
+        out.push_str(&format!(
+            "{indent}{{ const c = new __PyrisContext(request, pathname, env, executionCtx);{rp_stmt} return __pyris_compose_head(__CH_{idx}, c{head_suffix}); }}\n"
+        ));
+    }
+}
+
+fn build_inlined_return_stmt(
+    res: &InlineResponse,
+    mws: &[StaticHeaderMw],
+    head_aware: bool,
+    header_pool: &mut FusedHeaderPool,
+) -> Option<String> {
+    let status = res.status;
+    let body_expr = &res.body_expr;
+
+    if mws.is_empty() && res.extra_headers.is_empty() {
+        let (get_expr, head_expr) = match &res.kind {
+            InlineKind::Text | InlineKind::Body => {
+                if status == 200 {
+                    (
+                        format!("new Response({body_expr})"),
+                        "new Response(null)".to_string(),
+                    )
+                } else {
+                    let idx = header_pool.intern(status, BTreeMap::new());
+                    (
+                        format!("new Response({body_expr}, __HDR_{idx})"),
+                        format!("new Response(null, __HDR_{idx})"),
+                    )
+                }
+            }
+            InlineKind::Json => {
+                if status == 200 {
+                    (
+                        format!("new Response({body_expr}, __JSON_200)"),
+                        "new Response(null, __JSON_200)".to_string(),
+                    )
+                } else {
+                    let mut h = BTreeMap::new();
+                    h.insert(
+                        "content-type".to_string(),
+                        "application/json; charset=UTF-8".to_string(),
+                    );
+                    let idx = header_pool.intern(status, h);
+                    (
+                        format!("new Response({body_expr}, __HDR_{idx})"),
+                        format!("new Response(null, __HDR_{idx})"),
+                    )
+                }
+            }
+            InlineKind::Html => {
+                if status == 200 {
+                    (
+                        format!("new Response({body_expr}, __HTML_200)"),
+                        "new Response(null, __HTML_200)".to_string(),
+                    )
+                } else {
+                    let mut h = BTreeMap::new();
+                    h.insert(
+                        "content-type".to_string(),
+                        "text/html; charset=UTF-8".to_string(),
+                    );
+                    let idx = header_pool.intern(status, h);
+                    (
+                        format!("new Response({body_expr}, __HDR_{idx})"),
+                        format!("new Response(null, __HDR_{idx})"),
+                    )
+                }
+            }
+            InlineKind::RedirectStatic(loc) => {
+                let mut h = BTreeMap::new();
+                h.insert("location".to_string(), loc.clone());
+                let idx = header_pool.intern(status, h);
+                let expr = format!("new Response(null, __HDR_{idx})");
+                (expr.clone(), expr)
+            }
+            InlineKind::RedirectDynamic => {
+                let expr = format!(
+                    "new Response(null, {{ status: {status}, headers: {{ location: {body_expr} }} }})"
+                );
+                (expr.clone(), expr)
+            }
+        };
+        return Some(if head_aware && get_expr != head_expr {
+            format!("return __isHead ? {head_expr} : {get_expr};")
+        } else {
+            format!("return {get_expr};")
+        });
+    }
+
+    if matches!(res.kind, InlineKind::RedirectDynamic) {
+        return None;
+    }
+    let mut headers = BTreeMap::new();
+    for mw in mws {
+        for (k, v) in &mw.pre {
+            headers.insert(k.to_ascii_lowercase(), v.clone());
+        }
+    }
+    match &res.kind {
+        InlineKind::Json => {
+            headers
+                .entry("content-type".to_string())
+                .or_insert_with(|| "application/json; charset=UTF-8".to_string());
+        }
+        InlineKind::Html => {
+            headers
+                .entry("content-type".to_string())
+                .or_insert_with(|| "text/html; charset=UTF-8".to_string());
+        }
+        InlineKind::Text => {
+            headers
+                .entry("content-type".to_string())
+                .or_insert_with(|| "text/plain; charset=UTF-8".to_string());
+        }
+        InlineKind::RedirectStatic(loc) => {
+            headers.insert("location".to_string(), loc.clone());
+        }
+        InlineKind::Body | InlineKind::RedirectDynamic => {}
+    }
+    for (k, v) in &res.extra_headers {
+        headers.insert(k.to_ascii_lowercase(), v.clone());
+    }
+    for mw in mws.iter().rev() {
+        for (k, v) in &mw.post {
+            headers.insert(k.to_ascii_lowercase(), v.clone());
+        }
+        for k in &mw.post_delete {
+            headers.remove(&k.to_ascii_lowercase());
+        }
+    }
+    let idx = header_pool.intern(status, headers);
+    let is_null_body = matches!(res.kind, InlineKind::RedirectStatic(_)) || body_expr == "null";
+    Some(if head_aware && !is_null_body {
+        format!("return __isHead ? new Response(null, __HDR_{idx}) : new Response({body_expr}, __HDR_{idx});")
+    } else {
+        format!("return new Response({body_expr}, __HDR_{idx});")
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_inline_chain(
+    chain: &[String],
+    params: &[TrieParam],
+    allow_non_options_mw: bool,
+    handler_code_map: &HashMap<String, String>,
+    official_mw: &OfficialMwBindings,
+    jsx_ctx: &JsxContext,
+) -> Option<(InlineResponse, Vec<StaticHeaderMw>)> {
+    let last_code = chain.last().and_then(|id| handler_code_map.get(id))?;
+    let mut static_mws = Vec::with_capacity(chain.len().saturating_sub(1));
+    let mut active_renderer: Option<JsxRendererMw> = None;
+
+    for mw_id in &chain[..chain.len().saturating_sub(1)] {
+        let mw_code = handler_code_map.get(mw_id)?;
+        if let Some(parsed_mw) = extract_static_header_middleware(mw_code, official_mw) {
+            if parsed_mw.non_options_only && !allow_non_options_mw {
+                return None;
+            }
+            static_mws.push(parsed_mw);
+        } else if let Some(r) = jsx_aot::extract_jsx_renderer_middleware(mw_code, jsx_ctx) {
+            if active_renderer.is_some() {
+                return None;
+            }
+            active_renderer = Some(r);
+        } else {
+            return None;
+        }
+    }
+
+    let inlined =
+        try_inline_dynamic_parts_with_jsx(last_code, params, jsx_ctx, active_renderer.as_ref())?;
+    if !static_mws.is_empty() && matches!(inlined.kind, InlineKind::RedirectDynamic) {
+        return None;
+    }
+    Some((inlined, static_mws))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_inlined_response_with_mws(
+    out: &mut String,
+    indent: &str,
+    inlined: &InlineResponse,
+    mws: &[StaticHeaderMw],
+    head_aware: bool,
+    header_pool: &mut FusedHeaderPool,
+    async_catch: &str,
+) -> bool {
+    let mut auth_guards = Vec::new();
+    for (mw_idx, mw) in mws.iter().enumerate() {
+        for tok in &mw.bearer_tokens {
+            let mut h = BTreeMap::new();
+            h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
+            h.insert("www-authenticate".to_string(), "Bearer realm=\"\"".to_string());
+            for outer in mws[..mw_idx].iter().rev() {
+                for (k, v) in &outer.post {
+                    h.insert(k.to_ascii_lowercase(), v.clone());
+                }
+                for k in &outer.post_delete {
+                    h.remove(&k.to_ascii_lowercase());
+                }
+            }
+            let idx = header_pool.intern(401, h);
+            let expected = format!("Bearer {tok}");
+            auth_guards.push(format!(
+                "if (request.headers.get(\"authorization\") !== {expected:?}) return new Response(\"Unauthorized\", __HDR_{idx});"
+            ));
+        }
+        for ba in &mw.basic_auths {
+            let mut h = BTreeMap::new();
+            h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
+            let escaped_realm = ba.realm.replace('\\', "\\\\").replace('"', "\\\"");
+            h.insert(
+                "www-authenticate".to_string(),
+                format!("Basic realm=\"{escaped_realm}\""),
+            );
+            for outer in mws[..mw_idx].iter().rev() {
+                for (k, v) in &outer.post {
+                    h.insert(k.to_ascii_lowercase(), v.clone());
+                }
+                for k in &outer.post_delete {
+                    h.remove(&k.to_ascii_lowercase());
+                }
+            }
+            let idx = header_pool.intern(401, h);
+            let expected_full = format!("Basic {}", ba.expected_b64);
+            let expected_b64 = &ba.expected_b64;
+            let msg = &ba.invalid_message;
+            auth_guards.push(format!(
+                "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !/^ *basic +[^ ]+ *$/i.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, __HDR_{idx}); }}"
+            ));
+        }
+    }
+
+    let mut early_stmts = Vec::with_capacity(inlined.early_returns.len());
+    for er in &inlined.early_returns {
+        let Some(er_ret) = build_inlined_return_stmt(&er.res, mws, head_aware, header_pool) else {
+            return false;
+        };
+        early_stmts.push(format!("if ({}) {er_ret}", er.cond));
+    }
+
+    let Some(ret_stmt) = build_inlined_return_stmt(inlined, mws, head_aware, header_pool) else {
+        return false;
+    };
+
+    if inlined.is_async {
+        let mut inner = Vec::new();
+        inner.extend(inlined.preamble.iter().cloned());
+        inner.extend(early_stmts);
+        inner.push(ret_stmt);
+        let async_ret = format!(
+            "return (async () => {{ try {{ {} }} catch (err) {{ {async_catch} }} }})();",
+            inner.join(" ")
+        );
+        if auth_guards.is_empty() {
+            out.push_str(&format!("{indent}{async_ret}\n"));
+        } else {
+            let mut parts = auth_guards;
+            parts.push(async_ret);
+            out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
+        }
+    } else if auth_guards.is_empty() && inlined.preamble.is_empty() && early_stmts.is_empty() {
+        out.push_str(&format!("{indent}{ret_stmt}\n"));
+    } else {
+        let mut parts = Vec::new();
+        parts.extend(auth_guards);
+        parts.extend(inlined.preamble.iter().cloned());
+        parts.extend(early_stmts);
+        parts.push(ret_stmt);
+        out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_static_chain_return(
+    out: &mut String,
+    chain: &[String],
+    head_aware: bool,
+    allow_non_options_mw: bool,
+    needs_head_helper: bool,
+    handler_code_map: &HashMap<String, String>,
+    route_path: Option<&str>,
+    header_pool: &mut FusedHeaderPool,
+    chain_pool: &mut ChainPool,
+    official_mw: &OfficialMwBindings,
+    jsx_ctx: &JsxContext,
+    async_catch: &str,
+) {
+    if let Some((inlined, mws)) = try_inline_chain(
+        chain,
+        &[],
+        allow_non_options_mw,
+        handler_code_map,
+        official_mw,
+        jsx_ctx,
+    ) {
+        if emit_inlined_response_with_mws(
+            out,
+            "",
+            &inlined,
+            &mws,
+            head_aware,
+            header_pool,
+            async_catch,
+        ) {
+            return;
+        }
+    }
+    emit_chain_return(
+        out,
+        "",
+        chain,
+        head_aware,
+        needs_head_helper,
+        route_path,
+        chain_pool,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_fetch_function(
+    out: &mut String,
+    app: &AppIR,
+    regex_map: &HashMap<String, usize>,
+    handler_code_map: &HashMap<String, String>,
+    features: &RuntimeFeatures,
+    jsx_ctx: &JsxContext,
+    header_pool: &mut FusedHeaderPool,
+    chain_pool: &mut ChainPool,
+) {
+    let official_mw = collect_official_mw_bindings(app);
+    let async_catch = if let Some(oe_inlined) = can_inline_on_error(app, jsx_ctx) {
+        let mut s = String::new();
+        emit_inlined_response_with_mws(&mut s, "", &oe_inlined, &[], false, header_pool, "");
+        s.trim().to_string()
+    } else if features.needs_context {
+        "return __pyris_on_error(err, new __PyrisContext(request, pathname, env, executionCtx));"
+            .to_string()
+    } else {
+        "return (err && typeof err.getResponse === \"function\") ? err.getResponse() : new Response(\"Internal Server Error\", { status: 500 });"
+            .to_string()
+    };
+    out.push_str("function __pyris_fetch(request, env, executionCtx) {\n");
+    out.push_str("  const __url = request.url;\n");
+    out.push_str("  const __pathStart = __url.charCodeAt(4) === 58 || __url.charCodeAt(5) === 58 ? __url.indexOf(\"/\", 8) : __url.indexOf(\"/\", __url.indexOf(\"://\") + 3);\n");
+    let path_decl = if app.strict { "const" } else { "let" };
+    if features.needs_query_helper {
+        out.push_str("  const __queryStart = __pathStart === -1 ? -1 : __url.indexOf(\"?\", __pathStart);\n");
+        out.push_str(&format!(
+            "  {path_decl} pathname = __pathStart === -1 ? \"/\" : (__queryStart === -1 ? __url.slice(__pathStart) : __url.slice(__pathStart, __queryStart));\n"
+        ));
+    } else {
+        // Optimization 18: Single `__pathStart === -1` check when query helper is not needed
+        out.push_str("  let __q;\n");
+        out.push_str(&format!(
+            "  {path_decl} pathname = __pathStart === -1 ? \"/\" : ((__q = __url.indexOf(\"?\", __pathStart)) === -1 ? __url.slice(__pathStart) : __url.slice(__pathStart, __q));\n"
+        ));
+    }
+
+    if !app.strict {
+        out.push_str(
+            "  if (pathname.length > 1 && pathname.charCodeAt(pathname.length - 1) === 47) pathname = pathname.slice(0, -1);\n",
+        );
+    }
+
+    out.push_str("  const method = request.method;\n");
+    // Optimization 14: Omit outer try/catch on pure zero-context fast path
+    if features.needs_fetch_try {
+        out.push_str("  try {\n");
+    }
+
+    let mut static_by_method: BTreeMap<String, BTreeMap<String, Vec<&RouteEntry>>> =
+        BTreeMap::new();
+    let mut dynamic_by_method: BTreeMap<String, Vec<&RouteEntry>> = BTreeMap::new();
+    let mut all_static: BTreeMap<String, Vec<&RouteEntry>> = BTreeMap::new();
+    let mut all_dynamic: Vec<&RouteEntry> = Vec::new();
+
+    for route in &app.routes {
+        let key = if !app.strict && route.path.raw.len() > 1 && route.path.raw.ends_with('/') {
+            route.path.raw.trim_end_matches('/').to_string()
+        } else {
+            route.path.raw.clone()
+        };
+
+        if route.method == HttpMethod::All {
+            if route.path.is_static() {
+                all_static.entry(key).or_default().push(route);
+            } else {
+                all_dynamic.push(route);
+            }
+        } else {
+            let m = route.method.as_str().to_string();
+            if route.path.is_static() {
+                static_by_method
+                    .entry(m)
+                    .or_default()
+                    .entry(key)
+                    .or_default()
+                    .push(route);
+            } else {
+                dynamic_by_method.entry(m).or_default().push(route);
+            }
+        }
+    }
+
+    let mut methods: Vec<String> = static_by_method
+        .keys()
+        .chain(dynamic_by_method.keys())
+        .cloned()
+        .collect();
+    methods.sort();
+    methods.dedup();
+    // Place GET first for hottest branch ordering
+    if let Some(pos) = methods.iter().position(|m| m == "GET") {
+        let get = methods.remove(pos);
+        methods.insert(0, get);
+    }
+
+    let has_get = methods.iter().any(|m| m == "GET");
+    let has_head = methods.iter().any(|m| m == "HEAD");
+    let method_var = if has_get && !has_head {
+        out.push_str("    const __isHead = method === \"HEAD\";\n");
+        out.push_str("    const __m = __isHead ? \"GET\" : method;\n");
+        "__m"
+    } else {
+        // Optimization 40: Omit redundant `const __m = method;` when no HEAD-to-GET rewrite is needed
+        "method"
+    };
+
+    let emit_trie_for_root = |out: &mut String,
+                              root: &TrieNode,
+                              body_ind: &str,
+                              allow_non_options_mw: bool,
+                              header_pool: &mut FusedHeaderPool,
+                              chain_pool: &mut ChainPool| {
+        emit_trie(out, root, body_ind, &mut |buf, ind, route, params| {
+            if let Some((inlined, mws)) = try_inline_chain(
+                &route.chain,
+                params,
+                allow_non_options_mw,
+                handler_code_map,
+                &official_mw,
+                jsx_ctx,
+            ) {
+                if emit_inlined_response_with_mws(
+                    buf,
+                    ind,
+                    &inlined,
+                    &mws,
+                    route.head_aware,
+                    header_pool,
+                    &async_catch,
+                ) {
+                    return;
+                }
+            }
+            buf.push_str(&format!(
+                "{ind}const c = new __PyrisContext(request, pathname, env, executionCtx);\n"
+            ));
+            if let Some(rp) = &route.route_path {
+                buf.push_str(&format!("{ind}c._routePath = {rp:?};\n"));
+            }
+            emit_params(buf, ind, params);
+            emit_chain_return_with_ctx(
+                buf,
+                ind,
+                &route.chain,
+                route.head_aware,
+                features.needs_head_helper,
+                chain_pool,
+            );
+        });
+    };
+
+    // Unified single-switch method dispatch (merges static O(1) switch + compiled Segment Trie)
+    let has_any_routes = !methods.is_empty() || !all_static.is_empty() || !all_dynamic.is_empty();
+    if has_any_routes {
+        let single_method_if =
+            methods.len() == 1 && all_static.is_empty() && all_dynamic.is_empty();
+        if !single_method_if {
+            out.push_str(&format!("    switch ({method_var}) {{\n"));
+        }
+        for m in &methods {
+            let mut merged_static: BTreeMap<String, Vec<&RouteEntry>> = BTreeMap::new();
+            if let Some(map) = static_by_method.get(m) {
+                for (path, entries) in map {
+                    merged_static
+                        .entry(path.clone())
+                        .or_default()
+                        .extend(entries.iter().copied());
+                }
+            }
+            for (path, entries) in &all_static {
+                merged_static
+                    .entry(path.clone())
+                    .or_default()
+                    .extend(entries.iter().copied());
+            }
+
+            let mut merged_dyn: Vec<&RouteEntry> = Vec::new();
+            if let Some(list) = dynamic_by_method.get(m) {
+                merged_dyn.extend(list.iter().copied());
+            }
+            merged_dyn.extend(all_dynamic.iter().copied());
+            merged_dyn.sort_by_key(|r| r.order);
+
+            if merged_static.is_empty() && merged_dyn.is_empty() {
+                continue;
+            }
+
+            let head_aware = has_get && !has_head && m == "GET";
+            let allow_non_options_mw = m != "OPTIONS";
+            let body_ind = if single_method_if {
+                out.push_str(&format!("    if ({method_var} === {m:?}) {{\n"));
+                "      "
+            } else {
+                out.push_str(&format!("      case {m:?}: {{\n"));
+                "        "
+            };
+
+            if !merged_static.is_empty() {
+                // Optimization 28: Use direct `if (pathname === ...)` when a method has only 1-2 static routes
+                if merged_static.len() <= 2 {
+                    for (path, entries) in &merged_static {
+                        let chain = build_route_chain(app, entries);
+                        let rp = features.req_route_meta.then_some(path.as_str());
+                        out.push_str(&format!("{body_ind}if (pathname === {path:?}) "));
+                        emit_static_chain_return(
+                            out,
+                            &chain,
+                            head_aware,
+                            allow_non_options_mw,
+                            features.needs_head_helper,
+                            handler_code_map,
+                            rp,
+                            header_pool,
+                            chain_pool,
+                            &official_mw,
+                            jsx_ctx,
+                            &async_catch,
+                        );
+                    }
+                } else {
+                    out.push_str(&format!("{body_ind}switch (pathname) {{\n"));
+                    for (path, entries) in &merged_static {
+                        let chain = build_route_chain(app, entries);
+                        let rp = features.req_route_meta.then_some(path.as_str());
+                        out.push_str(&format!("{body_ind}  case {path:?}: "));
+                        emit_static_chain_return(
+                            out,
+                            &chain,
+                            head_aware,
+                            allow_non_options_mw,
+                            features.needs_head_helper,
+                            handler_code_map,
+                            rp,
+                            header_pool,
+                            chain_pool,
+                            &official_mw,
+                            jsx_ctx,
+                            &async_catch,
+                        );
+                    }
+                    out.push_str(&format!("{body_ind}}}\n"));
+                }
+            }
+
+            if !merged_dyn.is_empty() {
+                let mut root = TrieNode::default();
+                for route in &merged_dyn {
+                    let chain = build_route_chain(app, &[route]);
+                    root.insert(
+                        &route.path.segments,
+                        TrieRoute {
+                            order: route.order,
+                            chain,
+                            head_aware,
+                            route_path: features.req_route_meta.then(|| route.path.raw.clone()),
+                        },
+                        regex_map,
+                    );
+                }
+                out.push_str(&format!("{body_ind}const __plen = pathname.length;\n"));
+                emit_trie_for_root(
+                    out,
+                    &root,
+                    body_ind,
+                    allow_non_options_mw,
+                    header_pool,
+                    chain_pool,
+                );
+            }
+
+            if single_method_if {
+                out.push_str("    }\n");
+            } else {
+                out.push_str("        break;\n");
+                out.push_str("      }\n");
+            }
+        }
+
+        if !all_static.is_empty() || !all_dynamic.is_empty() {
+            out.push_str("      default: {\n");
+            if !all_static.is_empty() {
+                out.push_str("        switch (pathname) {\n");
+                for (path, entries) in &all_static {
+                    let chain = build_route_chain(app, entries);
+                    let rp = features.req_route_meta.then_some(path.as_str());
+                    out.push_str(&format!("          case {path:?}: "));
+                    emit_static_chain_return(
+                        out,
+                        &chain,
+                        false,
+                        false,
+                        features.needs_head_helper,
+                        handler_code_map,
+                        rp,
+                        header_pool,
+                        chain_pool,
+                        &official_mw,
+                        jsx_ctx,
+                        &async_catch,
+                    );
+                }
+                out.push_str("        }\n");
+            }
+            if !all_dynamic.is_empty() {
+                let mut all_root = TrieNode::default();
+                let mut sorted_all = all_dynamic.clone();
+                sorted_all.sort_by_key(|r| r.order);
+                for route in &sorted_all {
+                    let chain = build_route_chain(app, &[route]);
+                    all_root.insert(
+                        &route.path.segments,
+                        TrieRoute {
+                            order: route.order,
+                            chain,
+                            head_aware: false,
+                            route_path: features.req_route_meta.then(|| route.path.raw.clone()),
+                        },
+                        regex_map,
+                    );
+                }
+                out.push_str("        const __plen = pathname.length;\n");
+                emit_trie_for_root(out, &all_root, "        ", false, header_pool, chain_pool);
+            }
+            out.push_str("        break;\n");
+            out.push_str("      }\n");
+        }
+
+        if !single_method_if {
+            out.push_str("    }\n");
+        }
+    }
+
+    // 3. Hybrid dynamic fallback + 404 fallback (still executes scoped & global middlewares)
+    let mut global_mws: Vec<(usize, String)> = Vec::new();
+    for mw in &app.middlewares {
+        if mw.path.raw == "*" || mw.path.raw == "/*" {
+            for h in &mw.handlers {
+                global_mws.push((mw.order, h.id.clone()));
+            }
+        }
+    }
+    global_mws.sort_by_key(|(o, _)| *o);
+    let global_mw_ids: Vec<String> = global_mws.into_iter().map(|(_, id)| id).collect();
+
+    if !app.dynamic_stmts.is_empty() {
+        let head_arg = if has_get && !has_head { "__isHead" } else { "false" };
+        out.push_str("    const __dynC = new __PyrisContext(request, pathname, env, executionCtx);\n");
+        out.push_str(&format!(
+            "    const __dynRes = __pyris_dyn.dispatch({method_var}, pathname, __dynC, {head_arg}, [{}]);\n",
+            global_mw_ids.join(", ")
+        ));
+        out.push_str("    if (__dynRes !== null) return __dynRes;\n");
+    }
+
+    let fuse_404_mw = can_fuse_404_middlewares(app, handler_code_map, &official_mw, jsx_ctx);
+    let nf_head_suffix = if features.needs_head_helper { ", false" } else { "" };
+    if global_mw_ids.is_empty() && app.middlewares.is_empty() {
+        if app.not_found.is_none() {
+            out.push_str("    return new Response(\"404 Not Found\", __NOT_FOUND_404);\n");
+        } else if let Some(nf_inlined) = can_inline_not_found(app, jsx_ctx) {
+            // Optimization 30: Zero-context custom notFound handler inlining
+            emit_inlined_response_with_mws(out, "    ", &nf_inlined, &[], false, header_pool, "");
+        } else {
+            out.push_str("    return __pyris_not_found(new __PyrisContext(request, pathname, env, executionCtx));\n");
+        }
+    } else if fuse_404_mw {
+        // Optimization 9 & Round 13: Zero-context fused 404 (static headers + auth guards)
+        let mut sorted_mws: Vec<_> = app.middlewares.iter().collect();
+        sorted_mws.sort_by_key(|m| m.order);
+
+        let mut parsed_entries: Vec<(&str, StaticHeaderMw)> = Vec::new();
+        for mw in &sorted_mws {
+            for h in &mw.handlers {
+                if let Some(m) = handler_code_map
+                    .get(&h.id)
+                    .and_then(|mc| extract_static_header_middleware(mc, &official_mw))
+                {
+                    parsed_entries.push((mw.path.raw.as_str(), m));
+                }
+            }
+        }
+
+        // Emit any auth guards (bearerAuth / basicAuth) in middleware order with outer global post headers
+        for (i, (mw_path, mw_val)) in parsed_entries.iter().enumerate() {
+            if mw_val.bearer_tokens.is_empty() && mw_val.basic_auths.is_empty() {
+                continue;
+            }
+            let mut guards = Vec::new();
+            for tok in &mw_val.bearer_tokens {
+                let mut h = BTreeMap::new();
+                h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
+                h.insert("www-authenticate".to_string(), "Bearer realm=\"\"".to_string());
+                for (op, outer) in parsed_entries[..i].iter().rev() {
+                    if *op == "*" || *op == "/*" {
+                        for (k, v) in &outer.post {
+                            h.insert(k.to_ascii_lowercase(), v.clone());
+                        }
+                        for k in &outer.post_delete {
+                            h.remove(&k.to_ascii_lowercase());
+                        }
+                    }
+                }
+                let idx = header_pool.intern(401, h);
+                let expected = format!("Bearer {tok}");
+                guards.push(format!(
+                    "if (request.headers.get(\"authorization\") !== {expected:?}) return new Response(\"Unauthorized\", __HDR_{idx});"
+                ));
+            }
+            for ba in &mw_val.basic_auths {
+                let mut h = BTreeMap::new();
+                h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
+                let escaped_realm = ba.realm.replace('\\', "\\\\").replace('"', "\\\"");
+                h.insert(
+                    "www-authenticate".to_string(),
+                    format!("Basic realm=\"{escaped_realm}\""),
+                );
+                for (op, outer) in parsed_entries[..i].iter().rev() {
+                    if *op == "*" || *op == "/*" {
+                        for (k, v) in &outer.post {
+                            h.insert(k.to_ascii_lowercase(), v.clone());
+                        }
+                        for k in &outer.post_delete {
+                            h.remove(&k.to_ascii_lowercase());
+                        }
+                    }
+                }
+                let idx = header_pool.intern(401, h);
+                let expected_full = format!("Basic {}", ba.expected_b64);
+                let expected_b64 = &ba.expected_b64;
+                let msg = &ba.invalid_message;
+                guards.push(format!(
+                    "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !/^ *basic +[^ ]+ *$/i.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, __HDR_{idx}); }}"
+                ));
+            }
+            let guard_block = guards.join(" ");
+            if *mw_path == "*" || *mw_path == "/*" {
+                out.push_str(&format!("    {guard_block}\n"));
+            } else if let Some(prefix) = mw_path.strip_suffix("/*") {
+                let prefix_slash = format!("{prefix}/");
+                out.push_str(&format!(
+                    "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {{ {guard_block} }}\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "    if (pathname === {mw_path:?}) {{ {guard_block} }}\n"
+                ));
+            }
+        }
+
+        let header_only_mws: Vec<&StaticHeaderMw> = parsed_entries
+            .iter()
+            .filter(|(_, m)| !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty())
+            .map(|(_, m)| m)
+            .collect();
+        let all_hdr_global = parsed_entries
+            .iter()
+            .filter(|(_, m)| !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty())
+            .all(|(p, _)| *p == "*" || *p == "/*");
+
+        if header_only_mws.is_empty() {
+            out.push_str("    return new Response(\"404 Not Found\", __NOT_FOUND_404);\n");
+        } else {
+            let owned_hdr_mws: Vec<StaticHeaderMw> = parsed_entries
+                .into_iter()
+                .filter(|(_, m)| !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty())
+                .map(|(_, m)| m)
+                .collect();
+            let headers = fuse_static_mws_headers(&owned_hdr_mws, Some("text/plain; charset=UTF-8"));
+            let idx = header_pool.intern(404, headers);
+            if all_hdr_global {
+                out.push_str(&format!(
+                    "    return new Response(\"404 Not Found\", __HDR_{idx});\n"
+                ));
+            } else {
+                for mw in &sorted_mws {
+                    if mw.path.raw == "*" || mw.path.raw == "/*" {
+                        out.push_str(&format!(
+                            "    return new Response(\"404 Not Found\", __HDR_{idx});\n"
+                        ));
+                        break;
+                    } else if let Some(prefix) = mw.path.raw.strip_suffix("/*") {
+                        let prefix_slash = format!("{prefix}/");
+                        out.push_str(&format!(
+                            "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) return new Response(\"404 Not Found\", __HDR_{idx});\n"
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "    if (pathname === {:?}) return new Response(\"404 Not Found\", __HDR_{idx});\n",
+                            mw.path.raw
+                        ));
+                    }
+                }
+                out.push_str("    return new Response(\"404 Not Found\", __NOT_FOUND_404);\n");
+            }
+        }
+    } else if app.middlewares.iter().all(|m| m.path.raw == "*" || m.path.raw == "/*") {
+        let idx = chain_pool.intern(&global_mw_ids);
+        out.push_str(&format!(
+            "    return __pyris_compose_head(__CH_{idx}, new __PyrisContext(request, pathname, env, executionCtx){nf_head_suffix});\n"
+        ));
+    } else {
+        out.push_str("    let __nfMws = null;\n");
+        let mut sorted_mws: Vec<_> = app.middlewares.iter().collect();
+        sorted_mws.sort_by_key(|m| m.order);
+        for mw in sorted_mws {
+            let push_stmts: String = mw
+                .handlers
+                .iter()
+                .map(|h| format!("(__nfMws ??= []).push({});", h.id))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if mw.path.raw == "*" || mw.path.raw == "/*" {
+                out.push_str(&format!("    {push_stmts}\n"));
+            } else if let Some(prefix) = mw.path.raw.strip_suffix("/*") {
+                let prefix_slash = format!("{prefix}/");
+                out.push_str(&format!(
+                    "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {{ {push_stmts} }}\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "    if (pathname === {:?}) {{ {push_stmts} }}\n",
+                    mw.path.raw
+                ));
+            }
+        }
+        if app.not_found.is_none() {
+            out.push_str(&format!(
+                "    return __nfMws === null ? new Response(\"404 Not Found\", __NOT_FOUND_404) : __pyris_compose_head(__nfMws, new __PyrisContext(request, pathname, env, executionCtx){nf_head_suffix});\n"
+            ));
+        } else {
+            out.push_str("    const __nfC = new __PyrisContext(request, pathname, env, executionCtx);\n");
+            out.push_str(&format!(
+                "    return __nfMws === null ? __pyris_not_found(__nfC) : __pyris_compose_head(__nfMws, __nfC{nf_head_suffix});\n"
+            ));
+        }
+    }
+
+    if features.needs_fetch_try {
+        out.push_str("  } catch (err) {\n");
+        if let Some(oe_inlined) = can_inline_on_error(app, jsx_ctx) {
+            emit_inlined_response_with_mws(out, "    ", &oe_inlined, &[], false, header_pool, "");
+        } else if features.needs_context {
+            out.push_str("    return __pyris_on_error(err, new __PyrisContext(request, pathname, env, executionCtx));\n");
+        } else {
+            out.push_str("    return (err && typeof err.getResponse === \"function\") ? err.getResponse() : new Response(\"Internal Server Error\", { status: 500 });\n");
+        }
+        out.push_str("  }\n");
+    }
+    out.push_str("}\n");
+}
