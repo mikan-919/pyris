@@ -615,4 +615,52 @@ export default app;
         assert!(!out.code.contains("class __PyrisContext"));
         assert!(out.code.contains("<main><article><h2>\" + __pyris_hesc_dec(__s1) + \"</h2><span class=\\\"chip\\\">aot</span></article></main>"));
     }
+
+    #[test]
+    fn round13_zero_context_async_basic_auth_secure_headers_and_import_pruning() {
+        let src = r#"
+import { Hono } from "hono";
+import { secureHeaders } from "hono/secure-headers";
+import { basicAuth } from "hono/basic-auth";
+
+const app = new Hono();
+app.use(
+  "*",
+  secureHeaders({
+    xFrameOptions: false,
+    referrerPolicy: "strict-origin-when-cross-origin",
+    contentSecurityPolicy: {
+      defaultSrc: ["'self'"],
+      imgSrc: "'self'",
+    },
+  }),
+);
+app.use("/admin/*", basicAuth({ username: "alice", password: "secret", realm: "Admin" }));
+
+app.post("/admin/items/:id", async (c) => {
+  const { title } = await c.req.json();
+  if (!title) return c.json({ error: "missing" }, 400);
+  return c.json({ id: c.req.param("id"), title }, 201);
+});
+
+app.post("/echo-text", async (c) => c.text(await c.req.text()));
+
+export default app;
+"#;
+        let out = compile_source(src, "app.ts", &CompileOptions::default()).unwrap();
+        // Zero-context async inlining + official middleware import pruning
+        assert!(!out.code.contains("class __PyrisContext"), "code:\n{}", out.code);
+        assert!(!out.code.contains("hono/secure-headers"), "code:\n{}", out.code);
+        assert!(!out.code.contains("hono/basic-auth"), "code:\n{}", out.code);
+        // BasicAuth precomputed base64 ("alice:secret" -> "YWxpY2U6c2VjcmV0")
+        assert!(out.code.contains("Basic YWxpY2U6c2VjcmV0"), "code:\n{}", out.code);
+        assert!(out.code.contains("Basic realm=\\\"Admin\\\""), "code:\n{}", out.code);
+        // Custom secureHeaders folded into static header table
+        assert!(out.code.contains("strict-origin-when-cross-origin"), "code:\n{}", out.code);
+        assert!(out.code.contains("default-src 'self'; img-src 'self'"), "code:\n{}", out.code);
+        assert!(!out.code.contains("x-frame-options"), "code:\n{}", out.code);
+        // Direct request.json() / request.text() inside async IIFE
+        assert!(out.code.contains("await request.json()"), "code:\n{}", out.code);
+        assert!(out.code.contains("await request.text()"), "code:\n{}", out.code);
+    }
 }

@@ -4,6 +4,7 @@ import { etag } from "hono/etag";
 import { poweredBy } from "hono/powered-by";
 import { secureHeaders } from "hono/secure-headers";
 import { bearerAuth } from "hono/bearer-auth";
+import { basicAuth } from "hono/basic-auth";
 
 const app = new Hono();
 
@@ -19,10 +20,28 @@ app.use(
 );
 app.use("/etag/*", etag());
 app.use("/secure/*", bearerAuth({ token: "top-secret" }));
+app.use("/basic/*", basicAuth({ username: "admin", password: "pw", realm: "Vault" }));
+app.use(
+  "/custom-sec/*",
+  secureHeaders({
+    xFrameOptions: false,
+    referrerPolicy: "strict-origin-when-cross-origin",
+    contentSecurityPolicy: {
+      defaultSrc: ["'self'"],
+    },
+  }),
+);
 
 app.get("/fused", (c) => c.json({ fused: true }));
 app.get("/api/ping", (c) => c.json({ pong: true }));
 app.get("/etag/hello", (c) => c.text("etag-body"));
 app.get("/secure/data", (c) => c.json({ ok: true }));
+app.get("/basic/secret", (c) => c.json({ vault: true }));
+app.get("/custom-sec/info", (c) => c.json({ secured: true }));
+app.post("/async-items/:id", async (c) => {
+  const { name } = await c.req.json();
+  if (!name) return c.json({ error: "missing" }, 400);
+  return c.json({ id: c.req.param("id"), name }, 201);
+});
 
 export default app;

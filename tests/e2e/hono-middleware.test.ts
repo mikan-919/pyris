@@ -19,7 +19,9 @@ describe("Pyris + Official Hono Built-in Middlewares", () => {
 
     const compiled = readFileSync(new URL("./dist/hono-middleware.js", import.meta.url), "utf8");
     expect(compiled).toContain("const __HDR_0 =");
-    expect(compiled).toContain('case "/fused": return __isHead ? new Response(null, __HDR_0) : new Response("{\\"fused\\":true}", __HDR_0);');
+    expect(compiled).toMatch(
+      /case "\/fused": return __isHead \? new Response\(null, __HDR_\d+\) : new Response\("\{\\"fused\\":true\}", __HDR_\d+\);/,
+    );
   });
 
   test("hono/powered-by and hono/secure-headers work seamlessly", async () => {
@@ -68,5 +70,72 @@ describe("Pyris + Official Hono Built-in Middlewares", () => {
     });
     expect(allowed.status).toBe(200);
     expect(await allowed.json()).toEqual({ ok: true });
+  });
+
+  test("hono/basic-auth fuses at compile time with exact 401/200 parity and prunes import", async () => {
+    const denied = await app.request("/basic/secret");
+    expect(denied.status).toBe(401);
+    expect(denied.headers.get("www-authenticate")).toBe('Basic realm="Vault"');
+    expect(await denied.text()).toBe("Unauthorized");
+
+    const wrong = await app.request("/basic/secret", {
+      headers: { authorization: `Basic ${btoa("admin:wrong")}` },
+    });
+    expect(wrong.status).toBe(401);
+
+    const ok = await app.request("/basic/secret", {
+      headers: { authorization: `Basic ${btoa("admin:pw")}` },
+    });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ vault: true });
+
+    const okLower = await app.request("/basic/secret", {
+      headers: { authorization: `  basic   ${btoa("admin:pw")}  ` },
+    });
+    expect(okLower.status).toBe(200);
+
+    const compiled = readFileSync(new URL("./dist/hono-middleware.js", import.meta.url), "utf8");
+    expect(compiled).toContain('Basic YWRtaW46cHc=');
+    expect(compiled).toContain('case "/basic/secret":');
+  });
+
+  test("custom secureHeaders({ ... }) options fold statically at compile time", async () => {
+    const res = await app.request("/custom-sec/info");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ secured: true });
+    // Onion model: outer global secureHeaders() runs after inner custom secureHeaders(),
+    // while inner's Content-Security-Policy is preserved and folded into static __HDR_N.
+    expect(res.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(res.headers.get("content-security-policy")).toBe("default-src 'self'");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+  });
+
+  test("zero-context async POST handler inlines await c.req.json() with destructuring, early return, and error handling", async () => {
+    const created = await app.request("/async-items/42", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "pyris" }),
+    });
+    expect(created.status).toBe(201);
+    expect(await created.json()).toEqual({ id: "42", name: "pyris" });
+    expect(created.headers.get("x-powered-by")).toBe("Pyris");
+
+    const bad = await app.request("/async-items/42", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(bad.status).toBe(400);
+    expect(await bad.json()).toEqual({ error: "missing" });
+
+    const malformed = await app.request("/async-items/42", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{not-json",
+    });
+    expect(malformed.status).toBe(500);
+
+    const compiled = readFileSync(new URL("./dist/hono-middleware.js", import.meta.url), "utf8");
+    expect(compiled).toContain("await request.json()");
   });
 });
