@@ -45,12 +45,29 @@ pub(super) enum CustomMwStep {
     },
 }
 
+#[derive(Clone)]
+pub(super) enum CorsOrigin {
+    Any,
+    Single(String),
+    List(Vec<String>),
+}
+
+#[derive(Clone)]
+pub(super) struct CorsMw {
+    pub(super) origin: CorsOrigin,
+    pub(super) allow_methods: String,
+    pub(super) allow_headers: Option<String>,
+    pub(super) expose_headers: Option<String>,
+    pub(super) credentials: bool,
+    pub(super) max_age: Option<i64>,
+}
+
 #[derive(Default)]
 pub(super) struct StaticHeaderMw {
     pub(super) pre: Vec<(String, String)>,
     pub(super) post: Vec<(String, String)>,
     pub(super) post_delete: Vec<String>,
-    pub(super) non_options_only: bool,
+    pub(super) cors: Option<CorsMw>,
     pub(super) bearer_tokens: Vec<String>,
     pub(super) basic_auths: Vec<BasicAuthGuard>,
     pub(super) z_validators: Vec<ZodValidatorGuard>,
@@ -311,7 +328,7 @@ pub(super) fn extract_static_header_middleware(
                         pre: Vec::new(),
                         post: vec![("x-powered-by".to_string(), "Hono".to_string())],
                         post_delete: Vec::new(),
-                        non_options_only: false,
+                        cors: None,
                         bearer_tokens: Vec::new(),
                         basic_auths: Vec::new(),
                         z_validators: Vec::new(),
@@ -360,7 +377,7 @@ pub(super) fn extract_static_header_middleware(
                                     server_name.unwrap_or_else(|| "Hono".to_string()),
                                 )],
                                 post_delete: Vec::new(),
-                                non_options_only: false,
+                                cors: None,
                                 bearer_tokens: Vec::new(),
                                 basic_auths: Vec::new(),
                         z_validators: Vec::new(),
@@ -513,7 +530,7 @@ pub(super) fn extract_static_header_middleware(
                         } else {
                             Vec::new()
                         },
-                        non_options_only: false,
+                        cors: None,
                         bearer_tokens: Vec::new(),
                         basic_auths: Vec::new(),
                         z_validators: Vec::new(),
@@ -525,64 +542,202 @@ pub(super) fn extract_static_header_middleware(
                 }
                 return None;
             }
-            // Optimization 23 & 38: Official `cors()` / `cors({ origin: "..." })` from `hono/cors` fuses on non-OPTIONS routes
-            if official.cors.contains(name) {
-                if call.arguments.is_empty() {
-                    return Some(StaticHeaderMw {
-                        pre: vec![("access-control-allow-origin".into(), "*".into())],
-                        post: Vec::new(),
-                        post_delete: Vec::new(),
-                        non_options_only: true,
-                        bearer_tokens: Vec::new(),
-                        basic_auths: Vec::new(),
-                        z_validators: Vec::new(),
-                        csrf_guards: Vec::new(),
-                        request_ids: Vec::new(),
-                        custom_steps: Vec::new(),
-                        custom_steps_has_user_call: false,
-                    });
-                }
-                if call.arguments.len() == 1 {
-                    if let Some(Expression::ObjectExpression(obj)) =
-                        call.arguments[0].as_expression()
-                    {
-                        if obj.properties.len() == 1 {
-                            if let ObjectPropertyKind::ObjectProperty(p) = &obj.properties[0] {
-                                let key = match &p.key {
-                                    PropertyKey::StaticIdentifier(id) => id.name.as_str(),
-                                    PropertyKey::StaticStringLiteral(s)
-                                    | PropertyKey::StringLiteral(s) => s.value.as_str().unwrap_or(""),
-                                    _ => "",
-                                };
-                                if key == "origin" {
-                                    if let Expression::StringLiteral(s) = &p.value {
-                                        if let Some(origin) = s.value.as_str() {
-                                            let mut pre = vec![(
-                                                "access-control-allow-origin".into(),
-                                                origin.to_string(),
-                                            )];
-                                            if origin != "*" {
-                                                pre.push(("vary".into(), "Origin".into()));
-                                            }
-                                            return Some(StaticHeaderMw {
-                                                pre,
-                                                post: Vec::new(),
-                                                post_delete: Vec::new(),
-                                                non_options_only: true,
-                                                bearer_tokens: Vec::new(),
-                                                basic_auths: Vec::new(),
-                        z_validators: Vec::new(),
-                        csrf_guards: Vec::new(),
-                        request_ids: Vec::new(),
-                        custom_steps: Vec::new(),
-                        custom_steps_has_user_call: false,
-                                            });
+            // Round 25: Full official `cors(options?)` from `hono/cors` AOT fusion (non-OPTIONS + OPTIONS preflight)
+            if official.cors.contains(name) && call.arguments.len() <= 1 {
+                let mut origin = CorsOrigin::Any;
+                let mut allow_methods = "GET,HEAD,PUT,POST,DELETE,PATCH,QUERY".to_string();
+                let mut allow_headers: Option<String> = None;
+                let mut expose_headers: Option<String> = None;
+                let mut credentials = false;
+                let mut max_age: Option<i64> = None;
+                let mut valid = true;
+
+                if let Some(arg0) = call.arguments.first() {
+                    if let Some(Expression::ObjectExpression(obj)) = arg0.as_expression() {
+                        for prop in &obj.properties {
+                            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                                valid = false;
+                                break;
+                            };
+                            let key = match &p.key {
+                                PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                                PropertyKey::StaticStringLiteral(s)
+                                | PropertyKey::StringLiteral(s) => s.value.as_str().unwrap_or(""),
+                                _ => "",
+                            };
+                            match key {
+                                "origin" => match &p.value {
+                                    Expression::StringLiteral(s) => {
+                                        if let Some(v) = s.value.as_str() {
+                                            origin = if v == "*" {
+                                                CorsOrigin::Any
+                                            } else {
+                                                CorsOrigin::Single(v.to_string())
+                                            };
+                                        } else {
+                                            valid = false;
+                                            break;
                                         }
                                     }
+                                    Expression::ArrayExpression(arr) => {
+                                        let mut list = Vec::with_capacity(arr.elements.len());
+                                        for el in &arr.elements {
+                                            if let Some(Expression::StringLiteral(s)) =
+                                                el.as_expression()
+                                            {
+                                                if let Some(v) = s.value.as_str() {
+                                                    list.push(v.to_string());
+                                                } else {
+                                                    valid = false;
+                                                    break;
+                                                }
+                                            } else {
+                                                valid = false;
+                                                break;
+                                            }
+                                        }
+                                        if !valid {
+                                            break;
+                                        }
+                                        origin = CorsOrigin::List(list);
+                                    }
+                                    _ => {
+                                        valid = false;
+                                        break;
+                                    }
+                                },
+                                "allowMethods" => {
+                                    if let Expression::ArrayExpression(arr) = &p.value {
+                                        let mut list = Vec::with_capacity(arr.elements.len());
+                                        for el in &arr.elements {
+                                            if let Some(Expression::StringLiteral(s)) =
+                                                el.as_expression()
+                                            {
+                                                if let Some(v) = s.value.as_str() {
+                                                    list.push(v.to_string());
+                                                } else {
+                                                    valid = false;
+                                                    break;
+                                                }
+                                            } else {
+                                                valid = false;
+                                                break;
+                                            }
+                                        }
+                                        if !valid {
+                                            break;
+                                        }
+                                        allow_methods = list.join(",");
+                                    } else {
+                                        valid = false;
+                                        break;
+                                    }
+                                }
+                                "allowHeaders" => {
+                                    if let Expression::ArrayExpression(arr) = &p.value {
+                                        let mut list = Vec::with_capacity(arr.elements.len());
+                                        for el in &arr.elements {
+                                            if let Some(Expression::StringLiteral(s)) =
+                                                el.as_expression()
+                                            {
+                                                if let Some(v) = s.value.as_str() {
+                                                    list.push(v.to_string());
+                                                } else {
+                                                    valid = false;
+                                                    break;
+                                                }
+                                            } else {
+                                                valid = false;
+                                                break;
+                                            }
+                                        }
+                                        if !valid {
+                                            break;
+                                        }
+                                        allow_headers = if list.is_empty() {
+                                            None
+                                        } else {
+                                            Some(list.join(","))
+                                        };
+                                    } else {
+                                        valid = false;
+                                        break;
+                                    }
+                                }
+                                "exposeHeaders" => {
+                                    if let Expression::ArrayExpression(arr) = &p.value {
+                                        let mut list = Vec::with_capacity(arr.elements.len());
+                                        for el in &arr.elements {
+                                            if let Some(Expression::StringLiteral(s)) =
+                                                el.as_expression()
+                                            {
+                                                if let Some(v) = s.value.as_str() {
+                                                    list.push(v.to_string());
+                                                } else {
+                                                    valid = false;
+                                                    break;
+                                                }
+                                            } else {
+                                                valid = false;
+                                                break;
+                                            }
+                                        }
+                                        if !valid {
+                                            break;
+                                        }
+                                        expose_headers = if list.is_empty() {
+                                            None
+                                        } else {
+                                            Some(list.join(","))
+                                        };
+                                    } else {
+                                        valid = false;
+                                        break;
+                                    }
+                                }
+                                "credentials" => {
+                                    if let Expression::BooleanLiteral(b) = &p.value {
+                                        credentials = b.value;
+                                    } else {
+                                        valid = false;
+                                        break;
+                                    }
+                                }
+                                "maxAge" => {
+                                    if let Expression::NumericLiteral(n) = &p.value {
+                                        if n.value >= 0.0 && n.value.fract() == 0.0 {
+                                            max_age = Some(n.value as i64);
+                                        } else {
+                                            valid = false;
+                                            break;
+                                        }
+                                    } else {
+                                        valid = false;
+                                        break;
+                                    }
+                                }
+                                _ => {
+                                    valid = false;
+                                    break;
                                 }
                             }
                         }
+                    } else {
+                        valid = false;
                     }
+                }
+                if valid {
+                    return Some(StaticHeaderMw {
+                        cors: Some(CorsMw {
+                            origin,
+                            allow_methods,
+                            allow_headers,
+                            expose_headers,
+                            credentials,
+                            max_age,
+                        }),
+                        ..Default::default()
+                    });
                 }
                 return None;
             }
@@ -604,7 +759,7 @@ pub(super) fn extract_static_header_middleware(
                                             pre: Vec::new(),
                                             post: Vec::new(),
                                             post_delete: Vec::new(),
-                                            non_options_only: false,
+                                            cors: None,
                                             bearer_tokens: vec![tok.to_string()],
                                             basic_auths: Vec::new(),
                         z_validators: Vec::new(),
@@ -670,7 +825,7 @@ pub(super) fn extract_static_header_middleware(
                                 pre: Vec::new(),
                                 post: Vec::new(),
                                 post_delete: Vec::new(),
-                                non_options_only: false,
+                                cors: None,
                                 bearer_tokens: Vec::new(),
                                 basic_auths: vec![BasicAuthGuard {
                                     expected_b64,

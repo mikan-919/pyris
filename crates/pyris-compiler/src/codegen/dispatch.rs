@@ -10,9 +10,174 @@ use super::{ChainPool, FusedHeaderPool, build_route_chain};
 use super::analysis::{RuntimeFeatures, can_fuse_404_middlewares, can_inline_not_found, can_inline_on_error};
 use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_full};
 use super::middleware_fusion::{
-    CsrfGuard, CustomMwStep, OfficialMwBindings, RequestIdMw, StaticHeaderMw,
+    CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, OfficialMwBindings, RequestIdMw, StaticHeaderMw,
     collect_official_mw_bindings, extract_static_header_middleware, fuse_static_mws_headers,
 };
+
+fn append_vary_header(headers: &mut BTreeMap<String, String>, token: &str) {
+    match headers.get_mut("vary") {
+        Some(existing) => {
+            if !existing.split(',').any(|p| p.trim().eq_ignore_ascii_case(token)) {
+                existing.push_str(", ");
+                existing.push_str(token);
+            }
+        }
+        None => {
+            headers.insert("vary".to_string(), token.to_string());
+        }
+    }
+}
+
+fn emit_cors_preflight_guard(
+    cm: &CorsMw,
+    outer_mws: &[&StaticHeaderMw],
+    header_pool: &mut FusedHeaderPool,
+) -> String {
+    let mut base = BTreeMap::new();
+    for outer in outer_mws {
+        for (k, v) in &outer.pre {
+            base.insert(k.to_ascii_lowercase(), v.clone());
+        }
+    }
+    if cm.credentials {
+        base.insert("access-control-allow-credentials".to_string(), "true".to_string());
+    }
+    if let Some(exp) = &cm.expose_headers {
+        base.insert("access-control-expose-headers".to_string(), exp.clone());
+    }
+    if !matches!(cm.origin, CorsOrigin::Any) {
+        append_vary_header(&mut base, "Origin");
+    }
+    if let Some(ma) = cm.max_age {
+        base.insert("access-control-max-age".to_string(), ma.to_string());
+    }
+    if !cm.allow_methods.is_empty() {
+        base.insert(
+            "access-control-allow-methods".to_string(),
+            cm.allow_methods.clone(),
+        );
+    }
+    if let Some(ah) = &cm.allow_headers {
+        base.insert("access-control-allow-headers".to_string(), ah.clone());
+        append_vary_header(&mut base, "Access-Control-Request-Headers");
+    }
+    for outer in outer_mws.iter().rev() {
+        for (k, v) in &outer.post {
+            base.insert(k.to_ascii_lowercase(), v.clone());
+        }
+        for k in &outer.post_delete {
+            base.remove(&k.to_ascii_lowercase());
+        }
+    }
+    base.remove("content-length");
+    base.remove("content-type");
+
+    let build_no_req_hdrs_expr = |pool: &mut FusedHeaderPool| -> String {
+        match &cm.origin {
+            CorsOrigin::Any => {
+                let mut h = base.clone();
+                h.insert("access-control-allow-origin".to_string(), "*".to_string());
+                let idx = pool.intern(204, h);
+                format!("new Response(null, __HDR_{idx})")
+            }
+            CorsOrigin::Single(s) => {
+                let idx_no = pool.intern(204, base.clone());
+                let mut h_yes = base.clone();
+                h_yes.insert("access-control-allow-origin".to_string(), s.clone());
+                let idx_yes = pool.intern(204, h_yes);
+                format!(
+                    "new Response(null, request.headers.get(\"origin\") === {s:?} ? __HDR_{idx_yes} : __HDR_{idx_no})"
+                )
+            }
+            CorsOrigin::List(list) => {
+                let idx_no = pool.intern(204, base.clone());
+                if list.is_empty() {
+                    return format!("new Response(null, __HDR_{idx_no})");
+                }
+                let cond = list
+                    .iter()
+                    .map(|s| format!("__co === {s:?}"))
+                    .collect::<Vec<_>>()
+                    .join(" || ");
+                let mut entries: Vec<String> = base
+                    .iter()
+                    .map(|(k, v)| format!("{k:?}: {v:?}"))
+                    .collect();
+                entries.push("\"access-control-allow-origin\": __co".to_string());
+                format!(
+                    "((__co) => new Response(null, ({cond}) ? {{ status: 204, headers: {{ {} }} }} : __HDR_{idx_no}))(request.headers.get(\"origin\"))",
+                    entries.join(", ")
+                )
+            }
+        }
+    };
+
+    if cm.allow_headers.is_some() {
+        let resp = build_no_req_hdrs_expr(header_pool);
+        return format!("if (method === \"OPTIONS\") return {resp};");
+    }
+
+    // `allowHeaders` omitted: reflect `Access-Control-Request-Headers` when present (Hono v5 parity)
+    let fast_resp = build_no_req_hdrs_expr(header_pool);
+    let mut with_rh = base.clone();
+    append_vary_header(&mut with_rh, "Access-Control-Request-Headers");
+    let base_entries: Vec<String> = with_rh
+        .iter()
+        .map(|(k, v)| format!("{k:?}: {v:?}"))
+        .collect();
+    let rh_header_expr =
+        "\"access-control-allow-headers\": __rh.split(\",\").map((h) => h.trim()).join(\",\")";
+    let slow_body = match &cm.origin {
+        CorsOrigin::Any => {
+            let mut entries = base_entries;
+            entries.push("\"access-control-allow-origin\": \"*\"".to_string());
+            entries.push(rh_header_expr.to_string());
+            format!(
+                "return new Response(null, {{ status: 204, headers: {{ {} }} }});",
+                entries.join(", ")
+            )
+        }
+        CorsOrigin::Single(s) => {
+            let mut entries_no = base_entries.clone();
+            entries_no.push(rh_header_expr.to_string());
+            let mut entries_yes = base_entries;
+            entries_yes.push(format!("\"access-control-allow-origin\": {s:?}"));
+            entries_yes.push(rh_header_expr.to_string());
+            format!(
+                "return new Response(null, {{ status: 204, headers: request.headers.get(\"origin\") === {s:?} ? {{ {} }} : {{ {} }} }});",
+                entries_yes.join(", "),
+                entries_no.join(", ")
+            )
+        }
+        CorsOrigin::List(list) => {
+            let mut entries_no = base_entries.clone();
+            entries_no.push(rh_header_expr.to_string());
+            if list.is_empty() {
+                format!(
+                    "return new Response(null, {{ status: 204, headers: {{ {} }} }});",
+                    entries_no.join(", ")
+                )
+            } else {
+                let cond = list
+                    .iter()
+                    .map(|s| format!("__co === {s:?}"))
+                    .collect::<Vec<_>>()
+                    .join(" || ");
+                let mut entries_yes = base_entries;
+                entries_yes.push("\"access-control-allow-origin\": __co".to_string());
+                entries_yes.push(rh_header_expr.to_string());
+                format!(
+                    "const __co = request.headers.get(\"origin\"); return new Response(null, {{ status: 204, headers: ({cond}) ? {{ {} }} : {{ {} }} }});",
+                    entries_yes.join(", "),
+                    entries_no.join(", ")
+                )
+            }
+        }
+    };
+    format!(
+        "if (method === \"OPTIONS\") {{ const __rh = request.headers.get(\"access-control-request-headers\"); if (!__rh) return {fast_resp}; {slow_body} }}"
+    )
+}
 
 fn emit_request_id_stmt(rid: &RequestIdMw) -> String {
     if let Some(hname) = &rid.header_name {
@@ -220,9 +385,31 @@ fn build_inlined_return_stmt(
     }
     let mut headers = BTreeMap::new();
     let mut dyn_req_id_hdr: Option<String> = None;
+    let mut dyn_cors_origin: Option<&CorsOrigin> = None;
     for mw in mws {
         for (k, v) in &mw.pre {
             headers.insert(k.to_ascii_lowercase(), v.clone());
+        }
+        if let Some(cm) = &mw.cors {
+            if cm.credentials {
+                headers.insert(
+                    "access-control-allow-credentials".to_string(),
+                    "true".to_string(),
+                );
+            }
+            if let Some(exp) = &cm.expose_headers {
+                headers.insert("access-control-expose-headers".to_string(), exp.clone());
+            }
+            match &cm.origin {
+                CorsOrigin::Any => {
+                    headers.insert("access-control-allow-origin".to_string(), "*".to_string());
+                    dyn_cors_origin = None;
+                }
+                CorsOrigin::Single(_) | CorsOrigin::List(_) => {
+                    headers.remove("access-control-allow-origin");
+                    dyn_cors_origin = Some(&cm.origin);
+                }
+            }
         }
         for rid in &mw.request_ids {
             if let Some(hname) = &rid.header_name {
@@ -261,6 +448,11 @@ fn build_inlined_return_stmt(
         headers.insert(low, v.clone());
     }
     for mw in mws.iter().rev() {
+        if let Some(cm) = &mw.cors {
+            if !matches!(cm.origin, CorsOrigin::Any) {
+                append_vary_header(&mut headers, "Origin");
+            }
+        }
         for (k, v) in &mw.post {
             let low = k.to_ascii_lowercase();
             if dyn_req_id_hdr.as_deref() == Some(low.as_str()) {
@@ -277,6 +469,65 @@ fn build_inlined_return_stmt(
         }
     }
     let is_null_body = matches!(res.kind, InlineKind::RedirectStatic(_)) || body_expr == "null";
+    if let Some(cors_origin) = dyn_cors_origin {
+        match (cors_origin, &dyn_req_id_hdr) {
+            (CorsOrigin::Single(s), None) => {
+                let idx_no = header_pool.intern(status, headers.clone());
+                let mut h_yes = headers;
+                h_yes.insert("access-control-allow-origin".to_string(), s.clone());
+                let idx_yes = header_pool.intern(status, h_yes);
+                let init_var = format!(
+                    "const __h = request.headers.get(\"origin\") === {s:?} ? __HDR_{idx_yes} : __HDR_{idx_no};"
+                );
+                return Some(if head_aware && !is_null_body {
+                    format!("{{ {init_var} return __isHead ? new Response(null, __h) : new Response({body_expr}, __h); }}")
+                } else {
+                    format!("{{ {init_var} return new Response({body_expr}, __h); }}")
+                });
+            }
+            (origin, req_id_opt) => {
+                let cond = match origin {
+                    CorsOrigin::Single(s) => format!("__co === {s:?}"),
+                    CorsOrigin::List(list) if !list.is_empty() => list
+                        .iter()
+                        .map(|s| format!("__co === {s:?}"))
+                        .collect::<Vec<_>>()
+                        .join(" || "),
+                    _ => "false".to_string(),
+                };
+                let mut base_entries: Vec<String> = headers
+                    .iter()
+                    .map(|(k, v)| format!("{k:?}: {v:?}"))
+                    .collect();
+                if let Some(req_id_key) = req_id_opt {
+                    base_entries.push(format!("{req_id_key:?}: __pyris_req_id"));
+                }
+                let nomatch_init = if req_id_opt.is_some() {
+                    format!(
+                        "{{ status: {status}, headers: {{ {} }} }}",
+                        base_entries.join(", ")
+                    )
+                } else {
+                    let idx_no = header_pool.intern(status, headers);
+                    format!("__HDR_{idx_no}")
+                };
+                let mut matched_entries = base_entries;
+                matched_entries.push("\"access-control-allow-origin\": __co".to_string());
+                let matched_init = format!(
+                    "{{ status: {status}, headers: {{ {} }} }}",
+                    matched_entries.join(", ")
+                );
+                let init_var = format!(
+                    "const __co = request.headers.get(\"origin\"); const __h = ({cond}) ? {matched_init} : {nomatch_init};"
+                );
+                return Some(if head_aware && !is_null_body {
+                    format!("{{ {init_var} return __isHead ? new Response(null, __h) : new Response({body_expr}, __h); }}")
+                } else {
+                    format!("{{ {init_var} return new Response({body_expr}, __h); }}")
+                });
+            }
+        }
+    }
     if let Some(req_id_key) = dyn_req_id_hdr {
         let mut entries: Vec<String> = headers
             .iter()
@@ -311,11 +562,18 @@ pub(super) fn try_inline_chain(
     let mut static_mws = Vec::with_capacity(chain.len().saturating_sub(1));
     let mut active_renderer: Option<JsxRendererMw> = None;
 
+    let mut cors_count = 0usize;
     for mw_id in &chain[..chain.len().saturating_sub(1)] {
         let mw_code = handler_code_map.get(mw_id)?;
         if let Some(parsed_mw) = extract_static_header_middleware(mw_code, official_mw) {
-            if parsed_mw.non_options_only && !allow_non_options_mw {
-                return None;
+            if parsed_mw.cors.is_some() {
+                if !allow_non_options_mw {
+                    return None;
+                }
+                cors_count += 1;
+                if cors_count > 1 {
+                    return None;
+                }
             }
             static_mws.push(parsed_mw);
         } else if let Some(r) = jsx_aot::extract_jsx_renderer_middleware(mw_code, jsx_ctx) {
@@ -400,6 +658,7 @@ fn emit_custom_guard_return(
             },
             post: outer.post.clone(),
             post_delete: outer.post_delete.clone(),
+            cors: outer.cors.clone(),
             request_ids: outer
                 .request_ids
                 .iter()
@@ -1100,13 +1359,14 @@ pub(super) fn emit_fetch_function(
             out.push_str(&format!("    {rid_stmt}\n"));
         }
 
-        // Emit any auth/csrf/custom guards in middleware order with outer global post headers
+        // Emit any auth/csrf/custom/cors guards in middleware order with outer global post headers
         for (i, (mw_path, mw_val)) in parsed_entries.iter().enumerate() {
             let has_custom_guard = mw_val
                 .custom_steps
                 .iter()
                 .any(|s| matches!(s, CustomMwStep::Guard { .. }));
-            if mw_val.bearer_tokens.is_empty()
+            if mw_val.cors.is_none()
+                && mw_val.bearer_tokens.is_empty()
                 && mw_val.basic_auths.is_empty()
                 && mw_val.csrf_guards.is_empty()
                 && !has_custom_guard
@@ -1114,6 +1374,14 @@ pub(super) fn emit_fetch_function(
                 continue;
             }
             let mut guards = Vec::new();
+            if let Some(cm) = &mw_val.cors {
+                let outer_global: Vec<&StaticHeaderMw> = parsed_entries[..i]
+                    .iter()
+                    .filter(|(op, _)| *op == "*" || *op == "/*")
+                    .map(|(_, outer)| outer)
+                    .collect();
+                guards.push(emit_cors_preflight_guard(cm, &outer_global, header_pool));
+            }
             if has_custom_guard {
                 let nf_prefix = format!("__pyris_nf{i}_");
                 let outer_global: Vec<&StaticHeaderMw> = parsed_entries[..i]
@@ -1225,6 +1493,69 @@ pub(super) fn emit_fetch_function(
             }
         }
 
+        let cors_entry: Option<(&str, CorsMw)> = parsed_entries
+            .iter()
+            .find_map(|(p, m)| m.cors.as_ref().map(|c| (*p, c.clone())));
+        let mut emitted_unconditional_404 = false;
+
+        if let Some((cors_path, cm)) = cors_entry {
+            let mut nf_mws: Vec<StaticHeaderMw> = parsed_entries
+                .iter()
+                .filter(|(p, m)| {
+                    (*p == "*" || *p == "/*")
+                        && (!m.pre.is_empty()
+                            || !m.post.is_empty()
+                            || !m.post_delete.is_empty()
+                            || !m.request_ids.is_empty())
+                })
+                .map(|(_, m)| StaticHeaderMw {
+                    pre: m.pre.clone(),
+                    post: m.post.clone(),
+                    post_delete: m.post_delete.clone(),
+                    request_ids: m
+                        .request_ids
+                        .iter()
+                        .map(|r| RequestIdMw {
+                            limit_length: r.limit_length,
+                            header_name: r.header_name.clone(),
+                        })
+                        .collect(),
+                    ..Default::default()
+                })
+                .collect();
+            nf_mws.push(StaticHeaderMw {
+                cors: Some(cm),
+                ..Default::default()
+            });
+            let nf_res = InlineResponse {
+                kind: InlineKind::Text,
+                body_expr: "\"404 Not Found\"".to_string(),
+                status: 404,
+                extra_headers: Vec::new(),
+                preamble: Vec::new(),
+                steps: Vec::new(),
+                has_user_call: false,
+                is_async: false,
+            };
+            if let Some(cors_nf_stmt) =
+                build_inlined_return_stmt(&nf_res, &nf_mws, false, header_pool)
+            {
+                if cors_path == "*" || cors_path == "/*" {
+                    out.push_str(&format!("    {cors_nf_stmt}\n"));
+                    emitted_unconditional_404 = true;
+                } else if let Some(prefix) = cors_path.strip_suffix("/*") {
+                    let prefix_slash = format!("{prefix}/");
+                    out.push_str(&format!(
+                        "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {cors_nf_stmt}\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "    if (pathname === {cors_path:?}) {cors_nf_stmt}\n"
+                    ));
+                }
+            }
+        }
+
         let header_only_mws: Vec<&StaticHeaderMw> = parsed_entries
             .iter()
             .filter(|(_, m)| !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty())
@@ -1235,7 +1566,9 @@ pub(super) fn emit_fetch_function(
             .filter(|(_, m)| !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty())
             .all(|(p, _)| *p == "*" || *p == "/*");
 
-        if let Some((_, rid_hdr)) = global_req_id {
+        if emitted_unconditional_404 {
+            // Already emitted global CORS 404 response
+        } else if let Some((_, rid_hdr)) = global_req_id {
             let owned_hdr_mws: Vec<StaticHeaderMw> = parsed_entries
                 .into_iter()
                 .filter(|(_, m)| !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty())

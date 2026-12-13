@@ -1183,4 +1183,63 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round25_full_cors_aot_fusion_and_preflight() {
+        let src = r#"
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono();
+
+app.use("*", poweredBy({ serverName: "Pyris" }));
+app.use(
+  "/api/*",
+  cors({
+    origin: ["https://a.example.com", "https://b.example.com"],
+    allowMethods: ["GET", "POST", "OPTIONS"],
+    allowHeaders: ["Authorization", "Content-Type"],
+    exposeHeaders: ["X-Total-Count"],
+    credentials: true,
+    maxAge: 600,
+  }),
+);
+
+app.get("/api/items", (c) => c.json({ ok: true }));
+
+export default app;
+"#;
+        let out = compile_source(src, "app.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("class __PyrisContext"),
+            "expected 100% Zero-Context output:\n{}",
+            out.code
+        );
+        assert!(
+            !out.code.contains("hono/cors"),
+            "expected hono/cors import pruned:\n{}",
+            out.code
+        );
+        assert!(
+            !out.code.contains("hono/powered-by"),
+            "expected hono/powered-by import pruned:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("if (method === \"OPTIONS\")"),
+            "expected AOT OPTIONS preflight guard:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("\"access-control-max-age\": \"600\""),
+            "expected maxAge 600 in preflight headers:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("\"access-control-allow-credentials\": \"true\""),
+            "expected credentials header:\n{}",
+            out.code
+        );
+    }
 }

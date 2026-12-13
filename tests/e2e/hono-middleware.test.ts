@@ -220,4 +220,43 @@ describe("Pyris + Official Hono Built-in Middlewares", () => {
     expect(compiled).toContain('case "/guard/admin/stats":');
     expect(compiled).toContain('"Admin only"');
   });
+
+  test("Round 25: hono/cors fuses Zero-Context with origin matching, credentials, exposeHeaders & array origins", async () => {
+    // Disallowed origin on /api/ping must NOT receive Access-Control-Allow-Origin, but MUST receive Vary: Origin
+    const badOrigin = await app.request("/api/ping", {
+      headers: { origin: "https://evil.com" },
+    });
+    expect(badOrigin.status).toBe(200);
+    expect(badOrigin.headers.get("access-control-allow-origin")).toBeNull();
+    expect(badOrigin.headers.get("vary")).toContain("Origin");
+
+    // Array origin + credentials + exposeHeaders + maxAge
+    const okA = await app.request("/cors-multi/data", {
+      headers: { origin: "https://b.example.com" },
+    });
+    expect(okA.status).toBe(200);
+    expect(await okA.json()).toEqual({ multi: true });
+    expect(okA.headers.get("access-control-allow-origin")).toBe("https://b.example.com");
+    expect(okA.headers.get("access-control-allow-credentials")).toBe("true");
+    expect(okA.headers.get("access-control-expose-headers")).toBe("X-Total");
+    expect(okA.headers.get("vary")).toContain("Origin");
+
+    const preflight = await app.request("/cors-multi/data", {
+      method: "OPTIONS",
+      headers: {
+        origin: "https://a.example.com",
+        "access-control-request-headers": "X-Custom, Authorization",
+      },
+    });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("access-control-allow-origin")).toBe("https://a.example.com");
+    expect(preflight.headers.get("access-control-allow-methods")).toBe("GET,POST");
+    expect(preflight.headers.get("access-control-allow-headers")).toBe("X-Custom,Authorization");
+    expect(preflight.headers.get("access-control-max-age")).toBe("300");
+
+    // Verify Zero-Context fusion on /api/ping and /cors-multi/data (no __PyrisContext)
+    const compiled = readFileSync(new URL("./dist/hono-middleware.js", import.meta.url), "utf8");
+    expect(compiled).toContain('case "/api/ping": { const __h = request.headers.get("origin") === "https://example.com"');
+    expect(compiled).toContain('case "/cors-multi/data":');
+  });
 });

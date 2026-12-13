@@ -21,6 +21,16 @@ app.use(
     allowHeaders: ["Authorization", "Content-Type"],
   }),
 );
+app.use(
+  "/cors-multi/*",
+  cors({
+    origin: ["https://a.example.com", "https://b.example.com"],
+    allowMethods: ["GET", "POST"],
+    exposeHeaders: ["X-Total"],
+    credentials: true,
+    maxAge: 300,
+  }),
+);
 app.use("/etag/*", etag());
 app.use("/secure/*", bearerAuth({ token: "top-secret" }));
 app.use("/basic/*", basicAuth({ username: "admin", password: "pw", realm: "Vault" }));
@@ -63,6 +73,7 @@ app.use(
 
 app.get("/fused", (c) => c.json({ fused: true }));
 app.get("/api/ping", (c) => c.json({ pong: true }));
+app.get("/cors-multi/data", (c) => c.json({ multi: true }));
 app.get("/etag/hello", (c) => c.text("etag-body"));
 app.get("/secure/data", (c) => c.json({ ok: true }));
 app.get("/basic/secret", (c) => c.json({ vault: true }));

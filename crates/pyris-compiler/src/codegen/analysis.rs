@@ -119,7 +119,7 @@ pub(super) fn can_fuse_404_middlewares(
             && mw.handlers.iter().all(|h| {
                 handler_code_map.get(&h.id).is_some_and(|mc| {
                     extract_static_header_middleware(mc, official_mw).is_some_and(|m| {
-                        !m.non_options_only
+                        m.cors.is_none()
                             && m.bearer_tokens.is_empty()
                             && m.basic_auths.is_empty()
                             && m.z_validators.is_empty()
@@ -149,20 +149,24 @@ pub(super) fn can_fuse_404_middlewares(
             return true;
         }
     }
-    // Round 13 & 22: Also fuse 404 when all middlewares are global static-header/renderer/requestId
-    // plus pure auth/csrf-guard middlewares on any path (at most 1 global requestId)!
+    // Round 13, 22, 24 & 25: Also fuse 404 when all middlewares are global static-header/renderer/requestId
+    // plus pure auth/csrf/custom-guard/cors middlewares on any path (at most 1 global requestId, at most 1 cors)!
     let mut total_request_ids = 0usize;
+    let mut total_cors = 0usize;
     app.middlewares.iter().all(|mw| {
         !mw.handlers.is_empty() && {
             let is_global = mw.path.raw == "*" || mw.path.raw == "/*";
             mw.handlers.iter().all(|h| {
                 handler_code_map.get(&h.id).is_some_and(|mc| {
                     if let Some(m) = extract_static_header_middleware(mc, official_mw) {
-                        if m.non_options_only
-                            || !m.z_validators.is_empty()
-                            || m.custom_steps_has_user_call
-                        {
+                        if !m.z_validators.is_empty() || m.custom_steps_has_user_call {
                             return false;
+                        }
+                        if m.cors.is_some() {
+                            total_cors += 1;
+                            if total_cors > 1 {
+                                return false;
+                            }
                         }
                         if !m.request_ids.is_empty() {
                             total_request_ids += m.request_ids.len();
@@ -173,7 +177,8 @@ pub(super) fn can_fuse_404_middlewares(
                         let is_auth_only = m.pre.is_empty()
                             && m.post.is_empty()
                             && m.post_delete.is_empty()
-                            && (!m.bearer_tokens.is_empty()
+                            && (m.cors.is_some()
+                                || !m.bearer_tokens.is_empty()
                                 || !m.basic_auths.is_empty()
                                 || !m.csrf_guards.is_empty()
                                 || !m.custom_steps.is_empty());
