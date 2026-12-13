@@ -159,7 +159,10 @@ pub(super) fn can_fuse_404_middlewares(
             mw.handlers.iter().all(|h| {
                 handler_code_map.get(&h.id).is_some_and(|mc| {
                     if let Some(m) = extract_static_header_middleware(mc, official_mw) {
-                        if !m.z_validators.is_empty() || m.custom_steps_has_user_call {
+                        if !m.z_validators.is_empty()
+                            || m.custom_steps_has_user_call
+                            || m.custom_steps_is_async
+                        {
                             return false;
                         }
                         if m.cors.is_some() {
@@ -363,7 +366,8 @@ pub(super) fn analyze_runtime_features(
                 for step in &mw.custom_steps {
                     match step {
                         CustomMwStep::LocalConst { expr, .. }
-                        | CustomMwStep::SetVar { expr, .. } => {
+                        | CustomMwStep::SetVar { expr, .. }
+                        | CustomMwStep::Stmt(expr) => {
                             all_expr.push(' ');
                             all_expr.push_str(expr);
                         }

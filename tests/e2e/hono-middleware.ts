@@ -9,6 +9,10 @@ import { requestId } from "hono/request-id";
 import { getCookie } from "hono/cookie";
 import { HTTPException } from "hono/http-exception";
 
+async function verifySession(sid: string) {
+  return sid === "valid-tok" ? { id: "u1", role: "editor" } : null;
+}
+
 const app = new Hono();
 
 app.use("*", poweredBy({ serverName: "Pyris" }));
@@ -60,6 +64,14 @@ app.use("/guard/admin/*", async (c, next) => {
   c.set("adminKey", key);
   await next();
 });
+app.use("/async-auth/*", async (c, next) => {
+  const sid = getCookie(c, "sid");
+  if (!sid) return c.json({ error: "No session" }, 401);
+  const user = await verifySession(sid);
+  if (!user) return c.json({ error: "Invalid session" }, 401);
+  c.set("user", user);
+  await next();
+});
 app.use(
   "/custom-sec/*",
   secureHeaders({
@@ -85,6 +97,7 @@ app.get("/ctx/admin/info", (c) =>
 app.get("/guard/admin/stats", (c) =>
   c.json({ apiKey: c.get("apiKey"), adminKey: c.var.adminKey }),
 );
+app.get("/async-auth/me", (c) => c.json({ user: c.get("user") }));
 app.get("/custom-sec/info", (c) => c.json({ secured: true }));
 app.post("/async-items/:id", async (c) => {
   const { name } = await c.req.json();

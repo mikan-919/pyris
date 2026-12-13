@@ -23,19 +23,21 @@ struct InlineCtx<'a> {
     official_mw: Option<&'a OfficialMwBindings>,
 }
 
-/// Round 23 & 24: Rewrite a safe synchronous expression referencing `c.req.*`, `c.env`,
+/// Round 23, 24 & 26: Rewrite a safe (sync or async) expression referencing `c.req.*`, `c.env`,
 /// `getCookie(c, ...)`, or middleware-local `const` bindings.
+/// Returns `(rewritten_js, has_user_call, used_await)`.
 pub(super) fn rewrite_safe_ctx_expr<'a>(
     expr: &'a oxc_ast::ast::Expression<'a>,
     c_name: &str,
     local_renames: &[(String, String)],
+    allow_await: bool,
     official_mw: Option<&OfficialMwBindings>,
     wrapped: &str,
-) -> Option<(String, bool)> {
+) -> Option<(String, bool, bool)> {
     let ctx = InlineCtx {
         c_name,
         params: &[],
-        allow_await: false,
+        allow_await,
         valid_targets: &[],
         promoted_vars: &[],
         local_renames,
@@ -46,8 +48,60 @@ pub(super) fn rewrite_safe_ctx_expr<'a>(
     if !collect_ctx_replacements(expr, ctx, &mut reps, &mut has_user_call) {
         return None;
     }
+    let used_await = allow_await && expr_has_await(expr);
     let rewritten = inline_fast_decode_calls(&apply_span_replacements(wrapped, expr.span(), reps)?);
-    Some((rewritten, has_user_call))
+    Some((rewritten, has_user_call, used_await))
+}
+
+fn expr_has_await(expr: &oxc_ast::ast::Expression<'_>) -> bool {
+    use oxc_ast::ast::{ArrayExpressionElement, Expression, ObjectPropertyKind};
+    match expr {
+        Expression::AwaitExpression(_) => true,
+        Expression::ParenthesizedExpression(p) => expr_has_await(&p.expression),
+        Expression::UnaryExpression(u) => expr_has_await(&u.argument),
+        Expression::BinaryExpression(b) => expr_has_await(&b.left) || expr_has_await(&b.right),
+        Expression::LogicalExpression(l) => expr_has_await(&l.left) || expr_has_await(&l.right),
+        Expression::ConditionalExpression(c) => {
+            expr_has_await(&c.test) || expr_has_await(&c.consequent) || expr_has_await(&c.alternate)
+        }
+        Expression::TemplateLiteral(t) => t.expressions.iter().any(expr_has_await),
+        Expression::ArrayExpression(a) => a.elements.iter().any(|el| match el {
+            ArrayExpressionElement::SpreadElement(sp) => expr_has_await(&sp.argument),
+            other => other.as_expression().is_some_and(expr_has_await),
+        }),
+        Expression::ObjectExpression(o) => o.properties.iter().any(|p| match p {
+            ObjectPropertyKind::ObjectProperty(prop) => expr_has_await(&prop.value),
+            ObjectPropertyKind::SpreadProperty(sp) => expr_has_await(&sp.argument),
+            ObjectPropertyKind::MethodProperty(_) => false,
+        }),
+        Expression::StaticMemberExpression(m) => expr_has_await(&m.object),
+        Expression::ComputedMemberExpression(m) => {
+            expr_has_await(&m.object) || expr_has_await(&m.expression)
+        }
+        Expression::CallExpression(c) => {
+            expr_has_await(&c.callee)
+                || c.arguments
+                    .iter()
+                    .any(|a| a.as_expression().is_some_and(expr_has_await))
+        }
+        Expression::ChainExpression(ch) => {
+            use oxc_ast::ast::ChainElement;
+            match &ch.expression {
+                ChainElement::CallExpression(c) => {
+                    expr_has_await(&c.callee)
+                        || c.arguments
+                            .iter()
+                            .any(|a| a.as_expression().is_some_and(expr_has_await))
+                }
+                ChainElement::StaticMemberExpression(m) => expr_has_await(&m.object),
+                ChainElement::ComputedMemberExpression(m) => {
+                    expr_has_await(&m.object) || expr_has_await(&m.expression)
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Round 24: Parse an early-return or `throw new HTTPException(...)` inside a custom middleware guard.

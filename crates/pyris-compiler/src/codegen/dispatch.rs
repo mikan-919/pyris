@@ -624,7 +624,7 @@ pub(super) fn try_inline_chain(
     if !static_mws.is_empty() && matches!(inlined.kind, InlineKind::RedirectDynamic) {
         return None;
     }
-    if !valid_targets.is_empty() {
+    if !valid_targets.is_empty() || static_mws.iter().any(|m| m.custom_steps_is_async) {
         inlined.is_async = true;
     }
     Some((inlined, static_mws))
@@ -686,10 +686,19 @@ fn emit_inlined_response_with_mws(
 ) -> bool {
     let mut auth_guards = Vec::new();
     let mut async_guards = Vec::new();
+    let mut entered_async = false;
     let mut var_idx = 0usize;
     for (mw_idx, mw) in mws.iter().enumerate() {
+        if mw.custom_steps_is_async {
+            entered_async = true;
+        }
+        let target_guards = if entered_async {
+            &mut async_guards
+        } else {
+            &mut auth_guards
+        };
         for rid in &mw.request_ids {
-            auth_guards.push(emit_request_id_stmt(rid));
+            target_guards.push(emit_request_id_stmt(rid));
         }
         let mw_prefix = format!("__pyris_m{mw_idx}_");
         let outer_refs: Vec<&StaticHeaderMw> = mws[..mw_idx].iter().collect();
@@ -698,11 +707,14 @@ fn emit_inlined_response_with_mws(
                 CustomMwStep::LocalConst { ident, expr } => {
                     let local_id = ident.replace("__PYRIS_MW_", &mw_prefix);
                     let local_expr = expr.replace("__PYRIS_MW_", &mw_prefix);
-                    auth_guards.push(format!("const {local_id} = {local_expr};"));
+                    target_guards.push(format!("const {local_id} = {local_expr};"));
+                }
+                CustomMwStep::Stmt(s) => {
+                    target_guards.push(s.replace("__PYRIS_MW_", &mw_prefix));
                 }
                 CustomMwStep::SetVar { expr, .. } => {
                     let val_expr = expr.replace("__PYRIS_MW_", &mw_prefix);
-                    auth_guards.push(format!("const __pyris_var_{var_idx} = {val_expr};"));
+                    target_guards.push(format!("const __pyris_var_{var_idx} = {val_expr};"));
                     var_idx += 1;
                 }
                 CustomMwStep::Guard {
@@ -721,7 +733,7 @@ fn emit_inlined_response_with_mws(
                     ) else {
                         return false;
                     };
-                    auth_guards.push(format!("if ({cond_js}) {ret_stmt}"));
+                    target_guards.push(format!("if ({cond_js}) {ret_stmt}"));
                 }
             }
         }
@@ -739,7 +751,7 @@ fn emit_inlined_response_with_mws(
             }
             let idx = header_pool.intern(401, h);
             let expected = format!("Bearer {tok}");
-            auth_guards.push(format!(
+            target_guards.push(format!(
                 "if (request.headers.get(\"authorization\") !== {expected:?}) return new Response(\"Unauthorized\", __HDR_{idx});"
             ));
         }
@@ -763,7 +775,7 @@ fn emit_inlined_response_with_mws(
             let expected_full = format!("Basic {}", ba.expected_b64);
             let expected_b64 = &ba.expected_b64;
             let msg = &ba.invalid_message;
-            auth_guards.push(format!(
+            target_guards.push(format!(
                 "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !/^ *basic +[^ ]+ *$/i.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, __HDR_{idx}); }}"
             ));
         }
@@ -780,8 +792,11 @@ fn emit_inlined_response_with_mws(
                     }
                 }
                 let idx = header_pool.intern(403, h);
-                auth_guards.push(emit_csrf_guard_js(cg, idx, false));
+                target_guards.push(emit_csrf_guard_js(cg, idx, false));
             }
+        }
+        if !mw.z_validators.is_empty() {
+            entered_async = true;
         }
         for zv in &mw.z_validators {
             let mut h_json = BTreeMap::new();
@@ -1413,7 +1428,7 @@ pub(super) fn emit_fetch_function(
                                 guards.push(format!("if ({cond_js}) {ret_stmt}"));
                             }
                         }
-                        CustomMwStep::SetVar { .. } => {}
+                        CustomMwStep::SetVar { .. } | CustomMwStep::Stmt(_) => {}
                     }
                 }
             }

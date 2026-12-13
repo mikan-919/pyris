@@ -1242,4 +1242,49 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round26_async_custom_middleware_await_guard_and_set() {
+        let src = r#"
+import { Hono } from "hono";
+import { getCookie } from "hono/cookie";
+
+async function verifySession(sid: string) {
+  return sid === "ok" ? { id: "u1" } : null;
+}
+
+const app = new Hono();
+
+app.use("/me/*", async (c, next) => {
+  const sid = getCookie(c, "sid");
+  if (!sid) return c.json({ error: "No session" }, 401);
+  const user = await verifySession(sid);
+  if (!user) return c.json({ error: "Invalid" }, 401);
+  c.set("user", user);
+  await next();
+});
+
+app.get("/me/profile", (c) => {
+  return c.json({ user: c.get("user") });
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "app.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out.code.contains("const __pyris_m0_user = await verifySession(__pyris_m0_sid);"),
+            "expected inlined async middleware await & alpha-renaming:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("const __pyris_var_0 = __pyris_m0_user;"),
+            "expected c.set promoted from async local:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("if (pathname === \"/me/profile\")"),
+            "expected Zero-Context route dispatch for /me/profile:\n{}",
+            out.code
+        );
+    }
 }

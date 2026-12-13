@@ -259,4 +259,28 @@ describe("Pyris + Official Hono Built-in Middlewares", () => {
     expect(compiled).toContain('case "/api/ping": { const __h = request.headers.get("origin") === "https://example.com"');
     expect(compiled).toContain('case "/cors-multi/data":');
   });
+
+  test("Round 26: async custom middleware with await + guard + c.set fuses Zero-Context", async () => {
+    const noCookie = await app.request("/async-auth/me");
+    expect(noCookie.status).toBe(401);
+    expect(await noCookie.json()).toEqual({ error: "No session" });
+    expect(noCookie.headers.get("x-powered-by")).toBe("Pyris");
+
+    const badCookie = await app.request("/async-auth/me", {
+      headers: { cookie: "sid=expired" },
+    });
+    expect(badCookie.status).toBe(401);
+    expect(await badCookie.json()).toEqual({ error: "Invalid session" });
+
+    const ok = await app.request("/async-auth/me", {
+      headers: { cookie: "sid=valid-tok" },
+    });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ user: { id: "u1", role: "editor" } });
+    expect(ok.headers.get("x-powered-by")).toBe("Pyris");
+
+    const compiled = readFileSync(new URL("./dist/hono-middleware.js", import.meta.url), "utf8");
+    expect(compiled).toContain('case "/async-auth/me":');
+    expect(compiled).toContain("await verifySession(");
+  });
 });
