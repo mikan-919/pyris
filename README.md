@@ -38,11 +38,11 @@ Both Hono and Pyris run the exact same TypeScript source with full status/body p
 
 | Scenario | Hono v5 (ops/s) | Pyris Segment Trie (ops/s) | Speedup |
 |---|---:|---:|---:|
-| First route (`res_0`) | 948,075 | **1,359,522** | **1.43x** |
-| Middle route (`res_50`) | 791,216 | **2,584,172** | **3.27x** |
-| Last route (`res_99`) | 950,379 | **2,813,473** | **2.96x** |
-| Deep nested (`org_19`) | 756,649 | **1,749,180** | **2.31x** |
-| 404 Not Found | 883,206 | **3,285,172** | **3.72x** |
+| First route (`res_0`) | 1,137,215 | **3,149,031** | **2.77x** |
+| Middle route (`res_50`) | 1,029,100 | **3,661,672** | **3.56x** |
+| Last route (`res_99`) | 967,505 | **3,007,438** | **3.11x** |
+| Deep nested (`org_19`) | 818,565 | **2,722,200** | **3.33x** |
+| 404 Not Found | 1,106,631 | **4,557,292** | **4.12x** |
 
 ### Middleware Pipeline Fusion (`benchmarks/bench-middleware.ts`, `bun run bench:mw`, 100,000 req/scenario)
 

@@ -202,8 +202,145 @@ pub(super) fn try_pre_serialize_json_expr(expr_src: &str) -> Option<String> {
 /// template (bypassing `JSON.stringify` reflection and intermediate object allocation)
 /// whenever every dynamic value is guaranteed non-undefined.
 /// Fuses `__pyris_jstr(__pyris_decode(x))` into single-pass `__pyris_jstr_dec(x)` and
+fn is_guaranteed_string_ast(
+    e: &oxc_ast::ast::Expression<'_>,
+    safe_raw_vars: &HashSet<&str>,
+    known_string_vars: &HashSet<&str>,
+) -> bool {
+    use oxc_ast::ast::{Expression, LogicalOperator, UnaryOperator};
+    match e {
+        Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => true,
+        Expression::UnaryExpression(u) if u.operator == UnaryOperator::Typeof => true,
+        Expression::Identifier(id) => {
+            matches!(
+                id.name.as_str(),
+                "pathname" | "method" | "__url" | "__pyris_req_id"
+            ) || safe_raw_vars.contains(id.name.as_str())
+                || known_string_vars.contains(id.name.as_str())
+        }
+        Expression::CallExpression(call) => {
+            // Optimization 37: `String(x)` and `.toLowerCase()/.toUpperCase()/.trim()` on guaranteed strings
+            match &call.callee {
+                Expression::Identifier(id) => {
+                    matches!(id.name.as_str(), "__pyris_decode" | "String")
+                }
+                Expression::StaticMemberExpression(mem) if call.arguments.is_empty() => {
+                    matches!(
+                        mem.property.name.as_str(),
+                        "toLowerCase" | "toUpperCase" | "trim" | "trimStart" | "trimEnd"
+                    ) && is_guaranteed_string_ast(&mem.object, safe_raw_vars, known_string_vars)
+                }
+                _ => false,
+            }
+        }
+        Expression::LogicalExpression(l) if l.operator == LogicalOperator::Coalesce => {
+            is_string_or_nullish_ast(&l.left, safe_raw_vars, known_string_vars)
+                && is_guaranteed_string_ast(&l.right, safe_raw_vars, known_string_vars)
+        }
+        Expression::ParenthesizedExpression(p) => {
+            is_guaranteed_string_ast(&p.expression, safe_raw_vars, known_string_vars)
+        }
+        // Optimization 46: Ternary `cond ? strA : strB` in Fast-JSON template
+        Expression::ConditionalExpression(cond) => {
+            is_guaranteed_string_ast(&cond.consequent, safe_raw_vars, known_string_vars)
+                && is_guaranteed_string_ast(&cond.alternate, safe_raw_vars, known_string_vars)
+        }
+        _ => false,
+    }
+}
+
+fn is_string_or_nullish_ast(
+    e: &oxc_ast::ast::Expression<'_>,
+    safe_raw_vars: &HashSet<&str>,
+    known_string_vars: &HashSet<&str>,
+) -> bool {
+    use oxc_ast::ast::{Expression, LogicalOperator};
+    if is_guaranteed_string_ast(e, safe_raw_vars, known_string_vars) {
+        return true;
+    }
+    match e {
+        Expression::Identifier(id) => id.name.as_str() == "undefined",
+        Expression::NullLiteral(_) => true,
+        Expression::CallExpression(call) => match &call.callee {
+            Expression::Identifier(id) => {
+                matches!(id.name.as_str(), "__pyris_query" | "__pyris_get_cookie")
+            }
+            Expression::StaticMemberExpression(mem) => {
+                matches!(&mem.object, Expression::StaticMemberExpression(req_mem)
+                    if req_mem.property.name.as_str() == "headers"
+                    && matches!(&req_mem.object, Expression::Identifier(id) if id.name.as_str() == "request"))
+                    && mem.property.name.as_str() == "get"
+            }
+            _ => false,
+        },
+        Expression::ParenthesizedExpression(p) => {
+            is_string_or_nullish_ast(&p.expression, safe_raw_vars, known_string_vars)
+        }
+        Expression::LogicalExpression(l) if l.operator == LogicalOperator::Coalesce => {
+            matches!(l.right, Expression::NullLiteral(_))
+                || is_string_or_nullish_ast(&l.right, safe_raw_vars, known_string_vars)
+        }
+        _ => false,
+    }
+}
+
+/// Checks whether a standalone JS expression string is guaranteed to evaluate to a JS `string`.
+pub(super) fn is_guaranteed_string_expr(js_expr: &str, known_string_vars: &HashSet<String>) -> bool {
+    use oxc_ast::ast::{Expression, Statement};
+    let wrapped = format!("({js_expr});");
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return false;
+    }
+    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+        return false;
+    };
+    let expr = match &stmt.expression {
+        Expression::ParenthesizedExpression(p) => &p.expression,
+        other => other,
+    };
+    let empty: HashSet<&str> = HashSet::new();
+    let known_refs: HashSet<&str> = known_string_vars.iter().map(|s| s.as_str()).collect();
+    is_guaranteed_string_ast(expr, &empty, &known_refs)
+}
+
+/// If a guard condition has the form `ident !== "literal"` (or `"literal" !== ident`),
+/// returns `Some(ident)` because falling through the guard proves `ident` is a string.
+pub(super) fn extract_guarded_string_ident(cond_js: &str) -> Option<String> {
+    use oxc_ast::ast::{BinaryOperator, Expression, Statement};
+    let wrapped = format!("({cond_js});");
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return None;
+    }
+    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+        return None;
+    };
+    let mut expr = &stmt.expression;
+    while let Expression::ParenthesizedExpression(p) = expr {
+        expr = &p.expression;
+    }
+    let Expression::BinaryExpression(bin) = expr else {
+        return None;
+    };
+    if bin.operator != BinaryOperator::StrictInequality {
+        return None;
+    }
+    match (&bin.left, &bin.right) {
+        (Expression::Identifier(id), Expression::StringLiteral(_))
+        | (Expression::StringLiteral(_), Expression::Identifier(id)) => Some(id.name.to_string()),
+        _ => None,
+    }
+}
+
 /// skips escaping/decoding completely for `safe_raw_vars` (e.g., `[0-9]+`).
-pub(super) fn try_compile_fast_json_template(js_expr: &str, safe_raw_vars: &HashSet<&str>) -> Option<String> {
+pub(super) fn try_compile_fast_json_template(
+    js_expr: &str,
+    safe_raw_vars: &HashSet<&str>,
+    known_string_vars: &HashSet<&str>,
+) -> Option<String> {
     use oxc_ast::ast::{
         ArrayExpressionElement, Expression, LogicalOperator, ObjectPropertyKind, PropertyKey,
         Statement,
@@ -227,78 +364,6 @@ pub(super) fn try_compile_fast_json_template(js_expr: &str, safe_raw_vars: &Hash
         Expression::ObjectExpression(_) | Expression::ArrayExpression(_)
     ) {
         return None;
-    }
-
-    fn is_guaranteed_string(e: &Expression<'_>, safe_raw_vars: &HashSet<&str>) -> bool {
-        use oxc_ast::ast::UnaryOperator;
-        match e {
-            Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => true,
-            Expression::UnaryExpression(u) if u.operator == UnaryOperator::Typeof => true,
-            Expression::Identifier(id) => {
-                matches!(
-                    id.name.as_str(),
-                    "pathname" | "method" | "__url" | "__pyris_req_id"
-                ) || safe_raw_vars.contains(id.name.as_str())
-            }
-            Expression::CallExpression(call) => {
-                // Optimization 37: `String(x)` and `.toLowerCase()/.toUpperCase()/.trim()` on guaranteed strings
-                match &call.callee {
-                    Expression::Identifier(id) => {
-                        matches!(id.name.as_str(), "__pyris_decode" | "String")
-                    }
-                    Expression::StaticMemberExpression(mem) if call.arguments.is_empty() => {
-                        matches!(
-                            mem.property.name.as_str(),
-                            "toLowerCase" | "toUpperCase" | "trim" | "trimStart" | "trimEnd"
-                        ) && is_guaranteed_string(&mem.object, safe_raw_vars)
-                    }
-                    _ => false,
-                }
-            }
-            Expression::LogicalExpression(l) if l.operator == LogicalOperator::Coalesce => {
-                is_string_or_nullish(&l.left, safe_raw_vars)
-                    && is_guaranteed_string(&l.right, safe_raw_vars)
-            }
-            Expression::ParenthesizedExpression(p) => {
-                is_guaranteed_string(&p.expression, safe_raw_vars)
-            }
-            // Optimization 46: Ternary `cond ? strA : strB` in Fast-JSON template
-            Expression::ConditionalExpression(cond) => {
-                is_guaranteed_string(&cond.consequent, safe_raw_vars)
-                    && is_guaranteed_string(&cond.alternate, safe_raw_vars)
-            }
-            _ => false,
-        }
-    }
-
-    fn is_string_or_nullish(e: &Expression<'_>, safe_raw_vars: &HashSet<&str>) -> bool {
-        if is_guaranteed_string(e, safe_raw_vars) {
-            return true;
-        }
-        match e {
-            Expression::Identifier(id) => id.name.as_str() == "undefined",
-            Expression::NullLiteral(_) => true,
-            Expression::CallExpression(call) => match &call.callee {
-                Expression::Identifier(id) => {
-                    matches!(id.name.as_str(), "__pyris_query" | "__pyris_get_cookie")
-                }
-                Expression::StaticMemberExpression(mem) => {
-                    matches!(&mem.object, Expression::StaticMemberExpression(req_mem)
-                        if req_mem.property.name.as_str() == "headers"
-                        && matches!(&req_mem.object, Expression::Identifier(id) if id.name.as_str() == "request"))
-                        && mem.property.name.as_str() == "get"
-                }
-                _ => false,
-            },
-            Expression::ParenthesizedExpression(p) => {
-                is_string_or_nullish(&p.expression, safe_raw_vars)
-            }
-            Expression::LogicalExpression(l) if l.operator == LogicalOperator::Coalesce => {
-                matches!(l.right, Expression::NullLiteral(_))
-                    || is_string_or_nullish(&l.right, safe_raw_vars)
-            }
-            _ => false,
-        }
     }
 
     fn extract_decode_arg<'a>(e: &'a Expression<'a>) -> Option<&'a Expression<'a>> {
@@ -427,6 +492,7 @@ pub(super) fn try_compile_fast_json_template(js_expr: &str, safe_raw_vars: &Hash
         val: &Expression<'_>,
         wrapped: &str,
         safe_raw_vars: &HashSet<&str>,
+        known_string_vars: &HashSet<&str>,
         cur_lit: &mut String,
         chunks: &mut Vec<Chunk>,
         has_dyn: &mut bool,
@@ -468,7 +534,17 @@ pub(super) fn try_compile_fast_json_template(js_expr: &str, safe_raw_vars: &Hash
                         cur_lit.push(',');
                     }
                     cur_lit.push_str(&format!("{key:?}:"));
-                    if emit_val(&p.value, wrapped, safe_raw_vars, cur_lit, chunks, has_dyn).is_some() {
+                    if emit_val(
+                        &p.value,
+                        wrapped,
+                        safe_raw_vars,
+                        known_string_vars,
+                        cur_lit,
+                        chunks,
+                        has_dyn,
+                    )
+                    .is_some()
+                    {
                         has_guaranteed_before = true;
                     } else {
                         cur_lit.truncate(saved_lit_len);
@@ -505,7 +581,15 @@ pub(super) fn try_compile_fast_json_template(js_expr: &str, safe_raw_vars: &Hash
                         | ArrayExpressionElement::Elision(_) => return None,
                         _ => elem.as_expression()?,
                     };
-                    emit_val(e, wrapped, safe_raw_vars, cur_lit, chunks, has_dyn)?;
+                    emit_val(
+                        e,
+                        wrapped,
+                        safe_raw_vars,
+                        known_string_vars,
+                        cur_lit,
+                        chunks,
+                        has_dyn,
+                    )?;
                 }
                 cur_lit.push(']');
                 Some(())
@@ -519,7 +603,7 @@ pub(super) fn try_compile_fast_json_template(js_expr: &str, safe_raw_vars: &Hash
                 *has_dyn = true;
                 Some(())
             }
-            _ if is_guaranteed_string(val, safe_raw_vars) => {
+            _ if is_guaranteed_string_ast(val, safe_raw_vars, known_string_vars) => {
                 if let Some(inner_arg) = extract_decode_arg(val) {
                     let aspan = inner_arg.span();
                     let asrc = &wrapped[aspan.start as usize..aspan.end as usize];
@@ -553,7 +637,7 @@ pub(super) fn try_compile_fast_json_template(js_expr: &str, safe_raw_vars: &Hash
             Expression::LogicalExpression(l)
                 if l.operator == LogicalOperator::Coalesce
                     && matches!(l.right, Expression::NullLiteral(_))
-                    && is_string_or_nullish(&l.left, safe_raw_vars) =>
+                    && is_string_or_nullish_ast(&l.left, safe_raw_vars, known_string_vars) =>
             {
                 let lspan = l.left.span();
                 let lsrc = &wrapped[lspan.start as usize..lspan.end as usize];
@@ -575,6 +659,7 @@ pub(super) fn try_compile_fast_json_template(js_expr: &str, safe_raw_vars: &Hash
         expr,
         &wrapped,
         safe_raw_vars,
+        known_string_vars,
         &mut cur_lit,
         &mut chunks,
         &mut has_dyn,

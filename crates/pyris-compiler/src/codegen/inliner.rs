@@ -19,8 +19,38 @@ struct InlineCtx<'a> {
     allow_await: bool,
     valid_targets: &'a [&'a str],
     promoted_vars: &'a [(String, String)],
+    known_string_vars: &'a [String],
     local_renames: &'a [(String, String)],
     official_mw: Option<&'a OfficialMwBindings>,
+}
+
+/// Simplifies `(request.headers.get("...") ?? undefined) ?? fallback` to `request.headers.get("...") ?? fallback`.
+fn simplify_header_coalesce(s: &str) -> String {
+    const PREFIX: &str = "(request.headers.get(";
+    const SUFFIX: &str = ") ?? undefined) ?? ";
+    if !s.contains(SUFFIX) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find(PREFIX) {
+        out.push_str(&rest[..start]);
+        let after_prefix = &rest[start + PREFIX.len()..];
+        if let Some(end) = after_prefix.find(SUFFIX) {
+            let arg = &after_prefix[..end];
+            if !arg.contains('(') && !arg.contains(')') {
+                out.push_str("request.headers.get(");
+                out.push_str(arg);
+                out.push_str(") ?? ");
+                rest = &after_prefix[end + SUFFIX.len()..];
+                continue;
+            }
+        }
+        out.push_str(PREFIX);
+        rest = after_prefix;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Round 23, 24 & 26: Rewrite a safe (sync or async) expression referencing `c.req.*`, `c.env`,
@@ -40,6 +70,7 @@ pub(super) fn rewrite_safe_ctx_expr<'a>(
         allow_await,
         valid_targets: &[],
         promoted_vars: &[],
+        known_string_vars: &[],
         local_renames,
         official_mw,
     };
@@ -49,7 +80,11 @@ pub(super) fn rewrite_safe_ctx_expr<'a>(
         return None;
     }
     let used_await = allow_await && expr_has_await(expr);
-    let rewritten = inline_fast_decode_calls(&apply_span_replacements(wrapped, expr.span(), reps)?);
+    let rewritten = simplify_header_coalesce(&inline_fast_decode_calls(&apply_span_replacements(
+        wrapped,
+        expr.span(),
+        reps,
+    )?));
     Some((rewritten, has_user_call, used_await))
 }
 
@@ -121,6 +156,7 @@ pub(super) fn parse_mw_guard_response<'a>(
         allow_await: false,
         valid_targets: &[],
         promoted_vars: &[],
+        known_string_vars: &[],
         local_renames,
         official_mw,
     };
@@ -819,9 +855,13 @@ fn parse_inline_return_expr<'a>(
             .filter(|p| p.safe_raw)
             .map(|p| p.expr.as_str())
             .collect();
+        let known_string_vars: HashSet<&str> =
+            ctx.known_string_vars.iter().map(|s| s.as_str()).collect();
         let body = if let Some(pre_serialized) = try_pre_serialize_json_expr(&rewritten) {
             format!("{pre_serialized:?}")
-        } else if let Some(fast_tpl) = try_compile_fast_json_template(&rewritten, &safe_raw_vars) {
+        } else if let Some(fast_tpl) =
+            try_compile_fast_json_template(&rewritten, &safe_raw_vars, &known_string_vars)
+        {
             inline_fast_decode_calls(&fast_tpl)
         } else {
             format!("JSON.stringify({})", inline_fast_decode_calls(&rewritten))
@@ -966,10 +1006,12 @@ fn parse_inline_return_expr<'a>(
                 .filter(|p| p.safe_raw)
                 .map(|p| p.expr.as_str())
                 .collect();
+            let known_string_vars: HashSet<&str> =
+                ctx.known_string_vars.iter().map(|s| s.as_str()).collect();
             let body = if let Some(pre_serialized) = try_pre_serialize_json_expr(&rewritten) {
                 format!("{pre_serialized:?}")
             } else if let Some(fast_tpl) =
-                try_compile_fast_json_template(&rewritten, &safe_raw_vars)
+                try_compile_fast_json_template(&rewritten, &safe_raw_vars, &known_string_vars)
             {
                 inline_fast_decode_calls(&fast_tpl)
             } else {
@@ -1097,7 +1139,7 @@ pub(super) fn try_inline_dynamic_parts_with_jsx(
     jsx_ctx: &JsxContext,
     renderer_mw: Option<&JsxRendererMw>,
 ) -> Option<InlineResponse> {
-    try_inline_dynamic_parts_full(js_code, params, jsx_ctx, renderer_mw, &[], &[], None)
+    try_inline_dynamic_parts_full(js_code, params, jsx_ctx, renderer_mw, &[], &[], &[], None)
 }
 
 /// AST-verified zero-context inlining for dynamic (and static) handlers, including
@@ -1105,6 +1147,7 @@ pub(super) fn try_inline_dynamic_parts_with_jsx(
 /// interleaved `const` / `await` / `waitUntil` / `if` early returns / `HTTPException`,
 /// `c.status`/`c.header`, `setCookie`/`deleteCookie`, `getCookie`, `c.req.valid(...)`,
 /// and promoted `c.get(key)` / `c.var.<key>` middleware variables.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn try_inline_dynamic_parts_full(
     js_code: &str,
     params: &[TrieParam],
@@ -1112,6 +1155,7 @@ pub(super) fn try_inline_dynamic_parts_full(
     renderer_mw: Option<&JsxRendererMw>,
     valid_targets: &[&str],
     promoted_vars: &[(String, String)],
+    known_string_vars: &[String],
     official_mw: Option<&OfficialMwBindings>,
 ) -> Option<InlineResponse> {
     use oxc_ast::ast::{
@@ -1173,6 +1217,7 @@ pub(super) fn try_inline_dynamic_parts_full(
         allow_await: is_async,
         valid_targets,
         promoted_vars,
+        known_string_vars,
         local_renames: &[],
         official_mw,
     };

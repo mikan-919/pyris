@@ -299,9 +299,9 @@ export default app;
         assert!(!out.code.contains("__PyrisContext"));
         // Pure zero-context fast path omits outer try/catch
         assert!(!out.code.contains("catch (err)"));
-        // 2-way static prefix startsWith for v1/ and v2/
-        assert!(out.code.contains("pathname.startsWith(\"v1/\", 5)"));
-        assert!(out.code.contains("pathname.startsWith(\"v2/\", 5)"));
+        // 2-way static prefix startsWith with Radix collapse for v1/users/ and v2/echo/
+        assert!(out.code.contains("pathname.startsWith(\"v1/users/\", 5)"));
+        assert!(out.code.contains("pathname.startsWith(\"v2/echo/\", 5)"));
         // Single-const folded into Fast-JSON template + c.req.param() zero-context
         assert!(out.code.contains("__pyris_jstr_dec("));
         // Dead slice elimination for unused :unused param
@@ -1537,6 +1537,45 @@ export default app;
         assert!(
             out.code.contains("if (request.headers.get(\"sec-fetch-site\") !== \"same-origin\" && ((__co) => __co !== \"https://a.example.com\" && __co !== \"https://b.example.com\")"),
             "expected CSRF guard to omit redundant method check and short-circuit on sec-fetch-site/origin before content-type regex:\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn round33_radix_branch_collapse_and_known_string_var_fast_json() {
+        let src = r#"
+import { Hono } from "hono";
+
+const app = new Hono();
+app.use("/api/v1/*", async (c, next) => {
+  const key = c.req.header("x-api-key");
+  if (key !== "secret") return c.json({ error: "no" }, 401);
+  c.set("apiKey", key);
+  c.set("tenant", c.req.header("x-tenant") ?? "public");
+  await next();
+});
+app.get("/api/v1/items/:id", (c) => c.json({ key: c.get("apiKey"), tenant: c.get("tenant") }));
+app.get("/orgs/:org/repos/:repo", (c) => c.text(`${c.req.param("org")}/${c.req.param("repo")}`));
+
+export default app;
+"#;
+        let out = compile_source(src, "app.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out.code.contains("pathname.startsWith(\"api/v1/items/\", 1)"),
+            "expected multi-segment radix collapse in 2-way startsWith dispatch:\n{}",
+            out.code
+        );
+        assert!(
+            !out.code.contains("__pyris_jkv")
+                && out.code.contains(
+                    "\"{\\\"key\\\":\" + __pyris_jstr(__pyris_var_0) + \",\\\"tenant\\\":\" + __pyris_jstr(__pyris_var_1) + \"}\""
+                ),
+            "expected c.set known-string vars to compile directly to __pyris_jstr without __pyris_jkv:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("request.headers.get(\"x-tenant\") ?? \"public\""),
+            "expected redundant `?? undefined` eliminated before `?? \"public\"`:\n{}",
             out.code
         );
     }

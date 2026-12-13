@@ -785,6 +785,7 @@ pub(super) fn try_inline_chain(
     let mut valid_targets: Vec<&str> = Vec::new();
     let mut request_id_count = 0usize;
     let mut promoted_vars: Vec<(String, String)> = Vec::new();
+    let mut known_string_vars: Vec<String> = Vec::new();
     let mut var_idx = 0usize;
     for mw in &static_mws {
         for zv in &mw.z_validators {
@@ -803,10 +804,29 @@ pub(super) fn try_inline_chain(
             request_id_count += 1;
             promoted_vars.push(("requestId".to_string(), "__pyris_req_id".to_string()));
         }
+        let mut mw_known_strings: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for step in &mw.custom_steps {
-            if let CustomMwStep::SetVar { key, .. } = step {
-                promoted_vars.push((key.clone(), format!("__pyris_var_{var_idx}")));
-                var_idx += 1;
+            match step {
+                CustomMwStep::LocalConst { ident, expr } => {
+                    if super::json_aot::is_guaranteed_string_expr(expr, &mw_known_strings) {
+                        mw_known_strings.insert(ident.clone());
+                    }
+                }
+                CustomMwStep::Guard { cond, .. } => {
+                    if let Some(id) = super::json_aot::extract_guarded_string_ident(cond) {
+                        mw_known_strings.insert(id);
+                    }
+                }
+                CustomMwStep::SetVar { key, expr } => {
+                    let var_name = format!("__pyris_var_{var_idx}");
+                    if super::json_aot::is_guaranteed_string_expr(expr, &mw_known_strings) {
+                        known_string_vars.push(var_name.clone());
+                    }
+                    promoted_vars.push((key.clone(), var_name));
+                    var_idx += 1;
+                }
+                CustomMwStep::Stmt(_) => {}
             }
         }
     }
@@ -821,6 +841,7 @@ pub(super) fn try_inline_chain(
         active_renderer.as_ref(),
         &valid_targets,
         &promoted_vars,
+        &known_string_vars,
         Some(official_mw),
     )?;
     if !static_mws.is_empty() && matches!(inlined.kind, InlineKind::RedirectDynamic) {

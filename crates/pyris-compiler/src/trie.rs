@@ -364,7 +364,25 @@ fn emit_node(
             format!("{pos_expr} !== -1 && ")
         };
         for (i, (lit, child)) in node.static_children.iter().enumerate() {
-            let p = format!("{lit}/");
+            let mut lits = vec![lit.as_str()];
+            let mut cur = child;
+            while cur.terminal_routes.is_empty()
+                && cur.wildcard_routes.is_empty()
+                && cur.compound_children.is_empty()
+                && cur.param_children.is_empty()
+                && cur.static_children.len() == 1
+            {
+                let (next_lit, next_child) = cur.static_children.iter().next().unwrap();
+                if !next_child.terminal_routes.is_empty()
+                    || !next_child.wildcard_routes.is_empty()
+                    || !next_child.has_children()
+                {
+                    break;
+                }
+                lits.push(next_lit.as_str());
+                cur = next_child;
+            }
+            let p = format!("{}/", lits.join("/"));
             let next_pos = add_offset_expr(pos_expr, p.len());
             if i == 0 {
                 out.push_str(&format!(
@@ -377,8 +395,8 @@ fn emit_node(
             }
             emit_node(
                 out,
-                child,
-                depth + 1,
+                cur,
+                depth + lits.len(),
                 &next_pos,
                 true,
                 &format!("{indent}  "),
