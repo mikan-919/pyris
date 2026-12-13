@@ -1287,4 +1287,54 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn fuses_dedicated_options_cors_preflight_fast_path_with_unrelated_async_mw() {
+        let src = r#"
+import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+import { cors } from "hono/cors";
+
+async function lookup(id: string) {
+  return id;
+}
+
+const app = new Hono();
+app.use("*", poweredBy({ serverName: "Pyris" }));
+app.use("/api/*", cors({
+  origin: "https://example.com",
+  allowMethods: ["GET", "POST", "OPTIONS"],
+  allowHeaders: ["Authorization"],
+  credentials: true,
+  maxAge: 600,
+}));
+app.use("/async-auth/*", async (c, next) => {
+  const v = await lookup(c.req.header("x-id") ?? "");
+  if (!v) return c.text("denied", 401);
+  await next();
+});
+app.use("/blocked/*", async (c, next) => {
+  if (!c.req.header("x-ok")) return c.text("blocked", 403);
+  await next();
+});
+app.use("/blocked/*", cors({ origin: "*" }));
+
+app.get("/api/ping", (c) => c.json({ ok: true }));
+app.get("/async-auth/me", (c) => c.text("ok"));
+app.get("/blocked/item", (c) => c.text("ok"));
+
+export default app;
+"#;
+        let out = compile_source(src, "app.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out.code.contains("if (method === \"OPTIONS\") {\n      if (pathname === \"/api\" || pathname.startsWith(\"/api/\")) return new Response(null,"),
+            "expected dedicated OPTIONS fast path for /api/*:\n{}",
+            out.code
+        );
+        assert!(
+            !out.code.contains("if (pathname === \"/blocked\" || pathname.startsWith(\"/blocked/\")) return new Response(null,"),
+            "must NOT fast-path /blocked/* when an overlapping guard middleware precedes cors():\n{}",
+            out.code
+        );
+    }
 }

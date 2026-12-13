@@ -283,4 +283,32 @@ describe("Pyris + Official Hono Built-in Middlewares", () => {
     expect(compiled).toContain('case "/async-auth/me":');
     expect(compiled).toContain("await verifySession(");
   });
+
+  test("Round 27: dedicated OPTIONS CORS preflight fast path even when async mw blocks 404 fusion", async () => {
+    const preflight = await app.request("/api/hello", {
+      method: "OPTIONS",
+      headers: { origin: "https://example.com" },
+    });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("access-control-allow-origin")).toBe("https://example.com");
+    expect(preflight.headers.get("access-control-allow-methods")).toBe("GET,POST,OPTIONS");
+    expect(preflight.headers.get("x-powered-by")).toBe("Pyris");
+
+    const multiPreflight = await app.request("/cors-multi/data", {
+      method: "OPTIONS",
+      headers: {
+        origin: "https://b.example.com",
+        "access-control-request-headers": "X-Custom, Authorization",
+      },
+    });
+    expect(multiPreflight.status).toBe(204);
+    expect(multiPreflight.headers.get("access-control-allow-origin")).toBe("https://b.example.com");
+    expect(multiPreflight.headers.get("access-control-allow-headers")).toBe("X-Custom,Authorization");
+    expect(multiPreflight.headers.get("access-control-allow-credentials")).toBe("true");
+    expect(multiPreflight.headers.get("x-powered-by")).toBe("Pyris");
+
+    const compiled = readFileSync(new URL("./dist/hono-middleware.js", import.meta.url), "utf8");
+    expect(compiled).toContain('if (method === "OPTIONS") {');
+    expect(compiled).toContain('if (pathname === "/api" || pathname.startsWith("/api/")) return new Response(null,');
+  });
 });

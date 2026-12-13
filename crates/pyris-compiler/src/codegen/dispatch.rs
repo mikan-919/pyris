@@ -28,7 +28,7 @@ fn append_vary_header(headers: &mut BTreeMap<String, String>, token: &str) {
     }
 }
 
-fn emit_cors_preflight_guard(
+fn emit_cors_preflight_return(
     cm: &CorsMw,
     outer_mws: &[&StaticHeaderMw],
     header_pool: &mut FusedHeaderPool,
@@ -114,7 +114,7 @@ fn emit_cors_preflight_guard(
 
     if cm.allow_headers.is_some() {
         let resp = build_no_req_hdrs_expr(header_pool);
-        return format!("if (method === \"OPTIONS\") return {resp};");
+        return format!("return {resp};");
     }
 
     // `allowHeaders` omitted: reflect `Access-Control-Request-Headers` when present (Hono v5 parity)
@@ -175,8 +175,202 @@ fn emit_cors_preflight_guard(
         }
     };
     format!(
-        "if (method === \"OPTIONS\") {{ const __rh = request.headers.get(\"access-control-request-headers\"); if (!__rh) return {fast_resp}; {slow_body} }}"
+        "{{ const __rh = request.headers.get(\"access-control-request-headers\"); if (!__rh) return {fast_resp}; {slow_body} }}"
     )
+}
+
+fn emit_cors_preflight_guard(
+    cm: &CorsMw,
+    outer_mws: &[&StaticHeaderMw],
+    header_pool: &mut FusedHeaderPool,
+) -> String {
+    let ret = emit_cors_preflight_return(cm, outer_mws, header_pool);
+    format!("if (method === \"OPTIONS\") {ret}")
+}
+
+fn is_simple_static_mw_path(p: &str) -> bool {
+    if p == "*" || p == "/*" {
+        return true;
+    }
+    let check = p.strip_suffix("/*").unwrap_or(p);
+    !check.contains('*') && !check.contains(':') && !check.contains('?')
+}
+
+fn mw_path_covers(outer: &str, inner: &str) -> bool {
+    if outer == "*" || outer == "/*" || outer == inner {
+        return true;
+    }
+    if !is_simple_static_mw_path(outer) || !is_simple_static_mw_path(inner) {
+        return false;
+    }
+    if let Some(op) = outer.strip_suffix("/*") {
+        let target = inner.strip_suffix("/*").unwrap_or(inner);
+        target == op || target.starts_with(&format!("{op}/"))
+    } else {
+        false
+    }
+}
+
+fn mw_paths_can_overlap(a: &str, b: &str) -> bool {
+    if a == "*" || a == "/*" || b == "*" || b == "/*" {
+        return true;
+    }
+    if !is_simple_static_mw_path(a) || !is_simple_static_mw_path(b) {
+        return true;
+    }
+    mw_path_covers(a, b) || mw_path_covers(b, a)
+}
+
+fn is_pure_static_header_mw(m: &StaticHeaderMw) -> bool {
+    m.cors.is_none()
+        && m.bearer_tokens.is_empty()
+        && m.basic_auths.is_empty()
+        && m.z_validators.is_empty()
+        && m.csrf_guards.is_empty()
+        && m.request_ids.is_empty()
+        && m.custom_steps.is_empty()
+}
+
+fn is_options_noop_mw(m: &StaticHeaderMw) -> bool {
+    m.pre.is_empty()
+        && m.post.is_empty()
+        && m.post_delete.is_empty()
+        && m.cors.is_none()
+        && m.bearer_tokens.is_empty()
+        && m.basic_auths.is_empty()
+        && m.z_validators.is_empty()
+        && m.request_ids.is_empty()
+        && m.custom_steps.is_empty()
+        && !m.csrf_guards.is_empty()
+}
+
+fn emit_options_preflight_fast_path(
+    out: &mut String,
+    app: &AppIR,
+    handler_code_map: &HashMap<String, String>,
+    official_mw: &OfficialMwBindings,
+    jsx_ctx: &JsxContext,
+    header_pool: &mut FusedHeaderPool,
+) {
+    if !app.dynamic_stmts.is_empty() || app.middlewares.is_empty() {
+        return;
+    }
+    let mut sorted_mws: Vec<_> = app.middlewares.iter().collect();
+    sorted_mws.sort_by_key(|m| m.order);
+
+    let mut handled_mw_indices: HashSet<usize> = HashSet::new();
+    let mut fast_branches: Vec<String> = Vec::new();
+
+    for (k, mw) in sorted_mws.iter().enumerate() {
+        if !is_simple_static_mw_path(&mw.path.raw) || mw.handlers.is_empty() {
+            continue;
+        }
+        // Find a pure cors() handler inside this middleware entry
+        let mut cors_found: Option<(usize, CorsMw, Vec<StaticHeaderMw>)> = None;
+        let mut local_outers: Vec<StaticHeaderMw> = Vec::new();
+        for (h_pos, h) in mw.handlers.iter().enumerate() {
+            let Some(mc) = handler_code_map.get(&h.id) else {
+                break;
+            };
+            if let Some(m) = extract_static_header_middleware(mc, official_mw) {
+                if let Some(cm) = m.cors.clone() {
+                    if m.bearer_tokens.is_empty()
+                        && m.basic_auths.is_empty()
+                        && m.z_validators.is_empty()
+                        && m.csrf_guards.is_empty()
+                        && m.request_ids.is_empty()
+                        && m.custom_steps.is_empty()
+                    {
+                        cors_found = Some((h_pos, cm, local_outers));
+                    }
+                    break;
+                } else if is_pure_static_header_mw(&m) {
+                    local_outers.push(m);
+                } else if is_options_noop_mw(&m) {
+                    // csrf() skips OPTIONS
+                } else {
+                    break;
+                }
+            } else if jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some() {
+                // jsxRenderer is a no-op on OPTIONS 204
+            } else {
+                break;
+            }
+        }
+        let Some((_, cm, local_outers)) = cors_found else {
+            continue;
+        };
+
+        // Verify all earlier overlapping middlewares can be fused as outer static headers or are no-ops
+        let mut outer_mws: Vec<StaticHeaderMw> = Vec::new();
+        let mut ok = true;
+        for j in 0..k {
+            if handled_mw_indices.contains(&j) {
+                continue;
+            }
+            let prev = sorted_mws[j];
+            if !mw_paths_can_overlap(&prev.path.raw, &mw.path.raw) {
+                continue;
+            }
+            if !mw_path_covers(&prev.path.raw, &mw.path.raw) || prev.handlers.is_empty() {
+                ok = false;
+                break;
+            }
+            for h in &prev.handlers {
+                let Some(mc) = handler_code_map.get(&h.id) else {
+                    ok = false;
+                    break;
+                };
+                if let Some(m) = extract_static_header_middleware(mc, official_mw) {
+                    if is_pure_static_header_mw(&m) {
+                        outer_mws.push(m);
+                    } else if is_options_noop_mw(&m) {
+                        // no-op on OPTIONS
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                } else if jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some() {
+                    // no-op on OPTIONS 204
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        outer_mws.extend(local_outers);
+        let outer_refs: Vec<&StaticHeaderMw> = outer_mws.iter().collect();
+        let ret_stmt = emit_cors_preflight_return(&cm, &outer_refs, header_pool);
+
+        if mw.path.raw == "*" || mw.path.raw == "/*" {
+            fast_branches.push(ret_stmt);
+            handled_mw_indices.insert(k);
+            break;
+        } else if let Some(prefix) = mw.path.raw.strip_suffix("/*") {
+            let prefix_slash = format!("{prefix}/");
+            fast_branches.push(format!(
+                "if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {ret_stmt}"
+            ));
+            handled_mw_indices.insert(k);
+        } else {
+            fast_branches.push(format!("if (pathname === {:?}) {ret_stmt}", mw.path.raw));
+            handled_mw_indices.insert(k);
+        }
+    }
+
+    if !fast_branches.is_empty() {
+        out.push_str("    if (method === \"OPTIONS\") {\n");
+        for b in fast_branches {
+            out.push_str(&format!("      {b}\n"));
+        }
+        out.push_str("    }\n");
+    }
 }
 
 fn emit_request_id_stmt(rid: &RequestIdMw) -> String {
@@ -1645,45 +1839,56 @@ pub(super) fn emit_fetch_function(
                 out.push_str("    return new Response(\"404 Not Found\", __NOT_FOUND_404);\n");
             }
         }
-    } else if app.middlewares.iter().all(|m| m.path.raw == "*" || m.path.raw == "/*") {
-        let idx = chain_pool.intern(&global_mw_ids);
-        out.push_str(&format!(
-            "    return __pyris_compose_head(__CH_{idx}, new __PyrisContext(request, pathname, env, executionCtx){nf_head_suffix});\n"
-        ));
     } else {
-        out.push_str("    let __nfMws = null;\n");
-        let mut sorted_mws: Vec<_> = app.middlewares.iter().collect();
-        sorted_mws.sort_by_key(|m| m.order);
-        for mw in sorted_mws {
-            let push_stmts: String = mw
-                .handlers
-                .iter()
-                .map(|h| format!("(__nfMws ??= []).push({});", h.id))
-                .collect::<Vec<_>>()
-                .join(" ");
-            if mw.path.raw == "*" || mw.path.raw == "/*" {
-                out.push_str(&format!("    {push_stmts}\n"));
-            } else if let Some(prefix) = mw.path.raw.strip_suffix("/*") {
-                let prefix_slash = format!("{prefix}/");
-                out.push_str(&format!(
-                    "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {{ {push_stmts} }}\n"
-                ));
-            } else {
-                out.push_str(&format!(
-                    "    if (pathname === {:?}) {{ {push_stmts} }}\n",
-                    mw.path.raw
-                ));
-            }
-        }
-        if app.not_found.is_none() {
+        // Round 27: Dedicated Zero-Context OPTIONS CORS preflight fast path even when unrelated middlewares block full 404 fusion
+        emit_options_preflight_fast_path(
+            out,
+            app,
+            handler_code_map,
+            &official_mw,
+            jsx_ctx,
+            header_pool,
+        );
+        if app.middlewares.iter().all(|m| m.path.raw == "*" || m.path.raw == "/*") {
+            let idx = chain_pool.intern(&global_mw_ids);
             out.push_str(&format!(
-                "    return __nfMws === null ? new Response(\"404 Not Found\", __NOT_FOUND_404) : __pyris_compose_head(__nfMws, new __PyrisContext(request, pathname, env, executionCtx){nf_head_suffix});\n"
+                "    return __pyris_compose_head(__CH_{idx}, new __PyrisContext(request, pathname, env, executionCtx){nf_head_suffix});\n"
             ));
         } else {
-            out.push_str("    const __nfC = new __PyrisContext(request, pathname, env, executionCtx);\n");
-            out.push_str(&format!(
-                "    return __nfMws === null ? __pyris_not_found(__nfC) : __pyris_compose_head(__nfMws, __nfC{nf_head_suffix});\n"
-            ));
+            out.push_str("    let __nfMws = null;\n");
+            let mut sorted_mws: Vec<_> = app.middlewares.iter().collect();
+            sorted_mws.sort_by_key(|m| m.order);
+            for mw in sorted_mws {
+                let push_stmts: String = mw
+                    .handlers
+                    .iter()
+                    .map(|h| format!("(__nfMws ??= []).push({});", h.id))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if mw.path.raw == "*" || mw.path.raw == "/*" {
+                    out.push_str(&format!("    {push_stmts}\n"));
+                } else if let Some(prefix) = mw.path.raw.strip_suffix("/*") {
+                    let prefix_slash = format!("{prefix}/");
+                    out.push_str(&format!(
+                        "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {{ {push_stmts} }}\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "    if (pathname === {:?}) {{ {push_stmts} }}\n",
+                        mw.path.raw
+                    ));
+                }
+            }
+            if app.not_found.is_none() {
+                out.push_str(&format!(
+                    "    return __nfMws === null ? new Response(\"404 Not Found\", __NOT_FOUND_404) : __pyris_compose_head(__nfMws, new __PyrisContext(request, pathname, env, executionCtx){nf_head_suffix});\n"
+                ));
+            } else {
+                out.push_str("    const __nfC = new __PyrisContext(request, pathname, env, executionCtx);\n");
+                out.push_str(&format!(
+                    "    return __nfMws === null ? __pyris_not_found(__nfC) : __pyris_compose_head(__nfMws, __nfC{nf_head_suffix});\n"
+                ));
+            }
         }
     }
 

@@ -48,12 +48,13 @@ Both Hono and Pyris run the exact same TypeScript source with full status/body p
 
 | Scenario | Hono v5 (ops/s) | Pyris AOT (ops/s) | Speedup |
 |---|---:|---:|---:|
-| CORS + SecureHeaders (`GET`) | 194,489 | **764,077** | **3.93x** |
-| RequestId + `c.set`/`c.var` (`GET`) | 247,245 | **612,380** | **2.48x** |
-| Custom Guard + `HTTPException` (`200`) | 258,718 | **639,208** | **2.47x** |
-| CSRF + `POST` (`200`) | 277,612 | **654,942** | **2.36x** |
-| Custom Guard (`401` reject) | 348,948 | **742,665** | **2.13x** |
-| Async Auth Guard + Cookie (`200`) | 253,586 | **534,530** | **2.11x** |
+| CORS + SecureHeaders (`GET`) | 189,372 | **799,543** | **4.22x** |
+| CORS Preflight (`OPTIONS 204`) | 198,442 | **571,112** | **2.88x** |
+| Custom Guard + `HTTPException` (`200`) | 262,704 | **614,358** | **2.34x** |
+| CSRF + `POST` (`200`) | 295,597 | **677,761** | **2.29x** |
+| RequestId + `c.set`/`c.var` (`GET`) | 264,258 | **600,247** | **2.27x** |
+| Async Auth Guard + Cookie (`200`) | 256,206 | **544,761** | **2.13x** |
+| Custom Guard (`401` reject) | 355,158 | **716,449** | **2.02x** |
 
 ### Real HTTP Server (`Bun.serve()`, `bun run bench:http`, concurrency=32, 16,000 req/scenario)
 
