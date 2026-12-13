@@ -97,10 +97,11 @@ Handlers that only use statically analyzable `Context` operations are compiled d
 Official Hono middlewares are fused directly into the route's Zero-Context code path when their options are statically known:
 - `poweredBy()` — injects `X-Powered-By` directly into response headers.
 - `secureHeaders()` — merges static security headers directly into the response init object.
-- `cors()` — compiles origin matching, preflight `OPTIONS` responses, and `Access-Control-*` headers inline.
+- `cors()` — compiles static `origin` (wildcard, single string with zero-allocation dual `__HDR` fast path, or string array), `allowMethods`, `allowHeaders` (including `Access-Control-Request-Headers` reflection), `exposeHeaders`, `credentials`, `maxAge`, `Vary: Origin`, and `OPTIONS` `204` preflight responses inline.
 - `bearerAuth()` / `basicAuth()` — compiles `Authorization` header checks and `401 Unauthorized` short-circuits inline.
 - `csrf()` — eliminates CSRF checks completely on `GET`/`HEAD` routes at compile time, and inlines `Content-Type` / `Sec-Fetch-Site` / `Origin` `403 Forbidden` guards on state-changing routes.
 - `requestId()` — inlines incoming header validation / `crypto.randomUUID()` fallback, promotes `c.get("requestId")` & `c.var.requestId` to a local variable, and injects the response header directly.
+- Custom sync & async middlewares — fuses `c.set("key", expr)` → `c.get("key")`/`c.var.<key>` local variable promotion (with onion-model inner override), alpha-renamed local `const` bindings (including `await` expressions), standalone `await` statements, and early-return / `throw new HTTPException(...)` guards with exact outer `pre`/`post` header merging.
 - `@hono/zod-validator` (`zValidator('json' | 'query' | 'param' | 'header' | 'cookie', schema)`) — fuses input extraction (including malformed JSON `400` parity, `__pyris_query_obj`, and `__pyris_cookies_obj`), `schema.safeParseAsync(...)`, `c.req.valid(...)` binding, and outer middleware header merging directly into the Zero-Context async handler.
 - `hono/http-exception` (`throw new HTTPException(status, { message? })`) — lowers conditional and top-level throws directly into Zero-Context `new Response(...)` early returns when no custom `app.onError` is registered.
 

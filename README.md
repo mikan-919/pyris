@@ -8,12 +8,12 @@ Pyris lets you write standard [Hono](https://hono.dev/) TypeScript/TSX/JavaScrip
 
 - **Drop-in Hono Compatibility**: Parses `import { Hono } from "hono"` (or `"pyris"`), transpiles TypeScript & `hono/jsx` via `oxc`, preserves exact onion-model middleware order, `HTTPException`, `notFound`, `onError`, `basePath`, cross-file `route()`, chained `new Hono().get(...).post(...)` RPC apps, `c.req.routePath`/`matchedRoutes`, and compound params (`:id{[0-9]+}`, `:type?`, `:name.:ext`, `*`).
 - **Ahead-of-Time Compiled Dispatch**:
-  - Static routes compile into O(1) `switch (pathname)` tables with **Zero-Context inlining** (including `async` handlers with `await c.req.json()`/`text()`, destructuring, and early returns) and **compile-time JSON pre-serialization** for constant `c.json(...)` literals.
+  - Static routes compile into O(1) `switch (pathname)` tables with **Zero-Context inlining** (including `async` handlers with `await c.req.json()`/`text()`, `c.env`, `c.executionCtx.waitUntil()`, standalone `await`, `hono/cookie`, `throw new HTTPException(...)`, and interleaved guards) and **compile-time JSON pre-serialization** for constant `c.json(...)` literals.
   - Dynamic routes compile into a zero-allocation `indexOf` + nested `switch` **Segment Trie** (O(depth), independent of route count).
-  - Official middleware AOT fusion folds `poweredBy()`, `secureHeaders({ ... })`, `cors()`, `bearerAuth()`, and `basicAuth()` directly into dispatch paths and prunes unused middleware imports.
+  - Official & custom middleware AOT fusion folds `poweredBy()`, `secureHeaders({ ... })`, `cors({ ... })` (including `OPTIONS` preflight & array origins), `bearerAuth()`, `basicAuth()`, `csrf()`, `requestId()`, `@hono/zod-validator` (`json`/`query`/`param`/`header`/`cookie`), and custom sync/async middlewares (`c.set` → `c.get`/`c.var` promotion, local `const` alpha-renaming, early-return & `HTTPException` guards) directly into Zero-Context dispatch and prunes unused imports.
   - Sync-first `fetch()` and sync-first middleware dispatch avoid `Promise` allocation on synchronous paths.
 - **JSX & `hono/html` AOT SSR Compiler**:
-  - Compiles `hono/jsx` trees, `jsxRenderer` layouts, `hono/html` tagged templates + `raw()`, conditionals, static `style` objects, `.map()` loops, `async` & multi-`const` components, and **transitive cross-file + barrel re-export components** into direct string concatenation with automatic XSS escaping and dead `hono/jsx/jsx-runtime` pruning.
+  - Compiles `hono/jsx` trees, `jsxRenderer` layouts, `hono/html` tagged templates + `raw()`, conditionals, early `if`-return branches, `<Comp {...props} />` spread props, static `style` objects, `.map()` & `.filter().map()` single-loop fusion, `async` & multi-`const` components, and **transitive cross-file + barrel re-export components** into direct string concatenation with automatic XSS escaping and dead `hono/jsx/jsx-runtime` pruning.
 - **Ultra-Small Output (Tree-Shaking + `oxc_minifier` + Source Maps)**: Static usage analysis strips unused `Context`/`HonoRequest` helpers automatically (emitting zero context runtime for trivial workers), `--minify` compresses output via `oxc_minifier` (< 1 KB for minimal Workers, ~4.7 KB / 1.82 KB gz for full JSX SSR apps), and `--sourcemap` emits Source Map v3 (`.js.map`) files.
 - **First-Class Vite & Bun Plugin Integration**: `pyris/vite` and `pyris/bun` invoke `pyris build --json --sourcemap` to forward Source Map v3 directly and register all resolved cross-file `app.route()` sub-apps & JSX/barrel files via `addWatchFile` / `watchFiles` for instant HMR rebuilds.
 - **Zero-Config CLI via npm**: Installing `pyris` provides the `pyris` CLI binary (`npx pyris` / `bunx pyris`) with automatic on-demand caching of the native prebuilt binary from GitHub Releases.
@@ -43,6 +43,17 @@ Both Hono and Pyris run the exact same TypeScript source with full status/body p
 | Last route (`res_99`) | 950,379 | **2,813,473** | **2.96x** |
 | Deep nested (`org_19`) | 756,649 | **1,749,180** | **2.31x** |
 | 404 Not Found | 883,206 | **3,285,172** | **3.72x** |
+
+### Middleware Pipeline Fusion (`benchmarks/bench-middleware.ts`, `bun run bench:mw`, 100,000 req/scenario)
+
+| Scenario | Hono v5 (ops/s) | Pyris AOT (ops/s) | Speedup |
+|---|---:|---:|---:|
+| CORS + SecureHeaders (`GET`) | 194,489 | **764,077** | **3.93x** |
+| RequestId + `c.set`/`c.var` (`GET`) | 247,245 | **612,380** | **2.48x** |
+| Custom Guard + `HTTPException` (`200`) | 258,718 | **639,208** | **2.47x** |
+| CSRF + `POST` (`200`) | 277,612 | **654,942** | **2.36x** |
+| Custom Guard (`401` reject) | 348,948 | **742,665** | **2.13x** |
+| Async Auth Guard + Cookie (`200`) | 253,586 | **534,530** | **2.11x** |
 
 ### Real HTTP Server (`Bun.serve()`, `bun run bench:http`, concurrency=32, 16,000 req/scenario)
 
