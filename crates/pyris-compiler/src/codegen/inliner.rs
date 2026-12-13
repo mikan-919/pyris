@@ -251,13 +251,19 @@ pub(super) struct EarlyReturn {
 }
 
 #[derive(Debug, Clone)]
+pub(super) enum InlinedStep {
+    Stmt(String),
+    EarlyReturn(EarlyReturn),
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct InlineResponse {
     pub(super) kind: InlineKind,
     pub(super) body_expr: String,
     pub(super) status: u16,
     pub(super) extra_headers: Vec<(String, String)>,
     pub(super) preamble: Vec<String>,
-    pub(super) early_returns: Vec<EarlyReturn>,
+    pub(super) steps: Vec<InlinedStep>,
     pub(super) has_user_call: bool,
     pub(super) is_async: bool,
 }
@@ -483,6 +489,102 @@ fn render_preamble_items(items: Vec<PreambleItem>) -> Vec<String> {
         .collect()
 }
 
+/// Round 20: Lower `new HTTPException(status?, { message? })` (from `hono/http-exception`)
+/// directly to a Zero-Context `new Response(message, { status })` when no custom `app.onError`
+/// is registered. Bails out if `res` option is provided or options contain unsupported properties.
+fn parse_http_exception_throw<'a>(
+    arg: &'a oxc_ast::ast::Expression<'a>,
+    ctx: InlineCtx<'_>,
+    wrapped: &str,
+    has_user_call: &mut bool,
+) -> Option<InlineResponse> {
+    use oxc_ast::ast::{Expression, ObjectPropertyKind, PropertyKey};
+    let Expression::NewExpression(ne) = arg else {
+        return None;
+    };
+    let Expression::Identifier(callee_id) = &ne.callee else {
+        return None;
+    };
+    if !ctx
+        .official_mw
+        .is_some_and(|m| m.http_exception.contains(callee_id.name.as_str()))
+    {
+        return None;
+    }
+    if ne.arguments.len() > 2 {
+        return None;
+    }
+    let status = if ne.arguments.is_empty() {
+        500
+    } else {
+        parse_static_status_arg(&ne.arguments[0])?
+    };
+    let mut body_expr = "\"\"".to_string();
+    if ne.arguments.len() == 2 {
+        let Some(Expression::ObjectExpression(obj)) = ne.arguments[1].as_expression() else {
+            return None;
+        };
+        for prop in &obj.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                return None;
+            };
+            let key = match &p.key {
+                PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                    s.value.as_str()?
+                }
+                _ => return None,
+            };
+            match key {
+                "message" => match &p.value {
+                    Expression::StringLiteral(s) => {
+                        let raw = s.value.as_str()?;
+                        body_expr = format!("{raw:?}");
+                    }
+                    other => {
+                        let mut reps = Vec::new();
+                        if !collect_ctx_replacements(other, ctx, &mut reps, has_user_call) {
+                            return None;
+                        }
+                        let rewritten = inline_fast_decode_calls(&apply_span_replacements(
+                            wrapped,
+                            other.span(),
+                            reps,
+                        )?);
+                        body_expr = format!("(({rewritten}) ?? \"\")");
+                    }
+                },
+                "cause" => {
+                    // `cause` does not affect HTTPException.getResponse(); allow only pure
+                    // literals/identifiers so dropping it cannot skip side effects.
+                    if !matches!(
+                        &p.value,
+                        Expression::Identifier(_)
+                            | Expression::StringLiteral(_)
+                            | Expression::NumericLiteral(_)
+                            | Expression::BooleanLiteral(_)
+                            | Expression::NullLiteral(_)
+                    ) {
+                        return None;
+                    }
+                }
+                // `res` or unknown options fall back to runtime HTTPException
+                _ => return None,
+            }
+        }
+    }
+    Some(InlineResponse {
+        kind: InlineKind::Text,
+        body_expr,
+        status,
+        extra_headers: Vec::new(),
+        preamble: Vec::new(),
+        steps: Vec::new(),
+        has_user_call: *has_user_call,
+        is_async: false,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_inline_return_expr<'a>(
     ret_expr: &'a oxc_ast::ast::Expression<'a>,
@@ -537,7 +639,7 @@ fn parse_inline_return_expr<'a>(
                 status,
                 extra_headers,
                 preamble: Vec::new(),
-                early_returns: Vec::new(),
+                steps: Vec::new(),
                 has_user_call: *has_user_call,
                 is_async: false,
             });
@@ -594,7 +696,7 @@ fn parse_inline_return_expr<'a>(
             status,
             extra_headers,
             preamble: Vec::new(),
-            early_returns: Vec::new(),
+            steps: Vec::new(),
             has_user_call: *has_user_call,
             is_async: false,
         });
@@ -638,7 +740,7 @@ fn parse_inline_return_expr<'a>(
                     status,
                     extra_headers,
                     preamble: Vec::new(),
-                    early_returns: Vec::new(),
+                    steps: Vec::new(),
                     has_user_call: *has_user_call,
                     is_async: false,
                 });
@@ -668,7 +770,7 @@ fn parse_inline_return_expr<'a>(
             status,
             extra_headers: Vec::new(),
             preamble,
-            early_returns: Vec::new(),
+            steps: Vec::new(),
             has_user_call: *has_user_call,
             is_async: false,
         });
@@ -718,7 +820,7 @@ fn parse_inline_return_expr<'a>(
             status,
             extra_headers,
             preamble,
-            early_returns: Vec::new(),
+            steps: Vec::new(),
             has_user_call: *has_user_call,
             is_async: false,
         }),
@@ -743,7 +845,7 @@ fn parse_inline_return_expr<'a>(
                 status,
                 extra_headers,
                 preamble,
-                early_returns: Vec::new(),
+                steps: Vec::new(),
                 has_user_call: *has_user_call,
                 is_async: false,
             })
@@ -808,7 +910,7 @@ fn parse_inline_return_expr<'a>(
                     status,
                     extra_headers,
                     preamble,
-                    early_returns: Vec::new(),
+                    steps: Vec::new(),
                     has_user_call: user_call,
                     is_async: fused.is_async,
                 });
@@ -822,7 +924,7 @@ fn parse_inline_return_expr<'a>(
                     status,
                     extra_headers,
                     preamble,
-                    early_returns: Vec::new(),
+                    steps: Vec::new(),
                     has_user_call: user_call,
                     is_async: compiled.is_async,
                 });
@@ -841,7 +943,7 @@ fn parse_inline_return_expr<'a>(
                     status,
                     extra_headers,
                     preamble,
-                    early_returns: Vec::new(),
+                    steps: Vec::new(),
                     has_user_call: *has_user_call,
                     is_async: false,
                 })
@@ -939,22 +1041,24 @@ pub(super) fn try_inline_dynamic_parts_full(
     let mut preamble_items: Vec<PreambleItem> = Vec::new();
     let mut pre_status: Option<u16> = None;
     let mut extra_headers: Vec<(String, String)> = Vec::new();
-    let mut early_returns: Vec<EarlyReturn> = Vec::new();
+    let mut steps: Vec<InlinedStep> = Vec::new();
 
-    let ret_expr = if let Some(e) = arrow_expr_opt {
-        e
+    let mut final_throw_res: Option<InlineResponse> = None;
+    let ret_expr_opt = if let Some(e) = arrow_expr_opt {
+        Some(e)
     } else if let Some(body) = func_body_opt {
         if body.statements.is_empty() {
             return None;
         }
-        // Optimization 15, 21 & 43 + Round 13 + Round 16 + Round 18: Support leading `const x = <safe_expr>;`
-        // (including destructuring patterns), `await <safe_expr>;`, `c.executionCtx.waitUntil(...)`,
-        // `c.status(N);`, `c.header("k", "v");`, `setCookie(c, ...)` / `deleteCookie(c, ...)`,
-        // and early-return `if (<cond>) return c.xxx(...);`
+        // Optimization 15, 21 & 43 + Round 13 + Round 16 + Round 18 + Round 20:
+        // Support interleaved `const x = <safe_expr>;` (including destructuring patterns),
+        // `await <safe_expr>;`, `c.executionCtx.waitUntil(...)`, `c.status(N);`, `c.header("k", "v");`,
+        // `setCookie(c, ...)` / `deleteCookie(c, ...)`, early-return `if (<cond>) return c.xxx(...);`,
+        // and `if (<cond>) throw new HTTPException(...);`
         for stmt in &body.statements[..body.statements.len() - 1] {
             match stmt {
                 Statement::VariableDeclaration(vd) => {
-                    if vd.kind != VariableDeclarationKind::Const || !early_returns.is_empty() {
+                    if vd.kind != VariableDeclarationKind::Const {
                         return None;
                     }
                     for decl in &vd.declarations {
@@ -975,15 +1079,22 @@ pub(super) fn try_inline_dynamic_parts_full(
                         }
                         let rewritten_init =
                             apply_span_replacements(&wrapped, init_expr.span(), reps)?;
-                        preamble_items.push(PreambleItem::Const {
-                            lhs: lhs_src.to_string(),
-                            init: rewritten_init,
-                        });
+                        if steps.is_empty() {
+                            preamble_items.push(PreambleItem::Const {
+                                lhs: lhs_src.to_string(),
+                                init: rewritten_init,
+                            });
+                        } else {
+                            steps.push(InlinedStep::Stmt(format!(
+                                "const {lhs_src} = {};",
+                                inline_fast_decode_calls(&rewritten_init)
+                            )));
+                        }
                     }
                 }
                 Statement::ExpressionStatement(es) => {
-                    // Round 18: Standalone `await <safe_expr>;` in async handlers (e.g. `await c.env.KV.put(...)`)
-                    if is_async && early_returns.is_empty() {
+                    // Round 18 & 20: Standalone `await <safe_expr>;` in async handlers (e.g. `await c.env.KV.put(...)`)
+                    if is_async {
                         if let Expression::AwaitExpression(_) = &es.expression {
                             let mut reps = Vec::new();
                             if !collect_ctx_replacements(
@@ -996,7 +1107,14 @@ pub(super) fn try_inline_dynamic_parts_full(
                             }
                             let rewritten =
                                 apply_span_replacements(&wrapped, es.expression.span(), reps)?;
-                            preamble_items.push(PreambleItem::Stmt(rewritten));
+                            if steps.is_empty() {
+                                preamble_items.push(PreambleItem::Stmt(rewritten));
+                            } else {
+                                steps.push(InlinedStep::Stmt(format!(
+                                    "{};",
+                                    inline_fast_decode_calls(&rewritten)
+                                )));
+                            }
                             continue;
                         }
                     }
@@ -1053,13 +1171,11 @@ pub(super) fn try_inline_dynamic_parts_full(
                     let Expression::StaticMemberExpression(mem) = &call.callee else {
                         return None;
                     };
-                    // Round 18: Zero-context `c.executionCtx.waitUntil(...)` / `passThroughOnException()`
-                    if early_returns.is_empty()
-                        && matches!(
-                            mem.property.name.as_str(),
-                            "waitUntil" | "passThroughOnException"
-                        )
-                    {
+                    // Round 18 & 20: Zero-context `c.executionCtx.waitUntil(...)` / `passThroughOnException()`
+                    if matches!(
+                        mem.property.name.as_str(),
+                        "waitUntil" | "passThroughOnException"
+                    ) {
                         if let Expression::StaticMemberExpression(inner) = &mem.object {
                             if inner.property.name.as_str() == "executionCtx"
                                 && matches!(&inner.object, Expression::Identifier(id) if id.name.as_str() == c_name)
@@ -1078,7 +1194,14 @@ pub(super) fn try_inline_dynamic_parts_full(
                                     es.expression.span(),
                                     reps,
                                 )?;
-                                preamble_items.push(PreambleItem::Stmt(rewritten));
+                                if steps.is_empty() {
+                                    preamble_items.push(PreambleItem::Stmt(rewritten));
+                                } else {
+                                    steps.push(InlinedStep::Stmt(format!(
+                                        "{};",
+                                        inline_fast_decode_calls(&rewritten)
+                                    )));
+                                }
                                 continue;
                             }
                         }
@@ -1112,17 +1235,12 @@ pub(super) fn try_inline_dynamic_parts_full(
                         _ => return None,
                     }
                 }
-                // Optimization 43: Early-return `if (<safe_cond>) return c.xxx(...)`
+                // Optimization 43 + Round 20: Early-return `if (<safe_cond>) return c.xxx(...)`
+                // or `if (<safe_cond>) throw new HTTPException(...)`
                 Statement::IfStatement(if_stmt) if if_stmt.alternate.is_none() => {
-                    let er_expr = match &if_stmt.consequent {
-                        Statement::ReturnStatement(rs) => rs.argument.as_ref()?,
-                        Statement::BlockStatement(blk) if blk.body.len() == 1 => {
-                            let Statement::ReturnStatement(rs) = &blk.body[0] else {
-                                return None;
-                            };
-                            rs.argument.as_ref()?
-                        }
-                        _ => return None,
+                    let branch_stmt = match &if_stmt.consequent {
+                        Statement::BlockStatement(blk) if blk.body.len() == 1 => &blk.body[0],
+                        other => other,
                     };
                     let mut cond_reps = Vec::new();
                     if !collect_ctx_replacements(
@@ -1138,57 +1256,100 @@ pub(super) fn try_inline_dynamic_parts_full(
                         if_stmt.test.span(),
                         cond_reps,
                     )?);
-                    let er_res = parse_inline_return_expr(
-                        er_expr,
-                        ctx,
-                        &wrapped,
-                        pre_status,
-                        extra_headers.clone(),
-                        Vec::new(),
-                        &mut has_user_call,
-                        jsx_ctx,
-                        renderer_mw,
-                        false,
-                    )?;
-                    if matches!(er_res.kind, InlineKind::RedirectDynamic) {
-                        return None;
+                    let er_res = match branch_stmt {
+                        Statement::ReturnStatement(rs) => {
+                            let er_expr = rs.argument.as_ref()?;
+                            let r = parse_inline_return_expr(
+                                er_expr,
+                                ctx,
+                                &wrapped,
+                                pre_status,
+                                extra_headers.clone(),
+                                Vec::new(),
+                                &mut has_user_call,
+                                jsx_ctx,
+                                renderer_mw,
+                                false,
+                            )?;
+                            if matches!(r.kind, InlineKind::RedirectDynamic) {
+                                return None;
+                            }
+                            r
+                        }
+                        Statement::ThrowStatement(ts) => {
+                            parse_http_exception_throw(
+                                &ts.argument,
+                                ctx,
+                                &wrapped,
+                                &mut has_user_call,
+                            )?
+                        }
+                        _ => return None,
+                    };
+                    if steps.is_empty() && !preamble_items.is_empty() {
+                        for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
+                            steps.push(InlinedStep::Stmt(s));
+                        }
                     }
-                    early_returns.push(EarlyReturn {
+                    steps.push(InlinedStep::EarlyReturn(EarlyReturn {
                         cond: cond_js,
                         res: er_res,
-                    });
+                    }));
                 }
                 _ => return None,
             }
         }
         match body.statements.last()? {
-            Statement::ExpressionStatement(es) if body.statements.len() == 1 => &es.expression,
-            Statement::ReturnStatement(rs) => rs.argument.as_ref()?,
+            Statement::ExpressionStatement(es) if body.statements.len() == 1 => Some(&es.expression),
+            Statement::ReturnStatement(rs) => Some(rs.argument.as_ref()?),
+            Statement::ThrowStatement(ts) => {
+                final_throw_res = Some(parse_http_exception_throw(
+                    &ts.argument,
+                    ctx,
+                    &wrapped,
+                    &mut has_user_call,
+                )?);
+                None
+            }
             _ => return None,
         }
     } else {
         return None;
     };
 
-    let has_early_returns = !early_returns.is_empty();
-    let mut res = parse_inline_return_expr(
-        ret_expr,
-        ctx,
-        &wrapped,
-        pre_status,
-        extra_headers,
-        preamble_items,
-        &mut has_user_call,
-        jsx_ctx,
-        renderer_mw,
-        has_early_returns,
-    )?;
-    let er_has_user = early_returns.iter().any(|e| e.res.has_user_call);
-    let er_is_async = early_returns.iter().any(|e| e.res.is_async);
-    res.early_returns = early_returns;
+    let has_steps = !steps.is_empty();
+    let mut res = if let Some(mut throw_res) = final_throw_res {
+        if !preamble_items.is_empty() {
+            throw_res.preamble = render_preamble_items(preamble_items);
+        }
+        throw_res
+    } else {
+        let ret_expr = ret_expr_opt?;
+        parse_inline_return_expr(
+            ret_expr,
+            ctx,
+            &wrapped,
+            pre_status,
+            extra_headers,
+            preamble_items,
+            &mut has_user_call,
+            jsx_ctx,
+            renderer_mw,
+            has_steps,
+        )?
+    };
+    let er_has_user = steps.iter().any(|s| match s {
+        InlinedStep::EarlyReturn(e) => e.res.has_user_call,
+        InlinedStep::Stmt(_) => false,
+    });
+    let er_is_async = steps.iter().any(|s| match s {
+        InlinedStep::EarlyReturn(e) => e.res.is_async,
+        InlinedStep::Stmt(_) => false,
+    });
+    res.steps = steps;
     res.has_user_call = res.has_user_call || er_has_user;
     res.is_async = is_async || res.is_async || er_is_async;
-    if res.early_returns.is_empty() && matches!(res.kind, InlineKind::Html | InlineKind::Text | InlineKind::Json) {
+    if res.steps.is_empty() && matches!(res.kind, InlineKind::Html | InlineKind::Text | InlineKind::Json) {
         optimize_inlined_body(&mut res.body_expr, &mut res.preamble);
     }
     Some(res)

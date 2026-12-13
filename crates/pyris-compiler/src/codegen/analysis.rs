@@ -13,7 +13,7 @@ use crate::trie::{InlineCharClass, TrieParam, is_safe_raw_regex, match_inline_ch
 
 use super::build_route_chain;
 use super::dispatch::try_inline_chain;
-use super::inliner::{InlineKind, InlineResponse, try_inline_dynamic_parts_with_jsx};
+use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_with_jsx};
 use super::middleware_fusion::{
     OfficialMwBindings, collect_official_mw_bindings, extract_static_header_middleware,
     is_prunable_official_mw_import,
@@ -328,21 +328,29 @@ pub(super) fn analyze_runtime_features(
                 }
             }
             let mut all_expr = format!("{} {}", inlined.preamble.join(" "), inlined.body_expr);
-            for er in &inlined.early_returns {
-                if static_mws.is_empty()
-                    && er.res.status == 200
-                    && er.res.extra_headers.is_empty()
-                {
-                    match er.res.kind {
-                        InlineKind::Json => needs_json_const = true,
-                        InlineKind::Html => needs_html_const = true,
-                        _ => {}
+            for step in &inlined.steps {
+                match step {
+                    InlinedStep::Stmt(s) => {
+                        all_expr.push(' ');
+                        all_expr.push_str(s);
+                    }
+                    InlinedStep::EarlyReturn(er) => {
+                        if static_mws.is_empty()
+                            && er.res.status == 200
+                            && er.res.extra_headers.is_empty()
+                        {
+                            match er.res.kind {
+                                InlineKind::Json => needs_json_const = true,
+                                InlineKind::Html => needs_html_const = true,
+                                _ => {}
+                            }
+                        }
+                        all_expr.push(' ');
+                        all_expr.push_str(&er.cond);
+                        all_expr.push(' ');
+                        all_expr.push_str(&er.res.body_expr);
                     }
                 }
-                all_expr.push(' ');
-                all_expr.push_str(&er.cond);
-                all_expr.push(' ');
-                all_expr.push_str(&er.res.body_expr);
             }
             if all_expr.contains("__pyris_decode(") {
                 needs_decode_inline = true;

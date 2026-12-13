@@ -71,4 +71,29 @@ describe("Pyris Step 1: Real-world Hono API compatibility", () => {
     const miss = await app.request("/items/item-abc");
     expect(miss.status).toBe(404);
   });
+
+  test("Round 20: Zero-Context HTTPException & interleaved async guards + import pruning", async () => {
+    const unauth = await app.request("/guarded/42");
+    expect(unauth.status).toBe(401);
+    expect(await unauth.text()).toBe("Unauthorized");
+
+    const notFound = await app.request("/guarded/99", {
+      headers: { "x-api-key": "k-1" },
+    });
+    expect(notFound.status).toBe(404);
+    expect(await notFound.text()).toBe("Item 99 not found");
+
+    const ok = await app.request("/guarded/42", {
+      headers: { "x-api-key": "k-1" },
+    });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ token: "k-1", item: "found-42" });
+
+    const teapot = await app.request("/teapot");
+    expect(teapot.status).toBe(418);
+    expect(await teapot.text()).toBe("Teapot");
+
+    const compiled = await Bun.file(new URL("./dist/hono-api.js", import.meta.url)).text();
+    expect(compiled).not.toContain("hono/http-exception");
+  });
 });

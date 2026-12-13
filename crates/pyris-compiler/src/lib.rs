@@ -882,4 +882,77 @@ export default app;
         assert!(out.code.contains("(it).active"), "code:\n{}", out.code);
         assert!(out.code.contains("for (let __i0 = 0"), "code:\n{}", out.code);
     }
+
+    #[test]
+    fn round20_http_exception_zero_context_and_interleaved_guards() {
+        let src = r#"
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono();
+app.use("*", poweredBy());
+
+app.get("/secret/:id", async (c) => {
+  const token = c.req.header("x-token");
+  if (!token) throw new HTTPException(401, { message: "Missing token" });
+  const id = c.req.param("id");
+  const item = await c.env.KV.get(id);
+  if (!item) throw new HTTPException(404, { message: `Missing ${id}` });
+  await c.env.KV.put(`seen:${id}`, token);
+  return c.json({ id, item });
+});
+
+app.get("/teapot", (c) => {
+  throw new HTTPException(418, { message: "I'm a teapot" });
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "app.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("class __PyrisContext"),
+            "expected Zero-Context output:\n{}",
+            out.code
+        );
+        assert!(
+            !out.code.contains("hono/http-exception"),
+            "expected HTTPException import pruned:\n{}",
+            out.code
+        );
+        assert!(
+            !out.code.contains("hono/powered-by"),
+            "expected poweredBy import pruned:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("\"Missing token\""),
+            "expected inlined 401 HTTPException:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("\"I'm a teapot\""),
+            "expected inlined 418 HTTPException:\n{}",
+            out.code
+        );
+
+        // When app.onError IS registered, HTTPException must NOT be inlined so onError still runs
+        let with_on_error = r#"
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+
+const app = new Hono();
+app.onError((err, c) => c.json({ caught: err.message }, 500));
+app.get("/boom", () => {
+  throw new HTTPException(403, { message: "Denied" });
+});
+export default app;
+"#;
+        let out2 = compile_source(with_on_error, "app.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out2.code.contains("hono/http-exception"),
+            "expected HTTPException kept when app.onError is present:\n{}",
+            out2.code
+        );
+    }
 }

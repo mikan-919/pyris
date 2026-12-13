@@ -41,6 +41,7 @@ pub(super) struct OfficialMwBindings {
     pub(super) cookie_get: HashSet<String>,
     pub(super) cookie_set: HashSet<String>,
     pub(super) cookie_delete: HashSet<String>,
+    pub(super) http_exception: HashSet<String>,
 }
 
 fn encode_base64(input: &[u8]) -> String {
@@ -88,6 +89,7 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/bearer-auth"
             | "hono/basic-auth"
             | "hono/cookie"
+            | "hono/http-exception"
             | "@hono/zod-validator"
     ) {
         return false;
@@ -211,6 +213,11 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                     && app.on_error.is_none()
                 {
                     out.zod_validator.insert(local);
+                } else if src == "hono/http-exception"
+                    && imported == "HTTPException"
+                    && app.on_error.is_none()
+                {
+                    out.http_exception.insert(local);
                 } else if src == "hono/cookie" {
                     if imported == "getCookie" {
                         out.cookie_get.insert(local);

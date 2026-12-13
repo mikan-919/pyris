@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { validator } from "hono/validator";
 import { getCookie, setCookie, deleteCookie } from "hono/cookie";
+import { HTTPException } from "hono/http-exception";
 
 const app = new Hono();
 
@@ -48,6 +49,19 @@ app.get("/files/:name.:ext", (c) => {
 
 app.get("/items/item-:id{[0-9]+}", (c) => {
   return c.json({ itemId: Number(c.req.param("id")) });
+});
+
+app.get("/guarded/:id", async (c) => {
+  const token = c.req.header("x-api-key");
+  if (!token) throw new HTTPException(401, { message: "Unauthorized" });
+  const id = c.req.param("id");
+  const valid = await Promise.resolve(id === "42" ? "found-42" : null);
+  if (!valid) throw new HTTPException(404, { message: `Item ${id} not found` });
+  return c.json({ token, item: valid });
+});
+
+app.get("/teapot", () => {
+  throw new HTTPException(418, { message: "Teapot" });
 });
 
 export default app;

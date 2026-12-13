@@ -8,7 +8,7 @@ use crate::trie::{TrieNode, TrieParam, TrieRoute, emit_params, emit_trie};
 
 use super::{ChainPool, FusedHeaderPool, build_route_chain};
 use super::analysis::{RuntimeFeatures, can_fuse_404_middlewares, can_inline_not_found, can_inline_on_error};
-use super::inliner::{InlineKind, InlineResponse, try_inline_dynamic_parts_full};
+use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_full};
 use super::middleware_fusion::{
     OfficialMwBindings, StaticHeaderMw, collect_official_mw_bindings,
     extract_static_header_middleware, fuse_static_mws_headers,
@@ -400,12 +400,18 @@ fn emit_inlined_response_with_mws(
         }
     }
 
-    let mut early_stmts = Vec::with_capacity(inlined.early_returns.len());
-    for er in &inlined.early_returns {
-        let Some(er_ret) = build_inlined_return_stmt(&er.res, mws, head_aware, header_pool) else {
-            return false;
-        };
-        early_stmts.push(format!("if ({}) {er_ret}", er.cond));
+    let mut step_stmts = Vec::with_capacity(inlined.steps.len());
+    for step in &inlined.steps {
+        match step {
+            InlinedStep::Stmt(s) => step_stmts.push(s.clone()),
+            InlinedStep::EarlyReturn(er) => {
+                let Some(er_ret) = build_inlined_return_stmt(&er.res, mws, head_aware, header_pool)
+                else {
+                    return false;
+                };
+                step_stmts.push(format!("if ({}) {er_ret}", er.cond));
+            }
+        }
     }
 
     let Some(ret_stmt) = build_inlined_return_stmt(inlined, mws, head_aware, header_pool) else {
@@ -415,8 +421,8 @@ fn emit_inlined_response_with_mws(
     if inlined.is_async {
         let mut inner = Vec::new();
         inner.extend(async_guards);
+        inner.extend(step_stmts);
         inner.extend(inlined.preamble.iter().cloned());
-        inner.extend(early_stmts);
         inner.push(ret_stmt);
         let async_ret = format!(
             "return (async () => {{ try {{ {} }} catch (err) {{ {async_catch} }} }})();",
@@ -429,13 +435,13 @@ fn emit_inlined_response_with_mws(
             parts.push(async_ret);
             out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
         }
-    } else if auth_guards.is_empty() && inlined.preamble.is_empty() && early_stmts.is_empty() {
+    } else if auth_guards.is_empty() && step_stmts.is_empty() && inlined.preamble.is_empty() {
         out.push_str(&format!("{indent}{ret_stmt}\n"));
     } else {
         let mut parts = Vec::new();
         parts.extend(auth_guards);
+        parts.extend(step_stmts);
         parts.extend(inlined.preamble.iter().cloned());
-        parts.extend(early_stmts);
         parts.push(ret_stmt);
         out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
     }
