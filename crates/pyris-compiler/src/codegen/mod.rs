@@ -365,7 +365,7 @@ impl FusedHeaderPool {
                     .map(|(k, v)| format!("{k:?}: {v:?}"))
                     .collect();
                 out.push_str(&format!(
-                    "const __HDR_{idx} = {{ status: {status}, headers: {{ {} }} }};\n",
+                    "const __HDR_{idx} = {{ status: {status}, headers: new Headers({{ {} }}) }};\n",
                     pairs.join(", ")
                 ));
             }

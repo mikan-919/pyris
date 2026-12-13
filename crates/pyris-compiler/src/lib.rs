@@ -1055,7 +1055,7 @@ export default app;
             out.code
         );
         assert!(
-            out.code.contains("\"x-trace-id\": __pyris_req_id"),
+            out.code.contains("__ch.set(\"x-trace-id\", __pyris_req_id)"),
             "expected dynamic x-trace-id header:\n{}",
             out.code
         );
@@ -1478,6 +1478,39 @@ export default app;
         assert!(
             out.code.contains("if (pathname === \"/async-auth\" || pathname.startsWith(\"/async-auth/\")) return (async () => {"),
             "expected scoped async 404 guard IIFE:\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn round31_prebuilt_headers_and_dynamic_clone() {
+        let src = r#"
+import { Hono } from "hono";
+import { secureHeaders } from "hono/secure-headers";
+import { requestId } from "hono/request-id";
+
+const app = new Hono();
+app.get("/json", (c) => c.json({ ok: true }));
+app.use("/sec/*", secureHeaders());
+app.use("/sec/*", requestId());
+app.get("/sec/info", (c) => c.json({ id: c.get("requestId") }));
+
+export default app;
+"#;
+        let out = compile_source(src, "app.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out.code.contains("const __JSON_200 = { status: 200, headers: new Headers("),
+            "expected prebuilt Headers in __JSON_200:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("const __HDR_0 = { status: 200, headers: new Headers("),
+            "expected prebuilt Headers in __HDR_0:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("new Headers(__HDR_0.headers)"),
+            "expected dynamic header route to clone prebuilt __HDR_0.headers:\n{}",
             out.code
         );
     }

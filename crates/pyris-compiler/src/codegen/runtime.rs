@@ -9,10 +9,10 @@ pub(super) fn emit_runtime(out: &mut String, f: &RuntimeFeatures) {
         out.push_str("const __pyris_noop_next = () => {};\n");
     }
     if f.needs_json_const {
-        out.push_str("const __JSON_200 = { status: 200, headers: { \"content-type\": \"application/json; charset=UTF-8\" } };\n");
+        out.push_str("const __JSON_200 = { status: 200, headers: new Headers({ \"content-type\": \"application/json; charset=UTF-8\" }) };\n");
     }
     if f.needs_html_const {
-        out.push_str("const __HTML_200 = { status: 200, headers: { \"content-type\": \"text/html; charset=UTF-8\" } };\n");
+        out.push_str("const __HTML_200 = { status: 200, headers: new Headers({ \"content-type\": \"text/html; charset=UTF-8\" }) };\n");
     }
 
     if f.req_param {

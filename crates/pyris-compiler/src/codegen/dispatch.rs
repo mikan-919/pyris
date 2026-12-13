@@ -99,14 +99,8 @@ fn emit_cors_preflight_return(
                     .map(|s| format!("__co === {s:?}"))
                     .collect::<Vec<_>>()
                     .join(" || ");
-                let mut entries: Vec<String> = base
-                    .iter()
-                    .map(|(k, v)| format!("{k:?}: {v:?}"))
-                    .collect();
-                entries.push("\"access-control-allow-origin\": __co".to_string());
                 format!(
-                    "((__co) => new Response(null, ({cond}) ? {{ status: 204, headers: {{ {} }} }} : __HDR_{idx_no}))(request.headers.get(\"origin\"))",
-                    entries.join(", ")
+                    "((__co) => {{ if (!({cond})) return new Response(null, __HDR_{idx_no}); const __ch = new Headers(__HDR_{idx_no}.headers); __ch.set(\"access-control-allow-origin\", __co); return new Response(null, {{ status: 204, headers: __ch }}); }})(request.headers.get(\"origin\"))"
                 )
             }
         }
@@ -121,41 +115,26 @@ fn emit_cors_preflight_return(
     let fast_resp = build_no_req_hdrs_expr(header_pool);
     let mut with_rh = base.clone();
     append_vary_header(&mut with_rh, "Access-Control-Request-Headers");
-    let base_entries: Vec<String> = with_rh
-        .iter()
-        .map(|(k, v)| format!("{k:?}: {v:?}"))
-        .collect();
-    let rh_header_expr =
-        "\"access-control-allow-headers\": __rh.split(\",\").map((h) => h.trim()).join(\",\")";
+    let rh_val_expr = "__rh.split(\",\").map((h) => h.trim()).join(\",\")";
     let slow_body = match &cm.origin {
         CorsOrigin::Any => {
-            let mut entries = base_entries;
-            entries.push("\"access-control-allow-origin\": \"*\"".to_string());
-            entries.push(rh_header_expr.to_string());
+            with_rh.insert("access-control-allow-origin".to_string(), "*".to_string());
+            let idx = header_pool.intern(204, with_rh);
             format!(
-                "return new Response(null, {{ status: 204, headers: {{ {} }} }});",
-                entries.join(", ")
+                "const __ch = new Headers(__HDR_{idx}.headers); __ch.set(\"access-control-allow-headers\", {rh_val_expr}); return new Response(null, {{ status: 204, headers: __ch }});"
             )
         }
         CorsOrigin::Single(s) => {
-            let mut entries_no = base_entries.clone();
-            entries_no.push(rh_header_expr.to_string());
-            let mut entries_yes = base_entries;
-            entries_yes.push(format!("\"access-control-allow-origin\": {s:?}"));
-            entries_yes.push(rh_header_expr.to_string());
+            let idx = header_pool.intern(204, with_rh);
             format!(
-                "return new Response(null, {{ status: 204, headers: request.headers.get(\"origin\") === {s:?} ? {{ {} }} : {{ {} }} }});",
-                entries_yes.join(", "),
-                entries_no.join(", ")
+                "const __ch = new Headers(__HDR_{idx}.headers); if (request.headers.get(\"origin\") === {s:?}) __ch.set(\"access-control-allow-origin\", {s:?}); __ch.set(\"access-control-allow-headers\", {rh_val_expr}); return new Response(null, {{ status: 204, headers: __ch }});"
             )
         }
         CorsOrigin::List(list) => {
-            let mut entries_no = base_entries.clone();
-            entries_no.push(rh_header_expr.to_string());
+            let idx = header_pool.intern(204, with_rh);
             if list.is_empty() {
                 format!(
-                    "return new Response(null, {{ status: 204, headers: {{ {} }} }});",
-                    entries_no.join(", ")
+                    "const __ch = new Headers(__HDR_{idx}.headers); __ch.set(\"access-control-allow-headers\", {rh_val_expr}); return new Response(null, {{ status: 204, headers: __ch }});"
                 )
             } else {
                 let cond = list
@@ -163,13 +142,8 @@ fn emit_cors_preflight_return(
                     .map(|s| format!("__co === {s:?}"))
                     .collect::<Vec<_>>()
                     .join(" || ");
-                let mut entries_yes = base_entries;
-                entries_yes.push("\"access-control-allow-origin\": __co".to_string());
-                entries_yes.push(rh_header_expr.to_string());
                 format!(
-                    "const __co = request.headers.get(\"origin\"); return new Response(null, {{ status: 204, headers: ({cond}) ? {{ {} }} : {{ {} }} }});",
-                    entries_yes.join(", "),
-                    entries_no.join(", ")
+                    "const __co = request.headers.get(\"origin\"); const __ch = new Headers(__HDR_{idx}.headers); if ({cond}) __ch.set(\"access-control-allow-origin\", __co); __ch.set(\"access-control-allow-headers\", {rh_val_expr}); return new Response(null, {{ status: 204, headers: __ch }});"
                 )
             }
         }
@@ -692,10 +666,28 @@ fn build_inlined_return_stmt(
                         .join(" || "),
                     _ => "false".to_string(),
                 };
-                let mut base_entries: Vec<String> = headers
-                    .iter()
-                    .map(|(k, v)| format!("{k:?}: {v:?}"))
-                    .collect();
+                if !headers.is_empty() {
+                    let base_idx = header_pool.intern(status, headers);
+                    if let Some(req_id_key) = req_id_opt {
+                        let setup = format!(
+                            "const __co = request.headers.get(\"origin\"); const __ch = new Headers(__HDR_{base_idx}.headers); __ch.set({req_id_key:?}, __pyris_req_id); if ({cond}) __ch.set(\"access-control-allow-origin\", __co); const __h = {{ status: {status}, headers: __ch }};"
+                        );
+                        return Some(if head_aware && !is_null_body {
+                            format!("{{ {setup} return __isHead ? new Response(null, __h) : new Response({body_expr}, __h); }}")
+                        } else {
+                            format!("{{ {setup} return new Response({body_expr}, __h); }}")
+                        });
+                    }
+                    let setup = format!(
+                        "const __co = request.headers.get(\"origin\"); let __h = __HDR_{base_idx}; if ({cond}) {{ const __ch = new Headers(__HDR_{base_idx}.headers); __ch.set(\"access-control-allow-origin\", __co); __h = {{ status: {status}, headers: __ch }}; }}"
+                    );
+                    return Some(if head_aware && !is_null_body {
+                        format!("{{ {setup} return __isHead ? new Response(null, __h) : new Response({body_expr}, __h); }}")
+                    } else {
+                        format!("{{ {setup} return new Response({body_expr}, __h); }}")
+                    });
+                }
+                let mut base_entries: Vec<String> = Vec::new();
                 if let Some(req_id_key) = req_id_opt {
                     base_entries.push(format!("{req_id_key:?}: __pyris_req_id"));
                 }
@@ -726,12 +718,19 @@ fn build_inlined_return_stmt(
         }
     }
     if let Some(req_id_key) = dyn_req_id_hdr {
-        let mut entries: Vec<String> = headers
-            .iter()
-            .map(|(k, v)| format!("{k:?}: {v:?}"))
-            .collect();
-        entries.push(format!("{req_id_key:?}: __pyris_req_id"));
-        let init_expr = format!("{{ status: {status}, headers: {{ {} }} }}", entries.join(", "));
+        if !headers.is_empty() {
+            let base_idx = header_pool.intern(status, headers);
+            return Some(if head_aware && !is_null_body {
+                format!(
+                    "{{ const __ch = new Headers(__HDR_{base_idx}.headers); __ch.set({req_id_key:?}, __pyris_req_id); const __h = {{ status: {status}, headers: __ch }}; return __isHead ? new Response(null, __h) : new Response({body_expr}, __h); }}"
+                )
+            } else {
+                format!(
+                    "{{ const __ch = new Headers(__HDR_{base_idx}.headers); __ch.set({req_id_key:?}, __pyris_req_id); return new Response({body_expr}, {{ status: {status}, headers: __ch }}); }}"
+                )
+            });
+        }
+        let init_expr = format!("{{ status: {status}, headers: {{ {req_id_key:?}: __pyris_req_id }} }}");
         return Some(if head_aware && !is_null_body {
             format!("return __isHead ? new Response(null, {init_expr}) : new Response({body_expr}, {init_expr});")
         } else {
@@ -1993,14 +1992,9 @@ pub(super) fn emit_fetch_function(
                         Some("text/plain; charset=UTF-8"),
                     );
                     headers.remove(&hdr_key);
-                    let mut entries: Vec<String> = headers
-                        .iter()
-                        .map(|(k, v)| format!("{k:?}: {v:?}"))
-                        .collect();
-                    entries.push(format!("{hdr_key:?}: __pyris_req_id"));
+                    let base_idx = header_pool.intern(404, headers);
                     let body_blk = format!(
-                        "{{ {rid_stmt} return new Response(\"404 Not Found\", {{ status: 404, headers: {{ {} }} }}); }}",
-                        entries.join(", ")
+                        "{{ {rid_stmt} const __ch = new Headers(__HDR_{base_idx}.headers); __ch.set({hdr_key:?}, __pyris_req_id); return new Response(\"404 Not Found\", {{ status: 404, headers: __ch }}); }}"
                     );
                     if let Some(prefix) = rid_path.strip_suffix("/*") {
                         let prefix_slash = format!("{prefix}/");
@@ -2037,14 +2031,9 @@ pub(super) fn emit_fetch_function(
             let mut headers = fuse_static_mws_headers(&owned_hdr_mws, Some("text/plain; charset=UTF-8"));
             if let Some(hdr_key) = rid_hdr {
                 headers.remove(&hdr_key);
-                let mut entries: Vec<String> = headers
-                    .iter()
-                    .map(|(k, v)| format!("{k:?}: {v:?}"))
-                    .collect();
-                entries.push(format!("{hdr_key:?}: __pyris_req_id"));
+                let base_idx = header_pool.intern(404, headers);
                 out.push_str(&format!(
-                    "    return new Response(\"404 Not Found\", {{ status: 404, headers: {{ {} }} }});\n",
-                    entries.join(", ")
+                    "    {{ const __ch = new Headers(__HDR_{base_idx}.headers); __ch.set({hdr_key:?}, __pyris_req_id); return new Response(\"404 Not Found\", {{ status: 404, headers: __ch }}); }}\n"
                 ));
             } else if owned_hdr_mws.is_empty() {
                 out.push_str("    return new Response(\"404 Not Found\", __NOT_FOUND_404);\n");

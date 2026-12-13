@@ -164,7 +164,7 @@ describe("Pyris + Official Hono Built-in Middlewares", () => {
 
     const compiled = readFileSync(new URL("./dist/hono-middleware.js", import.meta.url), "utf8");
     expect(compiled).toContain("crypto.randomUUID()");
-    expect(compiled).toContain('"x-request-id": __pyris_req_id');
+    expect(compiled).toContain('__ch.set("x-request-id", __pyris_req_id)');
   });
 
   test("Round 23: custom c.set middleware fuses Zero-Context with c.get/c.var promotion & inner override", async () => {
