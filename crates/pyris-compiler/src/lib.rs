@@ -1280,8 +1280,8 @@ export default app;
             out.code
         );
         assert!(
-            out.code.contains("const __pyris_var_0 = __pyris_m0_user;"),
-            "expected c.set promoted from async local:\n{}",
+            out.code.contains("__pyris_jkv(\"\\\"user\\\":\", (__pyris_m0_user), \"\")"),
+            "expected c.set promoted directly from async local without redundant __pyris_var_0:\n{}",
             out.code
         );
         assert!(
@@ -1678,6 +1678,47 @@ export default app;
                 && out.code.contains("\\\"id\\\":\\\"\" + __pyris_req_id + \"\\\",\\\"kind\\\":\\\"\" + (typeof")
                 && !out.code.contains("catch (err)"),
             "expected __pyris_req_id + typeof to skip __pyris_jstr and pure .toUpperCase() JSX to skip try/catch:\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn round37_jsx_map_no_try_local_known_string_and_mw_alias_elision() {
+        let src = r#"
+import { Hono } from "hono";
+const ITEMS = [{ name: "a", active: true }];
+const app = new Hono();
+app.get("/list", (c) => c.html(<ul>{ITEMS.map((item, idx) => <li data-idx={idx}>{item.name}</li>)}</ul>));
+app.get("/kv/:key", async (c) => {
+  const key = c.req.param("key");
+  const value = await c.env.KV.get(key);
+  return c.json({ key, value });
+});
+app.put("/kv/:key", async (c) => {
+  const key = c.req.param("key");
+  const body = await c.req.text();
+  return c.json({ ok: true, key, body }, 201);
+});
+export default app;
+"#;
+        let out = compile_source(src, "r37.tsx", &CompileOptions::default()).unwrap();
+        // /list has no user function call -> no outer try/catch on __pyris_fetch
+        assert!(
+            !out.code.contains("} catch (err) {\n    return (err && typeof err.getResponse"),
+            "expected pure .map() JSX route not to force outer fetch try/catch:\n{}",
+            out.code
+        );
+        // GET /kv/:key uses Fast-JSON with __pyris_jstr(key) instead of JSON.stringify({ key, value })
+        assert!(
+            !out.code.contains("JSON.stringify({\n")
+                && out.code.contains("\"{\\\"key\\\":\" + __pyris_jstr(key)"),
+            "expected local `const key = c.req.param('key')` to enable Fast-JSON for {{ key, value }}:\n{}",
+            out.code
+        );
+        // PUT /kv/:key uses __pyris_jstr(key) and __pyris_jstr(body) without __pyris_jkv
+        assert!(
+            out.code.contains("\"{\\\"ok\\\":true,\\\"key\\\":\" + __pyris_jstr(key) + \",\\\"body\\\":\" + __pyris_jstr(body) + \"}\""),
+            "expected `await c.req.text()` local `body` and `key` to skip __pyris_jkv:\n{}",
             out.code
         );
     }

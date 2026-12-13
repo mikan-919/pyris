@@ -245,6 +245,19 @@ fn is_guaranteed_string_ast(
             is_guaranteed_string_ast(&cond.consequent, safe_raw_vars, known_string_vars)
                 && is_guaranteed_string_ast(&cond.alternate, safe_raw_vars, known_string_vars)
         }
+        Expression::AwaitExpression(aw) => {
+            matches!(
+                &aw.argument,
+                Expression::CallExpression(call)
+                    if call.arguments.is_empty()
+                        && matches!(
+                            &call.callee,
+                            Expression::StaticMemberExpression(mem)
+                                if mem.property.name.as_str() == "text"
+                                    && matches!(&mem.object, Expression::Identifier(id) if id.name.as_str() == "request")
+                        )
+            )
+        }
         _ => false,
     }
 }

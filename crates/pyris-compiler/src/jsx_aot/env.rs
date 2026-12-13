@@ -400,6 +400,14 @@ fn check_expr_has_user_call(expr: &Expression<'_>) -> bool {
         | Expression::Identifier(_) => false,
         Expression::ParenthesizedExpression(p) => check_expr_has_user_call(&p.expression),
         Expression::UnaryExpression(u) => check_expr_has_user_call(&u.argument),
+        Expression::StaticMemberExpression(mem) => check_expr_has_user_call(&mem.object),
+        Expression::ComputedMemberExpression(mem) => {
+            check_expr_has_user_call(&mem.object) || check_expr_has_user_call(&mem.expression)
+        }
+        Expression::ArrayExpression(arr) => arr
+            .elements
+            .iter()
+            .any(|el| el.as_expression().is_none_or(check_expr_has_user_call)),
         Expression::BinaryExpression(b) => {
             check_expr_has_user_call(&b.left) || check_expr_has_user_call(&b.right)
         }
@@ -413,6 +421,16 @@ fn check_expr_has_user_call(expr: &Expression<'_>) -> bool {
         }
         Expression::TemplateLiteral(t) => t.expressions.iter().any(check_expr_has_user_call),
         Expression::CallExpression(call) => {
+            if matches!(&call.callee, Expression::Identifier(id) if id.name.as_str() == "__pyris_hmap")
+            {
+                return call.arguments.iter().any(|a| match a.as_expression() {
+                    Some(Expression::ArrowFunctionExpression(arrow)) => {
+                        arrow.body.as_expression().is_none_or(check_expr_has_user_call)
+                    }
+                    Some(e) => check_expr_has_user_call(e),
+                    None => true,
+                });
+            }
             if let Expression::StaticMemberExpression(mem) = &call.callee {
                 if call.arguments.is_empty()
                     && matches!(

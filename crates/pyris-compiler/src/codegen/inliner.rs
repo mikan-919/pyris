@@ -1220,16 +1220,26 @@ pub(super) fn try_inline_dynamic_parts_full(
         _ => return None,
     };
 
-    let ctx = InlineCtx {
-        c_name,
-        params,
-        allow_await: is_async,
-        valid_targets,
-        promoted_vars,
-        known_string_vars,
-        local_renames: &[],
-        official_mw,
-    };
+    let mut local_known_strings: Vec<String> = known_string_vars.to_vec();
+    for p in params {
+        if p.expr.starts_with("__s") && p.expr[3..].bytes().all(|b| b.is_ascii_digit()) {
+            local_known_strings.push(p.expr.clone());
+        }
+    }
+    macro_rules! make_ctx {
+        () => {
+            InlineCtx {
+                c_name,
+                params,
+                allow_await: is_async,
+                valid_targets,
+                promoted_vars,
+                known_string_vars: &local_known_strings,
+                local_renames: &[],
+                official_mw,
+            }
+        };
+    }
 
     let mut has_user_call = false;
     let mut preamble_items: Vec<PreambleItem> = Vec::new();
@@ -1265,7 +1275,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                         let mut reps = Vec::new();
                         if !collect_ctx_replacements(
                             init_expr,
-                            ctx,
+                            make_ctx!(),
                             &mut reps,
                             &mut has_user_call,
                         ) {
@@ -1273,6 +1283,16 @@ pub(super) fn try_inline_dynamic_parts_full(
                         }
                         let rewritten_init =
                             apply_span_replacements(&wrapped, init_expr.span(), reps)?;
+                        if let BindingPattern::BindingIdentifier(id) = &decl.id {
+                            let known_set: HashSet<String> =
+                                local_known_strings.iter().cloned().collect();
+                            if super::json_aot::is_guaranteed_string_expr(
+                                &rewritten_init,
+                                &known_set,
+                            ) {
+                                local_known_strings.push(id.name.to_string());
+                            }
+                        }
                         if steps.is_empty() {
                             preamble_items.push(PreambleItem::Const {
                                 lhs: lhs_src.to_string(),
@@ -1293,7 +1313,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                             let mut reps = Vec::new();
                             if !collect_ctx_replacements(
                                 &es.expression,
-                                ctx,
+                                make_ctx!(),
                                 &mut reps,
                                 &mut has_user_call,
                             ) {
@@ -1377,7 +1397,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 let mut reps = Vec::new();
                                 if !collect_ctx_replacements(
                                     &es.expression,
-                                    ctx,
+                                    make_ctx!(),
                                     &mut reps,
                                     &mut has_user_call,
                                 ) {
@@ -1439,7 +1459,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                     let mut cond_reps = Vec::new();
                     if !collect_ctx_replacements(
                         &if_stmt.test,
-                        ctx,
+                        make_ctx!(),
                         &mut cond_reps,
                         &mut has_user_call,
                     ) {
@@ -1455,7 +1475,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                             let er_expr = rs.argument.as_ref()?;
                             let r = parse_inline_return_expr(
                                 er_expr,
-                                ctx,
+                                make_ctx!(),
                                 &wrapped,
                                 pre_status,
                                 extra_headers.clone(),
@@ -1473,13 +1493,18 @@ pub(super) fn try_inline_dynamic_parts_full(
                         Statement::ThrowStatement(ts) => {
                             parse_http_exception_throw(
                                 &ts.argument,
-                                ctx,
+                                make_ctx!(),
                                 &wrapped,
                                 &mut has_user_call,
                             )?
                         }
                         _ => return None,
                     };
+                    if let Some((ident, _lit)) =
+                        super::json_aot::extract_guarded_string_eq(&cond_js)
+                    {
+                        local_known_strings.push(ident);
+                    }
                     if steps.is_empty() && !preamble_items.is_empty() {
                         for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
                             steps.push(InlinedStep::Stmt(s));
@@ -1499,7 +1524,7 @@ pub(super) fn try_inline_dynamic_parts_full(
             Statement::ThrowStatement(ts) => {
                 final_throw_res = Some(parse_http_exception_throw(
                     &ts.argument,
-                    ctx,
+                    make_ctx!(),
                     &wrapped,
                     &mut has_user_call,
                 )?);
@@ -1521,7 +1546,7 @@ pub(super) fn try_inline_dynamic_parts_full(
         let ret_expr = ret_expr_opt?;
         parse_inline_return_expr(
             ret_expr,
-            ctx,
+            make_ctx!(),
             &wrapped,
             pre_status,
             extra_headers,

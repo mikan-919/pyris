@@ -787,7 +787,7 @@ pub(super) fn try_inline_chain(
     let mut promoted_vars: Vec<(String, String)> = Vec::new();
     let mut known_string_vars: Vec<String> = Vec::new();
     let mut var_idx = 0usize;
-    for mw in &static_mws {
+    for (mw_idx, mw) in static_mws.iter().enumerate() {
         for zv in &mw.z_validators {
             if valid_targets.contains(&zv.target.as_str()) {
                 return None;
@@ -804,11 +804,14 @@ pub(super) fn try_inline_chain(
             request_id_count += 1;
             promoted_vars.push(("requestId".to_string(), "__pyris_req_id".to_string()));
         }
+        let mw_prefix = format!("__pyris_m{mw_idx}_");
         let mut mw_known_strings: HashSet<String> = HashSet::new();
         let mut mw_const_strings: HashMap<String, String> = HashMap::new();
+        let mut mw_local_consts: HashSet<String> = HashSet::new();
         for step in &mw.custom_steps {
             match step {
                 CustomMwStep::LocalConst { ident, expr } => {
+                    mw_local_consts.insert(ident.clone());
                     if let Some(lit) = super::json_aot::extract_js_string_literal(expr) {
                         mw_const_strings.insert(ident.clone(), lit);
                         mw_known_strings.insert(ident.clone());
@@ -823,13 +826,21 @@ pub(super) fn try_inline_chain(
                     }
                 }
                 CustomMwStep::SetVar { key, expr } => {
+                    let trimmed = expr.trim();
                     if let Some(lit) = mw_const_strings
-                        .get(expr.trim())
+                        .get(trimmed)
                         .cloned()
                         .or_else(|| super::json_aot::extract_js_string_literal(expr))
                     {
                         // Round 34: Guard-proven or literal string constant propagation into `c.get`/`c.var`
                         promoted_vars.push((key.clone(), format!("{lit:?}")));
+                    } else if mw_local_consts.contains(trimmed) {
+                        // Round 37: Reuse existing LocalConst identifier directly instead of copying to `__pyris_var_N`
+                        let aliased = trimmed.replace("__PYRIS_MW_", &mw_prefix);
+                        if super::json_aot::is_guaranteed_string_expr(expr, &mw_known_strings) {
+                            known_string_vars.push(aliased.clone());
+                        }
+                        promoted_vars.push((key.clone(), aliased));
                     } else {
                         let var_name = format!("__pyris_var_{var_idx}");
                         if super::json_aot::is_guaranteed_string_expr(expr, &mw_known_strings) {
@@ -951,13 +962,18 @@ fn strip_header_nullish_undef(expr: &str) -> Option<&str> {
     }
 }
 
-/// Computes which `CustomMwStep::SetVar` steps are constant-folded to string literals.
-fn compute_const_folded_setvars(steps: &[CustomMwStep]) -> Vec<bool> {
-    let mut folded = vec![false; steps.len()];
+/// Computes `(const_folded, alias_folded)` for `CustomMwStep::SetVar` steps:
+/// - `const_folded[idx]`: SetVar was constant-folded to a string literal.
+/// - `alias_folded[idx]`: SetVar directly aliases an earlier `LocalConst` identifier (no `__pyris_var_N` copy needed).
+fn compute_const_folded_setvars(steps: &[CustomMwStep]) -> (Vec<bool>, Vec<bool>) {
+    let mut const_folded = vec![false; steps.len()];
+    let mut alias_folded = vec![false; steps.len()];
     let mut const_strings: HashMap<String, String> = HashMap::new();
+    let mut local_consts: HashSet<String> = HashSet::new();
     for (idx, step) in steps.iter().enumerate() {
         match step {
             CustomMwStep::LocalConst { ident, expr } => {
+                local_consts.insert(ident.clone());
                 if let Some(lit) = super::json_aot::extract_js_string_literal(expr) {
                     const_strings.insert(ident.clone(), lit);
                 }
@@ -968,16 +984,19 @@ fn compute_const_folded_setvars(steps: &[CustomMwStep]) -> Vec<bool> {
                 }
             }
             CustomMwStep::SetVar { expr, .. } => {
-                if const_strings.contains_key(expr.trim())
+                let trimmed = expr.trim();
+                if const_strings.contains_key(trimmed)
                     || super::json_aot::extract_js_string_literal(expr).is_some()
                 {
-                    folded[idx] = true;
+                    const_folded[idx] = true;
+                } else if local_consts.contains(trimmed) {
+                    alias_folded[idx] = true;
                 }
             }
             CustomMwStep::Stmt(_) => {}
         }
     }
-    folded
+    (const_folded, alias_folded)
 }
 
 /// Returns `true` if `LocalConst` at `idx` (`request.headers.get(...) ?? undefined`) is ONLY
@@ -1044,7 +1063,7 @@ fn emit_inlined_response_with_mws(
         }
         let mw_prefix = format!("__pyris_m{mw_idx}_");
         let outer_refs: Vec<&StaticHeaderMw> = mws[..mw_idx].iter().collect();
-        let folded_setvars = compute_const_folded_setvars(&mw.custom_steps);
+        let (folded_setvars, alias_setvars) = compute_const_folded_setvars(&mw.custom_steps);
         let mut pending_inline_header: Option<(String, String)> = None;
         for (step_idx, step) in mw.custom_steps.iter().enumerate() {
             // Round 34: Per-step sync/async split — only enter async IIFE at the first
@@ -1082,7 +1101,7 @@ fn emit_inlined_response_with_mws(
                     target_guards.push(s.replace("__PYRIS_MW_", &mw_prefix));
                 }
                 CustomMwStep::SetVar { expr, .. } => {
-                    if !folded_setvars[step_idx] {
+                    if !folded_setvars[step_idx] && !alias_setvars[step_idx] {
                         let val_expr = expr.replace("__PYRIS_MW_", &mw_prefix);
                         target_guards.push(format!("const __pyris_var_{var_idx} = {val_expr};"));
                         var_idx += 1;
