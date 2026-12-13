@@ -226,6 +226,7 @@ fn is_pure_static_header_mw(m: &StaticHeaderMw) -> bool {
         && m.bearer_tokens.is_empty()
         && m.basic_auths.is_empty()
         && m.z_validators.is_empty()
+        && m.hono_validators.is_empty()
         && m.csrf_guards.is_empty()
         && m.request_ids.is_empty()
         && m.custom_steps.is_empty()
@@ -239,6 +240,7 @@ fn is_options_noop_mw(m: &StaticHeaderMw) -> bool {
         && m.bearer_tokens.is_empty()
         && m.basic_auths.is_empty()
         && m.z_validators.is_empty()
+        && m.hono_validators.is_empty()
         && m.request_ids.is_empty()
         && m.custom_steps.is_empty()
         && !m.csrf_guards.is_empty()
@@ -277,6 +279,7 @@ fn emit_options_preflight_fast_path(
                     if m.bearer_tokens.is_empty()
                         && m.basic_auths.is_empty()
                         && m.z_validators.is_empty()
+        && m.hono_validators.is_empty()
                         && m.csrf_guards.is_empty()
                         && m.request_ids.is_empty()
                         && m.custom_steps.is_empty()
@@ -791,6 +794,12 @@ pub(super) fn try_inline_chain(
             }
             valid_targets.push(zv.target.as_str());
         }
+        for hv in &mw.hono_validators {
+            if valid_targets.contains(&hv.target.as_str()) {
+                return None;
+            }
+            valid_targets.push(hv.target.as_str());
+        }
         for _ in &mw.request_ids {
             request_id_count += 1;
             promoted_vars.push(("requestId".to_string(), "__pyris_req_id".to_string()));
@@ -818,7 +827,13 @@ pub(super) fn try_inline_chain(
     if !static_mws.is_empty() && matches!(inlined.kind, InlineKind::RedirectDynamic) {
         return None;
     }
-    if !valid_targets.is_empty() || static_mws.iter().any(|m| m.custom_steps_is_async) {
+    if static_mws.iter().any(|m| {
+        !m.z_validators.is_empty()
+            || m.custom_steps_is_async
+            || m.hono_validators
+                .iter()
+                .any(|hv| hv.target == "json" || hv.is_async)
+    }) {
         inlined.is_async = true;
     }
     Some((inlined, static_mws))
@@ -1069,6 +1084,155 @@ fn emit_inlined_response_with_mws(
                 }
                 _ => return false,
             }
+        }
+        // Round 28: Official `hono/validator` Zero-Context AOT fusion
+        for hv in &mw.hono_validators {
+            if hv.target == "json" || hv.is_async {
+                entered_async = true;
+            }
+            let target_guards = if entered_async {
+                &mut async_guards
+            } else {
+                &mut auth_guards
+            };
+            let hv_prefix = format!("__pyris_hv{mw_idx}_");
+            let mut inner_stmts: Vec<String> = Vec::new();
+            let val_var = hv
+                .value_ident
+                .as_ref()
+                .map(|vi| vi.replace("__PYRIS_MW_", &hv_prefix));
+            match hv.target.as_str() {
+                "json" => {
+                    let mut h_bad = BTreeMap::new();
+                    for outer in &mws[..mw_idx] {
+                        for (k, v) in &outer.pre {
+                            h_bad.insert(k.to_ascii_lowercase(), v.clone());
+                        }
+                    }
+                    for outer in mws[..mw_idx].iter().rev() {
+                        for (k, v) in &outer.post {
+                            h_bad.insert(k.to_ascii_lowercase(), v.clone());
+                        }
+                        for k in &outer.post_delete {
+                            h_bad.remove(&k.to_ascii_lowercase());
+                        }
+                    }
+                    let bad_idx = header_pool.intern(400, h_bad);
+                    if let Some(vn) = &val_var {
+                        inner_stmts.push(format!("let {vn};"));
+                        inner_stmts.push(format!(
+                            "{{ const __ct = request.headers.get(\"content-type\"); if (!/^application\\/([\\w.-]+\\+)?json$/i.test(__ct ? __ct.split(\";\")[0].trim().toLowerCase() : \"\")) {{ {vn} = {{}}; }} else {{ try {{ {vn} = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", __HDR_{bad_idx}); }} }} }}"
+                        ));
+                    } else {
+                        inner_stmts.push(format!(
+                            "{{ const __ct = request.headers.get(\"content-type\"); if (/^application\\/([\\w.-]+\\+)?json$/i.test(__ct ? __ct.split(\";\")[0].trim().toLowerCase() : \"\")) {{ try {{ await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", __HDR_{bad_idx}); }} }} }}"
+                        ));
+                    }
+                }
+                "query" => {
+                    if let Some(vn) = &val_var {
+                        inner_stmts.push(format!(
+                            "const {vn} = __pyris_query_obj(__url, __queryStart);"
+                        ));
+                    }
+                }
+                "param" => {
+                    if let Some(vn) = &val_var {
+                        let mut seen = HashSet::<&str>::new();
+                        let mut fields: Vec<String> = Vec::new();
+                        for p in params.iter().rev() {
+                            if seen.insert(p.name.as_str()) {
+                                let val = if p.safe_raw {
+                                    p.expr.clone()
+                                } else {
+                                    format!("__pyris_decode({})", p.expr)
+                                };
+                                fields.push(format!("{:?}: {val}", p.name));
+                            }
+                        }
+                        fields.reverse();
+                        inner_stmts.push(format!("const {vn} = {{ {} }};", fields.join(", ")));
+                    }
+                }
+                "header" => {
+                    if let Some(vn) = &val_var {
+                        inner_stmts.push(format!(
+                            "const {vn} = Object.fromEntries(request.headers);"
+                        ));
+                    }
+                }
+                "cookie" => {
+                    if let Some(vn) = &val_var {
+                        inner_stmts.push(format!("const {vn} = __pyris_cookies_obj(request);"));
+                    }
+                }
+                _ => return false,
+            }
+
+            let outer_refs: Vec<&StaticHeaderMw> = mws[..mw_idx].iter().collect();
+            for step in &hv.steps {
+                match step {
+                    CustomMwStep::LocalConst { ident, expr } => {
+                        let local_id = ident.replace("__PYRIS_MW_", &hv_prefix);
+                        let local_expr = expr.replace("__PYRIS_MW_", &hv_prefix);
+                        inner_stmts.push(format!("const {local_id} = {local_expr};"));
+                    }
+                    CustomMwStep::Stmt(stmt) => {
+                        inner_stmts.push(stmt.replace("__PYRIS_MW_", &hv_prefix));
+                    }
+                    CustomMwStep::Guard { cond, res, is_throw } => {
+                        let cond_js = cond.replace("__PYRIS_MW_", &hv_prefix);
+                        let Some(ret_stmt) = emit_custom_guard_return(
+                            res,
+                            *is_throw,
+                            &outer_refs,
+                            &hv_prefix,
+                            head_aware,
+                            header_pool,
+                        ) else {
+                            return false;
+                        };
+                        inner_stmts.push(format!("if ({cond_js}) {ret_stmt}"));
+                    }
+                    CustomMwStep::SetVar { .. } => return false,
+                }
+            }
+
+            let target_name = &hv.target;
+            let ret_js = hv.return_expr.replace("__PYRIS_MW_", &hv_prefix);
+            if hv.may_return_response {
+                let mut post_ops = Vec::new();
+                for outer in &mws[..mw_idx] {
+                    for (k, v) in &outer.pre {
+                        post_ops.push(format!("__hvh.set({:?}, {:?});", k.to_ascii_lowercase(), v));
+                    }
+                }
+                for outer in mws[..mw_idx].iter().rev() {
+                    for (k, v) in &outer.post {
+                        post_ops.push(format!("__hvh.set({:?}, {:?});", k.to_ascii_lowercase(), v));
+                    }
+                    for k in &outer.post_delete {
+                        post_ops.push(format!("__hvh.delete({:?});", k.to_ascii_lowercase()));
+                    }
+                }
+                if post_ops.is_empty() {
+                    inner_stmts.push(format!(
+                        "const __hv_r = {ret_js}; if (__hv_r instanceof Response) return __hv_r; __pyris_valid_{target_name} = __hv_r;"
+                    ));
+                } else {
+                    inner_stmts.push(format!(
+                        "const __hv_r = {ret_js}; if (__hv_r instanceof Response) {{ const __hvh = new Headers(__hv_r.headers); {} return new Response(__hv_r.body, {{ status: __hv_r.status, headers: __hvh }}); }} __pyris_valid_{target_name} = __hv_r;",
+                        post_ops.join(" ")
+                    ));
+                }
+            } else {
+                inner_stmts.push(format!("__pyris_valid_{target_name} = {ret_js};"));
+            }
+
+            target_guards.push(format!(
+                "let __pyris_valid_{target_name}; {{ {} }}",
+                inner_stmts.join(" ")
+            ));
         }
     }
 

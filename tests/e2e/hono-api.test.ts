@@ -96,4 +96,47 @@ describe("Pyris Step 1: Real-world Hono API compatibility", () => {
     const compiled = await Bun.file(new URL("./dist/hono-api.js", import.meta.url)).text();
     expect(compiled).not.toContain("hono/http-exception");
   });
+
+  test("Round 28: hono/validator Zero-Context fusion (query, param, header, cookie, async json) & import pruning", async () => {
+    const badQ = await app.request("/v-query");
+    expect(badQ.status).toBe(400);
+    expect(await badQ.json()).toEqual({ error: "term required" });
+
+    const okQ = await app.request("/v-query?term=%20pyris%20");
+    expect(okQ.status).toBe(200);
+    expect(await okQ.json()).toEqual({ term: "pyris" });
+
+    const forbid = await app.request("/v-multi/7", { headers: { "x-role": "guest" } });
+    expect(forbid.status).toBe(403);
+    expect(await forbid.text()).toBe("forbidden");
+
+    const okMulti = await app.request("/v-multi/7", {
+      headers: { "x-role": "editor", cookie: "sid=s-99" },
+    });
+    expect(okMulti.status).toBe(200);
+    expect(await okMulti.json()).toEqual({
+      param: { id: 7 },
+      header: { role: "editor" },
+      cookie: { sid: "s-99" },
+    });
+
+    const badAsync = await app.request("/v-async", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: "nope" }),
+    });
+    expect(badAsync.status).toBe(422);
+
+    const okAsync = await app.request("/v-async", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: "ok-123" }),
+    });
+    expect(okAsync.status).toBe(200);
+    expect(await okAsync.json()).toEqual({ code: "ok-123" });
+
+    const compiled = await Bun.file(new URL("./dist/hono-api.js", import.meta.url)).text();
+    expect(compiled).not.toContain("hono/validator");
+    expect(compiled).toContain('case "/v-query": { let __pyris_valid_query;');
+  });
 });

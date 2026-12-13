@@ -64,4 +64,46 @@ app.get("/teapot", () => {
   throw new HTTPException(418, { message: "Teapot" });
 });
 
+app.get(
+  "/v-query",
+  validator("query", (q, c) => {
+    if (typeof q.term !== "string" || q.term.length === 0) {
+      return c.json({ error: "term required" }, 400);
+    }
+    return { term: q.term.trim() };
+  }),
+  (c) => {
+    const { term } = c.req.valid("query");
+    return c.json({ term });
+  },
+);
+
+app.get(
+  "/v-multi/:id",
+  validator("param", (p) => ({ id: Number(p.id) })),
+  validator("header", (h, c) => {
+    const role = h["x-role"];
+    if (role !== "editor") return c.text("forbidden", 403);
+    return { role };
+  }),
+  validator("cookie", (ck) => ({ sid: ck.sid ?? "anon" })),
+  (c) => {
+    return c.json({
+      param: c.req.valid("param"),
+      header: c.req.valid("header"),
+      cookie: c.req.valid("cookie"),
+    });
+  },
+);
+
+app.post(
+  "/v-async",
+  validator("json", async (value, c) => {
+    const ok = await Promise.resolve(typeof value.code === "string" && value.code.startsWith("ok-"));
+    if (!ok) return c.json({ error: "invalid code" }, 422);
+    return { code: value.code };
+  }),
+  (c) => c.json(c.req.valid("json")),
+);
+
 export default app;

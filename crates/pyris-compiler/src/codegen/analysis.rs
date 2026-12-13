@@ -123,6 +123,7 @@ pub(super) fn can_fuse_404_middlewares(
                             && m.bearer_tokens.is_empty()
                             && m.basic_auths.is_empty()
                             && m.z_validators.is_empty()
+                            && m.hono_validators.is_empty()
                             && m.csrf_guards.is_empty()
                             && m.request_ids.is_empty()
                             && !m.custom_steps_has_user_call
@@ -160,6 +161,7 @@ pub(super) fn can_fuse_404_middlewares(
                 handler_code_map.get(&h.id).is_some_and(|mc| {
                     if let Some(m) = extract_static_header_middleware(mc, official_mw) {
                         if !m.z_validators.is_empty()
+                            || !m.hono_validators.is_empty()
                             || m.custom_steps_has_user_call
                             || m.custom_steps_is_async
                         {
@@ -386,6 +388,36 @@ pub(super) fn analyze_runtime_features(
                         }
                     }
                 }
+                for hv in &mw.hono_validators {
+                    if hv.has_user_call && !inlined.is_async {
+                        has_user_call = true;
+                    }
+                    all_expr.push(' ');
+                    all_expr.push_str(&hv.return_expr);
+                    for step in &hv.steps {
+                        match step {
+                            CustomMwStep::LocalConst { expr, .. }
+                            | CustomMwStep::SetVar { expr, .. }
+                            | CustomMwStep::Stmt(expr) => {
+                                all_expr.push(' ');
+                                all_expr.push_str(expr);
+                            }
+                            CustomMwStep::Guard { cond, res, .. } => {
+                                if mw_idx == 0 && res.status == 200 && res.extra_headers.is_empty() {
+                                    match res.kind {
+                                        InlineKind::Json => needs_json_const = true,
+                                        InlineKind::Html => needs_html_const = true,
+                                        _ => {}
+                                    }
+                                }
+                                all_expr.push(' ');
+                                all_expr.push_str(cond);
+                                all_expr.push(' ');
+                                all_expr.push_str(&res.body_expr);
+                            }
+                        }
+                    }
+                }
             }
             for step in &inlined.steps {
                 match step {
@@ -440,22 +472,22 @@ pub(super) fn analyze_runtime_features(
             if all_expr.contains("__pyris_get_cookie(") {
                 needs_cookie_helper = true;
             }
-            if static_mws
-                .iter()
-                .any(|m| m.z_validators.iter().any(|z| z.target == "query"))
-            {
+            if static_mws.iter().any(|m| {
+                m.z_validators.iter().any(|z| z.target == "query")
+                    || m.hono_validators.iter().any(|hv| hv.target == "query")
+            }) {
                 needs_query_obj_helper = true;
             }
-            if static_mws
-                .iter()
-                .any(|m| m.z_validators.iter().any(|z| z.target == "cookie"))
-            {
+            if static_mws.iter().any(|m| {
+                m.z_validators.iter().any(|z| z.target == "cookie")
+                    || m.hono_validators.iter().any(|hv| hv.target == "cookie")
+            }) {
                 needs_cookie_obj_helper = true;
             }
-            if static_mws
-                .iter()
-                .any(|m| m.z_validators.iter().any(|z| z.target == "param"))
-                && dummy_params.iter().any(|p| !p.safe_raw)
+            if static_mws.iter().any(|m| {
+                m.z_validators.iter().any(|z| z.target == "param")
+                    || m.hono_validators.iter().any(|hv| hv.target == "param")
+            }) && dummy_params.iter().any(|p| !p.safe_raw)
             {
                 needs_decode_inline = true;
             }

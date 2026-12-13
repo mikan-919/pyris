@@ -20,6 +20,16 @@ pub(super) struct ZodValidatorGuard {
     pub(super) schema_expr: String,
 }
 
+pub(super) struct HonoValidatorGuard {
+    pub(super) target: String,
+    pub(super) value_ident: Option<String>,
+    pub(super) steps: Vec<CustomMwStep>,
+    pub(super) return_expr: String,
+    pub(super) may_return_response: bool,
+    pub(super) is_async: bool,
+    pub(super) has_user_call: bool,
+}
+
 pub(super) struct CsrfGuard {
     /// None = default same-origin (`new URL(__url).origin`), Some(list) = static allowed origins
     pub(super) origins: Option<Vec<String>>,
@@ -73,6 +83,7 @@ pub(super) struct StaticHeaderMw {
     pub(super) bearer_tokens: Vec<String>,
     pub(super) basic_auths: Vec<BasicAuthGuard>,
     pub(super) z_validators: Vec<ZodValidatorGuard>,
+    pub(super) hono_validators: Vec<HonoValidatorGuard>,
     pub(super) csrf_guards: Vec<CsrfGuard>,
     pub(super) request_ids: Vec<RequestIdMw>,
     pub(super) custom_steps: Vec<CustomMwStep>,
@@ -88,6 +99,7 @@ pub(super) struct OfficialMwBindings {
     bearer_auth: HashSet<String>,
     basic_auth: HashSet<String>,
     zod_validator: HashSet<String>,
+    hono_validator: HashSet<String>,
     csrf: HashSet<String>,
     request_id: HashSet<String>,
     pub(super) cookie_get: HashSet<String>,
@@ -144,6 +156,7 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/http-exception"
             | "hono/csrf"
             | "hono/request-id"
+            | "hono/validator"
             | "@hono/zod-validator"
     ) {
         return false;
@@ -267,6 +280,11 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                     && app.on_error.is_none()
                 {
                     out.zod_validator.insert(local);
+                } else if src == "hono/validator"
+                    && imported == "validator"
+                    && app.on_error.is_none()
+                {
+                    out.hono_validator.insert(local);
                 } else if src == "hono/request-id" && imported == "requestId" {
                     out.request_id.insert(local);
                 } else if src == "hono/csrf"
@@ -335,6 +353,7 @@ pub(super) fn extract_static_header_middleware(
                         bearer_tokens: Vec::new(),
                         basic_auths: Vec::new(),
                         z_validators: Vec::new(),
+                        hono_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
                         custom_steps: Vec::new(),
@@ -385,6 +404,7 @@ pub(super) fn extract_static_header_middleware(
                                 bearer_tokens: Vec::new(),
                                 basic_auths: Vec::new(),
                         z_validators: Vec::new(),
+                        hono_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
                         custom_steps: Vec::new(),
@@ -539,6 +559,7 @@ pub(super) fn extract_static_header_middleware(
                         bearer_tokens: Vec::new(),
                         basic_auths: Vec::new(),
                         z_validators: Vec::new(),
+                        hono_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
                         custom_steps: Vec::new(),
@@ -769,6 +790,7 @@ pub(super) fn extract_static_header_middleware(
                                             bearer_tokens: vec![tok.to_string()],
                                             basic_auths: Vec::new(),
                         z_validators: Vec::new(),
+                        hono_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
                         custom_steps: Vec::new(),
@@ -841,6 +863,7 @@ pub(super) fn extract_static_header_middleware(
                                         .unwrap_or_else(|| "Unauthorized".to_string()),
                                 }],
                                 z_validators: Vec::new(),
+                        hono_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
                         custom_steps: Vec::new(),
@@ -871,6 +894,25 @@ pub(super) fn extract_static_header_middleware(
                         target: target.to_string(),
                         schema_expr,
                     }],
+                    ..Default::default()
+                });
+            } else if official.hono_validator.contains(name) {
+                if call.arguments.len() != 2 {
+                    return None;
+                }
+                let Some(Expression::StringLiteral(target_lit)) =
+                    call.arguments[0].as_expression()
+                else {
+                    return None;
+                };
+                let target = target_lit.value.as_str()?;
+                if !matches!(target, "json" | "query" | "param" | "header" | "cookie") {
+                    return None;
+                }
+                let fn_arg = call.arguments[1].as_expression()?;
+                let guard = parse_hono_validator_fn(target, fn_arg, official, &wrapped)?;
+                return Some(StaticHeaderMw {
+                    hono_validators: vec![guard],
                     ..Default::default()
                 });
             } else if official.csrf.contains(name) && call.arguments.len() <= 1 {
@@ -1236,4 +1278,249 @@ pub(super) fn fuse_static_mws_headers(
         }
     }
     headers
+}
+
+fn expr_cannot_be_response(e: &oxc_ast::ast::Expression<'_>, value_name: Option<&str>) -> bool {
+    use oxc_ast::ast::Expression;
+    match e {
+        Expression::ParenthesizedExpression(p) => expr_cannot_be_response(&p.expression, value_name),
+        Expression::ObjectExpression(_)
+        | Expression::ArrayExpression(_)
+        | Expression::StringLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::TemplateLiteral(_) => true,
+        Expression::Identifier(id) => value_name.is_some_and(|v| v == id.name.as_str()),
+        _ => false,
+    }
+}
+
+fn is_direct_response_expr(e: &oxc_ast::ast::Expression<'_>, c_name: &str) -> bool {
+    use oxc_ast::ast::Expression;
+    match e {
+        Expression::ParenthesizedExpression(p) => is_direct_response_expr(&p.expression, c_name),
+        Expression::NewExpression(ne) => {
+            matches!(&ne.callee, Expression::Identifier(id) if id.name.as_str() == "Response")
+        }
+        Expression::CallExpression(call) => {
+            if let Expression::StaticMemberExpression(mem) = &call.callee {
+                if let Expression::Identifier(obj) = &mem.object {
+                    return !c_name.is_empty()
+                        && obj.name.as_str() == c_name
+                        && matches!(
+                            mem.property.name.as_str(),
+                            "json" | "text" | "html" | "redirect" | "body" | "notFound"
+                        );
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn parse_hono_validator_fn(
+    target: &str,
+    fn_expr: &oxc_ast::ast::Expression<'_>,
+    official: &OfficialMwBindings,
+    wrapped: &str,
+) -> Option<HonoValidatorGuard> {
+    use oxc_ast::ast::{ArrowFunctionBody, BindingPattern, Expression, Statement, VariableDeclarationKind};
+
+    let (is_async_fn, params, arrow_expr_opt, func_body_opt) = match fn_expr {
+        Expression::ArrowFunctionExpression(arrow) => {
+            if let Some(expr) = arrow.body.as_expression() {
+                (arrow.r#async, &arrow.params, Some(expr), None)
+            } else if let ArrowFunctionBody::FunctionBody(body) = &arrow.body {
+                (arrow.r#async, &arrow.params, None, Some(body.as_ref()))
+            } else {
+                return None;
+            }
+        }
+        Expression::FunctionExpression(func) => {
+            let body = func.body.as_ref()?;
+            (func.r#async, &func.params, None, Some(body.as_ref()))
+        }
+        _ => return None,
+    };
+
+    if params.rest.is_some() || params.items.len() > 2 {
+        return None;
+    }
+    let value_name = match params.items.first() {
+        Some(p) => {
+            let BindingPattern::BindingIdentifier(id) = &p.pattern else {
+                return None;
+            };
+            Some(id.name.as_str())
+        }
+        None => None,
+    };
+    let c_name = match params.items.get(1) {
+        Some(p) => {
+            let BindingPattern::BindingIdentifier(id) = &p.pattern else {
+                return None;
+            };
+            id.name.as_str()
+        }
+        None => "",
+    };
+    if let Some(vn) = value_name {
+        if vn == c_name {
+            return None;
+        }
+    }
+
+    let mut local_renames: Vec<(String, String)> = Vec::new();
+    let value_ident = value_name.map(|vn| {
+        let renamed = format!("__PYRIS_MW_{vn}");
+        local_renames.push((vn.to_string(), renamed.clone()));
+        renamed
+    });
+
+    if let Some(expr) = arrow_expr_opt {
+        if is_direct_response_expr(expr, c_name) {
+            return None;
+        }
+        let may_return_response = !expr_cannot_be_response(expr, value_name);
+        let (return_expr, has_user_call, used_await) = super::inliner::rewrite_safe_ctx_expr(
+            expr,
+            c_name,
+            &local_renames,
+            is_async_fn,
+            Some(official),
+            wrapped,
+        )?;
+        return Some(HonoValidatorGuard {
+            target: target.to_string(),
+            value_ident,
+            steps: Vec::new(),
+            return_expr,
+            may_return_response,
+            is_async: used_await,
+            has_user_call,
+        });
+    }
+
+    let body = func_body_opt?;
+    let (last_stmt, prefix_stmts) = body.statements.split_last()?;
+    let Statement::ReturnStatement(ret) = last_stmt else {
+        return None;
+    };
+    let ret_arg = ret.argument.as_ref()?;
+    if is_direct_response_expr(ret_arg, c_name) {
+        return None;
+    }
+
+    let mut steps = Vec::new();
+    let mut has_user_call = false;
+    let mut is_async = false;
+
+    for s in prefix_stmts {
+        match s {
+            Statement::VariableDeclaration(vd) => {
+                if vd.kind != VariableDeclarationKind::Const || vd.declarations.len() != 1 {
+                    return None;
+                }
+                let decl = &vd.declarations[0];
+                let BindingPattern::BindingIdentifier(id) = &decl.id else {
+                    return None;
+                };
+                let orig = id.name.as_str();
+                if orig == c_name || local_renames.iter().any(|(k, _)| k == orig) {
+                    return None;
+                }
+                let init_expr = decl.init.as_ref()?;
+                let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_ctx_expr(
+                    init_expr,
+                    c_name,
+                    &local_renames,
+                    is_async_fn,
+                    Some(official),
+                    wrapped,
+                )?;
+                has_user_call |= used_call;
+                is_async |= used_await;
+                let renamed = format!("__PYRIS_MW_{orig}");
+                local_renames.push((orig.to_string(), renamed.clone()));
+                steps.push(CustomMwStep::LocalConst {
+                    ident: renamed,
+                    expr: rewritten,
+                });
+            }
+            Statement::IfStatement(ifs) => {
+                if ifs.alternate.is_some() {
+                    return None;
+                }
+                let (cond_js, cond_call, cond_await) = super::inliner::rewrite_safe_ctx_expr(
+                    &ifs.test,
+                    c_name,
+                    &local_renames,
+                    is_async_fn,
+                    Some(official),
+                    wrapped,
+                )?;
+                has_user_call |= cond_call;
+                is_async |= cond_await;
+                let inner_stmt = match &ifs.consequent {
+                    Statement::BlockStatement(blk) if blk.body.len() == 1 => &blk.body[0],
+                    other => other,
+                };
+                let (guard_res, res_call, is_throw) = super::inliner::parse_mw_guard_response(
+                    inner_stmt,
+                    c_name,
+                    &local_renames,
+                    Vec::new(),
+                    Some(official),
+                    wrapped,
+                )?;
+                has_user_call |= res_call;
+                steps.push(CustomMwStep::Guard {
+                    cond: cond_js,
+                    res: guard_res,
+                    is_throw,
+                });
+            }
+            Statement::ExpressionStatement(es) => {
+                if !is_async_fn || !matches!(&es.expression, Expression::AwaitExpression(_)) {
+                    return None;
+                }
+                let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_ctx_expr(
+                    &es.expression,
+                    c_name,
+                    &local_renames,
+                    true,
+                    Some(official),
+                    wrapped,
+                )?;
+                has_user_call |= used_call;
+                is_async |= used_await;
+                steps.push(CustomMwStep::Stmt(format!("{rewritten};")));
+            }
+            _ => return None,
+        }
+    }
+
+    let may_return_response = !expr_cannot_be_response(ret_arg, value_name);
+    let (return_expr, ret_call, ret_await) = super::inliner::rewrite_safe_ctx_expr(
+        ret_arg,
+        c_name,
+        &local_renames,
+        is_async_fn,
+        Some(official),
+        wrapped,
+    )?;
+    has_user_call |= ret_call;
+    is_async |= ret_await;
+
+    Some(HonoValidatorGuard {
+        target: target.to_string(),
+        value_ident,
+        steps,
+        return_expr,
+        may_return_response,
+        is_async,
+        has_user_call,
+    })
 }

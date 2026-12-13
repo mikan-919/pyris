@@ -1337,4 +1337,59 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round28_hono_validator_zero_context_fusion_and_sync_query() {
+        let src = r#"
+import { Hono } from "hono";
+import { validator } from "hono/validator";
+
+const app = new Hono();
+
+app.get(
+  "/search",
+  validator("query", (value, c) => {
+    const q = value.q;
+    if (!q) return c.json({ error: "q required" }, 400);
+    return { q: String(q).trim() };
+  }),
+  (c) => {
+    const { q } = c.req.valid("query");
+    return c.json({ q });
+  },
+);
+
+app.post(
+  "/items/:id",
+  validator("param", (p) => ({ id: Number(p.id) })),
+  validator("json", (body, c) => {
+    if (typeof body.name !== "string") return c.text("bad name", 400);
+    return { name: body.name };
+  }),
+  (c) => {
+    const p = c.req.valid("param");
+    const j = c.req.valid("json");
+    return c.json({ id: p.id, name: j.name }, 201);
+  },
+);
+
+export default app;
+"#;
+        let out = compile_source(src, "app.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("hono/validator"),
+            "expected hono/validator import pruned:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("if (pathname === \"/search\") { let __pyris_valid_query;"),
+            "expected sync Zero-Context query validator without async IIFE:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("let __pyris_valid_param;") && out.code.contains("let __pyris_valid_json;"),
+            "expected chained param + json validator fusion:\n{}",
+            out.code
+        );
+    }
 }
