@@ -49,6 +49,28 @@ function __pyris_jstr_dec(s) {
 }
 "#);
     }
+    if f.needs_jnum {
+        out.push_str(r#"
+function __pyris_jnum(n) {
+  return Number.isFinite(n) ? n : "null";
+}
+"#);
+    }
+    if f.needs_jkv {
+        out.push_str(r#"
+function __pyris_jkv(k, v, sep) {
+  if (v === undefined) return "";
+  const t = typeof v;
+  if (t === "string") return sep + k + __pyris_jstr(v);
+  if (t === "number") return sep + k + (Number.isFinite(v) ? v : "null");
+  if (t === "boolean") return sep + k + v;
+  if (v === null) return sep + k + "null";
+  if (t === "function" || t === "symbol") return "";
+  const s = JSON.stringify(v);
+  return s === undefined ? "" : sep + k + s;
+}
+"#);
+    }
     if f.needs_hesc {
         out.push_str(r#"
 function __pyris_hesc_slow(s, i) {

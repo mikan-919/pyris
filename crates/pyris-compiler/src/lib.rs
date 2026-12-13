@@ -1392,4 +1392,41 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round29_fast_json_numbers_typeof_and_jkv() {
+        let src = r#"
+import { Hono } from "hono";
+import { requestId } from "hono/request-id";
+
+const app = new Hono();
+app.use("/stats/*", requestId());
+
+app.get("/stats/:id", (c) => {
+  const id = Number(c.req.param("id"));
+  const extra = c.req.header("x-extra");
+  return c.json({
+    ok: true,
+    id,
+    ts: Date.now(),
+    kind: typeof extra,
+    rid: c.get("requestId"),
+    extra,
+  });
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "app.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out.code.contains("__pyris_jnum(") && out.code.contains("__pyris_jkv(") && out.code.contains("__pyris_jstr(__pyris_req_id)"),
+            "expected Fast-JSON AOT serialization with __pyris_jnum, __pyris_jkv, and __pyris_jstr(__pyris_req_id):\n{}",
+            out.code
+        );
+        assert!(
+            !out.code.contains("JSON.stringify({"),
+            "expected no intermediate wrapper object allocation:\n{}",
+            out.code
+        );
+    }
 }

@@ -230,11 +230,15 @@ pub(super) fn try_compile_fast_json_template(js_expr: &str, safe_raw_vars: &Hash
     }
 
     fn is_guaranteed_string(e: &Expression<'_>, safe_raw_vars: &HashSet<&str>) -> bool {
+        use oxc_ast::ast::UnaryOperator;
         match e {
             Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => true,
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::Typeof => true,
             Expression::Identifier(id) => {
-                matches!(id.name.as_str(), "pathname" | "method" | "__url")
-                    || safe_raw_vars.contains(id.name.as_str())
+                matches!(
+                    id.name.as_str(),
+                    "pathname" | "method" | "__url" | "__pyris_req_id"
+                ) || safe_raw_vars.contains(id.name.as_str())
             }
             Expression::CallExpression(call) => {
                 // Optimization 37: `String(x)` and `.toLowerCase()/.toUpperCase()/.trim()` on guaranteed strings
@@ -252,7 +256,8 @@ pub(super) fn try_compile_fast_json_template(js_expr: &str, safe_raw_vars: &Hash
                 }
             }
             Expression::LogicalExpression(l) if l.operator == LogicalOperator::Coalesce => {
-                is_guaranteed_string(&l.right, safe_raw_vars)
+                is_string_or_nullish(&l.left, safe_raw_vars)
+                    && is_guaranteed_string(&l.right, safe_raw_vars)
             }
             Expression::ParenthesizedExpression(p) => {
                 is_guaranteed_string(&p.expression, safe_raw_vars)
@@ -273,9 +278,18 @@ pub(super) fn try_compile_fast_json_template(js_expr: &str, safe_raw_vars: &Hash
         match e {
             Expression::Identifier(id) => id.name.as_str() == "undefined",
             Expression::NullLiteral(_) => true,
-            Expression::CallExpression(call) => {
-                matches!(&call.callee, Expression::Identifier(id) if id.name.as_str() == "__pyris_query")
-            }
+            Expression::CallExpression(call) => match &call.callee {
+                Expression::Identifier(id) => {
+                    matches!(id.name.as_str(), "__pyris_query" | "__pyris_get_cookie")
+                }
+                Expression::StaticMemberExpression(mem) => {
+                    matches!(&mem.object, Expression::StaticMemberExpression(req_mem)
+                        if req_mem.property.name.as_str() == "headers"
+                        && matches!(&req_mem.object, Expression::Identifier(id) if id.name.as_str() == "request"))
+                        && mem.property.name.as_str() == "get"
+                }
+                _ => false,
+            },
             Expression::ParenthesizedExpression(p) => {
                 is_string_or_nullish(&p.expression, safe_raw_vars)
             }
@@ -302,6 +316,73 @@ pub(super) fn try_compile_fast_json_template(js_expr: &str, safe_raw_vars: &Hash
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum NumKind {
+        Finite,
+        General,
+    }
+
+    fn classify_number_expr(e: &Expression<'_>) -> Option<NumKind> {
+        use oxc_ast::ast::{BinaryOperator, UnaryOperator};
+        match e {
+            Expression::ParenthesizedExpression(p) => classify_number_expr(&p.expression),
+            Expression::NumericLiteral(_) => Some(NumKind::Finite),
+            Expression::UnaryExpression(u) => match u.operator {
+                UnaryOperator::BitwiseNot => Some(NumKind::Finite),
+                UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus => Some(NumKind::General),
+                _ => None,
+            },
+            Expression::BinaryExpression(b) => match b.operator {
+                BinaryOperator::BitwiseOR
+                | BinaryOperator::BitwiseXOR
+                | BinaryOperator::BitwiseAnd
+                | BinaryOperator::ShiftLeft
+                | BinaryOperator::ShiftRight
+                | BinaryOperator::ShiftRightZeroFill => Some(NumKind::Finite),
+                BinaryOperator::Subtraction
+                | BinaryOperator::Multiplication
+                | BinaryOperator::Division
+                | BinaryOperator::Remainder
+                | BinaryOperator::Exponential => Some(NumKind::General),
+                BinaryOperator::Addition => {
+                    if classify_number_expr(&b.left).is_some()
+                        && classify_number_expr(&b.right).is_some()
+                    {
+                        Some(NumKind::General)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+            Expression::CallExpression(call) => match &call.callee {
+                Expression::Identifier(id)
+                    if matches!(id.name.as_str(), "Number" | "parseInt" | "parseFloat") =>
+                {
+                    Some(NumKind::General)
+                }
+                Expression::StaticMemberExpression(mem) => {
+                    if let Expression::Identifier(obj) = &mem.object {
+                        if obj.name.as_str() == "Date" && mem.property.name.as_str() == "now" {
+                            return Some(NumKind::Finite);
+                        }
+                        if obj.name.as_str() == "Math"
+                            && matches!(
+                                mem.property.name.as_str(),
+                                "floor" | "ceil" | "round" | "trunc" | "abs" | "min" | "max" | "sqrt" | "pow"
+                            )
+                        {
+                            return Some(NumKind::General);
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn is_guaranteed_primitive_json(e: &Expression<'_>) -> bool {
         use oxc_ast::ast::{BinaryOperator, UnaryOperator};
         match e {
@@ -319,9 +400,14 @@ pub(super) fn try_compile_fast_json_template(js_expr: &str, safe_raw_vars: &Hash
                     | BinaryOperator::GreaterEqualThan
             ),
             Expression::StaticMemberExpression(mem) => mem.property.name.as_str() == "length",
-            Expression::CallExpression(call) => {
-                matches!(&call.callee, Expression::Identifier(id) if id.name.as_str() == "Boolean")
-            }
+            Expression::CallExpression(call) => match &call.callee {
+                Expression::Identifier(id) => id.name.as_str() == "Boolean",
+                Expression::StaticMemberExpression(mem) => {
+                    matches!(&mem.object, Expression::Identifier(id) if id.name.as_str() == "Array")
+                        && mem.property.name.as_str() == "isArray"
+                }
+                _ => false,
+            },
             Expression::ConditionalExpression(cond) => {
                 (is_guaranteed_primitive_json(&cond.consequent)
                     || matches!(cond.consequent, Expression::BooleanLiteral(_) | Expression::NumericLiteral(_) | Expression::NullLiteral(_)))
@@ -360,20 +446,50 @@ pub(super) fn try_compile_fast_json_template(js_expr: &str, safe_raw_vars: &Hash
         match val {
             Expression::ObjectExpression(obj) => {
                 cur_lit.push('{');
+                let mut has_guaranteed_before = false;
+                let mut has_maybe_empty_before = false;
+                let total_props = obj.properties.len();
                 for (i, prop) in obj.properties.iter().enumerate() {
                     let ObjectPropertyKind::ObjectProperty(p) = prop else {
                         return None;
                     };
-                    if i > 0 {
-                        cur_lit.push(',');
-                    }
                     let key = match &p.key {
                         PropertyKey::StaticIdentifier(id) => id.name.as_str(),
                         PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => s.value.as_str()?,
                         _ => return None,
                     };
+                    if has_maybe_empty_before {
+                        return None;
+                    }
+                    let saved_lit_len = cur_lit.len();
+                    let saved_chunks_len = chunks.len();
+                    let saved_has_dyn = *has_dyn;
+                    if has_guaranteed_before {
+                        cur_lit.push(',');
+                    }
                     cur_lit.push_str(&format!("{key:?}:"));
-                    emit_val(&p.value, wrapped, safe_raw_vars, cur_lit, chunks, has_dyn)?;
+                    if emit_val(&p.value, wrapped, safe_raw_vars, cur_lit, chunks, has_dyn).is_some() {
+                        has_guaranteed_before = true;
+                    } else {
+                        cur_lit.truncate(saved_lit_len);
+                        chunks.truncate(saved_chunks_len);
+                        *has_dyn = saved_has_dyn;
+                        if !has_guaranteed_before && i + 1 < total_props {
+                            return None;
+                        }
+                        let pspan = p.value.span();
+                        let psrc = &wrapped[pspan.start as usize..pspan.end as usize];
+                        let key_prefix = format!("{key:?}:");
+                        let sep = if has_guaranteed_before { "," } else { "" };
+                        chunks.push(Chunk::Lit(std::mem::take(cur_lit)));
+                        chunks.push(Chunk::Dyn(format!(
+                            "__pyris_jkv({key_prefix:?}, ({psrc}), {sep:?})"
+                        )));
+                        *has_dyn = true;
+                        if !has_guaranteed_before {
+                            has_maybe_empty_before = true;
+                        }
+                    }
                 }
                 cur_lit.push('}');
                 Some(())
@@ -421,6 +537,16 @@ pub(super) fn try_compile_fast_json_template(js_expr: &str, safe_raw_vars: &Hash
             _ if is_guaranteed_primitive_json(val) => {
                 chunks.push(Chunk::Lit(std::mem::take(cur_lit)));
                 chunks.push(Chunk::Dyn(format!("({vsrc})")));
+                *has_dyn = true;
+                Some(())
+            }
+            _ if classify_number_expr(val).is_some() => {
+                chunks.push(Chunk::Lit(std::mem::take(cur_lit)));
+                if classify_number_expr(val) == Some(NumKind::Finite) {
+                    chunks.push(Chunk::Dyn(format!("({vsrc})")));
+                } else {
+                    chunks.push(Chunk::Dyn(format!("__pyris_jnum({vsrc})")));
+                }
                 *has_dyn = true;
                 Some(())
             }

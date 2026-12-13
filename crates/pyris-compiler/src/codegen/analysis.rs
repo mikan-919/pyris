@@ -45,6 +45,8 @@ pub(super) struct RuntimeFeatures {
     pub(super) needs_html_const: bool,
     pub(super) needs_jstr: bool,
     pub(super) needs_jstr_dec: bool,
+    pub(super) needs_jnum: bool,
+    pub(super) needs_jkv: bool,
     pub(super) needs_hesc: bool,
     pub(super) needs_hesc_dec: bool,
     pub(super) needs_hchild: bool,
@@ -87,6 +89,8 @@ impl RuntimeFeatures {
             needs_html_const: true,
             needs_jstr: true,
             needs_jstr_dec: true,
+            needs_jnum: true,
+            needs_jkv: true,
             needs_hesc: false,
             needs_hesc_dec: false,
             needs_hchild: false,
@@ -314,6 +318,8 @@ pub(super) fn analyze_runtime_features(
     let mut needs_decode_inline = false;
     let mut needs_jstr = false;
     let mut needs_jstr_dec = false;
+    let mut needs_jnum = false;
+    let mut needs_jkv = false;
     let mut needs_hesc = false;
     let mut needs_hesc_dec = false;
     let mut needs_hchild = false;
@@ -452,6 +458,13 @@ pub(super) fn analyze_runtime_features(
             if all_expr.contains("__pyris_jstr_dec(") {
                 needs_jstr_dec = true;
             }
+            if all_expr.contains("__pyris_jnum(") {
+                needs_jnum = true;
+            }
+            if all_expr.contains("__pyris_jkv(") {
+                needs_jkv = true;
+                needs_jstr = true;
+            }
             if all_expr.contains("__pyris_hesc(") {
                 needs_hesc = true;
             }
@@ -522,6 +535,13 @@ pub(super) fn analyze_runtime_features(
         if nf_inlined.body_expr.contains("__pyris_jstr(") {
             needs_jstr = true;
         }
+        if nf_inlined.body_expr.contains("__pyris_jnum(") {
+            needs_jnum = true;
+        }
+        if nf_inlined.body_expr.contains("__pyris_jkv(") {
+            needs_jkv = true;
+            needs_jstr = true;
+        }
         if nf_inlined.body_expr.contains("__pyris_hesc(") {
             needs_hesc = true;
         }
@@ -549,6 +569,13 @@ pub(super) fn analyze_runtime_features(
             }
         }
         if oe_inlined.body_expr.contains("__pyris_jstr(") {
+            needs_jstr = true;
+        }
+        if oe_inlined.body_expr.contains("__pyris_jnum(") {
+            needs_jnum = true;
+        }
+        if oe_inlined.body_expr.contains("__pyris_jkv(") {
+            needs_jkv = true;
             needs_jstr = true;
         }
         if oe_inlined.body_expr.contains("__pyris_hesc(") {
@@ -596,6 +623,8 @@ pub(super) fn analyze_runtime_features(
             needs_html_const,
             needs_jstr,
             needs_jstr_dec,
+            needs_jnum,
+            needs_jkv,
             needs_hesc,
             needs_hesc_dec,
             needs_hchild,
@@ -689,6 +718,8 @@ pub(super) fn analyze_runtime_features(
         needs_html_const: needs_html_const || ctx_html,
         needs_jstr,
         needs_jstr_dec,
+        needs_jnum,
+        needs_jkv,
         needs_hesc,
         needs_hesc_dec,
         needs_hchild,
