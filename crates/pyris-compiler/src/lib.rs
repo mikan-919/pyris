@@ -1403,11 +1403,10 @@ const app = new Hono();
 app.use("/stats/*", requestId());
 
 app.get("/stats/:id", (c) => {
-  const id = Number(c.req.param("id"));
   const extra = c.req.header("x-extra");
   return c.json({
     ok: true,
-    id,
+    id: Number(c.req.param("id")),
     ts: Date.now(),
     kind: typeof extra,
     rid: c.get("requestId"),
@@ -1419,13 +1418,66 @@ export default app;
 "#;
         let out = compile_source(src, "app.ts", &CompileOptions::default()).unwrap();
         assert!(
-            out.code.contains("__pyris_jnum(") && out.code.contains("__pyris_jkv(") && out.code.contains("__pyris_jstr(__pyris_req_id)"),
-            "expected Fast-JSON AOT serialization with __pyris_jnum, __pyris_jkv, and __pyris_jstr(__pyris_req_id):\n{}",
+            out.code.contains("__pyris_jnum(Number(")
+                && out.code.contains("__pyris_jkv(")
+                && out.code.contains("__pyris_jstr(__pyris_req_id)")
+                && !out.code.contains("hono/request-id")
+                && !out.code.contains("class __PyrisContext"),
+            "expected Fast-JSON AOT serialization + scoped requestId 404 fusion + full tree-shaking:\n{}",
             out.code
         );
         assert!(
             !out.code.contains("JSON.stringify({"),
             "expected no intermediate wrapper object allocation:\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn round30_async_guard_404_fusion_prunes_context_and_imports() {
+        let src = r#"
+import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+import { cors } from "hono/cors";
+import { requestId } from "hono/request-id";
+import { getCookie } from "hono/cookie";
+
+async function checkSession(sid: string) {
+  return sid === "ok" ? { id: 1 } : null;
+}
+
+const app = new Hono();
+app.use("*", poweredBy({ serverName: "Pyris" }));
+app.use("/api/*", cors({ origin: "https://example.com" }));
+app.use("/trace/*", requestId({ limitLength: 36 }));
+app.use("/async-auth/*", async (c, next) => {
+  const sid = getCookie(c, "sid");
+  if (!sid) return c.json({ error: "no sid" }, 401);
+  const user = await checkSession(sid);
+  if (!user) return c.json({ error: "bad sid" }, 401);
+  c.set("user", user);
+  await next();
+});
+
+app.get("/api/ping", (c) => c.json({ pong: true }));
+app.get("/trace/info", (c) => c.json({ id: c.get("requestId") }));
+app.get("/async-auth/me", (c) => c.json({ user: c.get("user") }));
+
+export default app;
+"#;
+        let out = compile_source(src, "app.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("class __PyrisContext")
+                && !out.code.contains("hono/powered-by")
+                && !out.code.contains("hono/cors")
+                && !out.code.contains("hono/request-id")
+                && !out.code.contains("hono/cookie"),
+            "expected 100% Zero-Context + all official middleware imports pruned:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("if (pathname === \"/async-auth\" || pathname.startsWith(\"/async-auth/\")) return (async () => {"),
+            "expected scoped async 404 guard IIFE:\n{}",
             out.code
         );
     }

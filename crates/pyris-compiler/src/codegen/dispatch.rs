@@ -188,7 +188,7 @@ fn emit_cors_preflight_guard(
     format!("if (method === \"OPTIONS\") {ret}")
 }
 
-fn is_simple_static_mw_path(p: &str) -> bool {
+pub(super) fn is_simple_static_mw_path(p: &str) -> bool {
     if p == "*" || p == "/*" {
         return true;
     }
@@ -211,7 +211,7 @@ fn mw_path_covers(outer: &str, inner: &str) -> bool {
     }
 }
 
-fn mw_paths_can_overlap(a: &str, b: &str) -> bool {
+pub(super) fn mw_paths_can_overlap(a: &str, b: &str) -> bool {
     if a == "*" || a == "/*" || b == "*" || b == "/*" {
         return true;
     }
@@ -1720,9 +1720,22 @@ pub(super) fn emit_fetch_function(
 
         let global_req_id: Option<(String, Option<String>)> = parsed_entries
             .iter()
+            .filter(|(p, _)| *p == "*" || *p == "/*")
             .find_map(|(_, m)| {
                 m.request_ids.first().map(|rid| {
                     (
+                        emit_request_id_stmt(rid),
+                        rid.header_name.as_ref().map(|h| h.to_ascii_lowercase()),
+                    )
+                })
+            });
+        let scoped_req_id: Option<(&str, String, Option<String>)> = parsed_entries
+            .iter()
+            .filter(|(p, _)| *p != "*" && *p != "/*")
+            .find_map(|(p, m)| {
+                m.request_ids.first().map(|rid| {
+                    (
+                        *p,
                         emit_request_id_stmt(rid),
                         rid.header_name.as_ref().map(|h| h.to_ascii_lowercase()),
                     )
@@ -1732,12 +1745,36 @@ pub(super) fn emit_fetch_function(
             out.push_str(&format!("    {rid_stmt}\n"));
         }
 
+        // Precompute global-header 404 expression for async custom guard fallthrough
+        let global_hdr_mws_for_404: Vec<StaticHeaderMw> = parsed_entries
+            .iter()
+            .filter(|(p, m)| {
+                (*p == "*" || *p == "/*")
+                    && (!m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty())
+            })
+            .map(|(_, m)| StaticHeaderMw {
+                pre: m.pre.clone(),
+                post: m.post.clone(),
+                post_delete: m.post_delete.clone(),
+                ..Default::default()
+            })
+            .collect();
+        let global_404_resp_expr = if global_hdr_mws_for_404.is_empty() {
+            "new Response(\"404 Not Found\", __NOT_FOUND_404)".to_string()
+        } else {
+            let h = fuse_static_mws_headers(&global_hdr_mws_for_404, Some("text/plain; charset=UTF-8"));
+            let idx = header_pool.intern(404, h);
+            format!("new Response(\"404 Not Found\", __HDR_{idx})")
+        };
+
+        let mut emitted_unconditional_404 = false;
+
         // Emit any auth/csrf/custom/cors guards in middleware order with outer global post headers
         for (i, (mw_path, mw_val)) in parsed_entries.iter().enumerate() {
             let has_custom_guard = mw_val
                 .custom_steps
                 .iter()
-                .any(|s| matches!(s, CustomMwStep::Guard { .. }));
+                .any(|s| matches!(s, CustomMwStep::Guard { .. } | CustomMwStep::Stmt(_)));
             if mw_val.cors.is_none()
                 && mw_val.bearer_tokens.is_empty()
                 && mw_val.basic_auths.is_empty()
@@ -1769,6 +1806,9 @@ pub(super) fn emit_fetch_function(
                             let local_expr = expr.replace("__PYRIS_MW_", &nf_prefix);
                             guards.push(format!("const {local_id} = {local_expr};"));
                         }
+                        CustomMwStep::Stmt(stmt) => {
+                            guards.push(stmt.replace("__PYRIS_MW_", &nf_prefix));
+                        }
                         CustomMwStep::Guard {
                             cond,
                             res,
@@ -1786,7 +1826,7 @@ pub(super) fn emit_fetch_function(
                                 guards.push(format!("if ({cond_js}) {ret_stmt}"));
                             }
                         }
-                        CustomMwStep::SetVar { .. } | CustomMwStep::Stmt(_) => {}
+                        CustomMwStep::SetVar { .. } => {}
                     }
                 }
             }
@@ -1852,7 +1892,24 @@ pub(super) fn emit_fetch_function(
                 guards.push(emit_csrf_guard_js(cg, idx, false));
             }
             let guard_block = guards.join(" ");
-            if *mw_path == "*" || *mw_path == "/*" {
+            if mw_val.custom_steps_is_async {
+                let async_ret = format!(
+                    "return (async () => {{ try {{ {guard_block} return {global_404_resp_expr}; }} catch (err) {{ {async_catch} }} }})();"
+                );
+                if *mw_path == "*" || *mw_path == "/*" {
+                    out.push_str(&format!("    {async_ret}\n"));
+                    emitted_unconditional_404 = true;
+                } else if let Some(prefix) = mw_path.strip_suffix("/*") {
+                    let prefix_slash = format!("{prefix}/");
+                    out.push_str(&format!(
+                        "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {async_ret}\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "    if (pathname === {mw_path:?}) {async_ret}\n"
+                    ));
+                }
+            } else if *mw_path == "*" || *mw_path == "/*" {
                 out.push_str(&format!("    {guard_block}\n"));
             } else if let Some(prefix) = mw_path.strip_suffix("/*") {
                 let prefix_slash = format!("{prefix}/");
@@ -1869,7 +1926,6 @@ pub(super) fn emit_fetch_function(
         let cors_entry: Option<(&str, CorsMw)> = parsed_entries
             .iter()
             .find_map(|(p, m)| m.cors.as_ref().map(|c| (*p, c.clone())));
-        let mut emitted_unconditional_404 = false;
 
         if let Some((cors_path, cm)) = cors_entry {
             let mut nf_mws: Vec<StaticHeaderMw> = parsed_entries
@@ -1925,6 +1981,37 @@ pub(super) fn emit_fetch_function(
                     out.push_str(&format!(
                         "    if (pathname === {cors_path:?}) {cors_nf_stmt}\n"
                     ));
+                }
+            }
+        }
+
+        if !emitted_unconditional_404 {
+            if let Some((rid_path, rid_stmt, rid_hdr)) = scoped_req_id {
+                if let Some(hdr_key) = rid_hdr {
+                    let mut headers = fuse_static_mws_headers(
+                        &global_hdr_mws_for_404,
+                        Some("text/plain; charset=UTF-8"),
+                    );
+                    headers.remove(&hdr_key);
+                    let mut entries: Vec<String> = headers
+                        .iter()
+                        .map(|(k, v)| format!("{k:?}: {v:?}"))
+                        .collect();
+                    entries.push(format!("{hdr_key:?}: __pyris_req_id"));
+                    let body_blk = format!(
+                        "{{ {rid_stmt} return new Response(\"404 Not Found\", {{ status: 404, headers: {{ {} }} }}); }}",
+                        entries.join(", ")
+                    );
+                    if let Some(prefix) = rid_path.strip_suffix("/*") {
+                        let prefix_slash = format!("{prefix}/");
+                        out.push_str(&format!(
+                            "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {body_blk}\n"
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "    if (pathname === {rid_path:?}) {body_blk}\n"
+                        ));
+                    }
                 }
             }
         }
