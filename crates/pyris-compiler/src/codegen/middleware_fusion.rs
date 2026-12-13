@@ -43,6 +43,8 @@ pub(super) struct StaticHeaderMw {
     pub(super) z_validators: Vec<ZodValidatorGuard>,
     pub(super) csrf_guards: Vec<CsrfGuard>,
     pub(super) request_ids: Vec<RequestIdMw>,
+    pub(super) set_vars: Vec<(String, String)>,
+    pub(super) set_vars_has_user_call: bool,
 }
 
 #[derive(Default)]
@@ -302,6 +304,8 @@ pub(super) fn extract_static_header_middleware(
                         z_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
+                        set_vars: Vec::new(),
+                        set_vars_has_user_call: false,
                     });
                 }
                 if call.arguments.len() == 1 {
@@ -349,6 +353,8 @@ pub(super) fn extract_static_header_middleware(
                         z_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
+                        set_vars: Vec::new(),
+                        set_vars_has_user_call: false,
                             });
                         }
                     }
@@ -500,6 +506,8 @@ pub(super) fn extract_static_header_middleware(
                         z_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
+                        set_vars: Vec::new(),
+                        set_vars_has_user_call: false,
                     });
                 }
                 return None;
@@ -517,6 +525,8 @@ pub(super) fn extract_static_header_middleware(
                         z_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
+                        set_vars: Vec::new(),
+                        set_vars_has_user_call: false,
                     });
                 }
                 if call.arguments.len() == 1 {
@@ -551,6 +561,8 @@ pub(super) fn extract_static_header_middleware(
                         z_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
+                        set_vars: Vec::new(),
+                        set_vars_has_user_call: false,
                                             });
                                         }
                                     }
@@ -585,6 +597,8 @@ pub(super) fn extract_static_header_middleware(
                         z_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
+                        set_vars: Vec::new(),
+                        set_vars_has_user_call: false,
                                         });
                                     }
                                 }
@@ -654,6 +668,8 @@ pub(super) fn extract_static_header_middleware(
                                 z_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
+                        set_vars: Vec::new(),
+                        set_vars_has_user_call: false,
                             });
                         }
                     }
@@ -800,26 +816,42 @@ pub(super) fn extract_static_header_middleware(
         return None;
     }
 
-    let Expression::ArrowFunctionExpression(arrow) = expr else {
-        return None;
+    let (c_name, next_name, body) = match expr {
+        Expression::ArrowFunctionExpression(arrow) => {
+            if arrow.params.items.len() != 2 {
+                return None;
+            }
+            let ArrowFunctionBody::FunctionBody(body) = &arrow.body else {
+                return None;
+            };
+            let BindingPattern::BindingIdentifier(c_id) = &arrow.params.items[0].pattern else {
+                return None;
+            };
+            let BindingPattern::BindingIdentifier(next_id) = &arrow.params.items[1].pattern else {
+                return None;
+            };
+            (c_id.name.as_str(), next_id.name.as_str(), &**body)
+        }
+        Expression::FunctionExpression(func) => {
+            if func.r#generator || func.params.items.len() != 2 {
+                return None;
+            }
+            let body = func.body.as_deref()?;
+            let BindingPattern::BindingIdentifier(c_id) = &func.params.items[0].pattern else {
+                return None;
+            };
+            let BindingPattern::BindingIdentifier(next_id) = &func.params.items[1].pattern else {
+                return None;
+            };
+            (c_id.name.as_str(), next_id.name.as_str(), body)
+        }
+        _ => return None,
     };
-    if arrow.params.items.len() != 2 {
-        return None;
-    }
-    let ArrowFunctionBody::FunctionBody(body) = &arrow.body else {
-        return None;
-    };
-    let BindingPattern::BindingIdentifier(c_id) = &arrow.params.items[0].pattern else {
-        return None;
-    };
-    let BindingPattern::BindingIdentifier(next_id) = &arrow.params.items[1].pattern else {
-        return None;
-    };
-    let c_name = c_id.name.as_str();
-    let next_name = next_id.name.as_str();
 
     let mut pre = Vec::new();
     let mut post = Vec::new();
+    let mut set_vars = Vec::new();
+    let mut set_vars_has_user_call = false;
     let mut seen_next = false;
 
     for s in &body.statements {
@@ -849,23 +881,47 @@ pub(super) fn extract_static_header_middleware(
                 let Expression::Identifier(obj) = &mem.object else {
                     return None;
                 };
-                if obj.name.as_str() != c_name
-                    || mem.property.name.as_str() != "header"
-                    || call.arguments.len() != 2
-                {
+                if obj.name.as_str() != c_name || call.arguments.len() != 2 {
                     return None;
                 }
-                let Some(Expression::StringLiteral(k)) = call.arguments[0].as_expression() else {
-                    return None;
-                };
-                let Some(Expression::StringLiteral(v)) = call.arguments[1].as_expression() else {
-                    return None;
-                };
-                let pair = (k.value.as_str()?.to_string(), v.value.as_str()?.to_string());
-                if seen_next {
-                    post.push(pair);
-                } else {
-                    pre.push(pair);
+                match mem.property.name.as_str() {
+                    "header" => {
+                        let Some(Expression::StringLiteral(k)) = call.arguments[0].as_expression()
+                        else {
+                            return None;
+                        };
+                        let Some(Expression::StringLiteral(v)) = call.arguments[1].as_expression()
+                        else {
+                            return None;
+                        };
+                        let pair = (k.value.as_str()?.to_string(), v.value.as_str()?.to_string());
+                        if seen_next {
+                            post.push(pair);
+                        } else {
+                            pre.push(pair);
+                        }
+                    }
+                    // Round 23: Zero-Context `c.set("key", <safe_expr>)` before `await next()`
+                    "set" if !seen_next => {
+                        let Some(Expression::StringLiteral(k)) = call.arguments[0].as_expression()
+                        else {
+                            return None;
+                        };
+                        let key = k.value.as_str()?;
+                        if key.is_empty() {
+                            return None;
+                        }
+                        let val_expr = call.arguments[1].as_expression()?;
+                        let (rewritten, used_call) = super::inliner::rewrite_safe_ctx_expr(
+                            val_expr,
+                            c_name,
+                            Some(official),
+                            &wrapped,
+                        )?;
+                        set_vars_has_user_call |= used_call;
+                        set_vars.push((key.to_string(), rewritten));
+                    }
+                    _ => return None,
                 }
             }
             _ => return None,
@@ -878,13 +934,9 @@ pub(super) fn extract_static_header_middleware(
     Some(StaticHeaderMw {
         pre,
         post,
-        post_delete: Vec::new(),
-        non_options_only: false,
-        bearer_tokens: Vec::new(),
-        basic_auths: Vec::new(),
-        z_validators: Vec::new(),
-                        csrf_guards: Vec::new(),
-                        request_ids: Vec::new(),
+        set_vars,
+        set_vars_has_user_call,
+        ..Default::default()
     })
 }
 

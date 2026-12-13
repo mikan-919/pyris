@@ -125,6 +125,7 @@ pub(super) fn can_fuse_404_middlewares(
                             && m.z_validators.is_empty()
                             && m.csrf_guards.is_empty()
                             && m.request_ids.is_empty()
+                            && !m.set_vars_has_user_call
                     }) || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
                 })
             })
@@ -137,12 +138,15 @@ pub(super) fn can_fuse_404_middlewares(
                     .is_some_and(|mc| jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some())
             })
         });
-        return all_renderer_only
+        if all_renderer_only
             || app.middlewares.len() == 1
             || app
                 .middlewares
                 .iter()
-                .all(|m| m.path.raw == "*" || m.path.raw == "/*");
+                .all(|m| m.path.raw == "*" || m.path.raw == "/*")
+        {
+            return true;
+        }
     }
     // Round 13 & 22: Also fuse 404 when all middlewares are global static-header/renderer/requestId
     // plus pure auth/csrf-guard middlewares on any path (at most 1 global requestId)!
@@ -153,7 +157,10 @@ pub(super) fn can_fuse_404_middlewares(
             mw.handlers.iter().all(|h| {
                 handler_code_map.get(&h.id).is_some_and(|mc| {
                     if let Some(m) = extract_static_header_middleware(mc, official_mw) {
-                        if m.non_options_only || !m.z_validators.is_empty() {
+                        if m.non_options_only
+                            || !m.z_validators.is_empty()
+                            || m.set_vars_has_user_call
+                        {
                             return false;
                         }
                         if !m.request_ids.is_empty() {
@@ -167,7 +174,8 @@ pub(super) fn can_fuse_404_middlewares(
                             && m.post_delete.is_empty()
                             && (!m.bearer_tokens.is_empty()
                                 || !m.basic_auths.is_empty()
-                                || !m.csrf_guards.is_empty());
+                                || !m.csrf_guards.is_empty()
+                                || !m.set_vars.is_empty());
                         is_global || is_auth_only
                     } else {
                         is_global && jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
@@ -342,6 +350,15 @@ pub(super) fn analyze_runtime_features(
                 }
             }
             let mut all_expr = format!("{} {}", inlined.preamble.join(" "), inlined.body_expr);
+            for mw in &static_mws {
+                if mw.set_vars_has_user_call && !inlined.is_async {
+                    has_user_call = true;
+                }
+                for (_, expr) in &mw.set_vars {
+                    all_expr.push(' ');
+                    all_expr.push_str(expr);
+                }
+            }
             for step in &inlined.steps {
                 match step {
                     InlinedStep::Stmt(s) => {

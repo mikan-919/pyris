@@ -61,12 +61,16 @@ pub fn generate_esm(app: &AppIR) -> String {
     let mut handler_code_map = HashMap::<String, String>::new();
     for mw in &app.middlewares {
         for h in &mw.handlers {
-            handler_code_map.insert(h.id.clone(), h.js_code.clone());
+            if !h.from_module_scope {
+                handler_code_map.insert(h.id.clone(), h.js_code.clone());
+            }
         }
     }
     for route in &app.routes {
         for h in &route.handlers {
-            handler_code_map.insert(h.id.clone(), h.js_code.clone());
+            if !h.from_module_scope {
+                handler_code_map.insert(h.id.clone(), h.js_code.clone());
+            }
         }
     }
 

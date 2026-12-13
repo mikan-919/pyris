@@ -166,4 +166,29 @@ describe("Pyris + Official Hono Built-in Middlewares", () => {
     expect(compiled).toContain("crypto.randomUUID()");
     expect(compiled).toContain('"x-request-id": __pyris_req_id');
   });
+
+  test("Round 23: custom c.set middleware fuses Zero-Context with c.get/c.var promotion & inner override", async () => {
+    const def = await app.request("/ctx/info");
+    expect(def.status).toBe(200);
+    expect(def.headers.get("x-ctx-fused")).toBe("yes");
+    expect(await def.json()).toEqual({ tenant: "public", role: "member" });
+
+    const withTenant = await app.request("/ctx/info", {
+      headers: { "x-tenant": "acme" },
+    });
+    expect(withTenant.status).toBe(200);
+    expect(await withTenant.json()).toEqual({ tenant: "acme", role: "member" });
+
+    const admin = await app.request("/ctx/admin/info", {
+      headers: { "x-tenant": "acme", cookie: "sid=tok-99" },
+    });
+    expect(admin.status).toBe(200);
+    expect(admin.headers.get("x-ctx-fused")).toBe("yes");
+    expect(await admin.json()).toEqual({ tenant: "acme", role: "admin", session: "tok-99" });
+
+    const compiled = readFileSync(new URL("./dist/hono-middleware.js", import.meta.url), "utf8");
+    expect(compiled).toContain("const __pyris_var_0 =");
+    expect(compiled).toContain('case "/ctx/admin/info":');
+    expect(compiled).toContain('__pyris_get_cookie(request, "sid")');
+  });
 });

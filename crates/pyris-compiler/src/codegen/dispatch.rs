@@ -330,6 +330,8 @@ pub(super) fn try_inline_chain(
 
     let mut valid_targets: Vec<&str> = Vec::new();
     let mut request_id_count = 0usize;
+    let mut promoted_vars: Vec<(String, String)> = Vec::new();
+    let mut var_idx = 0usize;
     for mw in &static_mws {
         for zv in &mw.z_validators {
             if valid_targets.contains(&zv.target.as_str()) {
@@ -337,7 +339,14 @@ pub(super) fn try_inline_chain(
             }
             valid_targets.push(zv.target.as_str());
         }
-        request_id_count += mw.request_ids.len();
+        for _ in &mw.request_ids {
+            request_id_count += 1;
+            promoted_vars.push(("requestId".to_string(), "__pyris_req_id".to_string()));
+        }
+        for (key, _) in &mw.set_vars {
+            promoted_vars.push((key.clone(), format!("__pyris_var_{var_idx}")));
+            var_idx += 1;
+        }
     }
     if request_id_count > 1 {
         return None;
@@ -349,7 +358,7 @@ pub(super) fn try_inline_chain(
         jsx_ctx,
         active_renderer.as_ref(),
         &valid_targets,
-        request_id_count == 1,
+        &promoted_vars,
         Some(official_mw),
     )?;
     if !static_mws.is_empty() && matches!(inlined.kind, InlineKind::RedirectDynamic) {
@@ -374,9 +383,14 @@ fn emit_inlined_response_with_mws(
 ) -> bool {
     let mut auth_guards = Vec::new();
     let mut async_guards = Vec::new();
+    let mut var_idx = 0usize;
     for (mw_idx, mw) in mws.iter().enumerate() {
         for rid in &mw.request_ids {
             auth_guards.push(emit_request_id_stmt(rid));
+        }
+        for (_, expr) in &mw.set_vars {
+            auth_guards.push(format!("const __pyris_var_{var_idx} = {expr};"));
+            var_idx += 1;
         }
         for tok in &mw.bearer_tokens {
             let mut h = BTreeMap::new();

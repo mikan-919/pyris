@@ -1060,4 +1060,63 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round23_custom_c_set_middleware_var_promotion() {
+        let src = r#"
+import { Hono } from "hono";
+import { getCookie } from "hono/cookie";
+
+const app = new Hono();
+
+app.use("*", async (c, next) => {
+  c.set("tenant", c.req.header("x-tenant") ?? "public");
+  c.set("role", "guest");
+  c.header("X-MW", "fused");
+  await next();
+});
+
+app.use("/admin/*", async (c, next) => {
+  c.set("role", "admin");
+  c.set("sid", getCookie(c, "sid") ?? "anon");
+  await next();
+});
+
+app.get("/whoami", (c) => {
+  return c.json({ tenant: c.get("tenant"), role: c.var.role });
+});
+
+app.get("/admin/panel", (c) => {
+  return c.json({ tenant: c.var.tenant, role: c.get("role"), sid: c.var.sid });
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "app.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("class __PyrisContext"),
+            "expected 100% Zero-Context output:\n{}",
+            out.code
+        );
+        assert!(
+            !out.code.contains("__pyris_compose"),
+            "expected middleware compose eliminated:\n{}",
+            out.code
+        );
+        assert!(
+            !out.code.contains("hono/cookie"),
+            "expected hono/cookie import pruned:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("const __pyris_var_0 ="),
+            "expected promoted local var __pyris_var_0:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("__pyris_get_cookie(request, \"sid\")"),
+            "expected inlined getCookie inside c.set:\n{}",
+            out.code
+        );
+    }
 }
