@@ -1514,4 +1514,30 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round32_zero_alloc_cookie_and_csrf_short_circuit() {
+        let src = r#"
+import { Hono } from "hono";
+import { csrf } from "hono/csrf";
+import { getCookie } from "hono/cookie";
+
+const app = new Hono();
+app.use("/csrf/*", csrf({ origin: ["https://a.example.com", "https://b.example.com"] }));
+app.post("/csrf/submit", (c) => c.json({ sid: getCookie(c, "sid") ?? "none" }));
+
+export default app;
+"#;
+        let out = compile_source(src, "app.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("header.split(\";\")"),
+            "expected zero-alloc indexOf cookie scanner without split:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("if (request.headers.get(\"sec-fetch-site\") !== \"same-origin\" && ((__co) => __co !== \"https://a.example.com\" && __co !== \"https://b.example.com\")"),
+            "expected CSRF guard to omit redundant method check and short-circuit on sec-fetch-site/origin before content-type regex:\n{}",
+            out.code
+        );
+    }
 }

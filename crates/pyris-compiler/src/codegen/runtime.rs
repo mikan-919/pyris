@@ -281,20 +281,31 @@ function __pyris_query_obj(url, qs) {
 function __pyris_get_cookie(req, name) {
   const header = req.headers.get("cookie");
   if (!header) return undefined;
-  const parts = header.split(";");
-  for (let i = 0; i < parts.length; i++) {
-    const pair = parts[i].trim();
-    const eq = pair.indexOf("=");
-    if (eq === -1) continue;
-    if (pair.slice(0, eq).trim() !== name) continue;
-    let v = pair.slice(eq + 1).trim();
-    if (v.length >= 2 && v.charCodeAt(0) === 34 && v.charCodeAt(v.length - 1) === 34) {
-      v = v.slice(1, -1);
+  const len = header.length, nlen = name.length;
+  let pos = 0;
+  while (pos < len) {
+    while (pos < len && header.charCodeAt(pos) <= 32) pos++;
+    let semi = header.indexOf(";", pos);
+    if (semi === -1) semi = len;
+    const eq = header.indexOf("=", pos);
+    if (eq !== -1 && eq < semi) {
+      let ke = eq;
+      while (ke > pos && header.charCodeAt(ke - 1) <= 32) ke--;
+      if (ke - pos === nlen && header.startsWith(name, pos)) {
+        let vs = eq + 1, ve = semi;
+        while (vs < ve && header.charCodeAt(vs) <= 32) vs++;
+        while (ve > vs && header.charCodeAt(ve - 1) <= 32) ve--;
+        if (ve - vs >= 2 && header.charCodeAt(vs) === 34 && header.charCodeAt(ve - 1) === 34) {
+          vs++; ve--;
+        }
+        const v = header.slice(vs, ve);
+        if (v.indexOf("%") !== -1) {
+          try { return decodeURIComponent(v); } catch {}
+        }
+        return v;
+      }
     }
-    if (v.indexOf("%") !== -1) {
-      try { return decodeURIComponent(v); } catch {}
-    }
-    return v;
+    pos = semi + 1;
   }
   return undefined;
 }
@@ -306,21 +317,32 @@ function __pyris_cookies_obj(req) {
   const out = {};
   const header = req.headers.get("cookie");
   if (!header) return out;
-  const parts = header.split(";");
-  for (let i = 0; i < parts.length; i++) {
-    const pair = parts[i].trim();
-    const eq = pair.indexOf("=");
-    if (eq === -1) continue;
-    const k = pair.slice(0, eq).trim();
-    if (!k) continue;
-    let v = pair.slice(eq + 1).trim();
-    if (v.length >= 2 && v.charCodeAt(0) === 34 && v.charCodeAt(v.length - 1) === 34) {
-      v = v.slice(1, -1);
+  const len = header.length;
+  let pos = 0;
+  while (pos < len) {
+    while (pos < len && header.charCodeAt(pos) <= 32) pos++;
+    let semi = header.indexOf(";", pos);
+    if (semi === -1) semi = len;
+    const eq = header.indexOf("=", pos);
+    if (eq !== -1 && eq < semi) {
+      let ke = eq;
+      while (ke > pos && header.charCodeAt(ke - 1) <= 32) ke--;
+      if (ke > pos) {
+        const k = header.slice(pos, ke);
+        let vs = eq + 1, ve = semi;
+        while (vs < ve && header.charCodeAt(vs) <= 32) vs++;
+        while (ve > vs && header.charCodeAt(ve - 1) <= 32) ve--;
+        if (ve - vs >= 2 && header.charCodeAt(vs) === 34 && header.charCodeAt(ve - 1) === 34) {
+          vs++; ve--;
+        }
+        let v = header.slice(vs, ve);
+        if (v.indexOf("%") !== -1) {
+          try { v = decodeURIComponent(v); } catch {}
+        }
+        out[k] = v;
+      }
     }
-    if (v.indexOf("%") !== -1) {
-      try { v = decodeURIComponent(v); } catch {}
-    }
-    out[k] = v;
+    pos = semi + 1;
   }
   return out;
 }

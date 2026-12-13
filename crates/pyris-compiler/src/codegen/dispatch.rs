@@ -372,10 +372,10 @@ fn emit_csrf_guard_js(cg: &CsrfGuard, hdr_idx: usize, skip_method_check: bool) -
         [] => "true".to_string(),
         [single] => format!("request.headers.get(\"sec-fetch-site\") !== {single:?}"),
         many => {
-            let arr: Vec<String> = many.iter().map(|s| format!("{s:?}")).collect();
+            let conds: Vec<String> = many.iter().map(|s| format!("__sfs !== {s:?}")).collect();
             format!(
-                "![{}].includes(request.headers.get(\"sec-fetch-site\"))",
-                arr.join(",")
+                "((__sfs) => {})(request.headers.get(\"sec-fetch-site\"))",
+                conds.join(" && ")
             )
         }
     };
@@ -385,16 +385,16 @@ fn emit_csrf_guard_js(cg: &CsrfGuard, hdr_idx: usize, skip_method_check: bool) -
             [] => "true".to_string(),
             [single] => format!("request.headers.get(\"origin\") !== {single:?}"),
             many => {
-                let arr: Vec<String> = many.iter().map(|s| format!("{s:?}")).collect();
+                let conds: Vec<String> = many.iter().map(|s| format!("__co !== {s:?}")).collect();
                 format!(
-                    "![{}].includes(request.headers.get(\"origin\"))",
-                    arr.join(",")
+                    "((__co) => {})(request.headers.get(\"origin\"))",
+                    conds.join(" && ")
                 )
             }
         },
     };
     format!(
-        "if ({method_cond}/^\\b(application\\/x-www-form-urlencoded|multipart\\/form-data|text\\/(?:plain|ping))\\b/i.test(request.headers.get(\"content-type\") || \"text/plain\") && {sfs_not_allowed} && {origin_not_allowed}) return new Response(\"Forbidden\", __HDR_{hdr_idx});"
+        "if ({method_cond}{sfs_not_allowed} && {origin_not_allowed} && /^\\b(application\\/x-www-form-urlencoded|multipart\\/form-data|text\\/(?:plain|ping))\\b/i.test(request.headers.get(\"content-type\") || \"text/plain\")) return new Response(\"Forbidden\", __HDR_{hdr_idx});"
     )
 }
 
@@ -889,6 +889,7 @@ fn emit_inlined_response_with_mws(
     mws: &[StaticHeaderMw],
     params: &[TrieParam],
     head_aware: bool,
+    known_method: Option<&str>,
     header_pool: &mut FusedHeaderPool,
     async_catch: &str,
 ) -> bool {
@@ -987,8 +988,12 @@ fn emit_inlined_response_with_mws(
                 "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !/^ *basic +[^ ]+ *$/i.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, __HDR_{idx}); }}"
             ));
         }
-        // Round 21: Compile-time GET/HEAD no-op elimination for hono/csrf
-        if !head_aware {
+        // Round 21 + 32: Compile-time GET/HEAD/OPTIONS no-op elimination & known-method check skip for hono/csrf
+        let is_csrf_safe =
+            head_aware || matches!(known_method, Some("GET" | "HEAD" | "OPTIONS"));
+        let skip_csrf_method_check =
+            matches!(known_method, Some(m) if m != "GET" && m != "HEAD" && m != "OPTIONS");
+        if !is_csrf_safe {
             for cg in &mw.csrf_guards {
                 let mut h = BTreeMap::new();
                 for outer in mws[..mw_idx].iter().rev() {
@@ -1000,7 +1005,7 @@ fn emit_inlined_response_with_mws(
                     }
                 }
                 let idx = header_pool.intern(403, h);
-                target_guards.push(emit_csrf_guard_js(cg, idx, false));
+                target_guards.push(emit_csrf_guard_js(cg, idx, skip_csrf_method_check));
             }
         }
         if !mw.z_validators.is_empty() {
@@ -1289,6 +1294,7 @@ fn emit_static_chain_return(
     chain: &[String],
     head_aware: bool,
     allow_non_options_mw: bool,
+    known_method: Option<&str>,
     needs_head_helper: bool,
     handler_code_map: &HashMap<String, String>,
     route_path: Option<&str>,
@@ -1313,6 +1319,7 @@ fn emit_static_chain_return(
             &mws,
             &[],
             head_aware,
+            known_method,
             header_pool,
             async_catch,
         ) {
@@ -1344,7 +1351,7 @@ pub(super) fn emit_fetch_function(
     let official_mw = collect_official_mw_bindings(app);
     let async_catch = if let Some(oe_inlined) = can_inline_on_error(app, jsx_ctx) {
         let mut s = String::new();
-        emit_inlined_response_with_mws(&mut s, "", &oe_inlined, &[], &[], false, header_pool, "");
+        emit_inlined_response_with_mws(&mut s, "", &oe_inlined, &[], &[], false, None, header_pool, "");
         s.trim().to_string()
     } else if features.needs_context {
         "return __pyris_on_error(err, new __PyrisContext(request, pathname, env, executionCtx));"
@@ -1444,6 +1451,7 @@ pub(super) fn emit_fetch_function(
                               root: &TrieNode,
                               body_ind: &str,
                               allow_non_options_mw: bool,
+                              known_method: Option<&str>,
                               header_pool: &mut FusedHeaderPool,
                               chain_pool: &mut ChainPool| {
         emit_trie(out, root, body_ind, &mut |buf, ind, route, params| {
@@ -1462,6 +1470,7 @@ pub(super) fn emit_fetch_function(
                     &mws,
                     params,
                     route.head_aware,
+                    known_method,
                     header_pool,
                     &async_catch,
                 ) {
@@ -1544,6 +1553,7 @@ pub(super) fn emit_fetch_function(
                             &chain,
                             head_aware,
                             allow_non_options_mw,
+                            Some(m.as_str()),
                             features.needs_head_helper,
                             handler_code_map,
                             rp,
@@ -1565,6 +1575,7 @@ pub(super) fn emit_fetch_function(
                             &chain,
                             head_aware,
                             allow_non_options_mw,
+                            Some(m.as_str()),
                             features.needs_head_helper,
                             handler_code_map,
                             rp,
@@ -1600,6 +1611,7 @@ pub(super) fn emit_fetch_function(
                     &root,
                     body_ind,
                     allow_non_options_mw,
+                    Some(m.as_str()),
                     header_pool,
                     chain_pool,
                 );
@@ -1626,6 +1638,7 @@ pub(super) fn emit_fetch_function(
                         &chain,
                         false,
                         false,
+                        None,
                         features.needs_head_helper,
                         handler_code_map,
                         rp,
@@ -1656,7 +1669,15 @@ pub(super) fn emit_fetch_function(
                     );
                 }
                 out.push_str("        const __plen = pathname.length;\n");
-                emit_trie_for_root(out, &all_root, "        ", false, header_pool, chain_pool);
+                emit_trie_for_root(
+                    out,
+                    &all_root,
+                    "        ",
+                    false,
+                    None,
+                    header_pool,
+                    chain_pool,
+                );
             }
             out.push_str("        break;\n");
             out.push_str("      }\n");
@@ -1696,7 +1717,7 @@ pub(super) fn emit_fetch_function(
             out.push_str("    return new Response(\"404 Not Found\", __NOT_FOUND_404);\n");
         } else if let Some(nf_inlined) = can_inline_not_found(app, jsx_ctx) {
             // Optimization 30: Zero-context custom notFound handler inlining
-            emit_inlined_response_with_mws(out, "    ", &nf_inlined, &[], &[], false, header_pool, "");
+            emit_inlined_response_with_mws(out, "    ", &nf_inlined, &[], &[], false, None, header_pool, "");
         } else {
             out.push_str("    return __pyris_not_found(new __PyrisContext(request, pathname, env, executionCtx));\n");
         }
@@ -2135,7 +2156,7 @@ pub(super) fn emit_fetch_function(
     if features.needs_fetch_try {
         out.push_str("  } catch (err) {\n");
         if let Some(oe_inlined) = can_inline_on_error(app, jsx_ctx) {
-            emit_inlined_response_with_mws(out, "    ", &oe_inlined, &[], &[], false, header_pool, "");
+            emit_inlined_response_with_mws(out, "    ", &oe_inlined, &[], &[], false, None, header_pool, "");
         } else if features.needs_context {
             out.push_str("    return __pyris_on_error(err, new __PyrisContext(request, pathname, env, executionCtx));\n");
         } else {
