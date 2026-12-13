@@ -19,14 +19,16 @@ struct InlineCtx<'a> {
     allow_await: bool,
     valid_targets: &'a [&'a str],
     promoted_vars: &'a [(String, String)],
+    local_renames: &'a [(String, String)],
     official_mw: Option<&'a OfficialMwBindings>,
 }
 
-/// Round 23: Rewrite a safe synchronous expression referencing `c.req.*`, `c.env`,
-/// or `getCookie(c, ...)` for compile-time middleware `c.set(key, expr)` promotion.
+/// Round 23 & 24: Rewrite a safe synchronous expression referencing `c.req.*`, `c.env`,
+/// `getCookie(c, ...)`, or middleware-local `const` bindings.
 pub(super) fn rewrite_safe_ctx_expr<'a>(
     expr: &'a oxc_ast::ast::Expression<'a>,
     c_name: &str,
+    local_renames: &[(String, String)],
     official_mw: Option<&OfficialMwBindings>,
     wrapped: &str,
 ) -> Option<(String, bool)> {
@@ -36,6 +38,7 @@ pub(super) fn rewrite_safe_ctx_expr<'a>(
         allow_await: false,
         valid_targets: &[],
         promoted_vars: &[],
+        local_renames,
         official_mw,
     };
     let mut reps = Vec::new();
@@ -45,6 +48,59 @@ pub(super) fn rewrite_safe_ctx_expr<'a>(
     }
     let rewritten = inline_fast_decode_calls(&apply_span_replacements(wrapped, expr.span(), reps)?);
     Some((rewritten, has_user_call))
+}
+
+/// Round 24: Parse an early-return or `throw new HTTPException(...)` inside a custom middleware guard.
+/// Returns `(InlineResponse, has_user_call, is_http_exception_throw)`.
+pub(super) fn parse_mw_guard_response<'a>(
+    stmt: &'a oxc_ast::ast::Statement<'a>,
+    c_name: &str,
+    local_renames: &[(String, String)],
+    pre_headers: Vec<(String, String)>,
+    official_mw: Option<&OfficialMwBindings>,
+    wrapped: &str,
+) -> Option<(InlineResponse, bool, bool)> {
+    use oxc_ast::ast::Statement;
+    let ctx = InlineCtx {
+        c_name,
+        params: &[],
+        allow_await: false,
+        valid_targets: &[],
+        promoted_vars: &[],
+        local_renames,
+        official_mw,
+    };
+    let empty_jsx = JsxContext::default();
+    let mut has_user_call = false;
+    match stmt {
+        Statement::ReturnStatement(rs) => {
+            let er_expr = rs.argument.as_ref()?;
+            let res = parse_inline_return_expr(
+                er_expr,
+                ctx,
+                wrapped,
+                None,
+                pre_headers,
+                Vec::new(),
+                &mut has_user_call,
+                &empty_jsx,
+                None,
+                false,
+            )?;
+            if matches!(res.kind, InlineKind::RedirectDynamic) || res.is_async {
+                return None;
+            }
+            Some((res, has_user_call, false))
+        }
+        Statement::ThrowStatement(ts) => {
+            let res = parse_http_exception_throw(&ts.argument, ctx, wrapped, &mut has_user_call)?;
+            if res.is_async {
+                return None;
+            }
+            Some((res, has_user_call, true))
+        }
+        _ => None,
+    }
 }
 
 fn encode_uri_component(input: &str) -> String {
@@ -1063,6 +1119,7 @@ pub(super) fn try_inline_dynamic_parts_full(
         allow_await: is_async,
         valid_targets,
         promoted_vars,
+        local_renames: &[],
         official_mw,
     };
 
@@ -1693,7 +1750,21 @@ fn collect_ctx_replacements(
     let allow_await = ctx.allow_await;
 
     match expr {
-        Expression::Identifier(id) => id.name.as_str() != c_name,
+        Expression::Identifier(id) => {
+            if id.name.as_str() == c_name {
+                return false;
+            }
+            if let Some((_, renamed)) = ctx
+                .local_renames
+                .iter()
+                .rev()
+                .find(|(k, _)| k == id.name.as_str())
+            {
+                let sp = id.span();
+                out.push((sp.start as usize, sp.end as usize, renamed.clone()));
+            }
+            true
+        }
         Expression::StringLiteral(_)
         | Expression::NumericLiteral(_)
         | Expression::BooleanLiteral(_)
@@ -1767,6 +1838,20 @@ fn collect_ctx_replacements(
                     if let Expression::Identifier(id) = &p.value {
                         if id.name.as_str() == c_name {
                             return false;
+                        }
+                        if let Some((_, renamed)) = ctx
+                            .local_renames
+                            .iter()
+                            .rev()
+                            .find(|(k, _)| k == id.name.as_str())
+                        {
+                            let sp = p.span();
+                            out.push((
+                                sp.start as usize,
+                                sp.end as usize,
+                                format!("{}: {renamed}", id.name.as_str()),
+                            ));
+                            return true;
                         }
                     }
                 }

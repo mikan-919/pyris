@@ -191,4 +191,33 @@ describe("Pyris + Official Hono Built-in Middlewares", () => {
     expect(compiled).toContain('case "/ctx/admin/info":');
     expect(compiled).toContain('__pyris_get_cookie(request, "sid")');
   });
+
+  test("Round 24: custom guard middleware (local const + early return + HTTPException) fuses Zero-Context", async () => {
+    const unauth = await app.request("/guard/admin/stats");
+    expect(unauth.status).toBe(401);
+    expect(await unauth.json()).toEqual({ error: "Unauthorized" });
+    expect(unauth.headers.get("x-powered-by")).toBe("Pyris");
+    expect(unauth.headers.get("x-guard-pre")).toBe("checked");
+    expect(unauth.headers.get("x-guard-post")).toBeNull();
+
+    const forbidden = await app.request("/guard/admin/stats", {
+      headers: { "x-api-key": "secret-key" },
+    });
+    expect(forbidden.status).toBe(403);
+    expect(await forbidden.text()).toBe("Admin only");
+    expect(forbidden.headers.get("x-powered-by")).toBe("Pyris");
+    expect(forbidden.headers.get("x-guard-post")).toBe("after");
+
+    const ok = await app.request("/guard/admin/stats", {
+      headers: { "x-api-key": "secret-key", "x-admin-key": "root" },
+    });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ apiKey: "secret-key", adminKey: "root" });
+    expect(ok.headers.get("x-guard-pre")).toBe("checked");
+    expect(ok.headers.get("x-guard-post")).toBe("after");
+
+    const compiled = readFileSync(new URL("./dist/hono-middleware.js", import.meta.url), "utf8");
+    expect(compiled).toContain('case "/guard/admin/stats":');
+    expect(compiled).toContain('"Admin only"');
+  });
 });

@@ -7,6 +7,7 @@ import { bearerAuth } from "hono/bearer-auth";
 import { basicAuth } from "hono/basic-auth";
 import { requestId } from "hono/request-id";
 import { getCookie } from "hono/cookie";
+import { HTTPException } from "hono/http-exception";
 
 const app = new Hono();
 
@@ -35,6 +36,20 @@ app.use("/ctx/admin/*", async (c, next) => {
   c.set("session", getCookie(c, "sid") ?? "none");
   await next();
 });
+app.use("/guard/*", async (c, next) => {
+  c.header("X-Guard-Pre", "checked");
+  const key = c.req.header("x-api-key");
+  if (key !== "secret-key") return c.json({ error: "Unauthorized" }, 401);
+  c.set("apiKey", key);
+  await next();
+  c.header("X-Guard-Post", "after");
+});
+app.use("/guard/admin/*", async (c, next) => {
+  const key = c.req.header("x-admin-key");
+  if (key !== "root") throw new HTTPException(403, { message: "Admin only" });
+  c.set("adminKey", key);
+  await next();
+});
 app.use(
   "/custom-sec/*",
   secureHeaders({
@@ -55,6 +70,9 @@ app.get("/req-id/echo", (c) => c.json({ id: c.get("requestId"), v: c.var.request
 app.get("/ctx/info", (c) => c.json({ tenant: c.get("tenant"), role: c.var.role }));
 app.get("/ctx/admin/info", (c) =>
   c.json({ tenant: c.var.tenant, role: c.get("role"), session: c.var.session }),
+);
+app.get("/guard/admin/stats", (c) =>
+  c.json({ apiKey: c.get("apiKey"), adminKey: c.var.adminKey }),
 );
 app.get("/custom-sec/info", (c) => c.json({ secured: true }));
 app.post("/async-items/:id", async (c) => {

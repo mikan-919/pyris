@@ -10,8 +10,8 @@ use super::{ChainPool, FusedHeaderPool, build_route_chain};
 use super::analysis::{RuntimeFeatures, can_fuse_404_middlewares, can_inline_not_found, can_inline_on_error};
 use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_full};
 use super::middleware_fusion::{
-    CsrfGuard, OfficialMwBindings, RequestIdMw, StaticHeaderMw, collect_official_mw_bindings,
-    extract_static_header_middleware, fuse_static_mws_headers,
+    CsrfGuard, CustomMwStep, OfficialMwBindings, RequestIdMw, StaticHeaderMw,
+    collect_official_mw_bindings, extract_static_header_middleware, fuse_static_mws_headers,
 };
 
 fn emit_request_id_stmt(rid: &RequestIdMw) -> String {
@@ -343,9 +343,11 @@ pub(super) fn try_inline_chain(
             request_id_count += 1;
             promoted_vars.push(("requestId".to_string(), "__pyris_req_id".to_string()));
         }
-        for (key, _) in &mw.set_vars {
-            promoted_vars.push((key.clone(), format!("__pyris_var_{var_idx}")));
-            var_idx += 1;
+        for step in &mw.custom_steps {
+            if let CustomMwStep::SetVar { key, .. } = step {
+                promoted_vars.push((key.clone(), format!("__pyris_var_{var_idx}")));
+                var_idx += 1;
+            }
         }
     }
     if request_id_count > 1 {
@@ -370,6 +372,48 @@ pub(super) fn try_inline_chain(
     Some((inlined, static_mws))
 }
 
+fn emit_custom_guard_return(
+    res: &InlineResponse,
+    is_throw: bool,
+    outer_mws: &[&StaticHeaderMw],
+    mw_prefix: &str,
+    head_aware: bool,
+    header_pool: &mut FusedHeaderPool,
+) -> Option<String> {
+    let rewritten_res = InlineResponse {
+        kind: res.kind.clone(),
+        body_expr: res.body_expr.replace("__PYRIS_MW_", mw_prefix),
+        status: res.status,
+        extra_headers: res.extra_headers.clone(),
+        preamble: Vec::new(),
+        steps: Vec::new(),
+        has_user_call: res.has_user_call,
+        is_async: false,
+    };
+    let eff_mws: Vec<StaticHeaderMw> = outer_mws
+        .iter()
+        .map(|outer| StaticHeaderMw {
+            pre: if is_throw {
+                Vec::new()
+            } else {
+                outer.pre.clone()
+            },
+            post: outer.post.clone(),
+            post_delete: outer.post_delete.clone(),
+            request_ids: outer
+                .request_ids
+                .iter()
+                .map(|r| RequestIdMw {
+                    limit_length: r.limit_length,
+                    header_name: r.header_name.clone(),
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .collect();
+    build_inlined_return_stmt(&rewritten_res, &eff_mws, head_aware, header_pool)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_inlined_response_with_mws(
     out: &mut String,
@@ -388,9 +432,39 @@ fn emit_inlined_response_with_mws(
         for rid in &mw.request_ids {
             auth_guards.push(emit_request_id_stmt(rid));
         }
-        for (_, expr) in &mw.set_vars {
-            auth_guards.push(format!("const __pyris_var_{var_idx} = {expr};"));
-            var_idx += 1;
+        let mw_prefix = format!("__pyris_m{mw_idx}_");
+        let outer_refs: Vec<&StaticHeaderMw> = mws[..mw_idx].iter().collect();
+        for step in &mw.custom_steps {
+            match step {
+                CustomMwStep::LocalConst { ident, expr } => {
+                    let local_id = ident.replace("__PYRIS_MW_", &mw_prefix);
+                    let local_expr = expr.replace("__PYRIS_MW_", &mw_prefix);
+                    auth_guards.push(format!("const {local_id} = {local_expr};"));
+                }
+                CustomMwStep::SetVar { expr, .. } => {
+                    let val_expr = expr.replace("__PYRIS_MW_", &mw_prefix);
+                    auth_guards.push(format!("const __pyris_var_{var_idx} = {val_expr};"));
+                    var_idx += 1;
+                }
+                CustomMwStep::Guard {
+                    cond,
+                    res,
+                    is_throw,
+                } => {
+                    let cond_js = cond.replace("__PYRIS_MW_", &mw_prefix);
+                    let Some(ret_stmt) = emit_custom_guard_return(
+                        res,
+                        *is_throw,
+                        &outer_refs,
+                        &mw_prefix,
+                        head_aware,
+                        header_pool,
+                    ) else {
+                        return false;
+                    };
+                    auth_guards.push(format!("if ({cond_js}) {ret_stmt}"));
+                }
+            }
         }
         for tok in &mw.bearer_tokens {
             let mut h = BTreeMap::new();
@@ -1012,15 +1086,69 @@ pub(super) fn emit_fetch_function(
             }
         }
 
-        // Emit any auth/csrf guards (bearerAuth / basicAuth / csrf) in middleware order with outer global post headers
+        let global_req_id: Option<(String, Option<String>)> = parsed_entries
+            .iter()
+            .find_map(|(_, m)| {
+                m.request_ids.first().map(|rid| {
+                    (
+                        emit_request_id_stmt(rid),
+                        rid.header_name.as_ref().map(|h| h.to_ascii_lowercase()),
+                    )
+                })
+            });
+        if let Some((rid_stmt, _)) = &global_req_id {
+            out.push_str(&format!("    {rid_stmt}\n"));
+        }
+
+        // Emit any auth/csrf/custom guards in middleware order with outer global post headers
         for (i, (mw_path, mw_val)) in parsed_entries.iter().enumerate() {
+            let has_custom_guard = mw_val
+                .custom_steps
+                .iter()
+                .any(|s| matches!(s, CustomMwStep::Guard { .. }));
             if mw_val.bearer_tokens.is_empty()
                 && mw_val.basic_auths.is_empty()
                 && mw_val.csrf_guards.is_empty()
+                && !has_custom_guard
             {
                 continue;
             }
             let mut guards = Vec::new();
+            if has_custom_guard {
+                let nf_prefix = format!("__pyris_nf{i}_");
+                let outer_global: Vec<&StaticHeaderMw> = parsed_entries[..i]
+                    .iter()
+                    .filter(|(op, _)| *op == "*" || *op == "/*")
+                    .map(|(_, outer)| outer)
+                    .collect();
+                for step in &mw_val.custom_steps {
+                    match step {
+                        CustomMwStep::LocalConst { ident, expr } => {
+                            let local_id = ident.replace("__PYRIS_MW_", &nf_prefix);
+                            let local_expr = expr.replace("__PYRIS_MW_", &nf_prefix);
+                            guards.push(format!("const {local_id} = {local_expr};"));
+                        }
+                        CustomMwStep::Guard {
+                            cond,
+                            res,
+                            is_throw,
+                        } => {
+                            let cond_js = cond.replace("__PYRIS_MW_", &nf_prefix);
+                            if let Some(ret_stmt) = emit_custom_guard_return(
+                                res,
+                                *is_throw,
+                                &outer_global,
+                                &nf_prefix,
+                                false,
+                                header_pool,
+                            ) {
+                                guards.push(format!("if ({cond_js}) {ret_stmt}"));
+                            }
+                        }
+                        CustomMwStep::SetVar { .. } => {}
+                    }
+                }
+            }
             for tok in &mw_val.bearer_tokens {
                 let mut h = BTreeMap::new();
                 h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
@@ -1107,19 +1235,7 @@ pub(super) fn emit_fetch_function(
             .filter(|(_, m)| !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty())
             .all(|(p, _)| *p == "*" || *p == "/*");
 
-        let global_req_id: Option<(String, Option<String>)> = parsed_entries
-            .iter()
-            .find_map(|(_, m)| {
-                m.request_ids.first().map(|rid| {
-                    (
-                        emit_request_id_stmt(rid),
-                        rid.header_name.as_ref().map(|h| h.to_ascii_lowercase()),
-                    )
-                })
-            });
-
-        if let Some((rid_stmt, rid_hdr)) = global_req_id {
-            out.push_str(&format!("    {rid_stmt}\n"));
+        if let Some((_, rid_hdr)) = global_req_id {
             let owned_hdr_mws: Vec<StaticHeaderMw> = parsed_entries
                 .into_iter()
                 .filter(|(_, m)| !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty())

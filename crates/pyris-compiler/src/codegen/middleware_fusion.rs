@@ -32,6 +32,19 @@ pub(super) struct RequestIdMw {
     pub(super) header_name: Option<String>,
 }
 
+pub(super) enum CustomMwStep {
+    /// `const __PYRIS_MW_<name> = <expr>;` (alpha-renamed per middleware at emit time)
+    LocalConst { ident: String, expr: String },
+    /// `c.set(key, expr)` -> promoted to `const __pyris_var_N = <expr>;`
+    SetVar { key: String, expr: String },
+    /// `if (<cond>) return/throw <res>` -> short-circuits with outer post-headers + pre-headers
+    Guard {
+        cond: String,
+        res: super::inliner::InlineResponse,
+        is_throw: bool,
+    },
+}
+
 #[derive(Default)]
 pub(super) struct StaticHeaderMw {
     pub(super) pre: Vec<(String, String)>,
@@ -43,8 +56,8 @@ pub(super) struct StaticHeaderMw {
     pub(super) z_validators: Vec<ZodValidatorGuard>,
     pub(super) csrf_guards: Vec<CsrfGuard>,
     pub(super) request_ids: Vec<RequestIdMw>,
-    pub(super) set_vars: Vec<(String, String)>,
-    pub(super) set_vars_has_user_call: bool,
+    pub(super) custom_steps: Vec<CustomMwStep>,
+    pub(super) custom_steps_has_user_call: bool,
 }
 
 #[derive(Default)]
@@ -304,8 +317,8 @@ pub(super) fn extract_static_header_middleware(
                         z_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
-                        set_vars: Vec::new(),
-                        set_vars_has_user_call: false,
+                        custom_steps: Vec::new(),
+                        custom_steps_has_user_call: false,
                     });
                 }
                 if call.arguments.len() == 1 {
@@ -353,8 +366,8 @@ pub(super) fn extract_static_header_middleware(
                         z_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
-                        set_vars: Vec::new(),
-                        set_vars_has_user_call: false,
+                        custom_steps: Vec::new(),
+                        custom_steps_has_user_call: false,
                             });
                         }
                     }
@@ -506,8 +519,8 @@ pub(super) fn extract_static_header_middleware(
                         z_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
-                        set_vars: Vec::new(),
-                        set_vars_has_user_call: false,
+                        custom_steps: Vec::new(),
+                        custom_steps_has_user_call: false,
                     });
                 }
                 return None;
@@ -525,8 +538,8 @@ pub(super) fn extract_static_header_middleware(
                         z_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
-                        set_vars: Vec::new(),
-                        set_vars_has_user_call: false,
+                        custom_steps: Vec::new(),
+                        custom_steps_has_user_call: false,
                     });
                 }
                 if call.arguments.len() == 1 {
@@ -561,8 +574,8 @@ pub(super) fn extract_static_header_middleware(
                         z_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
-                        set_vars: Vec::new(),
-                        set_vars_has_user_call: false,
+                        custom_steps: Vec::new(),
+                        custom_steps_has_user_call: false,
                                             });
                                         }
                                     }
@@ -597,8 +610,8 @@ pub(super) fn extract_static_header_middleware(
                         z_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
-                        set_vars: Vec::new(),
-                        set_vars_has_user_call: false,
+                        custom_steps: Vec::new(),
+                        custom_steps_has_user_call: false,
                                         });
                                     }
                                 }
@@ -668,8 +681,8 @@ pub(super) fn extract_static_header_middleware(
                                 z_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
-                        set_vars: Vec::new(),
-                        set_vars_has_user_call: false,
+                        custom_steps: Vec::new(),
+                        custom_steps_has_user_call: false,
                             });
                         }
                     }
@@ -850,80 +863,154 @@ pub(super) fn extract_static_header_middleware(
 
     let mut pre = Vec::new();
     let mut post = Vec::new();
-    let mut set_vars = Vec::new();
-    let mut set_vars_has_user_call = false;
+    let mut custom_steps = Vec::new();
+    let mut custom_steps_has_user_call = false;
+    let mut local_renames: Vec<(String, String)> = Vec::new();
     let mut seen_next = false;
 
     for s in &body.statements {
-        let Statement::ExpressionStatement(es) = s else {
-            return None;
-        };
-        match &es.expression {
-            Expression::AwaitExpression(aw) => {
-                if seen_next {
+        match s {
+            // Round 24: Middleware-local `const <ident> = <safe_expr>;` before `await next()`
+            Statement::VariableDeclaration(vd) if !seen_next => {
+                use oxc_ast::ast::VariableDeclarationKind;
+                if vd.kind != VariableDeclarationKind::Const || vd.declarations.len() != 1 {
                     return None;
                 }
-                let Expression::CallExpression(call) = &aw.argument else {
+                let decl = &vd.declarations[0];
+                let BindingPattern::BindingIdentifier(id) = &decl.id else {
                     return None;
                 };
-                let Expression::Identifier(id) = &call.callee else {
-                    return None;
-                };
-                if id.name.as_str() != next_name || !call.arguments.is_empty() {
+                let orig = id.name.as_str();
+                if orig == c_name
+                    || orig == next_name
+                    || local_renames.iter().any(|(k, _)| k == orig)
+                {
                     return None;
                 }
-                seen_next = true;
+                let init_expr = decl.init.as_ref()?;
+                let (rewritten, used_call) = super::inliner::rewrite_safe_ctx_expr(
+                    init_expr,
+                    c_name,
+                    &local_renames,
+                    Some(official),
+                    &wrapped,
+                )?;
+                custom_steps_has_user_call |= used_call;
+                let renamed = format!("__PYRIS_MW_{orig}");
+                local_renames.push((orig.to_string(), renamed.clone()));
+                custom_steps.push(CustomMwStep::LocalConst {
+                    ident: renamed,
+                    expr: rewritten,
+                });
             }
-            Expression::CallExpression(call) => {
-                let Expression::StaticMemberExpression(mem) = &call.callee else {
-                    return None;
-                };
-                let Expression::Identifier(obj) = &mem.object else {
-                    return None;
-                };
-                if obj.name.as_str() != c_name || call.arguments.len() != 2 {
+            // Round 24: Middleware early-return or `throw new HTTPException(...)` guard before `await next()`
+            Statement::IfStatement(ifs) if !seen_next => {
+                if ifs.alternate.is_some() {
                     return None;
                 }
-                match mem.property.name.as_str() {
-                    "header" => {
-                        let Some(Expression::StringLiteral(k)) = call.arguments[0].as_expression()
-                        else {
-                            return None;
-                        };
-                        let Some(Expression::StringLiteral(v)) = call.arguments[1].as_expression()
-                        else {
-                            return None;
-                        };
-                        let pair = (k.value.as_str()?.to_string(), v.value.as_str()?.to_string());
-                        if seen_next {
-                            post.push(pair);
-                        } else {
-                            pre.push(pair);
-                        }
-                    }
-                    // Round 23: Zero-Context `c.set("key", <safe_expr>)` before `await next()`
-                    "set" if !seen_next => {
-                        let Some(Expression::StringLiteral(k)) = call.arguments[0].as_expression()
-                        else {
-                            return None;
-                        };
-                        let key = k.value.as_str()?;
-                        if key.is_empty() {
-                            return None;
-                        }
-                        let val_expr = call.arguments[1].as_expression()?;
-                        let (rewritten, used_call) = super::inliner::rewrite_safe_ctx_expr(
-                            val_expr,
-                            c_name,
-                            Some(official),
-                            &wrapped,
-                        )?;
-                        set_vars_has_user_call |= used_call;
-                        set_vars.push((key.to_string(), rewritten));
-                    }
-                    _ => return None,
-                }
+                let (cond_js, cond_call) = super::inliner::rewrite_safe_ctx_expr(
+                    &ifs.test,
+                    c_name,
+                    &local_renames,
+                    Some(official),
+                    &wrapped,
+                )?;
+                custom_steps_has_user_call |= cond_call;
+                let inner_stmt = match &ifs.consequent {
+                    Statement::BlockStatement(blk) if blk.body.len() == 1 => &blk.body[0],
+                    other => other,
+                };
+                let (guard_res, res_call, is_throw) = super::inliner::parse_mw_guard_response(
+                    inner_stmt,
+                    c_name,
+                    &local_renames,
+                    pre.clone(),
+                    Some(official),
+                    &wrapped,
+                )?;
+                custom_steps_has_user_call |= res_call;
+                custom_steps.push(CustomMwStep::Guard {
+                    cond: cond_js,
+                    res: guard_res,
+                    is_throw,
+                });
             }
+            Statement::ExpressionStatement(es) => match &es.expression {
+                Expression::AwaitExpression(aw) => {
+                    if seen_next {
+                        return None;
+                    }
+                    let Expression::CallExpression(call) = &aw.argument else {
+                        return None;
+                    };
+                    let Expression::Identifier(id) = &call.callee else {
+                        return None;
+                    };
+                    if id.name.as_str() != next_name || !call.arguments.is_empty() {
+                        return None;
+                    }
+                    seen_next = true;
+                }
+                Expression::CallExpression(call) => {
+                    let Expression::StaticMemberExpression(mem) = &call.callee else {
+                        return None;
+                    };
+                    let Expression::Identifier(obj) = &mem.object else {
+                        return None;
+                    };
+                    if obj.name.as_str() != c_name || call.arguments.len() != 2 {
+                        return None;
+                    }
+                    match mem.property.name.as_str() {
+                        "header" => {
+                            let Some(Expression::StringLiteral(k)) =
+                                call.arguments[0].as_expression()
+                            else {
+                                return None;
+                            };
+                            let Some(Expression::StringLiteral(v)) =
+                                call.arguments[1].as_expression()
+                            else {
+                                return None;
+                            };
+                            let pair =
+                                (k.value.as_str()?.to_string(), v.value.as_str()?.to_string());
+                            if seen_next {
+                                post.push(pair);
+                            } else {
+                                pre.push(pair);
+                            }
+                        }
+                        // Round 23: Zero-Context `c.set("key", <safe_expr>)` before `await next()`
+                        "set" if !seen_next => {
+                            let Some(Expression::StringLiteral(k)) =
+                                call.arguments[0].as_expression()
+                            else {
+                                return None;
+                            };
+                            let key = k.value.as_str()?;
+                            if key.is_empty() {
+                                return None;
+                            }
+                            let val_expr = call.arguments[1].as_expression()?;
+                            let (rewritten, used_call) = super::inliner::rewrite_safe_ctx_expr(
+                                val_expr,
+                                c_name,
+                                &local_renames,
+                                Some(official),
+                                &wrapped,
+                            )?;
+                            custom_steps_has_user_call |= used_call;
+                            custom_steps.push(CustomMwStep::SetVar {
+                                key: key.to_string(),
+                                expr: rewritten,
+                            });
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            },
             _ => return None,
         }
     }
@@ -934,8 +1021,8 @@ pub(super) fn extract_static_header_middleware(
     Some(StaticHeaderMw {
         pre,
         post,
-        set_vars,
-        set_vars_has_user_call,
+        custom_steps,
+        custom_steps_has_user_call,
         ..Default::default()
     })
 }

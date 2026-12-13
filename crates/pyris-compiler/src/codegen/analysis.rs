@@ -15,8 +15,8 @@ use super::build_route_chain;
 use super::dispatch::try_inline_chain;
 use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_with_jsx};
 use super::middleware_fusion::{
-    OfficialMwBindings, collect_official_mw_bindings, extract_static_header_middleware,
-    is_prunable_official_mw_import,
+    CustomMwStep, OfficialMwBindings, collect_official_mw_bindings,
+    extract_static_header_middleware, is_prunable_official_mw_import,
 };
 
 /// Static analysis of which runtime helpers/methods the compiled app actually uses.
@@ -125,7 +125,8 @@ pub(super) fn can_fuse_404_middlewares(
                             && m.z_validators.is_empty()
                             && m.csrf_guards.is_empty()
                             && m.request_ids.is_empty()
-                            && !m.set_vars_has_user_call
+                            && !m.custom_steps_has_user_call
+                            && !m.custom_steps.iter().any(|s| matches!(s, CustomMwStep::Guard { .. }))
                     }) || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
                 })
             })
@@ -159,7 +160,7 @@ pub(super) fn can_fuse_404_middlewares(
                     if let Some(m) = extract_static_header_middleware(mc, official_mw) {
                         if m.non_options_only
                             || !m.z_validators.is_empty()
-                            || m.set_vars_has_user_call
+                            || m.custom_steps_has_user_call
                         {
                             return false;
                         }
@@ -175,7 +176,7 @@ pub(super) fn can_fuse_404_middlewares(
                             && (!m.bearer_tokens.is_empty()
                                 || !m.basic_auths.is_empty()
                                 || !m.csrf_guards.is_empty()
-                                || !m.set_vars.is_empty());
+                                || !m.custom_steps.is_empty());
                         is_global || is_auth_only
                     } else {
                         is_global && jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
@@ -350,13 +351,31 @@ pub(super) fn analyze_runtime_features(
                 }
             }
             let mut all_expr = format!("{} {}", inlined.preamble.join(" "), inlined.body_expr);
-            for mw in &static_mws {
-                if mw.set_vars_has_user_call && !inlined.is_async {
+            for (mw_idx, mw) in static_mws.iter().enumerate() {
+                if mw.custom_steps_has_user_call && !inlined.is_async {
                     has_user_call = true;
                 }
-                for (_, expr) in &mw.set_vars {
-                    all_expr.push(' ');
-                    all_expr.push_str(expr);
+                for step in &mw.custom_steps {
+                    match step {
+                        CustomMwStep::LocalConst { expr, .. }
+                        | CustomMwStep::SetVar { expr, .. } => {
+                            all_expr.push(' ');
+                            all_expr.push_str(expr);
+                        }
+                        CustomMwStep::Guard { cond, res, .. } => {
+                            if mw_idx == 0 && res.status == 200 && res.extra_headers.is_empty() {
+                                match res.kind {
+                                    InlineKind::Json => needs_json_const = true,
+                                    InlineKind::Html => needs_html_const = true,
+                                    _ => {}
+                                }
+                            }
+                            all_expr.push(' ');
+                            all_expr.push_str(cond);
+                            all_expr.push(' ');
+                            all_expr.push_str(&res.body_expr);
+                        }
+                    }
                 }
             }
             for step in &inlined.steps {

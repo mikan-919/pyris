@@ -1119,4 +1119,68 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round24_custom_guard_middleware_fusion_and_alpha_renaming() {
+        let src = r#"
+import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+import { HTTPException } from "hono/http-exception";
+
+const app = new Hono();
+
+app.use("*", poweredBy({ serverName: "Pyris" }));
+
+app.use("/api/*", async (c, next) => {
+  const key = c.req.header("x-api-key");
+  if (key !== "secret-key") return c.json({ error: "Unauthorized" }, 401);
+  c.set("apiKey", key);
+  await next();
+});
+
+app.use("/api/admin/*", async (c, next) => {
+  const key = c.req.header("x-admin-key");
+  if (key !== "root") throw new HTTPException(403, { message: "Admin only" });
+  c.set("adminKey", key);
+  await next();
+});
+
+app.get("/api/admin/stats", (c) => {
+  return c.json({ apiKey: c.get("apiKey"), adminKey: c.var.adminKey });
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "app.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("class __PyrisContext"),
+            "expected 100% Zero-Context output:\n{}",
+            out.code
+        );
+        assert!(
+            !out.code.contains("__pyris_compose"),
+            "expected middleware compose eliminated:\n{}",
+            out.code
+        );
+        assert!(
+            !out.code.contains("hono/http-exception"),
+            "expected hono/http-exception import pruned:\n{}",
+            out.code
+        );
+        assert!(
+            !out.code.contains("hono/powered-by"),
+            "expected hono/powered-by import pruned:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("__pyris_m1_key") && out.code.contains("__pyris_m2_key"),
+            "expected alpha-renamed middleware-local consts without collision:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("\"Admin only\""),
+            "expected inlined HTTPException 403 guard:\n{}",
+            out.code
+        );
+    }
 }
