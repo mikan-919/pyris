@@ -804,27 +804,40 @@ pub(super) fn try_inline_chain(
             request_id_count += 1;
             promoted_vars.push(("requestId".to_string(), "__pyris_req_id".to_string()));
         }
-        let mut mw_known_strings: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
+        let mut mw_known_strings: HashSet<String> = HashSet::new();
+        let mut mw_const_strings: HashMap<String, String> = HashMap::new();
         for step in &mw.custom_steps {
             match step {
                 CustomMwStep::LocalConst { ident, expr } => {
-                    if super::json_aot::is_guaranteed_string_expr(expr, &mw_known_strings) {
+                    if let Some(lit) = super::json_aot::extract_js_string_literal(expr) {
+                        mw_const_strings.insert(ident.clone(), lit);
+                        mw_known_strings.insert(ident.clone());
+                    } else if super::json_aot::is_guaranteed_string_expr(expr, &mw_known_strings) {
                         mw_known_strings.insert(ident.clone());
                     }
                 }
                 CustomMwStep::Guard { cond, .. } => {
-                    if let Some(id) = super::json_aot::extract_guarded_string_ident(cond) {
+                    if let Some((id, lit)) = super::json_aot::extract_guarded_string_eq(cond) {
+                        mw_const_strings.insert(id.clone(), lit);
                         mw_known_strings.insert(id);
                     }
                 }
                 CustomMwStep::SetVar { key, expr } => {
-                    let var_name = format!("__pyris_var_{var_idx}");
-                    if super::json_aot::is_guaranteed_string_expr(expr, &mw_known_strings) {
-                        known_string_vars.push(var_name.clone());
+                    if let Some(lit) = mw_const_strings
+                        .get(expr.trim())
+                        .cloned()
+                        .or_else(|| super::json_aot::extract_js_string_literal(expr))
+                    {
+                        // Round 34: Guard-proven or literal string constant propagation into `c.get`/`c.var`
+                        promoted_vars.push((key.clone(), format!("{lit:?}")));
+                    } else {
+                        let var_name = format!("__pyris_var_{var_idx}");
+                        if super::json_aot::is_guaranteed_string_expr(expr, &mw_known_strings) {
+                            known_string_vars.push(var_name.clone());
+                        }
+                        promoted_vars.push((key.clone(), var_name));
+                        var_idx += 1;
                     }
-                    promoted_vars.push((key.clone(), var_name));
-                    var_idx += 1;
                 }
                 CustomMwStep::Stmt(_) => {}
             }
@@ -902,6 +915,108 @@ fn emit_custom_guard_return(
     build_inlined_return_stmt(&rewritten_res, &eff_mws, head_aware, header_pool)
 }
 
+fn is_js_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn contains_js_ident(haystack: &str, ident: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(ident) {
+        let abs = start + pos;
+        let end = abs + ident.len();
+        let prev_ok = abs == 0 || !is_js_ident_byte(bytes[abs - 1]);
+        let next_ok = end == bytes.len() || !is_js_ident_byte(bytes[end]);
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+/// Strips redundant `?? undefined` from `(request.headers.get("...") ?? undefined)`.
+fn strip_header_nullish_undef(expr: &str) -> Option<&str> {
+    let s = expr.trim();
+    let inner = s
+        .strip_prefix('(')
+        .and_then(|t| t.strip_suffix(')'))
+        .unwrap_or(s)
+        .trim();
+    let base = inner.strip_suffix("?? undefined")?.trim();
+    if base.starts_with("request.headers.get(") && base.ends_with(')') {
+        Some(base)
+    } else {
+        None
+    }
+}
+
+/// Computes which `CustomMwStep::SetVar` steps are constant-folded to string literals.
+fn compute_const_folded_setvars(steps: &[CustomMwStep]) -> Vec<bool> {
+    let mut folded = vec![false; steps.len()];
+    let mut const_strings: HashMap<String, String> = HashMap::new();
+    for (idx, step) in steps.iter().enumerate() {
+        match step {
+            CustomMwStep::LocalConst { ident, expr } => {
+                if let Some(lit) = super::json_aot::extract_js_string_literal(expr) {
+                    const_strings.insert(ident.clone(), lit);
+                }
+            }
+            CustomMwStep::Guard { cond, .. } => {
+                if let Some((id, lit)) = super::json_aot::extract_guarded_string_eq(cond) {
+                    const_strings.insert(id, lit);
+                }
+            }
+            CustomMwStep::SetVar { expr, .. } => {
+                if const_strings.contains_key(expr.trim())
+                    || super::json_aot::extract_js_string_literal(expr).is_some()
+                {
+                    folded[idx] = true;
+                }
+            }
+            CustomMwStep::Stmt(_) => {}
+        }
+    }
+    folded
+}
+
+/// Returns `true` if `LocalConst` at `idx` (`request.headers.get(...) ?? undefined`) is ONLY
+/// consumed by the immediately following `Guard` (`ident !== "lit"` or `!ident`), so we can
+/// inline the bare `request.headers.get(...)` directly into the guard and drop the `const`.
+fn can_inline_header_const_into_next_guard(
+    steps: &[CustomMwStep],
+    idx: usize,
+    ident: &str,
+    skip_setvars: &[bool],
+) -> bool {
+    let Some(CustomMwStep::Guard { cond, res, .. }) = steps.get(idx + 1) else {
+        return false;
+    };
+    let guard_uses_only_null_insensitive = super::json_aot::extract_guarded_string_eq(cond)
+        .is_some_and(|(id, _)| id == ident)
+        || cond.trim() == format!("!{ident}");
+    if !guard_uses_only_null_insensitive || contains_js_ident(&res.body_expr, ident) {
+        return false;
+    }
+    for (j, later) in steps.iter().enumerate().skip(idx + 2) {
+        let used = match later {
+            CustomMwStep::LocalConst { expr, .. } | CustomMwStep::Stmt(expr) => {
+                contains_js_ident(expr, ident)
+            }
+            CustomMwStep::SetVar { expr, .. } => {
+                !skip_setvars[j] && contains_js_ident(expr, ident)
+            }
+            CustomMwStep::Guard { cond, res, .. } => {
+                contains_js_ident(cond, ident) || contains_js_ident(&res.body_expr, ident)
+            }
+        };
+        if used {
+            return false;
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_inlined_response_with_mws(
     out: &mut String,
@@ -919,22 +1034,46 @@ fn emit_inlined_response_with_mws(
     let mut entered_async = false;
     let mut var_idx = 0usize;
     for (mw_idx, mw) in mws.iter().enumerate() {
-        if mw.custom_steps_is_async {
-            entered_async = true;
-        }
-        let target_guards = if entered_async {
-            &mut async_guards
-        } else {
-            &mut auth_guards
-        };
         for rid in &mw.request_ids {
-            target_guards.push(emit_request_id_stmt(rid));
+            let target = if entered_async {
+                &mut async_guards
+            } else {
+                &mut auth_guards
+            };
+            target.push(emit_request_id_stmt(rid));
         }
         let mw_prefix = format!("__pyris_m{mw_idx}_");
         let outer_refs: Vec<&StaticHeaderMw> = mws[..mw_idx].iter().collect();
-        for step in &mw.custom_steps {
+        let folded_setvars = compute_const_folded_setvars(&mw.custom_steps);
+        let mut pending_inline_header: Option<(String, String)> = None;
+        for (step_idx, step) in mw.custom_steps.iter().enumerate() {
+            // Round 34: Per-step sync/async split — only enter async IIFE at the first
+            // step requiring an async/try-catch boundary.
+            if mw.custom_steps_is_async
+                && mw
+                    .custom_steps_first_async_idx
+                    .is_some_and(|first| step_idx >= first)
+            {
+                entered_async = true;
+            }
+            let target_guards = if entered_async {
+                &mut async_guards
+            } else {
+                &mut auth_guards
+            };
             match step {
                 CustomMwStep::LocalConst { ident, expr } => {
+                    if let Some(bare_hdr) = strip_header_nullish_undef(expr) {
+                        if can_inline_header_const_into_next_guard(
+                            &mw.custom_steps,
+                            step_idx,
+                            ident,
+                            &folded_setvars,
+                        ) {
+                            pending_inline_header = Some((ident.clone(), bare_hdr.to_string()));
+                            continue;
+                        }
+                    }
                     let local_id = ident.replace("__PYRIS_MW_", &mw_prefix);
                     let local_expr = expr.replace("__PYRIS_MW_", &mw_prefix);
                     target_guards.push(format!("const {local_id} = {local_expr};"));
@@ -943,16 +1082,23 @@ fn emit_inlined_response_with_mws(
                     target_guards.push(s.replace("__PYRIS_MW_", &mw_prefix));
                 }
                 CustomMwStep::SetVar { expr, .. } => {
-                    let val_expr = expr.replace("__PYRIS_MW_", &mw_prefix);
-                    target_guards.push(format!("const __pyris_var_{var_idx} = {val_expr};"));
-                    var_idx += 1;
+                    if !folded_setvars[step_idx] {
+                        let val_expr = expr.replace("__PYRIS_MW_", &mw_prefix);
+                        target_guards.push(format!("const __pyris_var_{var_idx} = {val_expr};"));
+                        var_idx += 1;
+                    }
                 }
                 CustomMwStep::Guard {
                     cond,
                     res,
                     is_throw,
                 } => {
-                    let cond_js = cond.replace("__PYRIS_MW_", &mw_prefix);
+                    let cond_raw = if let Some((inl_id, inl_expr)) = pending_inline_header.take() {
+                        cond.replace(&inl_id, &inl_expr)
+                    } else {
+                        cond.clone()
+                    };
+                    let cond_js = cond_raw.replace("__PYRIS_MW_", &mw_prefix);
                     let Some(ret_stmt) = emit_custom_guard_return(
                         res,
                         *is_throw,
@@ -967,6 +1113,14 @@ fn emit_inlined_response_with_mws(
                 }
             }
         }
+        if mw.custom_steps_is_async {
+            entered_async = true;
+        }
+        let target_guards = if entered_async {
+            &mut async_guards
+        } else {
+            &mut auth_guards
+        };
         for tok in &mw.bearer_tokens {
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
@@ -1824,14 +1978,16 @@ pub(super) fn emit_fetch_function(
             {
                 continue;
             }
-            let mut guards = Vec::new();
+            let mut sync_guards = Vec::new();
+            let mut async_guards = Vec::new();
+            let mut entered_async_nf = false;
             if let Some(cm) = &mw_val.cors {
                 let outer_global: Vec<&StaticHeaderMw> = parsed_entries[..i]
                     .iter()
                     .filter(|(op, _)| *op == "*" || *op == "/*")
                     .map(|(_, outer)| outer)
                     .collect();
-                guards.push(emit_cors_preflight_guard(cm, &outer_global, header_pool));
+                sync_guards.push(emit_cors_preflight_guard(cm, &outer_global, header_pool));
             }
             if has_custom_guard {
                 let nf_prefix = format!("__pyris_nf{i}_");
@@ -1840,22 +1996,55 @@ pub(super) fn emit_fetch_function(
                     .filter(|(op, _)| *op == "*" || *op == "/*")
                     .map(|(_, outer)| outer)
                     .collect();
-                for step in &mw_val.custom_steps {
+                // On 404 paths, SetVar steps are skipped so all SetVars are effectively unused.
+                let skip_all_setvars = vec![true; mw_val.custom_steps.len()];
+                let mut pending_inline_header: Option<(String, String)> = None;
+                for (step_idx, step) in mw_val.custom_steps.iter().enumerate() {
+                    if mw_val.custom_steps_is_async
+                        && mw_val
+                            .custom_steps_first_async_idx
+                            .is_some_and(|first| step_idx >= first)
+                    {
+                        entered_async_nf = true;
+                    }
+                    let target = if entered_async_nf {
+                        &mut async_guards
+                    } else {
+                        &mut sync_guards
+                    };
                     match step {
                         CustomMwStep::LocalConst { ident, expr } => {
+                            if let Some(bare_hdr) = strip_header_nullish_undef(expr) {
+                                if can_inline_header_const_into_next_guard(
+                                    &mw_val.custom_steps,
+                                    step_idx,
+                                    ident,
+                                    &skip_all_setvars,
+                                ) {
+                                    pending_inline_header =
+                                        Some((ident.clone(), bare_hdr.to_string()));
+                                    continue;
+                                }
+                            }
                             let local_id = ident.replace("__PYRIS_MW_", &nf_prefix);
                             let local_expr = expr.replace("__PYRIS_MW_", &nf_prefix);
-                            guards.push(format!("const {local_id} = {local_expr};"));
+                            target.push(format!("const {local_id} = {local_expr};"));
                         }
                         CustomMwStep::Stmt(stmt) => {
-                            guards.push(stmt.replace("__PYRIS_MW_", &nf_prefix));
+                            target.push(stmt.replace("__PYRIS_MW_", &nf_prefix));
                         }
                         CustomMwStep::Guard {
                             cond,
                             res,
                             is_throw,
                         } => {
-                            let cond_js = cond.replace("__PYRIS_MW_", &nf_prefix);
+                            let cond_raw =
+                                if let Some((inl_id, inl_expr)) = pending_inline_header.take() {
+                                    cond.replace(&inl_id, &inl_expr)
+                                } else {
+                                    cond.clone()
+                                };
+                            let cond_js = cond_raw.replace("__PYRIS_MW_", &nf_prefix);
                             if let Some(ret_stmt) = emit_custom_guard_return(
                                 res,
                                 *is_throw,
@@ -1864,13 +2053,21 @@ pub(super) fn emit_fetch_function(
                                 false,
                                 header_pool,
                             ) {
-                                guards.push(format!("if ({cond_js}) {ret_stmt}"));
+                                target.push(format!("if ({cond_js}) {ret_stmt}"));
                             }
                         }
                         CustomMwStep::SetVar { .. } => {}
                     }
                 }
             }
+            if mw_val.custom_steps_is_async {
+                entered_async_nf = true;
+            }
+            let guards = if entered_async_nf {
+                &mut async_guards
+            } else {
+                &mut sync_guards
+            };
             for tok in &mw_val.bearer_tokens {
                 let mut h = BTreeMap::new();
                 h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
@@ -1932,35 +2129,48 @@ pub(super) fn emit_fetch_function(
                 let idx = header_pool.intern(403, h);
                 guards.push(emit_csrf_guard_js(cg, idx, false));
             }
-            let guard_block = guards.join(" ");
             if mw_val.custom_steps_is_async {
+                let sync_block = sync_guards.join(" ");
+                let async_block = async_guards.join(" ");
                 let async_ret = format!(
-                    "return (async () => {{ try {{ {guard_block} return {global_404_resp_expr}; }} catch (err) {{ {async_catch} }} }})();"
+                    "return (async () => {{ try {{ {async_block} return {global_404_resp_expr}; }} catch (err) {{ {async_catch} }} }})();"
                 );
+                let combined = if sync_block.is_empty() {
+                    async_ret
+                } else {
+                    format!("{{ {sync_block} {async_ret} }}")
+                };
                 if *mw_path == "*" || *mw_path == "/*" {
-                    out.push_str(&format!("    {async_ret}\n"));
+                    if sync_block.is_empty() {
+                        out.push_str(&format!("    {combined}\n"));
+                    } else {
+                        out.push_str(&format!("    {sync_block}\n    return (async () => {{ try {{ {async_block} return {global_404_resp_expr}; }} catch (err) {{ {async_catch} }} }})();\n"));
+                    }
                     emitted_unconditional_404 = true;
                 } else if let Some(prefix) = mw_path.strip_suffix("/*") {
                     let prefix_slash = format!("{prefix}/");
                     out.push_str(&format!(
-                        "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {async_ret}\n"
+                        "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {combined}\n"
                     ));
                 } else {
                     out.push_str(&format!(
-                        "    if (pathname === {mw_path:?}) {async_ret}\n"
+                        "    if (pathname === {mw_path:?}) {combined}\n"
                     ));
                 }
-            } else if *mw_path == "*" || *mw_path == "/*" {
-                out.push_str(&format!("    {guard_block}\n"));
-            } else if let Some(prefix) = mw_path.strip_suffix("/*") {
-                let prefix_slash = format!("{prefix}/");
-                out.push_str(&format!(
-                    "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {{ {guard_block} }}\n"
-                ));
             } else {
-                out.push_str(&format!(
-                    "    if (pathname === {mw_path:?}) {{ {guard_block} }}\n"
-                ));
+                let guard_block = sync_guards.join(" ");
+                if *mw_path == "*" || *mw_path == "/*" {
+                    out.push_str(&format!("    {guard_block}\n"));
+                } else if let Some(prefix) = mw_path.strip_suffix("/*") {
+                    let prefix_slash = format!("{prefix}/");
+                    out.push_str(&format!(
+                        "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {{ {guard_block} }}\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "    if (pathname === {mw_path:?}) {{ {guard_block} }}\n"
+                    ));
+                }
             }
         }
 

@@ -564,7 +564,21 @@ fn emit_node(
             && node.wildcard_routes.is_empty()
             && node.param_children[0].child.terminal_routes.is_empty()
             && node.param_children[0].child.wildcard_routes.is_empty();
-        if !single_non_terminal_param {
+        // Round 34: When `pos_expr` is a compile-time integer constant and a static child has no
+        // terminal/wildcard routes, its next segment position is known at compile time
+        // (`base_pos + lit_utf16_len + 1`). If all static children fold and no other branches
+        // need `__nN`, omit `const __nN = ...` completely.
+        let base_const_pos = pos_expr.parse::<usize>().ok();
+        let all_static_const_folded = base_const_pos.is_some()
+            && node
+                .static_children
+                .values()
+                .all(|c| c.terminal_routes.is_empty() && c.wildcard_routes.is_empty());
+        let needs_next_pos = !single_non_terminal_param
+            && (!all_static_const_folded
+                || !node.compound_children.is_empty()
+                || !node.param_children.is_empty());
+        if needs_next_pos {
             out.push_str(&format!(
                 "{inner}const {next_pos_var} = {end_var} === -1 ? -1 : {end_var} + 1;\n"
             ));
@@ -578,12 +592,21 @@ fn emit_node(
             for (lit, child) in &node.static_children {
                 out.push_str(&format!("{case_indent}case {lit:?}: {{\n"));
                 let mut case_buf = String::new();
+                let (child_pos_str, child_pos_known_valid) =
+                    if let (Some(base), true) = (
+                        base_const_pos,
+                        child.terminal_routes.is_empty() && child.wildcard_routes.is_empty(),
+                    ) {
+                        ((base + lit.encode_utf16().count() + 1).to_string(), true)
+                    } else {
+                        (next_pos_var.clone(), false)
+                    };
                 emit_node(
                     &mut case_buf,
                     child,
                     depth + 1,
-                    &next_pos_var,
-                    false,
+                    &child_pos_str,
+                    child_pos_known_valid,
                     &body_indent,
                     params,
                     deferred_slices,

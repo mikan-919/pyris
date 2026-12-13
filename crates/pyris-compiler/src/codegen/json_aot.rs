@@ -306,8 +306,9 @@ pub(super) fn is_guaranteed_string_expr(js_expr: &str, known_string_vars: &HashS
 }
 
 /// If a guard condition has the form `ident !== "literal"` (or `"literal" !== ident`),
-/// returns `Some(ident)` because falling through the guard proves `ident` is a string.
-pub(super) fn extract_guarded_string_ident(cond_js: &str) -> Option<String> {
+/// returns `Some((ident, literal_value))` because falling through the guard proves
+/// `ident === literal_value` (a compile-time string constant).
+pub(super) fn extract_guarded_string_eq(cond_js: &str) -> Option<(String, String)> {
     use oxc_ast::ast::{BinaryOperator, Expression, Statement};
     let wrapped = format!("({cond_js});");
     let allocator = Allocator::default();
@@ -329,8 +330,32 @@ pub(super) fn extract_guarded_string_ident(cond_js: &str) -> Option<String> {
         return None;
     }
     match (&bin.left, &bin.right) {
-        (Expression::Identifier(id), Expression::StringLiteral(_))
-        | (Expression::StringLiteral(_), Expression::Identifier(id)) => Some(id.name.to_string()),
+        (Expression::Identifier(id), Expression::StringLiteral(s))
+        | (Expression::StringLiteral(s), Expression::Identifier(id)) => {
+            Some((id.name.to_string(), s.value.as_str()?.to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// If `expr_src` is a plain JS string literal (possibly parenthesized), returns its string value.
+pub(super) fn extract_js_string_literal(expr_src: &str) -> Option<String> {
+    use oxc_ast::ast::{Expression, Statement};
+    let wrapped = format!("({expr_src});");
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return None;
+    }
+    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+        return None;
+    };
+    let mut expr = &stmt.expression;
+    while let Expression::ParenthesizedExpression(p) = expr {
+        expr = &p.expression;
+    }
+    match expr {
+        Expression::StringLiteral(s) => Some(s.value.as_str()?.to_string()),
         _ => None,
     }
 }

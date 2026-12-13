@@ -89,6 +89,10 @@ pub(super) struct StaticHeaderMw {
     pub(super) custom_steps: Vec<CustomMwStep>,
     pub(super) custom_steps_has_user_call: bool,
     pub(super) custom_steps_is_async: bool,
+    /// Index in `custom_steps` of the first step that requires an async/try-catch boundary
+    /// (`await`, or a user call inside an `async` middleware). Leading pure sync steps run
+    /// synchronously before allocating the async IIFE/Promise.
+    pub(super) custom_steps_first_async_idx: Option<usize>,
 }
 
 #[derive(Default)]
@@ -359,6 +363,7 @@ pub(super) fn extract_static_header_middleware(
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
+                        custom_steps_first_async_idx: None,
                     });
                 }
                 if call.arguments.len() == 1 {
@@ -410,6 +415,7 @@ pub(super) fn extract_static_header_middleware(
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
+                        custom_steps_first_async_idx: None,
                             });
                         }
                     }
@@ -565,6 +571,7 @@ pub(super) fn extract_static_header_middleware(
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
+                        custom_steps_first_async_idx: None,
                     });
                 }
                 return None;
@@ -796,6 +803,7 @@ pub(super) fn extract_static_header_middleware(
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
+                        custom_steps_first_async_idx: None,
                                         });
                                     }
                                 }
@@ -869,6 +877,7 @@ pub(super) fn extract_static_header_middleware(
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
+                        custom_steps_first_async_idx: None,
                             });
                         }
                     }
@@ -1071,6 +1080,7 @@ pub(super) fn extract_static_header_middleware(
     let mut custom_steps = Vec::new();
     let mut custom_steps_has_user_call = false;
     let mut custom_steps_is_async = false;
+    let mut custom_steps_first_async_idx: Option<usize> = None;
     let mut local_renames: Vec<(String, String)> = Vec::new();
     let mut seen_next = false;
 
@@ -1102,6 +1112,11 @@ pub(super) fn extract_static_header_middleware(
                     Some(official),
                     &wrapped,
                 )?;
+                if (used_await || (is_async_fn && used_call))
+                    && custom_steps_first_async_idx.is_none()
+                {
+                    custom_steps_first_async_idx = Some(custom_steps.len());
+                }
                 custom_steps_has_user_call |= used_call;
                 custom_steps_is_async |= used_await;
                 let renamed = format!("__PYRIS_MW_{orig}");
@@ -1124,8 +1139,6 @@ pub(super) fn extract_static_header_middleware(
                     Some(official),
                     &wrapped,
                 )?;
-                custom_steps_has_user_call |= cond_call;
-                custom_steps_is_async |= cond_await;
                 let inner_stmt = match &ifs.consequent {
                     Statement::BlockStatement(blk) if blk.body.len() == 1 => &blk.body[0],
                     other => other,
@@ -1138,7 +1151,13 @@ pub(super) fn extract_static_header_middleware(
                     Some(official),
                     &wrapped,
                 )?;
-                custom_steps_has_user_call |= res_call;
+                if (cond_await || (is_async_fn && (cond_call || res_call)))
+                    && custom_steps_first_async_idx.is_none()
+                {
+                    custom_steps_first_async_idx = Some(custom_steps.len());
+                }
+                custom_steps_has_user_call |= cond_call | res_call;
+                custom_steps_is_async |= cond_await;
                 custom_steps.push(CustomMwStep::Guard {
                     cond: cond_js,
                     res: guard_res,
@@ -1170,6 +1189,9 @@ pub(super) fn extract_static_header_middleware(
                         Some(official),
                         &wrapped,
                     )?;
+                    if (used_await || used_call) && custom_steps_first_async_idx.is_none() {
+                        custom_steps_first_async_idx = Some(custom_steps.len());
+                    }
                     custom_steps_has_user_call |= used_call;
                     custom_steps_is_async |= used_await;
                     custom_steps.push(CustomMwStep::Stmt(format!("{rewritten};")));
@@ -1225,6 +1247,11 @@ pub(super) fn extract_static_header_middleware(
                                     Some(official),
                                     &wrapped,
                                 )?;
+                            if (used_await || (is_async_fn && used_call))
+                                && custom_steps_first_async_idx.is_none()
+                            {
+                                custom_steps_first_async_idx = Some(custom_steps.len());
+                            }
                             custom_steps_has_user_call |= used_call;
                             custom_steps_is_async |= used_await;
                             custom_steps.push(CustomMwStep::SetVar {
@@ -1250,6 +1277,11 @@ pub(super) fn extract_static_header_middleware(
         custom_steps,
         custom_steps_has_user_call,
         custom_steps_is_async,
+        custom_steps_first_async_idx: if custom_steps_is_async {
+            custom_steps_first_async_idx
+        } else {
+            None
+        },
         ..Default::default()
     })
 }

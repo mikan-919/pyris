@@ -1173,8 +1173,10 @@ export default app;
             out.code
         );
         assert!(
-            out.code.contains("__pyris_m1_key") && out.code.contains("__pyris_m2_key"),
-            "expected alpha-renamed middleware-local consts without collision:\n{}",
+            out.code.contains("request.headers.get(\"x-api-key\") !== \"secret-key\"")
+                && out.code.contains("request.headers.get(\"x-admin-key\") !== \"root\"")
+                && out.code.contains("{\\\"apiKey\\\":\\\"secret-key\\\",\\\"adminKey\\\":\\\"root\\\"}"),
+            "expected inlined header guards and guard-proven constant-folded JSON:\n{}",
             out.code
         );
         assert!(
@@ -1476,8 +1478,9 @@ export default app;
             out.code
         );
         assert!(
-            out.code.contains("if (pathname === \"/async-auth\" || pathname.startsWith(\"/async-auth/\")) return (async () => {"),
-            "expected scoped async 404 guard IIFE:\n{}",
+            out.code.contains("if (pathname === \"/async-auth\" || pathname.startsWith(\"/async-auth/\")) { const __pyris_nf3_sid = __pyris_get_cookie(request, \"sid\"); if (!__pyris_nf3_sid) return new Response(")
+                && out.code.contains("return (async () => { try { const __pyris_nf3_user = await checkSession(__pyris_nf3_sid);"),
+            "expected scoped async 404 guard with sync-first cookie check before async IIFE:\n{}",
             out.code
         );
     }
@@ -1568,14 +1571,59 @@ export default app;
         assert!(
             !out.code.contains("__pyris_jkv")
                 && out.code.contains(
-                    "\"{\\\"key\\\":\" + __pyris_jstr(__pyris_var_0) + \",\\\"tenant\\\":\" + __pyris_jstr(__pyris_var_1) + \"}\""
+                    "\"{\\\"key\\\":\\\"secret\\\",\\\"tenant\\\":\" + __pyris_jstr(__pyris_var_0) + \"}\""
                 ),
-            "expected c.set known-string vars to compile directly to __pyris_jstr without __pyris_jkv:\n{}",
+            "expected guard-proven key constant-folded and known-string tenant compiled directly to __pyris_jstr:\n{}",
             out.code
         );
         assert!(
             out.code.contains("request.headers.get(\"x-tenant\") ?? \"public\""),
             "expected redundant `?? undefined` eliminated before `?? \"public\"`:\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn round34_sync_async_split_const_prop_and_trie_const_offset() {
+        let src = r#"
+import { Hono } from "hono";
+import { getCookie } from "hono/cookie";
+
+async function verifySession(sid: string) {
+  return sid === "valid" ? "alice" : null;
+}
+
+const app = new Hono();
+app.use("/session/*", async (c, next) => {
+  const sid = getCookie(c, "sid");
+  if (!sid) return c.json({ error: "no session" }, 401);
+  const user = await verifySession(sid);
+  if (!user) return c.json({ error: "bad session" }, 401);
+  c.set("user", user);
+  await next();
+});
+app.get("/session/me", (c) => c.json({ user: c.get("user") }));
+app.get("/ssr/users/:id", (c) => c.text(c.req.param("id")));
+app.get("/ssr/posts/:id", (c) => c.text(c.req.param("id")));
+app.get("/api/users/:id", (c) => c.text(c.req.param("id")));
+app.get("/orgs/:id", (c) => c.text(c.req.param("id")));
+app.get("/teams/:id", (c) => c.text(c.req.param("id")));
+
+export default app;
+"#;
+        let out = compile_source(src, "app.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out.code.contains("const __pyris_m0_sid = __pyris_get_cookie(request, \"sid\"); if (!__pyris_m0_sid) return")
+                && out.code.contains("return (async () => { try { const __pyris_m0_user = await verifySession(__pyris_m0_sid);"),
+            "expected leading pure sync cookie guard to run before async IIFE:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("case \"ssr\":")
+                && out.code.contains("pathname.startsWith(\"users/\", 5)")
+                && out.code.contains("if (11 < __plen && pathname.indexOf(\"/\", 11) === -1)")
+                && !out.code.contains("const __n0 ="),
+            "expected switch static cases to fold constant offsets and eliminate dead __n0:\n{}",
             out.code
         );
     }
