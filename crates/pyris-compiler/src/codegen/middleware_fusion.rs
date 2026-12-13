@@ -27,6 +27,11 @@ pub(super) struct CsrfGuard {
     pub(super) sec_fetch_sites: Vec<String>,
 }
 
+pub(super) struct RequestIdMw {
+    pub(super) limit_length: usize,
+    pub(super) header_name: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct StaticHeaderMw {
     pub(super) pre: Vec<(String, String)>,
@@ -37,6 +42,7 @@ pub(super) struct StaticHeaderMw {
     pub(super) basic_auths: Vec<BasicAuthGuard>,
     pub(super) z_validators: Vec<ZodValidatorGuard>,
     pub(super) csrf_guards: Vec<CsrfGuard>,
+    pub(super) request_ids: Vec<RequestIdMw>,
 }
 
 #[derive(Default)]
@@ -48,6 +54,7 @@ pub(super) struct OfficialMwBindings {
     basic_auth: HashSet<String>,
     zod_validator: HashSet<String>,
     csrf: HashSet<String>,
+    request_id: HashSet<String>,
     pub(super) cookie_get: HashSet<String>,
     pub(super) cookie_set: HashSet<String>,
     pub(super) cookie_delete: HashSet<String>,
@@ -101,6 +108,7 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/cookie"
             | "hono/http-exception"
             | "hono/csrf"
+            | "hono/request-id"
             | "@hono/zod-validator"
     ) {
         return false;
@@ -224,6 +232,8 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                     && app.on_error.is_none()
                 {
                     out.zod_validator.insert(local);
+                } else if src == "hono/request-id" && imported == "requestId" {
+                    out.request_id.insert(local);
                 } else if src == "hono/csrf"
                     && imported == "csrf"
                     && app.on_error.is_none()
@@ -291,6 +301,7 @@ pub(super) fn extract_static_header_middleware(
                         basic_auths: Vec::new(),
                         z_validators: Vec::new(),
                         csrf_guards: Vec::new(),
+                        request_ids: Vec::new(),
                     });
                 }
                 if call.arguments.len() == 1 {
@@ -337,6 +348,7 @@ pub(super) fn extract_static_header_middleware(
                                 basic_auths: Vec::new(),
                         z_validators: Vec::new(),
                         csrf_guards: Vec::new(),
+                        request_ids: Vec::new(),
                             });
                         }
                     }
@@ -487,6 +499,7 @@ pub(super) fn extract_static_header_middleware(
                         basic_auths: Vec::new(),
                         z_validators: Vec::new(),
                         csrf_guards: Vec::new(),
+                        request_ids: Vec::new(),
                     });
                 }
                 return None;
@@ -503,6 +516,7 @@ pub(super) fn extract_static_header_middleware(
                         basic_auths: Vec::new(),
                         z_validators: Vec::new(),
                         csrf_guards: Vec::new(),
+                        request_ids: Vec::new(),
                     });
                 }
                 if call.arguments.len() == 1 {
@@ -536,6 +550,7 @@ pub(super) fn extract_static_header_middleware(
                                                 basic_auths: Vec::new(),
                         z_validators: Vec::new(),
                         csrf_guards: Vec::new(),
+                        request_ids: Vec::new(),
                                             });
                                         }
                                     }
@@ -569,6 +584,7 @@ pub(super) fn extract_static_header_middleware(
                                             basic_auths: Vec::new(),
                         z_validators: Vec::new(),
                         csrf_guards: Vec::new(),
+                        request_ids: Vec::new(),
                                         });
                                     }
                                 }
@@ -637,6 +653,7 @@ pub(super) fn extract_static_header_middleware(
                                 }],
                                 z_validators: Vec::new(),
                         csrf_guards: Vec::new(),
+                        request_ids: Vec::new(),
                             });
                         }
                     }
@@ -722,6 +739,59 @@ pub(super) fn extract_static_header_middleware(
                         origins,
                         sec_fetch_sites: sec_fetch_sites
                             .unwrap_or_else(|| vec!["same-origin".to_string()]),
+                    }],
+                    ..Default::default()
+                });
+            } else if official.request_id.contains(name) && call.arguments.len() <= 1 {
+                let mut limit_length: usize = 255;
+                let mut header_name: Option<String> = Some("X-Request-Id".to_string());
+                if call.arguments.len() == 1 {
+                    let Some(Expression::ObjectExpression(obj)) =
+                        call.arguments[0].as_expression()
+                    else {
+                        return None;
+                    };
+                    for prop in &obj.properties {
+                        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                            return None;
+                        };
+                        let key = match &p.key {
+                            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                                s.value.as_str()?
+                            }
+                            _ => return None,
+                        };
+                        match key {
+                            "limitLength" => {
+                                let Expression::NumericLiteral(n) = &p.value else {
+                                    return None;
+                                };
+                                if n.value < 0.0 || n.value.fract() != 0.0 {
+                                    return None;
+                                }
+                                limit_length = n.value as usize;
+                            }
+                            "headerName" => {
+                                let Expression::StringLiteral(s) = &p.value else {
+                                    return None;
+                                };
+                                let v = s.value.as_str()?;
+                                header_name = if v.is_empty() {
+                                    None
+                                } else {
+                                    Some(v.to_string())
+                                };
+                            }
+                            // `generator` or unknown options fall back to runtime requestId()
+                            _ => return None,
+                        }
+                    }
+                }
+                return Some(StaticHeaderMw {
+                    request_ids: vec![RequestIdMw {
+                        limit_length,
+                        header_name,
                     }],
                     ..Default::default()
                 });
@@ -814,6 +884,7 @@ pub(super) fn extract_static_header_middleware(
         basic_auths: Vec::new(),
         z_validators: Vec::new(),
                         csrf_guards: Vec::new(),
+                        request_ids: Vec::new(),
     })
 }
 

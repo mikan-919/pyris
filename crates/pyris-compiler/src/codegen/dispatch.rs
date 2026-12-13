@@ -10,9 +10,21 @@ use super::{ChainPool, FusedHeaderPool, build_route_chain};
 use super::analysis::{RuntimeFeatures, can_fuse_404_middlewares, can_inline_not_found, can_inline_on_error};
 use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_full};
 use super::middleware_fusion::{
-    CsrfGuard, OfficialMwBindings, StaticHeaderMw, collect_official_mw_bindings,
+    CsrfGuard, OfficialMwBindings, RequestIdMw, StaticHeaderMw, collect_official_mw_bindings,
     extract_static_header_middleware, fuse_static_mws_headers,
 };
+
+fn emit_request_id_stmt(rid: &RequestIdMw) -> String {
+    if let Some(hname) = &rid.header_name {
+        let hname_lower = hname.to_ascii_lowercase();
+        let limit = rid.limit_length;
+        format!(
+            "let __pyris_req_id = request.headers.get({hname_lower:?}); if (!__pyris_req_id || __pyris_req_id.length > {limit} || /[^\\w\\-=]/.test(__pyris_req_id)) __pyris_req_id = crypto.randomUUID();"
+        )
+    } else {
+        "const __pyris_req_id = crypto.randomUUID();".to_string()
+    }
+}
 
 fn emit_csrf_guard_js(cg: &CsrfGuard, hdr_idx: usize, skip_method_check: bool) -> String {
     let method_cond = if skip_method_check {
@@ -207,9 +219,17 @@ fn build_inlined_return_stmt(
         return None;
     }
     let mut headers = BTreeMap::new();
+    let mut dyn_req_id_hdr: Option<String> = None;
     for mw in mws {
         for (k, v) in &mw.pre {
             headers.insert(k.to_ascii_lowercase(), v.clone());
+        }
+        for rid in &mw.request_ids {
+            if let Some(hname) = &rid.header_name {
+                let low = hname.to_ascii_lowercase();
+                headers.remove(&low);
+                dyn_req_id_hdr = Some(low);
+            }
         }
     }
     match &res.kind {
@@ -234,18 +254,43 @@ fn build_inlined_return_stmt(
         InlineKind::Body | InlineKind::RedirectDynamic => {}
     }
     for (k, v) in &res.extra_headers {
-        headers.insert(k.to_ascii_lowercase(), v.clone());
+        let low = k.to_ascii_lowercase();
+        if dyn_req_id_hdr.as_deref() == Some(low.as_str()) {
+            dyn_req_id_hdr = None;
+        }
+        headers.insert(low, v.clone());
     }
     for mw in mws.iter().rev() {
         for (k, v) in &mw.post {
-            headers.insert(k.to_ascii_lowercase(), v.clone());
+            let low = k.to_ascii_lowercase();
+            if dyn_req_id_hdr.as_deref() == Some(low.as_str()) {
+                dyn_req_id_hdr = None;
+            }
+            headers.insert(low, v.clone());
         }
         for k in &mw.post_delete {
-            headers.remove(&k.to_ascii_lowercase());
+            let low = k.to_ascii_lowercase();
+            if dyn_req_id_hdr.as_deref() == Some(low.as_str()) {
+                dyn_req_id_hdr = None;
+            }
+            headers.remove(&low);
         }
     }
-    let idx = header_pool.intern(status, headers);
     let is_null_body = matches!(res.kind, InlineKind::RedirectStatic(_)) || body_expr == "null";
+    if let Some(req_id_key) = dyn_req_id_hdr {
+        let mut entries: Vec<String> = headers
+            .iter()
+            .map(|(k, v)| format!("{k:?}: {v:?}"))
+            .collect();
+        entries.push(format!("{req_id_key:?}: __pyris_req_id"));
+        let init_expr = format!("{{ status: {status}, headers: {{ {} }} }}", entries.join(", "));
+        return Some(if head_aware && !is_null_body {
+            format!("return __isHead ? new Response(null, {init_expr}) : new Response({body_expr}, {init_expr});")
+        } else {
+            format!("return new Response({body_expr}, {init_expr});")
+        });
+    }
+    let idx = header_pool.intern(status, headers);
     Some(if head_aware && !is_null_body {
         format!("return __isHead ? new Response(null, __HDR_{idx}) : new Response({body_expr}, __HDR_{idx});")
     } else {
@@ -284,6 +329,7 @@ pub(super) fn try_inline_chain(
     }
 
     let mut valid_targets: Vec<&str> = Vec::new();
+    let mut request_id_count = 0usize;
     for mw in &static_mws {
         for zv in &mw.z_validators {
             if valid_targets.contains(&zv.target.as_str()) {
@@ -291,6 +337,10 @@ pub(super) fn try_inline_chain(
             }
             valid_targets.push(zv.target.as_str());
         }
+        request_id_count += mw.request_ids.len();
+    }
+    if request_id_count > 1 {
+        return None;
     }
 
     let mut inlined = try_inline_dynamic_parts_full(
@@ -299,6 +349,7 @@ pub(super) fn try_inline_chain(
         jsx_ctx,
         active_renderer.as_ref(),
         &valid_targets,
+        request_id_count == 1,
         Some(official_mw),
     )?;
     if !static_mws.is_empty() && matches!(inlined.kind, InlineKind::RedirectDynamic) {
@@ -324,6 +375,9 @@ fn emit_inlined_response_with_mws(
     let mut auth_guards = Vec::new();
     let mut async_guards = Vec::new();
     for (mw_idx, mw) in mws.iter().enumerate() {
+        for rid in &mw.request_ids {
+            auth_guards.push(emit_request_id_stmt(rid));
+        }
         for tok in &mw.bearer_tokens {
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
@@ -1039,7 +1093,45 @@ pub(super) fn emit_fetch_function(
             .filter(|(_, m)| !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty())
             .all(|(p, _)| *p == "*" || *p == "/*");
 
-        if header_only_mws.is_empty() {
+        let global_req_id: Option<(String, Option<String>)> = parsed_entries
+            .iter()
+            .find_map(|(_, m)| {
+                m.request_ids.first().map(|rid| {
+                    (
+                        emit_request_id_stmt(rid),
+                        rid.header_name.as_ref().map(|h| h.to_ascii_lowercase()),
+                    )
+                })
+            });
+
+        if let Some((rid_stmt, rid_hdr)) = global_req_id {
+            out.push_str(&format!("    {rid_stmt}\n"));
+            let owned_hdr_mws: Vec<StaticHeaderMw> = parsed_entries
+                .into_iter()
+                .filter(|(_, m)| !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty())
+                .map(|(_, m)| m)
+                .collect();
+            let mut headers = fuse_static_mws_headers(&owned_hdr_mws, Some("text/plain; charset=UTF-8"));
+            if let Some(hdr_key) = rid_hdr {
+                headers.remove(&hdr_key);
+                let mut entries: Vec<String> = headers
+                    .iter()
+                    .map(|(k, v)| format!("{k:?}: {v:?}"))
+                    .collect();
+                entries.push(format!("{hdr_key:?}: __pyris_req_id"));
+                out.push_str(&format!(
+                    "    return new Response(\"404 Not Found\", {{ status: 404, headers: {{ {} }} }});\n",
+                    entries.join(", ")
+                ));
+            } else if owned_hdr_mws.is_empty() {
+                out.push_str("    return new Response(\"404 Not Found\", __NOT_FOUND_404);\n");
+            } else {
+                let idx = header_pool.intern(404, headers);
+                out.push_str(&format!(
+                    "    return new Response(\"404 Not Found\", __HDR_{idx});\n"
+                ));
+            }
+        } else if header_only_mws.is_empty() {
             out.push_str("    return new Response(\"404 Not Found\", __NOT_FOUND_404);\n");
         } else {
             let owned_hdr_mws: Vec<StaticHeaderMw> = parsed_entries

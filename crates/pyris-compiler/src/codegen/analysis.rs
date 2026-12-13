@@ -124,6 +124,7 @@ pub(super) fn can_fuse_404_middlewares(
                             && m.basic_auths.is_empty()
                             && m.z_validators.is_empty()
                             && m.csrf_guards.is_empty()
+                            && m.request_ids.is_empty()
                     }) || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
                 })
             })
@@ -143,8 +144,9 @@ pub(super) fn can_fuse_404_middlewares(
                 .iter()
                 .all(|m| m.path.raw == "*" || m.path.raw == "/*");
     }
-    // Round 13: Also fuse 404 when all middlewares are global static-header/renderer
-    // plus pure auth-guard middlewares (bearerAuth / basicAuth) on any path!
+    // Round 13 & 22: Also fuse 404 when all middlewares are global static-header/renderer/requestId
+    // plus pure auth/csrf-guard middlewares on any path (at most 1 global requestId)!
+    let mut total_request_ids = 0usize;
     app.middlewares.iter().all(|mw| {
         !mw.handlers.is_empty() && {
             let is_global = mw.path.raw == "*" || mw.path.raw == "/*";
@@ -153,6 +155,12 @@ pub(super) fn can_fuse_404_middlewares(
                     if let Some(m) = extract_static_header_middleware(mc, official_mw) {
                         if m.non_options_only || !m.z_validators.is_empty() {
                             return false;
+                        }
+                        if !m.request_ids.is_empty() {
+                            total_request_ids += m.request_ids.len();
+                            if !is_global || total_request_ids > 1 {
+                                return false;
+                            }
                         }
                         let is_auth_only = m.pre.is_empty()
                             && m.post.is_empty()

@@ -5,6 +5,7 @@ import { poweredBy } from "hono/powered-by";
 import { secureHeaders } from "hono/secure-headers";
 import { bearerAuth } from "hono/bearer-auth";
 import { basicAuth } from "hono/basic-auth";
+import { requestId } from "hono/request-id";
 
 const app = new Hono();
 
@@ -21,6 +22,7 @@ app.use(
 app.use("/etag/*", etag());
 app.use("/secure/*", bearerAuth({ token: "top-secret" }));
 app.use("/basic/*", basicAuth({ username: "admin", password: "pw", realm: "Vault" }));
+app.use("/req-id/*", requestId({ limitLength: 36 }));
 app.use(
   "/custom-sec/*",
   secureHeaders({
@@ -37,6 +39,7 @@ app.get("/api/ping", (c) => c.json({ pong: true }));
 app.get("/etag/hello", (c) => c.text("etag-body"));
 app.get("/secure/data", (c) => c.json({ ok: true }));
 app.get("/basic/secret", (c) => c.json({ vault: true }));
+app.get("/req-id/echo", (c) => c.json({ id: c.get("requestId"), v: c.var.requestId }));
 app.get("/custom-sec/info", (c) => c.json({ secured: true }));
 app.post("/async-items/:id", async (c) => {
   const { name } = await c.req.json();

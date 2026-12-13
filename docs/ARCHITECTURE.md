@@ -25,7 +25,7 @@ AOT compilation must never alter observable Hono behavior:
 ### 1.3 Minimal Runtime Footprint & Zero-Context Elimination
 Generated output contains only the helpers actually referenced by the application:
 - If every route is compiled via the **Zero-Context** fast path (sync or async), `class __PyrisContext` is completely omitted from the output bundle — even when external runtime imports (such as `zod`) remain.
-- Fully fused imports (`hono`, `hono/powered-by`, `hono/secure-headers`, `hono/cors`, `hono/bearer-auth`, `hono/basic-auth`, `hono/cookie`, `@hono/zod-validator`, `hono/html`, `hono/jsx`) are automatically pruned when no remaining runtime reference needs them.
+- Fully fused imports (`hono`, `hono/powered-by`, `hono/secure-headers`, `hono/cors`, `hono/bearer-auth`, `hono/basic-auth`, `hono/csrf`, `hono/request-id`, `hono/cookie`, `hono/http-exception`, `@hono/zod-validator`, `hono/html`, `hono/jsx`) are automatically pruned when no remaining runtime reference needs them.
 
 ---
 
@@ -99,7 +99,10 @@ Official Hono middlewares are fused directly into the route's Zero-Context code 
 - `secureHeaders()` — merges static security headers directly into the response init object.
 - `cors()` — compiles origin matching, preflight `OPTIONS` responses, and `Access-Control-*` headers inline.
 - `bearerAuth()` / `basicAuth()` — compiles `Authorization` header checks and `401 Unauthorized` short-circuits inline.
-- `@hono/zod-validator` (`zValidator('json' | 'query' | 'param', schema, hook?)`) — fuses input extraction (including malformed JSON `400` parity and `__pyris_query_obj`), `schema.safeParseAsync(...)`, `c.req.valid(...)` binding, and outer middleware header merging directly into the Zero-Context async handler.
+- `csrf()` — eliminates CSRF checks completely on `GET`/`HEAD` routes at compile time, and inlines `Content-Type` / `Sec-Fetch-Site` / `Origin` `403 Forbidden` guards on state-changing routes.
+- `requestId()` — inlines incoming header validation / `crypto.randomUUID()` fallback, promotes `c.get("requestId")` & `c.var.requestId` to a local variable, and injects the response header directly.
+- `@hono/zod-validator` (`zValidator('json' | 'query' | 'param' | 'header' | 'cookie', schema)`) — fuses input extraction (including malformed JSON `400` parity, `__pyris_query_obj`, and `__pyris_cookies_obj`), `schema.safeParseAsync(...)`, `c.req.valid(...)` binding, and outer middleware header merging directly into the Zero-Context async handler.
+- `hono/http-exception` (`throw new HTTPException(status, { message? })`) — lowers conditional and top-level throws directly into Zero-Context `new Response(...)` early returns when no custom `app.onError` is registered.
 
 #### 4.3 JSON AOT Serialization (`codegen/json_aot.rs`)
 - Static JSON object/array literals are pre-serialized at compile time into constant strings (`"{\"ok\":true}"`).

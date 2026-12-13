@@ -18,6 +18,7 @@ struct InlineCtx<'a> {
     params: &'a [TrieParam],
     allow_await: bool,
     valid_targets: &'a [&'a str],
+    has_request_id: bool,
     official_mw: Option<&'a OfficialMwBindings>,
 }
 
@@ -961,19 +962,21 @@ pub(super) fn try_inline_dynamic_parts_with_jsx(
     jsx_ctx: &JsxContext,
     renderer_mw: Option<&JsxRendererMw>,
 ) -> Option<InlineResponse> {
-    try_inline_dynamic_parts_full(js_code, params, jsx_ctx, renderer_mw, &[], None)
+    try_inline_dynamic_parts_full(js_code, params, jsx_ctx, renderer_mw, &[], false, None)
 }
 
 /// AST-verified zero-context inlining for dynamic (and static) handlers, including
 /// single-expression arrows, FunctionExpressions (#44), multi-statement blocks with
-/// leading `const` declarations, `c.status`/`c.header`, `setCookie`/`deleteCookie`,
-/// `getCookie`, `c.req.valid(...)` (Round 16), and early-return `if` guards (#43).
+/// interleaved `const` / `await` / `waitUntil` / `if` early returns / `HTTPException`,
+/// `c.status`/`c.header`, `setCookie`/`deleteCookie`, `getCookie`, `c.req.valid(...)`,
+/// and `c.get("requestId")` / `c.var.requestId`.
 pub(super) fn try_inline_dynamic_parts_full(
     js_code: &str,
     params: &[TrieParam],
     jsx_ctx: &JsxContext,
     renderer_mw: Option<&JsxRendererMw>,
     valid_targets: &[&str],
+    has_request_id: bool,
     official_mw: Option<&OfficialMwBindings>,
 ) -> Option<InlineResponse> {
     use oxc_ast::ast::{
@@ -1034,6 +1037,7 @@ pub(super) fn try_inline_dynamic_parts_full(
         params,
         allow_await: is_async,
         valid_targets,
+        has_request_id,
         official_mw,
     };
 
@@ -1768,6 +1772,20 @@ fn collect_ctx_replacements(
                         }
                         return false;
                     }
+                    // Round 22: Inline `c.var.requestId` when `requestId()` middleware is fused
+                    if obj.name.as_str() == c_name
+                        && inner.property.name.as_str() == "var"
+                        && ctx.has_request_id
+                        && mem.property.name.as_str() == "requestId"
+                    {
+                        let sp = mem.span();
+                        out.push((
+                            sp.start as usize,
+                            sp.end as usize,
+                            "__pyris_req_id".to_string(),
+                        ));
+                        return true;
+                    }
                 }
             }
             if let Expression::Identifier(obj) = &mem.object {
@@ -1839,6 +1857,26 @@ fn collect_ctx_replacements(
             // and Round 13 body methods `c.req.json()` / `text()` / `arrayBuffer()` / `blob()` / `formData()`
             if let Expression::StaticMemberExpression(mem) = &call.callee {
                 let prop_name = mem.property.name.as_str();
+                // Round 22: Inline `c.get("requestId")` when `requestId()` middleware is fused
+                if prop_name == "get"
+                    && ctx.has_request_id
+                    && call.arguments.len() == 1
+                    && matches!(&mem.object, Expression::Identifier(id) if id.name.as_str() == c_name)
+                {
+                    if let Some(Expression::StringLiteral(lit)) = call.arguments[0].as_expression()
+                    {
+                        if lit.value.as_str() == Some("requestId") {
+                            let sp = call.span();
+                            out.push((
+                                sp.start as usize,
+                                sp.end as usize,
+                                "__pyris_req_id".to_string(),
+                            ));
+                            return true;
+                        }
+                    }
+                    return false;
+                }
                 if prop_name == "param" && call.arguments.len() <= 1 {
                     let is_c_param = match &mem.object {
                         Expression::Identifier(id) => id.name.as_str() == c_name,

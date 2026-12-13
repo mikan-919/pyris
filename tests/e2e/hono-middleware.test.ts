@@ -138,4 +138,32 @@ describe("Pyris + Official Hono Built-in Middlewares", () => {
     const compiled = readFileSync(new URL("./dist/hono-middleware.js", import.meta.url), "utf8");
     expect(compiled).toContain("await request.json()");
   });
+
+  test("Round 22: hono/request-id fuses AOT with c.get/c.var promotion", async () => {
+    const generated = await app.request("/req-id/echo");
+    expect(generated.status).toBe(200);
+    const hdrId = generated.headers.get("x-request-id");
+    expect(hdrId).toBeTruthy();
+    expect(await generated.json()).toEqual({ id: hdrId, v: hdrId });
+
+    const echoed = await app.request("/req-id/echo", {
+      headers: { "X-Request-Id": "req-abc-123" },
+    });
+    expect(echoed.status).toBe(200);
+    expect(echoed.headers.get("x-request-id")).toBe("req-abc-123");
+    expect(await echoed.json()).toEqual({ id: "req-abc-123", v: "req-abc-123" });
+
+    // Invalid chars or length > limitLength must regenerate a fresh UUID
+    const invalid = await app.request("/req-id/echo", {
+      headers: { "X-Request-Id": "bad id with spaces!" },
+    });
+    expect(invalid.status).toBe(200);
+    const newId = invalid.headers.get("x-request-id");
+    expect(newId).toBeTruthy();
+    expect(newId).not.toBe("bad id with spaces!");
+
+    const compiled = readFileSync(new URL("./dist/hono-middleware.js", import.meta.url), "utf8");
+    expect(compiled).toContain("crypto.randomUUID()");
+    expect(compiled).toContain('"x-request-id": __pyris_req_id');
+  });
 });

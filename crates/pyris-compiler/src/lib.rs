@@ -1015,4 +1015,49 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round22_request_id_aot_fusion_and_var_promotion() {
+        let src = r#"
+import { Hono } from "hono";
+import { requestId } from "hono/request-id";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono();
+app.use("*", poweredBy({ serverName: "Pyris" }));
+app.use("*", requestId({ limitLength: 64, headerName: "X-Trace-Id" }));
+
+app.get("/trace", (c) => {
+  return c.json({ id: c.get("requestId"), varId: c.var.requestId });
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "app.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("class __PyrisContext"),
+            "expected Zero-Context output:\n{}",
+            out.code
+        );
+        assert!(
+            !out.code.contains("hono/request-id"),
+            "expected hono/request-id import pruned:\n{}",
+            out.code
+        );
+        assert!(
+            !out.code.contains("hono/powered-by"),
+            "expected hono/powered-by import pruned:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("crypto.randomUUID()"),
+            "expected inlined crypto.randomUUID():\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("\"x-trace-id\": __pyris_req_id"),
+            "expected dynamic x-trace-id header:\n{}",
+            out.code
+        );
+    }
 }
