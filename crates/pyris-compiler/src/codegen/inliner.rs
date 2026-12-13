@@ -850,11 +850,14 @@ fn parse_inline_return_expr<'a>(
             return None;
         }
         let rewritten = apply_span_replacements(wrapped, arg_expr.span(), replacements)?;
-        let safe_raw_vars: HashSet<&str> = params
+        let mut safe_raw_vars: HashSet<&str> = params
             .iter()
             .filter(|p| p.safe_raw)
             .map(|p| p.expr.as_str())
             .collect();
+        if ctx.promoted_vars.iter().any(|(_, v)| v == "__pyris_req_id") {
+            safe_raw_vars.insert("__pyris_req_id");
+        }
         let known_string_vars: HashSet<&str> =
             ctx.known_string_vars.iter().map(|s| s.as_str()).collect();
         let body = if let Some(pre_serialized) = try_pre_serialize_json_expr(&rewritten) {
@@ -1001,11 +1004,14 @@ fn parse_inline_return_expr<'a>(
             is_async: false,
         }),
         InlineKind::Json => {
-            let safe_raw_vars: HashSet<&str> = params
+            let mut safe_raw_vars: HashSet<&str> = params
                 .iter()
                 .filter(|p| p.safe_raw)
                 .map(|p| p.expr.as_str())
                 .collect();
+            if ctx.promoted_vars.iter().any(|(_, v)| v == "__pyris_req_id") {
+                safe_raw_vars.insert("__pyris_req_id");
+            }
             let known_string_vars: HashSet<&str> =
                 ctx.known_string_vars.iter().map(|s| s.as_str()).collect();
             let body = if let Some(pre_serialized) = try_pre_serialize_json_expr(&rewritten) {
@@ -1030,11 +1036,14 @@ fn parse_inline_return_expr<'a>(
         }
         InlineKind::Html => {
             use oxc_ast::ast::{ObjectPropertyKind, PropertyKey};
-            let safe_raw_vars: HashSet<&str> = params
+            let mut safe_raw_vars: HashSet<&str> = params
                 .iter()
                 .filter(|p| p.safe_raw)
                 .map(|p| p.expr.as_str())
                 .collect();
+            if ctx.promoted_vars.iter().any(|(_, v)| v == "__pyris_req_id") {
+                safe_raw_vars.insert("__pyris_req_id");
+            }
             if is_fused_render {
                 let renderer = renderer_mw?;
                 let mut extra_render_props: HashMap<String, String> = HashMap::new();

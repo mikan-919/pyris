@@ -620,10 +620,21 @@ pub(super) fn try_compile_fast_json_template(
                 Some(())
             }
             Expression::Identifier(id) if safe_raw_vars.contains(id.name.as_str()) => {
-                // Safe raw ASCII param (e.g. `[0-9]+`) needs neither decoding nor JSON escaping
+                // Safe raw ASCII param or requestId (`[\w\-=]`) needs neither decoding nor JSON escaping
                 cur_lit.push('"');
                 chunks.push(Chunk::Lit(std::mem::take(cur_lit)));
                 chunks.push(Chunk::Dyn(id.name.as_str().to_string()));
+                cur_lit.push('"');
+                *has_dyn = true;
+                Some(())
+            }
+            Expression::UnaryExpression(u)
+                if matches!(u.operator, oxc_ast::ast::UnaryOperator::Typeof) =>
+            {
+                // `typeof x` is always a lowercase ASCII type keyword, never needs JSON escaping
+                cur_lit.push('"');
+                chunks.push(Chunk::Lit(std::mem::take(cur_lit)));
+                chunks.push(Chunk::Dyn(format!("({vsrc})")));
                 cur_lit.push('"');
                 *has_dyn = true;
                 Some(())

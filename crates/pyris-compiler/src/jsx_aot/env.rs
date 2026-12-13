@@ -413,6 +413,17 @@ fn check_expr_has_user_call(expr: &Expression<'_>) -> bool {
         }
         Expression::TemplateLiteral(t) => t.expressions.iter().any(check_expr_has_user_call),
         Expression::CallExpression(call) => {
+            if let Expression::StaticMemberExpression(mem) = &call.callee {
+                if call.arguments.is_empty()
+                    && matches!(
+                        mem.property.name.as_str(),
+                        "toLowerCase" | "toUpperCase" | "trim" | "trimStart" | "trimEnd"
+                    )
+                    && is_guaranteed_string_expr("", &mem.object)
+                {
+                    return check_expr_has_user_call(&mem.object);
+                }
+            }
             let is_safe_builtin = matches!(
                 &call.callee,
                 Expression::Identifier(id)

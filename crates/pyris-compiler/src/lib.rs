@@ -1423,7 +1423,7 @@ export default app;
         assert!(
             out.code.contains("__pyris_jnum(Number(")
                 && out.code.contains("__pyris_jkv(")
-                && out.code.contains("__pyris_jstr(__pyris_req_id)")
+                && out.code.contains("\\\"rid\\\":\\\"\" + __pyris_req_id + \"\\\"")
                 && !out.code.contains("hono/request-id")
                 && !out.code.contains("class __PyrisContext"),
             "expected Fast-JSON AOT serialization + scoped requestId 404 fusion + full tree-shaking:\n{}",
@@ -1657,6 +1657,27 @@ export default app;
                 && out.code.contains("const __p5 = __e3 + 8;")
                 && !out.code.contains("if (6 < __plen)"),
             "expected single_non_terminal_param to omit redundant len guard and fuse /prefix/ + __eN + k:\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn round36_request_id_safe_raw_and_jsx_pure_string_methods() {
+        let src = r#"
+import { Hono } from "hono";
+import { requestId } from "hono/request-id";
+const app = new Hono();
+app.use("/trace/*", requestId());
+app.get("/trace/info", (c) => c.json({ id: c.get("requestId"), kind: typeof c.req.header("x-foo") }));
+app.get("/hello/:name", (c) => c.html(<h1>{c.req.param("name").toUpperCase()}</h1>));
+export default app;
+"#;
+        let out = compile_source(src, "r36.tsx", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("__pyris_jstr")
+                && out.code.contains("\\\"id\\\":\\\"\" + __pyris_req_id + \"\\\",\\\"kind\\\":\\\"\" + (typeof")
+                && !out.code.contains("catch (err)"),
+            "expected __pyris_req_id + typeof to skip __pyris_jstr and pure .toUpperCase() JSX to skip try/catch:\n{}",
             out.code
         );
     }
