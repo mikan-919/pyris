@@ -1788,6 +1788,10 @@ fn collect_ctx_replacements(
             }
             collect_ctx_replacements(&mem.object, ctx, out, has_user_call)
         }
+        Expression::ComputedMemberExpression(mem) => {
+            collect_ctx_replacements(&mem.object, ctx, out, has_user_call)
+                && collect_ctx_replacements(&mem.expression, ctx, out, has_user_call)
+        }
         Expression::CallExpression(call) => {
             // Round 16: Zero-context `getCookie(c, "name", prefix?)`
             if let Expression::Identifier(fn_id) = &call.callee {

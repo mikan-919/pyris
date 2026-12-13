@@ -10,9 +10,45 @@ use super::{ChainPool, FusedHeaderPool, build_route_chain};
 use super::analysis::{RuntimeFeatures, can_fuse_404_middlewares, can_inline_not_found, can_inline_on_error};
 use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_full};
 use super::middleware_fusion::{
-    OfficialMwBindings, StaticHeaderMw, collect_official_mw_bindings,
+    CsrfGuard, OfficialMwBindings, StaticHeaderMw, collect_official_mw_bindings,
     extract_static_header_middleware, fuse_static_mws_headers,
 };
+
+fn emit_csrf_guard_js(cg: &CsrfGuard, hdr_idx: usize, skip_method_check: bool) -> String {
+    let method_cond = if skip_method_check {
+        String::new()
+    } else {
+        "method !== \"GET\" && method !== \"HEAD\" && method !== \"OPTIONS\" && ".to_string()
+    };
+    let sfs_not_allowed = match cg.sec_fetch_sites.as_slice() {
+        [] => "true".to_string(),
+        [single] => format!("request.headers.get(\"sec-fetch-site\") !== {single:?}"),
+        many => {
+            let arr: Vec<String> = many.iter().map(|s| format!("{s:?}")).collect();
+            format!(
+                "![{}].includes(request.headers.get(\"sec-fetch-site\"))",
+                arr.join(",")
+            )
+        }
+    };
+    let origin_not_allowed = match &cg.origins {
+        None => "request.headers.get(\"origin\") !== new URL(__url).origin".to_string(),
+        Some(list) => match list.as_slice() {
+            [] => "true".to_string(),
+            [single] => format!("request.headers.get(\"origin\") !== {single:?}"),
+            many => {
+                let arr: Vec<String> = many.iter().map(|s| format!("{s:?}")).collect();
+                format!(
+                    "![{}].includes(request.headers.get(\"origin\"))",
+                    arr.join(",")
+                )
+            }
+        },
+    };
+    format!(
+        "if ({method_cond}/^\\b(application\\/x-www-form-urlencoded|multipart\\/form-data|text\\/(?:plain|ping))\\b/i.test(request.headers.get(\"content-type\") || \"text/plain\") && {sfs_not_allowed} && {origin_not_allowed}) return new Response(\"Forbidden\", __HDR_{hdr_idx});"
+    )
+}
 
 fn emit_chain_return_with_ctx(
     out: &mut String,
@@ -330,6 +366,22 @@ fn emit_inlined_response_with_mws(
                 "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !/^ *basic +[^ ]+ *$/i.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, __HDR_{idx}); }}"
             ));
         }
+        // Round 21: Compile-time GET/HEAD no-op elimination for hono/csrf
+        if !head_aware {
+            for cg in &mw.csrf_guards {
+                let mut h = BTreeMap::new();
+                for outer in mws[..mw_idx].iter().rev() {
+                    for (k, v) in &outer.post {
+                        h.insert(k.to_ascii_lowercase(), v.clone());
+                    }
+                    for k in &outer.post_delete {
+                        h.remove(&k.to_ascii_lowercase());
+                    }
+                }
+                let idx = header_pool.intern(403, h);
+                auth_guards.push(emit_csrf_guard_js(cg, idx, false));
+            }
+        }
         for zv in &mw.z_validators {
             let mut h_json = BTreeMap::new();
             for outer in &mws[..mw_idx] {
@@ -393,6 +445,16 @@ fn emit_inlined_response_with_mws(
                     let param_obj = format!("{{ {} }}", fields.join(", "));
                     async_guards.push(format!(
                         "let __pyris_valid_param; {{ const __zv_res = await ({schema}).safeParseAsync({param_obj}); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), __HDR_{json_idx}); __pyris_valid_param = __zv_res.data; }}"
+                    ));
+                }
+                "header" => {
+                    async_guards.push(format!(
+                        "let __pyris_valid_header; {{ const __zv_res = await ({schema}).safeParseAsync(Object.fromEntries(request.headers)); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), __HDR_{json_idx}); __pyris_valid_header = __zv_res.data; }}"
+                    ));
+                }
+                "cookie" => {
+                    async_guards.push(format!(
+                        "let __pyris_valid_cookie; {{ const __zv_res = await ({schema}).safeParseAsync(__pyris_cookies_obj(request)); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), __HDR_{json_idx}); __pyris_valid_cookie = __zv_res.data; }}"
                     ));
                 }
                 _ => return false,
@@ -882,9 +944,12 @@ pub(super) fn emit_fetch_function(
             }
         }
 
-        // Emit any auth guards (bearerAuth / basicAuth) in middleware order with outer global post headers
+        // Emit any auth/csrf guards (bearerAuth / basicAuth / csrf) in middleware order with outer global post headers
         for (i, (mw_path, mw_val)) in parsed_entries.iter().enumerate() {
-            if mw_val.bearer_tokens.is_empty() && mw_val.basic_auths.is_empty() {
+            if mw_val.bearer_tokens.is_empty()
+                && mw_val.basic_auths.is_empty()
+                && mw_val.csrf_guards.is_empty()
+            {
                 continue;
             }
             let mut guards = Vec::new();
@@ -933,6 +998,21 @@ pub(super) fn emit_fetch_function(
                 guards.push(format!(
                     "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !/^ *basic +[^ ]+ *$/i.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, __HDR_{idx}); }}"
                 ));
+            }
+            for cg in &mw_val.csrf_guards {
+                let mut h = BTreeMap::new();
+                for (op, outer) in parsed_entries[..i].iter().rev() {
+                    if *op == "*" || *op == "/*" {
+                        for (k, v) in &outer.post {
+                            h.insert(k.to_ascii_lowercase(), v.clone());
+                        }
+                        for k in &outer.post_delete {
+                            h.remove(&k.to_ascii_lowercase());
+                        }
+                    }
+                }
+                let idx = header_pool.intern(403, h);
+                guards.push(emit_csrf_guard_js(cg, idx, false));
             }
             let guard_block = guards.join(" ");
             if *mw_path == "*" || *mw_path == "/*" {

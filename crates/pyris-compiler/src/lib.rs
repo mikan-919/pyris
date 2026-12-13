@@ -955,4 +955,64 @@ export default app;
             out2.code
         );
     }
+
+    #[test]
+    fn round21_csrf_fusion_and_zod_header_cookie() {
+        let src = r#"
+import { Hono } from "hono";
+import { csrf } from "hono/csrf";
+import { zValidator } from "@hono/zod-validator";
+import { z } from "zod";
+
+const app = new Hono();
+app.use("*", csrf({ origin: ["https://app.example.com"], secFetchSite: ["same-origin", "same-site"] }));
+
+const hdrSchema = z.object({ "x-client-id": z.string().min(3) });
+const cookieSchema = z.object({ sid: z.string().min(4) });
+
+app.get("/health", (c) => c.text("ok"));
+app.post("/submit", (c) => c.json({ ok: true }));
+app.get("/hdr", zValidator("header", hdrSchema), (c) => {
+  const h = c.req.valid("header");
+  return c.json({ client: h["x-client-id"] });
+});
+app.get("/ck", zValidator("cookie", cookieSchema), (c) => {
+  const ck = c.req.valid("cookie");
+  return c.json({ sid: ck.sid });
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "app.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("class __PyrisContext"),
+            "expected Zero-Context output:\n{}",
+            out.code
+        );
+        assert!(
+            !out.code.contains("hono/csrf"),
+            "expected hono/csrf import pruned:\n{}",
+            out.code
+        );
+        assert!(
+            !out.code.contains("@hono/zod-validator"),
+            "expected @hono/zod-validator import pruned:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("Object.fromEntries(request.headers)"),
+            "expected header validator fast path:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("__pyris_cookies_obj(request)"),
+            "expected cookie validator fast path:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("return new Response(\"Forbidden\""),
+            "expected inlined CSRF 403 guard:\n{}",
+            out.code
+        );
+    }
 }

@@ -45,6 +45,80 @@ describe("Pyris Real-World Ecosystem: @hono/zod-validator, serveStatic & WebSock
     expect(bad.status).toBe(400);
   });
 
+  test("Round 21: @hono/zod-validator header & cookie targets + hono/csrf AOT fusion", async () => {
+    const hOk = await app.request("/zod/header", {
+      headers: { "X-Client": "web-v1" },
+    });
+    expect(hOk.status).toBe(200);
+    expect(await hOk.json()).toEqual({ client: "web-v1" });
+
+    const hBad = await app.request("/zod/header");
+    expect(hBad.status).toBe(400);
+
+    const cOk = await app.request("/zod/cookie", {
+      headers: { Cookie: "token=abc%20123; other=x" },
+    });
+    expect(cOk.status).toBe(200);
+    expect(await cOk.json()).toEqual({ token: "abc 123" });
+
+    const cBad = await app.request("/zod/cookie", {
+      headers: { Cookie: "token=ab" },
+    });
+    expect(cBad.status).toBe(400);
+
+    // hono/csrf: GET is safe, cross-site form POST is 403, trusted Origin / same-origin / JSON POST pass
+    const getRes = await app.request("/csrf/ping");
+    expect(getRes.status).toBe(200);
+    expect(await getRes.text()).toBe("pong");
+
+    const blocked = await app.request("/csrf/submit", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Origin: "https://evil.example",
+        "Sec-Fetch-Site": "cross-site",
+      },
+      body: "a=1",
+    });
+    expect(blocked.status).toBe(403);
+    expect(await blocked.text()).toBe("Forbidden");
+
+    const trustedOrigin = await app.request("/csrf/submit", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Origin: "https://trusted.example",
+      },
+      body: "a=1",
+    });
+    expect(trustedOrigin.status).toBe(200);
+    expect(await trustedOrigin.json()).toEqual({ accepted: true });
+
+    const sameOrigin = await app.request("/csrf/submit", {
+      method: "POST",
+      headers: {
+        "Content-Type": "text/plain",
+        "Sec-Fetch-Site": "same-origin",
+      },
+      body: "hi",
+    });
+    expect(sameOrigin.status).toBe(200);
+
+    const jsonPost = await app.request("/csrf/submit", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://evil.example",
+      },
+      body: "{}",
+    });
+    expect(jsonPost.status).toBe(200);
+
+    const compiled = await Bun.file(new URL("./dist/hono-realworld.js", import.meta.url)).text();
+    expect(compiled).toContain('return new Response("Forbidden", __HDR_');
+    expect(compiled).not.toContain("@hono/zod-validator");
+  });
+
   test("@hono/bun serveStatic serves static files", async () => {
     const res = await app.request("/assets/hello.txt");
     expect(res.status).toBe(200);

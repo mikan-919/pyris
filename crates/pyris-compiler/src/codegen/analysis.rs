@@ -53,6 +53,7 @@ pub(super) struct RuntimeFeatures {
     pub(super) needs_query_helper: bool,
     pub(super) needs_query_obj_helper: bool,
     pub(super) needs_cookie_helper: bool,
+    pub(super) needs_cookie_obj_helper: bool,
     pub(super) needs_compose: bool,
     pub(super) needs_compose2: bool,
     pub(super) needs_single: bool,
@@ -94,6 +95,7 @@ impl RuntimeFeatures {
             needs_query_helper: true,
             needs_query_obj_helper: false,
             needs_cookie_helper: false,
+            needs_cookie_obj_helper: false,
             needs_compose: true,
             needs_compose2: true,
             needs_single: true,
@@ -121,6 +123,7 @@ pub(super) fn can_fuse_404_middlewares(
                             && m.bearer_tokens.is_empty()
                             && m.basic_auths.is_empty()
                             && m.z_validators.is_empty()
+                            && m.csrf_guards.is_empty()
                     }) || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
                 })
             })
@@ -154,7 +157,9 @@ pub(super) fn can_fuse_404_middlewares(
                         let is_auth_only = m.pre.is_empty()
                             && m.post.is_empty()
                             && m.post_delete.is_empty()
-                            && (!m.bearer_tokens.is_empty() || !m.basic_auths.is_empty());
+                            && (!m.bearer_tokens.is_empty()
+                                || !m.basic_auths.is_empty()
+                                || !m.csrf_guards.is_empty());
                         is_global || is_auth_only
                     } else {
                         is_global && jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
@@ -289,6 +294,7 @@ pub(super) fn analyze_runtime_features(
     let mut needs_query_helper = false;
     let mut needs_query_obj_helper = false;
     let mut needs_cookie_helper = false;
+    let mut needs_cookie_obj_helper = false;
 
     for mw in &app.middlewares {
         for h in &mw.handlers {
@@ -386,6 +392,12 @@ pub(super) fn analyze_runtime_features(
                 .any(|m| m.z_validators.iter().any(|z| z.target == "query"))
             {
                 needs_query_obj_helper = true;
+            }
+            if static_mws
+                .iter()
+                .any(|m| m.z_validators.iter().any(|z| z.target == "cookie"))
+            {
+                needs_cookie_obj_helper = true;
             }
             if static_mws
                 .iter()
@@ -507,6 +519,7 @@ pub(super) fn analyze_runtime_features(
             needs_query_helper,
             needs_query_obj_helper,
             needs_cookie_helper,
+            needs_cookie_obj_helper,
             needs_compose: false,
             needs_compose2: false,
             needs_single: false,
@@ -527,6 +540,7 @@ pub(super) fn analyze_runtime_features(
         full.needs_hmap = needs_hmap;
         full.needs_query_obj_helper = needs_query_obj_helper;
         full.needs_cookie_helper = needs_cookie_helper;
+        full.needs_cookie_obj_helper = needs_cookie_obj_helper;
         return full;
     }
 
@@ -598,6 +612,7 @@ pub(super) fn analyze_runtime_features(
         needs_query_helper,
         needs_query_obj_helper,
         needs_cookie_helper,
+        needs_cookie_obj_helper,
         needs_compose,
         needs_compose2,
         needs_single,
