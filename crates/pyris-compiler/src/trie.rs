@@ -235,6 +235,7 @@ pub fn emit_trie(
         0,
         "1",
         true,
+        false,
         indent,
         &mut params,
         &mut deferred_slices,
@@ -271,16 +272,25 @@ fn emit_node(
     depth: usize,
     pos_expr: &str,
     pos_known_valid: bool,
+    skip_terminal: bool,
     indent: &str,
     params: &mut Vec<TrieParam>,
     deferred_slices: &mut Vec<(String, String)>,
     emit_leaf: &mut dyn FnMut(&mut String, &str, &TrieRoute, &[TrieParam]),
 ) {
     let has_children = node.has_children();
+    let has_terminal = !skip_terminal && !node.terminal_routes.is_empty();
+    // Round 35: When `pos_expr` is `(__eK + 1)` (the byte right after a verified `'/'` at `__eK`),
+    // `pathname.startsWith("foo/", (__eK + 1))` can be emitted as `pathname.startsWith("/foo/", __eK)`
+    // with zero runtime addition.
+    let slash_base_var: Option<&str> = pos_expr
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(" + 1)"))
+        .filter(|base| base.starts_with("__e"));
 
     // Optimization 2: Radix path compression for single-static-child chains.
     // Eliminates indexOf + slice + switch when only one static segment continues.
-    if node.terminal_routes.is_empty()
+    if !has_terminal
         && node.wildcard_routes.is_empty()
         && node.compound_children.is_empty()
         && node.param_children.is_empty()
@@ -288,7 +298,7 @@ fn emit_node(
     {
         let mut lits: Vec<&str> = Vec::new();
         let mut cur = node;
-        while cur.terminal_routes.is_empty()
+        while (lits.is_empty() || cur.terminal_routes.is_empty())
             && cur.wildcard_routes.is_empty()
             && cur.compound_children.is_empty()
             && cur.param_children.is_empty()
@@ -307,10 +317,16 @@ fn emit_node(
 
         if cur.is_terminal_only() {
             let joined = lits.join("/");
-            let len = joined.len();
+            let len = joined.encode_utf16().count();
             let target_len = add_offset_expr(pos_expr, len);
+            let sw = if let Some(base) = slash_base_var {
+                let p = format!("/{joined}");
+                format!("pathname.startsWith({p:?}, {base})")
+            } else {
+                format!("pathname.startsWith({joined:?}, {pos_expr})")
+            };
             out.push_str(&format!(
-                "{indent}if ({pos_guard}__plen === {target_len} && pathname.startsWith({joined:?}, {pos_expr})) {{\n"
+                "{indent}if ({pos_guard}__plen === {target_len} && {sw}) {{\n"
             ));
             emit_leaf_with_deferred(
                 out,
@@ -326,17 +342,22 @@ fn emit_node(
 
         if cur.terminal_routes.is_empty() && cur.wildcard_routes.is_empty() && cur.has_children() {
             let prefix = format!("{}/", lits.join("/"));
-            let len = prefix.len();
+            let len = prefix.encode_utf16().count();
             let next_pos = add_offset_expr(pos_expr, len);
-            out.push_str(&format!(
-                "{indent}if ({pos_guard}pathname.startsWith({prefix:?}, {pos_expr})) {{\n"
-            ));
+            let sw = if let Some(base) = slash_base_var {
+                let p = format!("/{prefix}");
+                format!("pathname.startsWith({p:?}, {base})")
+            } else {
+                format!("pathname.startsWith({prefix:?}, {pos_expr})")
+            };
+            out.push_str(&format!("{indent}if ({pos_guard}{sw}) {{\n"));
             emit_node(
                 out,
                 cur,
                 depth + lits.len(),
                 &next_pos,
                 true,
+                false,
                 &format!("{indent}  "),
                 params,
                 deferred_slices,
@@ -349,7 +370,7 @@ fn emit_node(
 
     // Optimization 12 & 29: Small (2-3 way) static prefix startsWith dispatch.
     // Avoids indexOf + slice + switch when a node splits into 2 or 3 static prefix branches.
-    if node.terminal_routes.is_empty()
+    if !has_terminal
         && node.wildcard_routes.is_empty()
         && node.compound_children.is_empty()
         && node.param_children.is_empty()
@@ -383,15 +404,17 @@ fn emit_node(
                 cur = next_child;
             }
             let p = format!("{}/", lits.join("/"));
-            let next_pos = add_offset_expr(pos_expr, p.len());
-            if i == 0 {
-                out.push_str(&format!(
-                    "{indent}if ({pos_guard}pathname.startsWith({p:?}, {pos_expr})) {{\n"
-                ));
+            let next_pos = add_offset_expr(pos_expr, p.encode_utf16().count());
+            let sw = if let Some(base) = slash_base_var {
+                let p_slash = format!("/{p}");
+                format!("pathname.startsWith({p_slash:?}, {base})")
             } else {
-                out.push_str(&format!(
-                    "{indent}}} else if ({pos_guard}pathname.startsWith({p:?}, {pos_expr})) {{\n"
-                ));
+                format!("pathname.startsWith({p:?}, {pos_expr})")
+            };
+            if i == 0 {
+                out.push_str(&format!("{indent}if ({pos_guard}{sw}) {{\n"));
+            } else {
+                out.push_str(&format!("{indent}}} else if ({pos_guard}{sw}) {{\n"));
             }
             emit_node(
                 out,
@@ -399,6 +422,7 @@ fn emit_node(
                 depth + lits.len(),
                 &next_pos,
                 true,
+                false,
                 &format!("{indent}  "),
                 params,
                 deferred_slices,
@@ -409,19 +433,22 @@ fn emit_node(
         return;
     }
 
-    // Optimization 33: Hoist `const __pN = (__nK + len)` once when `pos_expr` is an offset expression
+    // Optimization 33: Hoist `const __pN = __eK + len` once when `pos_expr` is an offset expression
     let hoisted_pos_var;
-    let pos_expr = if pos_expr.contains('+') && (!node.terminal_routes.is_empty() || has_children)
-    {
+    let pos_expr = if pos_expr.contains('+') && (has_terminal || has_children) {
         hoisted_pos_var = format!("__p{depth}");
-        out.push_str(&format!("{indent}const {hoisted_pos_var} = {pos_expr};\n"));
+        let rhs = pos_expr
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(pos_expr);
+        out.push_str(&format!("{indent}const {hoisted_pos_var} = {rhs};\n"));
         hoisted_pos_var.as_str()
     } else {
         pos_expr
     };
 
     // If this node has terminal routes (exact end of path reached)
-    if !node.terminal_routes.is_empty() {
+    if has_terminal {
         let route = &node.terminal_routes[0];
         let end_cond = if depth == 0 {
             "__plen === 1".to_string()
@@ -533,20 +560,65 @@ fn emit_node(
         let end_var = format!("__e{depth}");
         let next_pos_var = format!("__n{depth}");
 
-        let guard = if depth == 0 {
-            "__plen > 1".to_string()
-        } else if pos_known_valid {
-            format!("{pos_expr} < __plen")
+        let single_non_terminal_param = node.static_children.is_empty()
+            && node.compound_children.is_empty()
+            && node.param_children.len() == 1
+            && node.wildcard_routes.is_empty()
+            && node.param_children[0].child.terminal_routes.is_empty()
+            && node.param_children[0].child.wildcard_routes.is_empty();
+        let all_children_require_slash = node
+            .static_children
+            .values()
+            .all(|c| c.terminal_routes.is_empty() && c.wildcard_routes.is_empty())
+            && node
+                .compound_children
+                .iter()
+                .all(|b| b.child.terminal_routes.is_empty() && b.child.wildcard_routes.is_empty())
+            && node
+                .param_children
+                .iter()
+                .all(|b| b.child.terminal_routes.is_empty() && b.child.wildcard_routes.is_empty());
+
+        // Round 35: When `pos_expr >= 0` is guaranteed (`depth == 0 || pos_known_valid`):
+        // - For `single_non_terminal_param` with `ParamConstraint::None`, `pathname.indexOf("/", pos) > pos`
+        //   already implies `pos < __plen` and `!== -1` in a single branch.
+        // - When `all_children_require_slash`, `const __eN = pathname.indexOf("/", pos); if (__eN !== -1)`
+        //   implies `pos < __plen`, skips `slice`+`switch` on single-segment 404s, and drops the ternary.
+        let pos_non_negative = depth == 0 || pos_known_valid;
+        let skip_outer_len_for_single_param = pos_non_negative
+            && single_non_terminal_param
+            && matches!(node.param_children[0].constraint, ParamConstraint::None);
+        let slash_gated_no_outer =
+            pos_non_negative && !skip_outer_len_for_single_param && all_children_require_slash;
+
+        let (inner, close_outer_brace) = if skip_outer_len_for_single_param {
+            out.push_str(&format!(
+                "{indent}const {end_var} = pathname.indexOf(\"/\", {pos_expr});\n"
+            ));
+            (indent.to_string(), false)
+        } else if slash_gated_no_outer {
+            out.push_str(&format!(
+                "{indent}const {end_var} = pathname.indexOf(\"/\", {pos_expr});\n"
+            ));
+            out.push_str(&format!("{indent}if ({end_var} !== -1) {{\n"));
+            (format!("{indent}  "), true)
         } else {
-            // Optimization 31: Unsigned >>> 0 checks both !== -1 and < __plen in a single comparison
-            format!("({pos_expr} >>> 0) < __plen")
+            let guard = if depth == 0 {
+                "__plen > 1".to_string()
+            } else if pos_known_valid {
+                format!("{pos_expr} < __plen")
+            } else {
+                // Optimization 31: Unsigned >>> 0 checks both !== -1 and < __plen in a single comparison
+                format!("({pos_expr} >>> 0) < __plen")
+            };
+            out.push_str(&format!("{indent}if ({guard}) {{\n"));
+            let inner = format!("{indent}  ");
+            out.push_str(&format!(
+                "{inner}const {end_var} = pathname.indexOf(\"/\", {pos_expr});\n"
+            ));
+            (inner, true)
         };
 
-        out.push_str(&format!("{indent}if ({guard}) {{\n"));
-        let inner = format!("{indent}  ");
-        out.push_str(&format!(
-            "{inner}const {end_var} = pathname.indexOf(\"/\", {pos_expr});\n"
-        ));
         let need_seg_early = !node.static_children.is_empty()
             || !node.compound_children.is_empty()
             || node
@@ -554,34 +626,39 @@ fn emit_node(
                 .iter()
                 .any(|b| !matches!(b.constraint, ParamConstraint::None));
         if need_seg_early {
-            out.push_str(&format!(
-                "{inner}const {seg_var} = {end_var} === -1 ? pathname.slice({pos_expr}) : pathname.slice({pos_expr}, {end_var});\n"
-            ));
+            if slash_gated_no_outer {
+                out.push_str(&format!(
+                    "{inner}const {seg_var} = pathname.slice({pos_expr}, {end_var});\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{inner}const {seg_var} = {end_var} === -1 ? pathname.slice({pos_expr}) : pathname.slice({pos_expr}, {end_var});\n"
+                ));
+            }
         }
-        let single_non_terminal_param = node.static_children.is_empty()
-            && node.compound_children.is_empty()
-            && node.param_children.len() == 1
-            && node.wildcard_routes.is_empty()
-            && node.param_children[0].child.terminal_routes.is_empty()
-            && node.param_children[0].child.wildcard_routes.is_empty();
-        // Round 34: When `pos_expr` is a compile-time integer constant and a static child has no
-        // terminal/wildcard routes, its next segment position is known at compile time
-        // (`base_pos + lit_utf16_len + 1`). If all static children fold and no other branches
-        // need `__nN`, omit `const __nN = ...` completely.
+        // Round 34 & 35: When `pos_expr` is a compile-time integer constant, static children
+        // without wildcard-plus-children can fold their next position to `base + lit_utf16 + 1`
+        // (using `if (__eN === -1)` directly for terminal routes). If no branch needs `__nN`,
+        // omit `const __nN = ...` completely.
         let base_const_pos = pos_expr.parse::<usize>().ok();
-        let all_static_const_folded = base_const_pos.is_some()
-            && node
-                .static_children
-                .values()
-                .all(|c| c.terminal_routes.is_empty() && c.wildcard_routes.is_empty());
+        let can_const_fold_static = |c: &TrieNode| -> bool {
+            base_const_pos.is_some()
+                && (c.wildcard_routes.is_empty()
+                    || (c.terminal_routes.is_empty() && !c.has_children()))
+        };
+        let all_static_const_folded = node.static_children.values().all(can_const_fold_static);
         let needs_next_pos = !single_non_terminal_param
             && (!all_static_const_folded
                 || !node.compound_children.is_empty()
                 || !node.param_children.is_empty());
         if needs_next_pos {
-            out.push_str(&format!(
-                "{inner}const {next_pos_var} = {end_var} === -1 ? -1 : {end_var} + 1;\n"
-            ));
+            if slash_gated_no_outer {
+                out.push_str(&format!("{inner}const {next_pos_var} = {end_var} + 1;\n"));
+            } else {
+                out.push_str(&format!(
+                    "{inner}const {next_pos_var} = {end_var} === -1 ? -1 : {end_var} + 1;\n"
+                ));
+            }
         }
 
         // 1. O(1) switch table for static child segments
@@ -592,26 +669,80 @@ fn emit_node(
             for (lit, child) in &node.static_children {
                 out.push_str(&format!("{case_indent}case {lit:?}: {{\n"));
                 let mut case_buf = String::new();
-                let (child_pos_str, child_pos_known_valid) =
-                    if let (Some(base), true) = (
+                if let (Some(base), true) = (
+                    base_const_pos,
+                    !child.terminal_routes.is_empty() && child.wildcard_routes.is_empty(),
+                ) {
+                    let const_next_pos = (base + lit.encode_utf16().count() + 1).to_string();
+                    case_buf.push_str(&format!("{body_indent}if ({end_var} === -1) {{\n"));
+                    let mut term_buf = String::new();
+                    let term_indent = format!("{body_indent}  ");
+                    emit_leaf_with_deferred(
+                        &mut term_buf,
+                        &term_indent,
+                        &child.terminal_routes[0],
+                        params,
+                        deferred_slices,
+                        emit_leaf,
+                    );
+                    case_buf.push_str(&term_buf);
+                    if child.has_children() {
+                        let term_last = term_buf.trim_end().rsplit('\n').next().unwrap_or("");
+                        if term_last.starts_with(&format!("{term_indent}return ")) {
+                            case_buf.push_str(&format!("{body_indent}}}\n"));
+                            emit_node(
+                                &mut case_buf,
+                                child,
+                                depth + 1,
+                                &const_next_pos,
+                                true,
+                                true,
+                                &body_indent,
+                                params,
+                                deferred_slices,
+                                emit_leaf,
+                            );
+                        } else {
+                            case_buf.push_str(&format!("{body_indent}}} else {{\n"));
+                            emit_node(
+                                &mut case_buf,
+                                child,
+                                depth + 1,
+                                &const_next_pos,
+                                true,
+                                true,
+                                &term_indent,
+                                params,
+                                deferred_slices,
+                                emit_leaf,
+                            );
+                            case_buf.push_str(&format!("{body_indent}}}\n"));
+                        }
+                    } else {
+                        case_buf.push_str(&format!("{body_indent}}}\n"));
+                    }
+                } else {
+                    let (child_pos_str, child_pos_known_valid) = if let (Some(base), true) = (
                         base_const_pos,
                         child.terminal_routes.is_empty() && child.wildcard_routes.is_empty(),
                     ) {
                         ((base + lit.encode_utf16().count() + 1).to_string(), true)
                     } else {
-                        (next_pos_var.clone(), false)
+                        (next_pos_var.clone(), slash_gated_no_outer)
                     };
-                emit_node(
-                    &mut case_buf,
-                    child,
-                    depth + 1,
-                    &child_pos_str,
-                    child_pos_known_valid,
-                    &body_indent,
-                    params,
-                    deferred_slices,
-                    emit_leaf,
-                );
+                    emit_node(
+                        &mut case_buf,
+                        child,
+                        depth + 1,
+                        &child_pos_str,
+                        child_pos_known_valid,
+                        false,
+                        &body_indent,
+                        params,
+                        deferred_slices,
+                        emit_leaf,
+                    );
+                }
                 out.push_str(&case_buf);
                 // Optimization 32: Omit unreachable `break;` when case ends with an unconditional `return`
                 let last_line = case_buf.trim_end().rsplit('\n').next().unwrap_or("");
@@ -645,6 +776,7 @@ fn emit_node(
                 &branch.child,
                 depth + 1,
                 &next_pos_var,
+                slash_gated_no_outer,
                 false,
                 &format!("{inner}  "),
                 params,
@@ -671,7 +803,7 @@ fn emit_node(
                     }
                 }
                 ParamConstraint::InlineClass(cls) => {
-                    if must_have_slash {
+                    if must_have_slash && !slash_gated_no_outer {
                         format!("{end_var} !== -1 && {}({seg_var})", cls.helper_name())
                     } else {
                         format!("{}({seg_var})", cls.helper_name())
@@ -689,11 +821,16 @@ fn emit_node(
             };
             out.push_str(&format!("{inner}if ({cond}) {{\n"));
             let child_indent = format!("{inner}  ");
-            if single_non_terminal_param {
-                out.push_str(&format!("{child_indent}const {next_pos_var} = {end_var} + 1;\n"));
-            }
+            // Round 35: Pass `(__eN + 1)` directly for `single_non_terminal_param` so child
+            // Radix/startsWith can fold `(__eN + 1) + k -> (__eN + (k + 1))` and emit
+            // `pathname.startsWith("/prefix/", __eN)` without an intermediate `const __nN`.
+            let child_pos = if single_non_terminal_param {
+                format!("({end_var} + 1)")
+            } else {
+                next_pos_var.clone()
+            };
             // Optimization 42: Defer param slicing to leaf when !need_seg_early
-            let slice_expr = if must_have_slash {
+            let slice_expr = if must_have_slash || slash_gated_no_outer {
                 format!("pathname.slice({pos_expr}, {end_var})")
             } else {
                 format!("{end_var} === -1 ? pathname.slice({pos_expr}) : pathname.slice({pos_expr}, {end_var})")
@@ -711,8 +848,9 @@ fn emit_node(
                 out,
                 &branch.child,
                 depth + 1,
-                &next_pos_var,
-                single_non_terminal_param,
+                &child_pos,
+                single_non_terminal_param || slash_gated_no_outer,
+                false,
                 &child_indent,
                 params,
                 deferred_slices,
@@ -725,7 +863,9 @@ fn emit_node(
             out.push_str(&format!("{inner}}}\n"));
         }
 
-        out.push_str(&format!("{indent}}}\n"));
+        if close_outer_brace {
+            out.push_str(&format!("{indent}}}\n"));
+        }
     }
 
     // 3. Wildcard routes at this node match any remaining path (including empty suffix)
@@ -738,6 +878,13 @@ fn emit_node(
 fn add_offset_expr(pos_expr: &str, delta: usize) -> String {
     if let Ok(n) = pos_expr.parse::<usize>() {
         (n + delta).to_string()
+    } else if let Some(inner) = pos_expr.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        if let Some((base, num_str)) = inner.rsplit_once(" + ") {
+            if let Ok(k) = num_str.parse::<usize>() {
+                return format!("({base} + {})", k + delta);
+            }
+        }
+        format!("({pos_expr} + {delta})")
     } else {
         format!("({pos_expr} + {delta})")
     }

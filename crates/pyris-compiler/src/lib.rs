@@ -382,7 +382,7 @@ export default app;
         assert!(out.code.contains("__pyris_jstr("));
         // Unsigned >>> 0 range check and hoisted __pN offset in trie
         assert!(out.code.contains(">>> 0) < __plen"));
-        assert!(out.code.contains("const __p3 = (__n1 + 6);"));
+        assert!(out.code.contains("const __p3 = __e1 + 7;"));
 
         // Pure zero-context app with c.env + c.onError eliminates __PyrisContext completely
         let cf_src = r#"
@@ -436,9 +436,10 @@ export default app;
         // new Response + Response.json zero-context
         assert!(out.code.contains("new Response(\"ok\""));
         assert!(out.code.contains("__pyris_jstr_dec("));
-        // Exact non-terminal ParamChild `__e1 > 6` without `=== -1`
+        // Exact non-terminal ParamChild `__e1 > 6` with fused `/repos/` startsWith + `__e1 + 7`
         assert!(out.code.contains("if (__e1 > 6)"));
-        assert!(out.code.contains("const __n1 = __e1 + 1;"));
+        assert!(out.code.contains("pathname.startsWith(\"/repos/\", __e1)"));
+        assert!(out.code.contains("const __p3 = __e1 + 7;"));
     }
 
     #[test]
@@ -1624,6 +1625,38 @@ export default app;
                 && out.code.contains("if (11 < __plen && pathname.indexOf(\"/\", 11) === -1)")
                 && !out.code.contains("const __n0 ="),
             "expected switch static cases to fold constant offsets and eliminate dead __n0:\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn round35_trie_slash_gating_and_offset_folding() {
+        let src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/animals/:type?", (c) => c.text(c.req.param("type") ?? "all"));
+app.get("/orgs/:org/repos/:repo/issues/:num", (c) =>
+  c.json({ org: c.req.param("org"), repo: c.req.param("repo"), num: c.req.param("num") })
+);
+app.get("/users/:id", (c) => c.text(c.req.param("id")));
+app.get("/static/*", (c) => c.text(c.req.path));
+export default app;
+"#;
+        let out = compile_source(src, "r35.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("const __n0 =")
+                && out.code.contains("if (__e0 === -1)")
+                && out.code.contains("if (9 < __plen && pathname.indexOf(\"/\", 9) === -1)"),
+            "expected terminal+child static case (/animals/:type?) to use __e0 === -1 and constant offset 9 without __n0:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("pathname.startsWith(\"/repos/\", __e1)")
+                && out.code.contains("const __p3 = __e1 + 7;")
+                && out.code.contains("pathname.startsWith(\"/issues/\", __e3)")
+                && out.code.contains("const __p5 = __e3 + 8;")
+                && !out.code.contains("if (6 < __plen)"),
+            "expected single_non_terminal_param to omit redundant len guard and fuse /prefix/ + __eN + k:\n{}",
             out.code
         );
     }
