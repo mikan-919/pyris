@@ -1674,9 +1674,15 @@ fn emit_inlined_response_with_mws(
                         }
                     }
                     let bad_hdr = header_pool.intern(400, h_bad);
-                    async_guards.push(format!(
-                        "let __pyris_valid_json; {{ const __ct = request.headers.get(\"content-type\"); let __zv_in; if (!__ct || !/^\\s*application\\/([\\w.-]+\\+)?json\\s*(?:;|$)/i.test(__ct)) {{ __zv_in = {{}}; }} else {{ try {{ __zv_in = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} const __zv_res = await ({schema}).safeParseAsync(__zv_in); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), {json_hdr}); __pyris_valid_json = __zv_res.data; }}"
-                    ));
+                    if unique_target {
+                        async_guards.push(format!(
+                            "const __ct{mw_idx} = request.headers.get(\"content-type\"); let __zv_in{mw_idx}; if (!__ct{mw_idx} || !/^\\s*application\\/([\\w.-]+\\+)?json\\s*(?:;|$)/i.test(__ct{mw_idx})) {{ __zv_in{mw_idx} = {{}}; }} else {{ try {{ __zv_in{mw_idx} = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} const __zv_res{mw_idx} = await ({schema}).safeParseAsync(__zv_in{mw_idx}); if (!__zv_res{mw_idx}.success) return new Response(JSON.stringify(__zv_res{mw_idx}), {json_hdr}); const __pyris_valid_json = __zv_res{mw_idx}.data;"
+                        ));
+                    } else {
+                        async_guards.push(format!(
+                            "let __pyris_valid_json; {{ const __ct = request.headers.get(\"content-type\"); let __zv_in; if (!__ct || !/^\\s*application\\/([\\w.-]+\\+)?json\\s*(?:;|$)/i.test(__ct)) {{ __zv_in = {{}}; }} else {{ try {{ __zv_in = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} const __zv_res = await ({schema}).safeParseAsync(__zv_in); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), {json_hdr}); __pyris_valid_json = __zv_res.data; }}"
+                        ));
+                    }
                 }
                 "query" => {
                     async_guards.push(emit_zv_simple(
@@ -1907,7 +1913,33 @@ fn emit_inlined_response_with_mws(
         }
     }
 
-    let Some(ret_stmt) = build_inlined_return_stmt(inlined, mws, head_aware, header_pool) else {
+    let mut flattened_inlined = None;
+    let mut flattened_stmts: Option<String> = None;
+    if inlined.is_async
+        && async_guards.is_empty()
+        && step_stmts.is_empty()
+        && inlined.preamble.is_empty()
+    {
+        if let Some(inner_body) = inlined
+            .body_expr
+            .strip_prefix("(await (async () => { ")
+            .and_then(|s| s.strip_suffix("; })())"))
+        {
+            if let Some((stmts_part, ret_expr)) = inner_body.rsplit_once(" return ") {
+                if !stmts_part.contains("return") {
+                    let mut cloned = inlined.clone();
+                    cloned.body_expr = ret_expr.to_string();
+                    flattened_inlined = Some(cloned);
+                    if !stmts_part.trim().is_empty() {
+                        flattened_stmts = Some(stmts_part.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    let effective_inlined = flattened_inlined.as_ref().unwrap_or(inlined);
+    let Some(ret_stmt) = build_inlined_return_stmt(effective_inlined, mws, head_aware, header_pool)
+    else {
         return false;
     };
 
@@ -1916,6 +1948,9 @@ fn emit_inlined_response_with_mws(
         inner.extend(async_guards);
         inner.extend(step_stmts);
         inner.extend(inlined.preamble.iter().cloned());
+        if let Some(fs) = flattened_stmts {
+            inner.push(fs);
+        }
         inner.push(ret_stmt);
         let async_ret = format!(
             "return (async () => {{ try {{ {} }} catch (err) {{ {async_catch} }} }})();",

@@ -291,6 +291,8 @@ pub(super) enum HtmlChunk {
 pub(super) enum BoundProp {
     /// A raw JS expression from caller props.
     Expr(String),
+    /// A local `const` binding in the current component scope known to hold a `string`.
+    LocalString(String),
     /// An already-compiled HTML fragment (e.g. `children`).
     CompiledRawHtml(CompiledHtml),
 }

@@ -328,7 +328,7 @@ fn compile_jsx_call(
                                     spread_cursor += 1;
                                     obj_fields.push(format!("...{var_name}"));
                                 }
-                                PropItem::Explicit(k, BoundProp::Expr(e)) => {
+                                PropItem::Explicit(k, BoundProp::Expr(e) | BoundProp::LocalString(e)) => {
                                     obj_fields.push(format!("{k:?}: ({e})"));
                                 }
                                 PropItem::Explicit(k, BoundProp::CompiledRawHtml(ch)) => {
@@ -367,7 +367,7 @@ fn compile_jsx_call(
                             }
                             // Otherwise build lookup from spreads after any earlier explicit prop
                             let base_expr = match last_explicit {
-                                Some((_, BoundProp::Expr(e))) => Some((last_explicit.unwrap().0, e.clone())),
+                                Some((_, BoundProp::Expr(e) | BoundProp::LocalString(e))) => Some((last_explicit.unwrap().0, e.clone())),
                                 Some((_, BoundProp::CompiledRawHtml(_))) => return None,
                                 None => None,
                             };
@@ -433,7 +433,11 @@ fn compile_jsx_call(
                             comp_env.insert(name.clone(), BoundProp::Expr(folded));
                         } else {
                             stmt_parts.push(format!("const {name} = {resolved_init};"));
-                            comp_env.remove(name);
+                            if crate::jsx_aot::env::is_guaranteed_string_expr_str(&resolved_init) {
+                                comp_env.insert(name.clone(), BoundProp::LocalString(name.clone()));
+                            } else {
+                                comp_env.remove(name);
+                            }
                         }
                     }
                     ComponentStmt::AwaitExpr(expr_src) => {
@@ -682,6 +686,15 @@ fn compile_attr(
             BoundProp::Expr(e_src) => {
                 compile_attr_expr_str(attr_name, e_src, safe_raw_vars, chunks)
             }
+            BoundProp::LocalString(name) => {
+                if attr_name == "style" || is_boolean_attr(attr_name) {
+                    return None;
+                }
+                chunks.push(HtmlChunk::Static(format!(" {attr_name}=\"")));
+                chunks.push(HtmlChunk::DynamicEscaped(name.clone()));
+                chunks.push(HtmlChunk::Static("\"".to_string()));
+                Some(())
+            }
         };
     }
 
@@ -814,6 +827,10 @@ fn compile_child_expr(
             }
             BoundProp::Expr(e_src) => {
                 compile_dynamic_child_str(e_src, safe_raw_vars, chunks);
+                Some(())
+            }
+            BoundProp::LocalString(name) => {
+                chunks.push(HtmlChunk::DynamicEscaped(name.clone()));
                 Some(())
             }
         };

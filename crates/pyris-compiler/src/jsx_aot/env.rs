@@ -159,7 +159,7 @@ pub(super) fn resolve_expr_with_env(
 ) -> Option<String> {
     if let Some(bound) = lookup_bound_prop(expr, env) {
         return match bound {
-            BoundProp::Expr(s) => Some(s.clone()),
+            BoundProp::Expr(s) | BoundProp::LocalString(s) => Some(s.clone()),
             BoundProp::CompiledRawHtml(_) => None,
         };
     }
@@ -205,6 +205,7 @@ fn collect_env_replacements(
                 reps.push((sp.start as usize, sp.end as usize, format!("({s})")));
                 true
             }
+            BoundProp::LocalString(_) => true,
             BoundProp::CompiledRawHtml(_) => false,
         };
     }
@@ -337,8 +338,43 @@ pub(super) fn is_guaranteed_string_expr(expr_src: &str, expr: &Expression<'_>) -
             }
             false
         }
+        Expression::AwaitExpression(aw) => {
+            if let Expression::CallExpression(call) = unwrap_parens(&aw.argument) {
+                if call.arguments.len() == 1 {
+                    if let Expression::StaticMemberExpression(mem) = &call.callee {
+                        if matches!(&mem.object, Expression::Identifier(id) if id.name.as_str() == "Promise")
+                            && mem.property.name.as_str() == "resolve"
+                        {
+                            if let Some(arg) = call.arguments[0].as_expression() {
+                                return is_guaranteed_string_expr("", arg);
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        }
         _ => false,
     }
+}
+
+pub(super) fn is_guaranteed_string_expr_str(expr_src: &str) -> bool {
+    let wrapped = format!("async () => ({expr_src});");
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return false;
+    }
+    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+        return false;
+    };
+    let Expression::ArrowFunctionExpression(arrow) = &stmt.expression else {
+        return false;
+    };
+    let Some(e) = arrow.body.as_expression() else {
+        return false;
+    };
+    is_guaranteed_string_expr(expr_src, e)
 }
 
 pub(super) fn extract_decode_param_var(expr_src: &str) -> Option<&str> {

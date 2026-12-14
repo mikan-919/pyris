@@ -745,7 +745,7 @@ export default app;
         assert!(!out.code.contains("class __PyrisContext"), "code:\n{}", out.code);
         assert!(out.code.contains("const heading ="), "code:\n{}", out.code);
         assert!(out.code.contains("<span class=\\\"badge\\\">BETA</span>"), "code:\n{}", out.code);
-        assert!(out.code.contains("await (async () =>"), "code:\n{}", out.code);
+        assert!(out.code.contains("const resolved = await Promise.resolve("), "code:\n{}", out.code);
         // Round 15: Dependency tracking includes barrel + transitive JSX files
         let dep_names: Vec<String> = out
             .dependencies
@@ -2401,6 +2401,59 @@ export default app;
                 && out.code.contains("function __pyris_cookies_obj(")
                 && out.code.contains("__pyris_cookies_obj(request)"),
             "expected zero-context query()/header()/getCookie(c) lowering:\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn round50_jsx_local_string_hesc_async_iife_flatten_and_zod_json_const() {
+        let src = r#"
+import { Hono } from "hono";
+import { zValidator } from "@hono/zod-validator";
+import { z } from "zod";
+
+const schema = z.object({ name: z.string() });
+
+async function AsyncCard({ name }: { name: string }) {
+  const upper = await Promise.resolve(name.toUpperCase());
+  return <div title={upper}>{upper}</div>;
+}
+
+function SyncCard({ name }: { name: string }) {
+  const tag = `[${name}]`;
+  return <span>{tag}</span>;
+}
+
+const app = new Hono();
+app.get("/async/:name", (c) => c.html(<AsyncCard name={c.req.param("name")} />));
+app.get("/sync/:name", (c) => c.html(<SyncCard name={c.req.param("name")} />));
+app.post("/users", zValidator("json", schema), (c) => {
+  const data = c.req.valid("json");
+  return c.json({ ok: true, name: data.name });
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r50.tsx", &CompileOptions::default()).unwrap();
+        // 1. Both sync and async local string `const`s in JSX use `__pyris_hesc` (never `__pyris_hchild`)
+        assert!(
+            out.code.contains("__pyris_hesc(upper)")
+                && out.code.contains("__pyris_hesc(tag)")
+                && !out.code.contains("__pyris_hchild("),
+            "expected JSX local string consts to emit __pyris_hesc without __pyris_hchild:\n{}",
+            out.code
+        );
+        // 2. Async JSX component flattens nested `(await (async () => { ... })())` into outer async IIFE
+        assert!(
+            !out.code.contains("(await (async () =>"),
+            "expected nested async JSX IIFE to be flattened into outer async handler:\n{}",
+            out.code
+        );
+        // 3. Unique `@hono/zod-validator("json")` emits `const __pyris_valid_json =` without `let __pyris_valid_json; {`
+        assert!(
+            out.code.contains("const __pyris_valid_json = __zv_res0.data;")
+                && !out.code.contains("let __pyris_valid_json;"),
+            "expected unique zValidator('json') to elide let+block wrapper:\n{}",
             out.code
         );
     }
