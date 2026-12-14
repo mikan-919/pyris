@@ -11,25 +11,26 @@ permissions:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - name: x86_64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
-          - target: x86_64-unknown-linux-musl
+          - name: x86_64-unknown-linux-musl
+            targets: x86_64-unknown-linux-musl
             os: ubuntu-latest
             archive: tar.gz
-          - target: aarch64-apple-darwin
+          - name: apple-darwin
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
             os: macos-latest
             archive: tar.gz
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-          - target: x86_64-pc-windows-msvc
+          - name: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
 
@@ -37,40 +38,45 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install musl tools (Linux musl)
-        if: matrix.target == 'x86_64-unknown-linux-musl'
+        if: matrix.name == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
-      - name: Build pyris CLI
-        run: cargo build --release --locked -p pyris-cli --target ${{ matrix.target }}
-
-      - name: Package archive (Unix)
+      - name: Build & package archives (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/pyris" dist/pyris
-          cp README.md LICENSE dist/
-          tar -C dist -czf "pyris-${{ matrix.target }}.tar.gz" pyris README.md LICENSE
+          set -euo pipefail
+          mkdir -p out
+          IFS=',' read -ra TARGETS <<< "${{ matrix.targets }}"
+          for target in "${TARGETS[@]}"; do
+            cargo build --release --locked -p pyris-cli --target "$target"
+            rm -rf dist && mkdir -p dist
+            cp "target/${target}/release/pyris" dist/pyris
+            cp README.md LICENSE dist/
+            tar -C dist -czf "out/pyris-${target}.tar.gz" pyris README.md LICENSE
+          done
 
-      - name: Package archive (Windows)
+      - name: Build & package archive (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          cargo build --release --locked -p pyris-cli --target ${{ matrix.targets }}
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/pyris.exe" dist/pyris.exe
+          Copy-Item "target/${{ matrix.targets }}/release/pyris.exe" dist/pyris.exe
           Copy-Item README.md, LICENSE dist/
-          Compress-Archive -Path dist/* -DestinationPath "pyris-${{ matrix.target }}.zip"
+          Compress-Archive -Path dist/* -DestinationPath "out/pyris-${{ matrix.targets }}.zip"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: pyris-${{ matrix.target }}
-          path: pyris-${{ matrix.target }}.${{ matrix.archive }}
+          name: pyris-${{ matrix.name }}
+          path: out/*
 
   release:
     name: Create GitHub Release
