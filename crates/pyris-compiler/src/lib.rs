@@ -880,7 +880,7 @@ export default app;
         assert!(out.code.contains(":pinned</span>"), "code:\n{}", out.code);
         // `.filter().map()` fused into single loop with NO `.filter(` call!
         assert!(!out.code.contains(".filter("), "code:\n{}", out.code);
-        assert!(out.code.contains("(it).active"), "code:\n{}", out.code);
+        assert!(out.code.contains("if (it.active)"), "code:\n{}", out.code);
         assert!(out.code.contains("for (let __i0 = 0"), "code:\n{}", out.code);
     }
 
@@ -2563,7 +2563,7 @@ export default app;
         assert!(
             out.code.contains("const __ERR_500 = { status: 500 };")
                 && out.code.contains("const __pyris_err = (err) =>")
-                && out.code.matches("return __pyris_err(err);").count() >= 3
+                && out.code.matches("return __pyris_err(err);").count() >= 2
                 && !out.code.contains("{ status: 500 })"),
             "expected default 500 catch sites to share __pyris_err and __ERR_500:\n{}",
             out.code
@@ -2870,6 +2870,63 @@ export default app;
             out.code.contains("? \"<span>ADMIN</span>\" : \"<p>no</p>\"")
                 && !out.code.contains(": (\"<p>no</p>\")"),
             "expected JSX conditional string branches to omit redundant parens:\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn round59_single_ctx_inline_static_fallthrough_tpl_decode_and_jsx_parens() {
+        let src = r#"
+import { Hono } from "hono";
+import { streamText } from "hono/streaming";
+
+const items = [{ name: "a", active: true }];
+const app = new Hono();
+
+app.get("/stream", (c) => streamText(c, async (s) => { await s.write("hi"); }));
+app.on("GET", ["/health", "/healthz", "/readyz"], (c) => c.text("ok"));
+app.get("/slug/:id", (c) => c.text(`slug-${c.req.param("id")}`));
+app.get("/panel/:role", (c) => {
+  const role = c.req.param("role");
+  return c.html(
+    <section>
+      {role === "admin" ? <b>yes</b> : <p>no</p>}
+      <ul>{items.filter((x) => x.active).map((it) => <li>{it.name}</li>)}</ul>
+    </section>
+  );
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r59.tsx", &CompileOptions::default()).unwrap();
+        // 1. __pyris_single(fn, c, isHead) inlines new __PyrisContext without `{ const c = ...; }`
+        assert!(
+            out.code.contains("function __pyris_single(fn, c, isHead)")
+                && out.code.contains("return __pyris_single(__h_0, new __PyrisContext(")
+                && !out.code.contains("{ const c = new __PyrisContext("),
+            "expected __pyris_single to take handler fn and inline __PyrisContext:\n{}",
+            out.code
+        );
+        // 2. Identical static switch cases share a single body via fallthrough
+        assert!(
+            out.code.contains("case \"/health\":\n")
+                && out.code.contains("case \"/healthz\":\n")
+                && out.code.contains("case \"/readyz\": return __isHead ? new Response(null) : new Response(\"ok\");"),
+            "expected identical static routes to merge via switch fallthrough:\n{}",
+            out.code
+        );
+        // 3. Fast decode inside template literal `${...}` omits redundant outer parens
+        assert!(
+            out.code.contains("`slug-${__s1.indexOf(\"%\") === -1 ? __s1 : __pyris_decode(__s1)}`"),
+            "expected template literal fast decode to omit redundant parens:\n{}",
+            out.code
+        );
+        // 4. JSX `.filter().map()` identifier and Conditional comparison omit redundant parens
+        assert!(
+            out.code.contains("if (it.active)")
+                && out.code.contains("=== \"admin\" ? \"<b>yes</b>\" : \"<p>no</p>\"")
+                && !out.code.contains("((("),
+            "expected JSX filter ident and conditional comparison to omit redundant parens:\n{}",
             out.code
         );
     }

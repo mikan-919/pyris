@@ -661,7 +661,9 @@ fn inline_fast_decode_calls(src: &str) -> String {
                 && arg[3..].bytes().all(|b| b.is_ascii_digit())
             {
                 let after_close = &after[close + 1..];
-                if out.ends_with('(') && after_close.starts_with(')') {
+                if (out.ends_with('(') && after_close.starts_with(')'))
+                    || (out.ends_with("${") && after_close.starts_with('}'))
+                {
                     out.push_str(&format!(
                         "{arg}.indexOf(\"%\") === -1 ? {arg} : __pyris_decode({arg})"
                     ));

@@ -451,38 +451,6 @@ fn emit_csrf_guard_js(cg: &CsrfGuard, hdr: &str, skip_method_check: bool) -> Str
     )
 }
 
-fn emit_chain_return_with_ctx(
-    out: &mut String,
-    indent: &str,
-    chain: &[String],
-    head_aware: bool,
-    needs_head_helper: bool,
-    chain_pool: &mut ChainPool,
-) {
-    let head_arg = if head_aware { "__isHead" } else { "false" };
-    let head_suffix = if needs_head_helper {
-        format!(", {head_arg}")
-    } else {
-        String::new()
-    };
-    if chain.len() == 1 {
-        let h = &chain[0];
-        out.push_str(&format!(
-            "{indent}return __pyris_single({h}(c, __pyris_noop_next), c{head_suffix});\n"
-        ));
-    } else if chain.len() == 2 {
-        out.push_str(&format!(
-            "{indent}return __pyris_compose2({}, {}, c{head_suffix});\n",
-            chain[0], chain[1]
-        ));
-    } else {
-        let idx = chain_pool.intern(chain);
-        out.push_str(&format!(
-            "{indent}return __pyris_compose_head(__CH_{idx}, c{head_suffix});\n"
-        ));
-    }
-}
-
 fn build_ctx_ctor(
     req_route_meta: bool,
     req_param: bool,
@@ -533,7 +501,7 @@ fn emit_chain_return(
     if chain.len() == 1 {
         let h = &chain[0];
         out.push_str(&format!(
-            "{indent}{{ const c = {ctx_ctor}; return __pyris_single({h}(c, __pyris_noop_next), c{head_suffix}); }}\n"
+            "{indent}return __pyris_single({h}, {ctx_ctor}{head_suffix});\n"
         ));
     } else if chain.len() == 2 {
         out.push_str(&format!(
@@ -2359,34 +2327,27 @@ pub(super) fn emit_fetch_function(
                 route.route_path.as_deref(),
                 params,
             );
-            if route.chain.len() == 1 {
-                buf.push_str(&format!("{ind}const c = {ctx_ctor};\n"));
-                emit_chain_return_with_ctx(
-                    buf,
-                    ind,
-                    &route.chain,
-                    route.head_aware,
-                    features.needs_head_helper,
-                    chain_pool,
-                );
+            let head_arg = if route.head_aware { "__isHead" } else { "false" };
+            let head_suffix = if features.needs_head_helper {
+                format!(", {head_arg}")
             } else {
-                let head_arg = if route.head_aware { "__isHead" } else { "false" };
-                let head_suffix = if features.needs_head_helper {
-                    format!(", {head_arg}")
-                } else {
-                    String::new()
-                };
-                if route.chain.len() == 2 {
-                    buf.push_str(&format!(
-                        "{ind}return __pyris_compose2({}, {}, {ctx_ctor}{head_suffix});\n",
-                        route.chain[0], route.chain[1]
-                    ));
-                } else {
-                    let idx = chain_pool.intern(&route.chain);
-                    buf.push_str(&format!(
-                        "{ind}return __pyris_compose_head(__CH_{idx}, {ctx_ctor}{head_suffix});\n"
-                    ));
-                }
+                String::new()
+            };
+            if route.chain.len() == 1 {
+                buf.push_str(&format!(
+                    "{ind}return __pyris_single({}, {ctx_ctor}{head_suffix});\n",
+                    route.chain[0]
+                ));
+            } else if route.chain.len() == 2 {
+                buf.push_str(&format!(
+                    "{ind}return __pyris_compose2({}, {}, {ctx_ctor}{head_suffix});\n",
+                    route.chain[0], route.chain[1]
+                ));
+            } else {
+                let idx = chain_pool.intern(&route.chain);
+                buf.push_str(&format!(
+                    "{ind}return __pyris_compose_head(__CH_{idx}, {ctx_ctor}{head_suffix});\n"
+                ));
             }
         });
     };
@@ -2438,49 +2399,53 @@ pub(super) fn emit_fetch_function(
             };
 
             if !merged_static.is_empty() {
+                let mut groups: Vec<(Vec<&str>, String)> = Vec::new();
+                let mut group_idx: HashMap<String, usize> = HashMap::new();
+                for (path, entries) in &merged_static {
+                    let chain = build_route_chain(app, entries);
+                    let rp = features.req_route_meta.then_some(path.as_str());
+                    let mut stmt = String::new();
+                    emit_static_chain_return(
+                        &mut stmt,
+                        &chain,
+                        head_aware,
+                        allow_non_options_mw,
+                        Some(m.as_str()),
+                        features.needs_head_helper,
+                        handler_code_map,
+                        rp,
+                        header_pool,
+                        chain_pool,
+                        &official_mw,
+                        jsx_ctx,
+                        &async_catch,
+                    );
+                    if let Some(&idx) = group_idx.get(&stmt) {
+                        groups[idx].0.push(path.as_str());
+                    } else {
+                        let idx = groups.len();
+                        group_idx.insert(stmt.clone(), idx);
+                        groups.push((vec![path.as_str()], stmt));
+                    }
+                }
                 // Optimization 28: Use direct `if (pathname === ...)` when a method has only 1-2 static routes
                 if merged_static.len() <= 2 {
-                    for (path, entries) in &merged_static {
-                        let chain = build_route_chain(app, entries);
-                        let rp = features.req_route_meta.then_some(path.as_str());
-                        out.push_str(&format!("{body_ind}if (pathname === {path:?}) "));
-                        emit_static_chain_return(
-                            out,
-                            &chain,
-                            head_aware,
-                            allow_non_options_mw,
-                            Some(m.as_str()),
-                            features.needs_head_helper,
-                            handler_code_map,
-                            rp,
-                            header_pool,
-                            chain_pool,
-                            &official_mw,
-                            jsx_ctx,
-                            &async_catch,
-                        );
+                    for (paths, stmt) in groups {
+                        let cond = paths
+                            .iter()
+                            .map(|p| format!("pathname === {p:?}"))
+                            .collect::<Vec<_>>()
+                            .join(" || ");
+                        out.push_str(&format!("{body_ind}if ({cond}) {stmt}"));
                     }
                 } else {
                     out.push_str(&format!("{body_ind}switch (pathname) {{\n"));
-                    for (path, entries) in &merged_static {
-                        let chain = build_route_chain(app, entries);
-                        let rp = features.req_route_meta.then_some(path.as_str());
-                        out.push_str(&format!("{body_ind}  case {path:?}: "));
-                        emit_static_chain_return(
-                            out,
-                            &chain,
-                            head_aware,
-                            allow_non_options_mw,
-                            Some(m.as_str()),
-                            features.needs_head_helper,
-                            handler_code_map,
-                            rp,
-                            header_pool,
-                            chain_pool,
-                            &official_mw,
-                            jsx_ctx,
-                            &async_catch,
-                        );
+                    for (paths, stmt) in groups {
+                        for p in &paths[..paths.len() - 1] {
+                            out.push_str(&format!("{body_ind}  case {p:?}:\n"));
+                        }
+                        let last = paths[paths.len() - 1];
+                        out.push_str(&format!("{body_ind}  case {last:?}: {stmt}"));
                     }
                     out.push_str(&format!("{body_ind}}}\n"));
                 }
@@ -2524,48 +2489,52 @@ pub(super) fn emit_fetch_function(
         if !all_static.is_empty() || !all_dynamic.is_empty() {
             out.push_str("      default: {\n");
             if !all_static.is_empty() {
+                let mut groups: Vec<(Vec<&str>, String)> = Vec::new();
+                let mut group_idx: HashMap<String, usize> = HashMap::new();
+                for (path, entries) in &all_static {
+                    let chain = build_route_chain(app, entries);
+                    let rp = features.req_route_meta.then_some(path.as_str());
+                    let mut stmt = String::new();
+                    emit_static_chain_return(
+                        &mut stmt,
+                        &chain,
+                        false,
+                        false,
+                        None,
+                        features.needs_head_helper,
+                        handler_code_map,
+                        rp,
+                        header_pool,
+                        chain_pool,
+                        &official_mw,
+                        jsx_ctx,
+                        &async_catch,
+                    );
+                    if let Some(&idx) = group_idx.get(&stmt) {
+                        groups[idx].0.push(path.as_str());
+                    } else {
+                        let idx = groups.len();
+                        group_idx.insert(stmt.clone(), idx);
+                        groups.push((vec![path.as_str()], stmt));
+                    }
+                }
                 if all_static.len() <= 2 {
-                    for (path, entries) in &all_static {
-                        let chain = build_route_chain(app, entries);
-                        let rp = features.req_route_meta.then_some(path.as_str());
-                        out.push_str(&format!("        if (pathname === {path:?}) "));
-                        emit_static_chain_return(
-                            out,
-                            &chain,
-                            false,
-                            false,
-                            None,
-                            features.needs_head_helper,
-                            handler_code_map,
-                            rp,
-                            header_pool,
-                            chain_pool,
-                            &official_mw,
-                            jsx_ctx,
-                            &async_catch,
-                        );
+                    for (paths, stmt) in groups {
+                        let cond = paths
+                            .iter()
+                            .map(|p| format!("pathname === {p:?}"))
+                            .collect::<Vec<_>>()
+                            .join(" || ");
+                        out.push_str(&format!("        if ({cond}) {stmt}"));
                     }
                 } else {
                     out.push_str("        switch (pathname) {\n");
-                    for (path, entries) in &all_static {
-                        let chain = build_route_chain(app, entries);
-                        let rp = features.req_route_meta.then_some(path.as_str());
-                        out.push_str(&format!("          case {path:?}: "));
-                        emit_static_chain_return(
-                            out,
-                            &chain,
-                            false,
-                            false,
-                            None,
-                            features.needs_head_helper,
-                            handler_code_map,
-                            rp,
-                            header_pool,
-                            chain_pool,
-                            &official_mw,
-                            jsx_ctx,
-                            &async_catch,
-                        );
+                    for (paths, stmt) in groups {
+                        for p in &paths[..paths.len() - 1] {
+                            out.push_str(&format!("          case {p:?}:\n"));
+                        }
+                        let last = paths[paths.len() - 1];
+                        out.push_str(&format!("          case {last:?}: {stmt}"));
                     }
                     out.push_str("        }\n");
                 }

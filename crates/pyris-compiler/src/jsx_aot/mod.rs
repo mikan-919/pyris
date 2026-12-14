@@ -480,7 +480,12 @@ pub(super) fn finalize_chunks(
                 } else {
                     format!("({})", alt_html.js_expr)
                 };
-                parts.push(format!("(({cond}) ? {cons_js} : {alt_js})"));
+                let cond_js = if cond_needs_parens(cond) {
+                    format!("({cond})")
+                } else {
+                    cond.clone()
+                };
+                parts.push(format!("({cond_js} ? {cons_js} : {alt_js})"));
             }
         }
     }
@@ -573,4 +578,50 @@ pub(super) fn is_simple_atomic_js_expr(s: &str) -> bool {
                 }
             })
     })
+}
+
+/// Returns true when `s` needs outer parens in `({s} ? cons : alt)`.
+/// Only top-level `?`, `,`, or bare assignment `=` (not `==`/`===`/`!=`/`!==`/`<=`/`>=`/`=>`)
+/// have lower precedence than the ternary operator.
+fn cond_needs_parens(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut depth: i32 = 0;
+    let mut i = 0;
+    let mut quote: u8 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' | b'`' => quote = b,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'?' | b',' if depth == 0 => return true,
+            b'=' if depth == 0 => {
+                let prev = if i > 0 { bytes[i - 1] } else { 0 };
+                let next = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+                let is_cmp_or_arrow = prev == b'='
+                    || prev == b'!'
+                    || prev == b'<'
+                    || prev == b'>'
+                    || next == b'='
+                    || next == b'>';
+                if !is_cmp_or_arrow {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }

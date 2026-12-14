@@ -893,34 +893,44 @@ function __pyris_to_head(res) {
     if f.needs_single {
         if f.needs_head_helper {
             out.push_str(r#"
-function __pyris_single(r, c, isHead) {
-  if (r instanceof Response) {
-    return isHead ? __pyris_to_head(r) : r;
+function __pyris_single(fn, c, isHead) {
+  try {
+    const r = fn(c, __pyris_noop_next);
+    if (r instanceof Response) {
+      return isHead ? __pyris_to_head(r) : r;
+    }
+    if (r && typeof r.then === "function") {
+      return r.then(
+        (resolved) => {
+          const out = resolved instanceof Response ? resolved : (c.finalized ? c.res : __pyris_not_found(c));
+          return isHead ? __pyris_to_head(out) : out;
+        },
+        (err) => __pyris_on_error(err, c),
+      );
+    }
+    const out = c.finalized ? c.res : __pyris_not_found(c);
+    return isHead ? __pyris_to_head(out) : out;
+  } catch (err) {
+    return __pyris_on_error(err, c);
   }
-  if (r && typeof r.then === "function") {
-    return r.then(
-      (resolved) => {
-        const out = resolved instanceof Response ? resolved : (c.finalized ? c.res : __pyris_not_found(c));
-        return isHead ? __pyris_to_head(out) : out;
-      },
-      (err) => __pyris_on_error(err, c),
-    );
-  }
-  const out = c.finalized ? c.res : __pyris_not_found(c);
-  return isHead ? __pyris_to_head(out) : out;
 }
 "#);
         } else {
             out.push_str(r#"
-function __pyris_single(r, c) {
-  if (r instanceof Response) return r;
-  if (r && typeof r.then === "function") {
-    return r.then(
-      (resolved) => (resolved instanceof Response ? resolved : (c.finalized ? c.res : __pyris_not_found(c))),
-      (err) => __pyris_on_error(err, c),
-    );
+function __pyris_single(fn, c) {
+  try {
+    const r = fn(c, __pyris_noop_next);
+    if (r instanceof Response) return r;
+    if (r && typeof r.then === "function") {
+      return r.then(
+        (resolved) => (resolved instanceof Response ? resolved : (c.finalized ? c.res : __pyris_not_found(c))),
+        (err) => __pyris_on_error(err, c),
+      );
+    }
+    return c.finalized ? c.res : __pyris_not_found(c);
+  } catch (err) {
+    return __pyris_on_error(err, c);
   }
-  return c.finalized ? c.res : __pyris_not_found(c);
 }
 "#);
         }
@@ -1058,7 +1068,7 @@ pub(super) const DYNAMIC_FALLBACK_RUNTIME_JS: &str = r#"class __PyrisFallbackRou
       if (route.path === pathname) {
         const chain = globalMws.length ? globalMws.concat(route.handlers) : route.handlers;
         return chain.length === 1
-          ? __pyris_single(chain[0](c, __pyris_noop_next), c, isHead)
+          ? __pyris_single(chain[0], c, isHead)
           : __pyris_compose_head(chain, c, isHead);
       }
       const segs = route.segs;
@@ -1080,7 +1090,7 @@ pub(super) const DYNAMIC_FALLBACK_RUNTIME_JS: &str = r#"class __PyrisFallbackRou
         c._p = params;
         const chain = globalMws.length ? globalMws.concat(route.handlers) : route.handlers;
         return chain.length === 1
-          ? __pyris_single(chain[0](c, __pyris_noop_next), c, isHead)
+          ? __pyris_single(chain[0], c, isHead)
           : __pyris_compose_head(chain, c, isHead);
       }
     }

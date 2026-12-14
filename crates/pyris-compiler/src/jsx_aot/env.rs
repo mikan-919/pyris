@@ -202,7 +202,18 @@ fn collect_env_replacements(
         return match bound {
             BoundProp::Expr(s) => {
                 let sp = expr.span();
-                reps.push((sp.start as usize, sp.end as usize, format!("({s})")));
+                let is_ident = !s.is_empty()
+                    && s.as_bytes()
+                        .first()
+                        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b == b'$')
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$');
+                let replacement = if is_ident {
+                    s.clone()
+                } else {
+                    format!("({s})")
+                };
+                reps.push((sp.start as usize, sp.end as usize, replacement));
                 true
             }
             BoundProp::LocalString(_) => true,
