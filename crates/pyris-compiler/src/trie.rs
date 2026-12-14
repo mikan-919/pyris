@@ -340,6 +340,34 @@ fn emit_node(
             return;
         }
 
+        if cur.terminal_routes.is_empty() && !cur.wildcard_routes.is_empty() && !cur.has_children() {
+            // Round 43: Pure-wildcard leaf under a single-static-child chain (e.g. `/legacy/*`).
+            // Emits `startsWith("legacy", 1) && (__plen === 7 || pathname.charCodeAt(7) === 47)`
+            // with zero `indexOf`, zero `slice`, and zero 1-case `switch`.
+            let joined = lits.join("/");
+            let len = joined.encode_utf16().count();
+            let end_pos = add_offset_expr(pos_expr, len);
+            let sw = if let Some(base) = slash_base_var {
+                let p = format!("/{joined}");
+                format!("pathname.startsWith({p:?}, {base})")
+            } else {
+                format!("pathname.startsWith({joined:?}, {pos_expr})")
+            };
+            out.push_str(&format!(
+                "{indent}if ({pos_guard}{sw} && (__plen === {end_pos} || pathname.charCodeAt({end_pos}) === 47)) {{\n"
+            ));
+            emit_leaf_with_deferred(
+                out,
+                &format!("{indent}  "),
+                &cur.wildcard_routes[0],
+                params,
+                deferred_slices,
+                emit_leaf,
+            );
+            out.push_str(&format!("{indent}}}\n"));
+            return;
+        }
+
         if cur.terminal_routes.is_empty() && cur.wildcard_routes.is_empty() && cur.has_children() {
             // Round 41: If the single-static chain lands on a 2-way static prefix split
             // (e.g. `api/` -> `v1/`, `v2/`), flatten into `startsWith("api/v1/") / startsWith("api/v2/")`,
@@ -506,6 +534,23 @@ fn emit_node(
         pos_expr
     };
 
+    // Round 43: When `pos_expr` is `__nK` and `!pos_known_valid`, the parent param deferred a
+    // ternary slice `__eK === -1 ? pathname.slice(P) : pathname.slice(P, __eK)`.
+    // Inside `if (__nK === -1)` we know `__eK === -1` (-> `pathname.slice(P)`), and in all
+    // non-wildcard child branches (`__nK !== -1`) we know `__eK !== -1` (-> `pathname.slice(P, __eK)`).
+    let parent_ternary_parts: Option<(usize, String, String)> = if !pos_known_valid {
+        pos_expr.strip_prefix("__n").and_then(|k| {
+            let pat = format!("__e{k} === -1 ? ");
+            deferred_slices.iter().enumerate().rev().find_map(|(idx, (_, expr))| {
+                let rest = expr.strip_prefix(&pat)?;
+                let (true_br, false_br) = rest.split_once(" : ")?;
+                Some((idx, true_br.to_string(), false_br.to_string()))
+            })
+        })
+    } else {
+        None
+    };
+
     // If this node has terminal routes (exact end of path reached)
     if has_terminal {
         let route = &node.terminal_routes[0];
@@ -517,6 +562,10 @@ fn emit_node(
             format!("{pos_expr} === -1")
         };
         out.push_str(&format!("{indent}if ({end_cond}) {{\n"));
+        let saved_term = parent_ternary_parts.as_ref().map(|(idx, true_br, _)| {
+            let orig = std::mem::replace(&mut deferred_slices[*idx].1, true_br.clone());
+            (*idx, orig)
+        });
         emit_leaf_with_deferred(
             out,
             &format!("{indent}  "),
@@ -525,8 +574,16 @@ fn emit_node(
             deferred_slices,
             emit_leaf,
         );
+        if let Some((idx, orig)) = saved_term {
+            deferred_slices[idx].1 = orig;
+        }
         out.push_str(&format!("{indent}}}\n"));
     }
+
+    let saved_child_deferred = parent_ternary_parts.as_ref().map(|(idx, _, false_br)| {
+        let orig = std::mem::replace(&mut deferred_slices[*idx].1, false_br.clone());
+        (*idx, orig)
+    });
 
     // Optimization 1 & Round 40: Leaf-only param / compound fast path.
     // When all dynamic children are terminal-only (no deeper segments or wildcards),
@@ -668,6 +725,9 @@ fn emit_node(
             }
         }
         out.push_str(&format!("{indent}}}\n"));
+        if let Some((idx, orig)) = saved_child_deferred {
+            deferred_slices[idx].1 = orig;
+        }
         return;
     }
 
@@ -982,6 +1042,10 @@ fn emit_node(
         if close_outer_brace {
             out.push_str(&format!("{indent}}}\n"));
         }
+    }
+
+    if let Some((idx, orig)) = saved_child_deferred {
+        deferred_slices[idx].1 = orig;
     }
 
     // 3. Wildcard routes at this node match any remaining path (including empty suffix)

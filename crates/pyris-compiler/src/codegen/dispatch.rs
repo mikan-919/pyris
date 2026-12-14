@@ -1305,6 +1305,9 @@ pub(super) fn try_rewrite_validator_static_access(
         cursor = e;
     }
     out.push_str(&wrapped[cursor..end_limit]);
+    if target == "header" {
+        out = super::inliner::simplify_header_coalesce(&out);
+    }
     Some((prelude_stmts, out))
 }
 

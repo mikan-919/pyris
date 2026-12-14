@@ -309,10 +309,10 @@ pub(super) fn is_guaranteed_string_expr(js_expr: &str, known_string_vars: &HashS
     let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
         return false;
     };
-    let expr = match &stmt.expression {
-        Expression::ParenthesizedExpression(p) => &p.expression,
-        other => other,
-    };
+    let mut expr = &stmt.expression;
+    while let Expression::ParenthesizedExpression(p) = expr {
+        expr = &p.expression;
+    }
     let empty: HashSet<&str> = HashSet::new();
     let known_refs: HashSet<&str> = known_string_vars.iter().map(|s| s.as_str()).collect();
     is_guaranteed_string_ast(expr, &empty, &known_refs)
@@ -330,10 +330,10 @@ pub(super) fn is_string_or_nullish_expr(js_expr: &str, known_string_vars: &HashS
     let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
         return false;
     };
-    let expr = match &stmt.expression {
-        Expression::ParenthesizedExpression(p) => &p.expression,
-        other => other,
-    };
+    let mut expr = &stmt.expression;
+    while let Expression::ParenthesizedExpression(p) = expr {
+        expr = &p.expression;
+    }
     let empty: HashSet<&str> = HashSet::new();
     let known_refs: HashSet<&str> = known_string_vars.iter().map(|s| s.as_str()).collect();
     is_string_or_nullish_ast(expr, &empty, &known_refs)
@@ -414,10 +414,10 @@ pub(super) fn try_compile_fast_json_template(
     let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
         return None;
     };
-    let expr = match &stmt.expression {
-        Expression::ParenthesizedExpression(p) => &p.expression,
-        other => other,
-    };
+    let mut expr = &stmt.expression;
+    while let Expression::ParenthesizedExpression(p) = expr {
+        expr = &p.expression;
+    }
     if !matches!(
         expr,
         Expression::ObjectExpression(_) | Expression::ArrayExpression(_)

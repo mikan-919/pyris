@@ -2015,4 +2015,57 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round43_all_params_fast_json_wildcard_radix_deferred_slice_spec_and_hv_hdr() {
+        let src = r#"
+import { Hono } from "hono";
+import { validator } from "hono/validator";
+
+const app = new Hono();
+
+app.get("/orgs/:org/teams/:team", (c) => c.json(c.req.param()));
+app.get("/opt/:a?/:b?", (c) => c.json({ a: c.req.param("a") ?? null, b: c.req.param("b") ?? null }));
+app.all("/legacy/*", (c) => c.text("legacy"));
+app.get(
+  "/vhdr",
+  validator("header", (v, c) => {
+    if (v["x-role"] !== "editor") return c.text("no", 403);
+    return { ok: true };
+  }),
+  (c) => c.json(c.req.valid("header")),
+);
+
+export default app;
+"#;
+        let out = compile_source(src, "r43.ts", &CompileOptions::default()).unwrap();
+        // 1. `c.json(c.req.param())` compiles to Fast-JSON instead of `JSON.stringify`
+        assert!(
+            out.code.contains("\"{\\\"org\\\":\\\"\" + __pyris_jstr_dec(__s1) + \"\\\",\\\"team\\\":\\\"\" + __pyris_jstr_dec(__s3) + \"\\\"}\"")
+                && !out.code.contains("JSON.stringify(({"),
+            "expected c.json(c.req.param()) to compile to Fast-JSON:\n{}",
+            out.code
+        );
+        // 2. Pure-wildcard `/legacy/*` uses Radix startsWith + charCodeAt(47) without 1-case switch
+        assert!(
+            out.code.contains("pathname.startsWith(\"legacy\", 1) && (__plen === 7 || pathname.charCodeAt(7) === 47)"),
+            "expected pure-wildcard /legacy/* to emit Radix startsWith:\n{}",
+            out.code
+        );
+        // 3. Chained optional params specialize deferred `__s1` slices without ternary `__e1 === -1 ?`
+        assert!(
+            out.code.contains("const __s1 = pathname.slice(5);")
+                && out.code.contains("const __s1 = pathname.slice(5, __e1);")
+                && !out.code.contains("__e1 === -1 ? pathname.slice(5)"),
+            "expected deferred __s1 slice to specialize for terminal and child branches:\n{}",
+            out.code
+        );
+        // 4. `hono/validator("header")` strips `?? undefined` in strict literal comparison
+        assert!(
+            out.code.contains("request.headers.get(\"x-role\") !== \"editor\"")
+                && !out.code.contains("?? undefined"),
+            "expected hono/validator header strict comparison to strip ?? undefined:\n{}",
+            out.code
+        );
+    }
 }

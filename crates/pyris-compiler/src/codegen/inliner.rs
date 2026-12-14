@@ -54,7 +54,7 @@ fn starts_with_non_nullish_literal(s: &str) -> bool {
 /// - `(request.headers.get(k) ?? undefined) === <non-nullish lit>` -> `request.headers.get(k) === <lit>`
 /// - `(request.headers.get(k) ?? undefined) !== <non-nullish lit>` -> `request.headers.get(k) !== <lit>`
 /// - `!(request.headers.get(k) ?? undefined)` -> `!request.headers.get(k)`
-fn simplify_header_coalesce(s: &str) -> String {
+pub(super) fn simplify_header_coalesce(s: &str) -> String {
     const PREFIX: &str = "(request.headers.get(";
     const END_UNDEF: &str = ") ?? undefined)";
     if !s.contains(END_UNDEF) {
