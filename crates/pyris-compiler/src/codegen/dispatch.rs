@@ -2868,30 +2868,33 @@ pub(super) fn emit_fetch_function(
             } else {
                 out.push_str("    let __nfMws = null;\n");
             }
-            for mw in &sorted_mws[split_idx..] {
-                let push_stmts: String = mw
-                    .handlers
-                    .iter()
-                    .map(|h| {
-                        if always_non_null {
-                            format!("__nfMws.push({});", h.id)
-                        } else {
-                            format!("(__nfMws ??= []).push({});", h.id)
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if mw.path.raw == "*" || mw.path.raw == "/*" {
-                    out.push_str(&format!("    {push_stmts}\n"));
-                } else if let Some(prefix) = mw.path.raw.strip_suffix("/*") {
+            let rest = &sorted_mws[split_idx..];
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                let raw_path = rest[idx].path.raw.as_str();
+                let mut handler_ids: Vec<&str> = Vec::new();
+                while idx < rest.len() && rest[idx].path.raw.as_str() == raw_path {
+                    for h in &rest[idx].handlers {
+                        handler_ids.push(h.id.as_str());
+                    }
+                    idx += 1;
+                }
+                let args = handler_ids.join(", ");
+                let push_stmt = if always_non_null {
+                    format!("__nfMws.push({args});")
+                } else {
+                    format!("(__nfMws ??= []).push({args});")
+                };
+                if raw_path == "*" || raw_path == "/*" {
+                    out.push_str(&format!("    {push_stmt}\n"));
+                } else if let Some(prefix) = raw_path.strip_suffix("/*") {
                     let prefix_slash = format!("{prefix}/");
                     out.push_str(&format!(
-                        "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {{ {push_stmts} }}\n"
+                        "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {{ {push_stmt} }}\n"
                     ));
                 } else {
                     out.push_str(&format!(
-                        "    if (pathname === {:?}) {{ {push_stmts} }}\n",
-                        mw.path.raw
+                        "    if (pathname === {raw_path:?}) {{ {push_stmt} }}\n"
                     ));
                 }
             }

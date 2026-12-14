@@ -1820,7 +1820,7 @@ fn inline_top_level_hmap_loops(body_expr: &mut String, preamble: &mut Vec<String
     fn collect_hmap_in_add<'a>(
         expr: &'a Expression<'a>,
         wrapped: &str,
-        out: &mut Vec<(usize, usize, String, Vec<String>, String)>,
+        out: &mut Vec<(usize, usize, String, Vec<String>, String, Option<(String, String)>)>,
     ) {
         match expr {
             Expression::ParenthesizedExpression(p) => collect_hmap_in_add(&p.expression, wrapped, out),
@@ -1879,6 +1879,36 @@ fn inline_top_level_hmap_loops(body_expr: &mut String, preamble: &mut Vec<String
                 };
                 let cspan = call.span();
                 let aspan = arr_expr.span();
+                let mut unwrapped_body = body_node;
+                while let Expression::ParenthesizedExpression(p) = unwrapped_body {
+                    unwrapped_body = &p.expression;
+                }
+                let guarded = if let Expression::ConditionalExpression(cond) = unwrapped_body {
+                    let mut alt = &cond.alternate;
+                    while let Expression::ParenthesizedExpression(p) = alt {
+                        alt = &p.expression;
+                    }
+                    if matches!(alt, Expression::StringLiteral(s) if s.value.as_str() == Some("")) {
+                        let mut test = &cond.test;
+                        while let Expression::ParenthesizedExpression(p) = test {
+                            test = &p.expression;
+                        }
+                        let mut cons = &cond.consequent;
+                        while let Expression::ParenthesizedExpression(p) = cons {
+                            cons = &p.expression;
+                        }
+                        let tspan = test.span();
+                        let kspan = cons.span();
+                        Some((
+                            wrapped[tspan.start as usize..tspan.end as usize].to_string(),
+                            wrapped[kspan.start as usize..kspan.end as usize].to_string(),
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let bspan = body_node.span();
                 out.push((
                     cspan.start as usize,
@@ -1886,6 +1916,7 @@ fn inline_top_level_hmap_loops(body_expr: &mut String, preamble: &mut Vec<String
                     wrapped[aspan.start as usize..aspan.end as usize].to_string(),
                     pnames,
                     wrapped[bspan.start as usize..bspan.end as usize].to_string(),
+                    guarded,
                 ));
             }
             _ => {}
@@ -1902,7 +1933,7 @@ fn inline_top_level_hmap_loops(body_expr: &mut String, preamble: &mut Vec<String
     let mut new_expr = String::with_capacity(body_expr.len());
     let mut cursor = 1usize; // skip leading '(' in `wrapped`
     let end_limit = wrapped.len() - 2; // exclude trailing `);`
-    for (idx, (start, end, arr_src, pnames, loop_body)) in found.into_iter().enumerate() {
+    for (idx, (start, end, arr_src, pnames, loop_body, guarded)) in found.into_iter().enumerate() {
         if start < cursor || end > end_limit {
             return;
         }
@@ -1957,8 +1988,13 @@ fn inline_top_level_hmap_loops(body_expr: &mut String, preamble: &mut Vec<String
                 }
             }
         }
+        let append_stmt = if let Some((cond_src, cons_src)) = guarded {
+            format!("if ({cond_src}) {m_var} += {cons_src};")
+        } else {
+            format!("{m_var} += {loop_body};")
+        };
         preamble.push(format!(
-            "let {m_var} = {init_val}; for (let {i_var} = 0, {a_var} = {arr_src}, {n_var} = {a_var}.length; {i_var} < {n_var}; {i_var}++) {{ {bind_stmt}{m_var} += {loop_body}; }}"
+            "let {m_var} = {init_val}; for (let {i_var} = 0, {a_var} = {arr_src}, {n_var} = {a_var}.length; {i_var} < {n_var}; {i_var}++) {{ {bind_stmt}{append_stmt} }}"
         ));
         if !fused_prefix {
             new_expr.push_str(seg);

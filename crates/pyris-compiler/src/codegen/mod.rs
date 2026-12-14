@@ -231,6 +231,22 @@ pub fn generate_esm(app: &AppIR) -> String {
     features.needs_query_val_helper = fetch_buf.contains("__pyris_query_val(");
     features.needs_query_obj_helper =
         has_dyn_fallback || fetch_buf.contains("__pyris_query_obj(");
+    features.needs_query_helper = fetch_buf.contains("__pyris_query(");
+    features.needs_cookie_helper = fetch_buf.contains("__pyris_get_cookie(");
+    features.needs_cookie_obj_helper = fetch_buf.contains("__pyris_cookies_obj(");
+    features.needs_jstr_dec = fetch_buf.contains("__pyris_jstr_dec(");
+    features.needs_jnum = fetch_buf.contains("__pyris_jnum(");
+    features.needs_jkv = fetch_buf.contains("__pyris_jkv(") || features.needs_jkv_t;
+    features.needs_jstr =
+        fetch_buf.contains("__pyris_jstr(") || features.needs_jstr_n || features.needs_jkv;
+    features.needs_hesc_dec = fetch_buf.contains("__pyris_hesc_dec(");
+    features.needs_hchild = fetch_buf.contains("__pyris_hchild(");
+    features.needs_hmap = fetch_buf.contains("__pyris_hmap(");
+    features.needs_hesc =
+        fetch_buf.contains("__pyris_hesc(") || features.needs_hesc_dec || features.needs_hchild;
+    if !features.needs_request {
+        features.req_param = fetch_buf.contains("__pyris_decode(");
+    }
 
     // 6. Tree-shaken minimal Hono-compatible runtime helpers
     out.push('\n');

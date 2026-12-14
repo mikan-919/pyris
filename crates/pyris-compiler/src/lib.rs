@@ -2244,4 +2244,50 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round47_post_codegen_helper_shaking_nf_mw_coalesce_and_jsx_filter_map_guard() {
+        let src = r#"
+import { Hono } from "hono";
+
+const ITEMS = [{ name: "a", active: true }, { name: "b", active: false }];
+const app = new Hono();
+
+app.get("/hello/:name", (c) => c.html(<h1>{c.req.param("name")}</h1>));
+app.get("/filtered", (c) => c.html(<ul>{ITEMS.filter((it) => it.active).map((it) => <li>{it.name}</li>)}</ul>));
+
+export default app;
+"#;
+        let out = compile_source(src, "r47.tsx", &CompileOptions::default()).unwrap();
+        // 1. Post-codegen tree-shaking prunes unused `__pyris_decode` when all params use `__pyris_hesc_dec`
+        assert!(
+            out.code.contains("function __pyris_hesc_dec(")
+                && !out.code.contains("function __pyris_decode("),
+            "expected unused __pyris_decode to be tree-shaken post-codegen:\n{}",
+            out.code
+        );
+        // 2. `.filter().map()` lowers to `if (pred) __m0 += ...;` instead of `__m0 += (pred ? ... : "");`
+        assert!(
+            out.code.contains("if (it.active) __m0 += \"<li>\" + __pyris_hchild(it.name) + \"</li>\";")
+                && !out.code.contains(": \"\""),
+            "expected filtered JSX loop to use branch-guarded append:\n{}",
+            out.code
+        );
+
+        let src2 = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/onion/*", async (c, next) => { await next(); c.res.headers.set("x-1", "1"); });
+app.use("/onion/*", async (c, next) => { await next(); c.res.headers.set("x-2", "2"); });
+app.get("/onion/test", (c) => c.text("ok"));
+export default app;
+"#;
+        let out2 = compile_source(src2, "r47_nf.ts", &CompileOptions::default()).unwrap();
+        // 3. Consecutive same-path scoped middlewares in 404 fallback coalesce into a single `if` + `.push(a, b)`
+        assert!(
+            out2.code.contains("if (pathname === \"/onion\" || pathname.startsWith(\"/onion/\")) { (__nfMws ??= []).push(__h_0, __h_1); }"),
+            "expected consecutive same-path 404 middlewares to coalesce:\n{}",
+            out2.code
+        );
+    }
 }
