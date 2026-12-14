@@ -408,7 +408,7 @@ fn emit_request_id_stmt(rid: &RequestIdMw) -> String {
         let hname_lower = hname.to_ascii_lowercase();
         let limit = rid.limit_length;
         format!(
-            "let __pyris_req_id = request.headers.get({hname_lower:?}); if (!__pyris_req_id || __pyris_req_id.length > {limit} || /[^\\w\\-=]/.test(__pyris_req_id)) __pyris_req_id = crypto.randomUUID();"
+            "let __pyris_req_id = request.headers.get({hname_lower:?}); if (!__pyris_req_id || __pyris_req_id.length > {limit} || __REQ_ID_RE.test(__pyris_req_id)) __pyris_req_id = crypto.randomUUID();"
         )
     } else {
         "const __pyris_req_id = crypto.randomUUID();".to_string()
@@ -2208,6 +2208,7 @@ pub(super) fn emit_fetch_function(
         || features.needs_query_obj_helper
         || features.needs_queries_helper
         || features.needs_query_all_helper
+        || features.needs_queries_all_helper
     {
         out.push_str("  const __queryStart = __pathStart === -1 ? -1 : __url.indexOf(\"?\", __pathStart);\n");
         out.push_str(&format!(

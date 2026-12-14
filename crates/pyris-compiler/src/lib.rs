@@ -2686,4 +2686,37 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round55_zero_context_queries_all_and_req_id_re() {
+        let src = r#"
+import { Hono } from "hono";
+import { requestId } from "hono/request-id";
+
+const app = new Hono();
+app.use("*", requestId());
+
+app.get("/q", (c) => c.json(c.req.queries()));
+app.get("/id", (c) => c.text(c.get("requestId")));
+
+export default app;
+"#;
+        let out = compile_source(src, "r55.ts", &CompileOptions::default()).unwrap();
+        // 1. 0-arg c.req.queries() inlines to __pyris_queries_all(__url, __queryStart) with Zero-Context
+        assert!(
+            out.code.contains("function __pyris_queries_all(url, qs)")
+                && out.code.contains("__pyris_queries_all(__url, __queryStart)")
+                && !out.code.contains("class __PyrisContext"),
+            "expected 0-arg c.req.queries() to inline with __pyris_queries_all and zero-context:\n{}",
+            out.code
+        );
+        // 2. requestId() hoists __REQ_ID_RE instead of repeating inline regex literal
+        assert!(
+            out.code.contains("const __REQ_ID_RE = /[^\\w\\-=]/;")
+                && out.code.contains("__REQ_ID_RE.test(__pyris_req_id)")
+                && !out.code.contains("/[^\\w\\-=]/.test("),
+            "expected requestId() to use hoisted __REQ_ID_RE:\n{}",
+            out.code
+        );
+    }
 }

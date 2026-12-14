@@ -27,7 +27,7 @@ jobs:
             archive: tar.gz
           - name: apple-darwin
             targets: aarch64-apple-darwin,x86_64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
             archive: tar.gz
           - name: x86_64-pc-windows-msvc
             targets: x86_64-pc-windows-msvc

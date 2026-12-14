@@ -2504,7 +2504,7 @@ fn collect_ctx_replacements(
                         out.push((sp.start as usize, sp.end as usize, rep));
                         return true;
                     }
-                } else if (prop_name == "header" || prop_name == "query")
+                } else if (prop_name == "header" || prop_name == "query" || prop_name == "queries")
                     && call.arguments.is_empty()
                 {
                     let is_c_req = matches!(
@@ -2514,10 +2514,10 @@ fn collect_ctx_replacements(
                                 && matches!(&inner.object, Expression::Identifier(id) if id.name.as_str() == c_name)
                     );
                     if is_c_req {
-                        let rep = if prop_name == "header" {
-                            "Object.fromEntries(request.headers)".to_string()
-                        } else {
-                            "__pyris_query_all(__url, __queryStart)".to_string()
+                        let rep = match prop_name {
+                            "header" => "Object.fromEntries(request.headers)".to_string(),
+                            "queries" => "__pyris_queries_all(__url, __queryStart)".to_string(),
+                            _ => "__pyris_query_all(__url, __queryStart)".to_string(),
                         };
                         let sp = call.span();
                         out.push((sp.start as usize, sp.end as usize, rep));

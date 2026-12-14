@@ -234,6 +234,7 @@ pub fn generate_esm(app: &AppIR) -> String {
     features.needs_query_helper = fetch_buf.contains("__pyris_query(");
     features.needs_queries_helper = fetch_buf.contains("__pyris_queries(");
     features.needs_query_all_helper = fetch_buf.contains("__pyris_query_all(");
+    features.needs_queries_all_helper = fetch_buf.contains("__pyris_queries_all(");
     features.needs_parse_body_helper = fetch_buf.contains("__pyris_parse_body(");
     features.needs_cookie_helper = fetch_buf.contains("__pyris_get_cookie(");
     features.needs_cookie_obj_helper = fetch_buf.contains("__pyris_cookies_obj(");
@@ -313,6 +314,9 @@ pub fn generate_esm(app: &AppIR) -> String {
     }
     if fetch_buf.contains("__CSRF_CT_RE") {
         out.push_str("const __CSRF_CT_RE = /^\\b(application\\/x-www-form-urlencoded|multipart\\/form-data|text\\/(?:plain|ping))\\b/i;\n");
+    }
+    if fetch_buf.contains("__REQ_ID_RE") {
+        out.push_str("const __REQ_ID_RE = /[^\\w\\-=]/;\n");
     }
     header_pool.emit_decls(&mut out);
     chain_pool.emit_decls(&mut out);

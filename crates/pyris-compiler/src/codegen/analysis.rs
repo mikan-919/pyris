@@ -57,6 +57,7 @@ pub(super) struct RuntimeFeatures {
     pub(super) needs_query_helper: bool,
     pub(super) needs_queries_helper: bool,
     pub(super) needs_query_all_helper: bool,
+    pub(super) needs_queries_all_helper: bool,
     pub(super) needs_parse_body_helper: bool,
     pub(super) needs_query_val_helper: bool,
     pub(super) needs_query_obj_helper: bool,
@@ -107,6 +108,7 @@ impl RuntimeFeatures {
             needs_query_helper: true,
             needs_queries_helper: false,
             needs_query_all_helper: false,
+            needs_queries_all_helper: false,
             needs_parse_body_helper: false,
             needs_query_val_helper: false,
             needs_query_obj_helper: false,
@@ -394,6 +396,7 @@ pub(super) fn analyze_runtime_features(
     let mut needs_query_helper = false;
     let mut needs_queries_helper = false;
     let mut needs_query_all_helper = false;
+    let mut needs_queries_all_helper = false;
     let mut needs_parse_body_helper = false;
     let mut needs_query_obj_helper = false;
     let mut needs_cookie_helper = false;
@@ -597,6 +600,9 @@ pub(super) fn analyze_runtime_features(
             if all_expr.contains("__pyris_query_all(") {
                 needs_query_all_helper = true;
             }
+            if all_expr.contains("__pyris_queries_all(") {
+                needs_queries_all_helper = true;
+            }
             if all_expr.contains("__pyris_parse_body(") {
                 needs_parse_body_helper = true;
             }
@@ -771,6 +777,7 @@ pub(super) fn analyze_runtime_features(
             needs_query_helper,
             needs_queries_helper,
             needs_query_all_helper,
+            needs_queries_all_helper,
             needs_parse_body_helper,
             needs_query_val_helper: false,
             needs_query_obj_helper,
@@ -801,6 +808,7 @@ pub(super) fn analyze_runtime_features(
         full.needs_query_helper = needs_query_helper;
         full.needs_queries_helper = needs_queries_helper;
         full.needs_query_all_helper = needs_query_all_helper;
+        full.needs_queries_all_helper = needs_queries_all_helper;
         full.needs_parse_body_helper = needs_parse_body_helper;
         full.needs_query_obj_helper = needs_query_obj_helper;
         full.needs_cookie_helper = needs_cookie_helper;
@@ -880,6 +888,7 @@ pub(super) fn analyze_runtime_features(
         needs_query_helper,
         needs_queries_helper,
         needs_query_all_helper,
+        needs_queries_all_helper,
         needs_parse_body_helper,
         needs_query_val_helper: false,
         needs_query_obj_helper,
