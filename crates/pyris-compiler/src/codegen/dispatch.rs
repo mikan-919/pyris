@@ -526,6 +526,9 @@ fn build_inlined_return_stmt(
     head_aware: bool,
     header_pool: &mut FusedHeaderPool,
 ) -> Option<String> {
+    if matches!(res.kind, InlineKind::Throw) {
+        return Some(format!("throw {};", res.body_expr));
+    }
     let status = res.status;
     let body_expr = &res.body_expr;
 
@@ -596,6 +599,7 @@ fn build_inlined_return_stmt(
                 );
                 (expr.clone(), expr)
             }
+            InlineKind::Throw => unreachable!(),
         };
         return Some(if head_aware && get_expr != head_expr {
             format!("return __isHead ? {head_expr} : {get_expr};")
@@ -662,7 +666,7 @@ fn build_inlined_return_stmt(
         InlineKind::RedirectStatic(loc) => {
             headers.insert("location".to_string(), loc.clone());
         }
-        InlineKind::Body | InlineKind::RedirectDynamic => {}
+        InlineKind::Body | InlineKind::RedirectDynamic | InlineKind::Throw => {}
     }
     let mut seen_extra_keys = HashSet::with_capacity(res.extra_headers.len());
     let has_dup_extra = res
@@ -980,6 +984,17 @@ pub(super) fn try_inline_chain(
         Some(official_mw),
     )?;
     if !static_mws.is_empty() && matches!(inlined.kind, InlineKind::RedirectDynamic) {
+        return None;
+    }
+    if super::inliner::contains_throw(&inlined)
+        && static_mws.iter().any(|m| {
+            !m.pre.is_empty()
+                || !m.post.is_empty()
+                || !m.post_delete.is_empty()
+                || m.cors.is_some()
+                || !m.request_ids.is_empty()
+        })
+    {
         return None;
     }
     if static_mws.iter().any(|m| {
@@ -2129,7 +2144,7 @@ pub(super) fn emit_fetch_function(
         "return __pyris_on_error(err, new __PyrisContext(request, pathname, env, executionCtx));"
             .to_string()
     } else {
-        "return (err && typeof err.getResponse === \"function\") ? err.getResponse() : new Response(\"Internal Server Error\", { status: 500 });"
+        "return __pyris_err(err);"
             .to_string()
     };
     out.push_str("function __pyris_fetch(request, env, executionCtx) {\n");
@@ -3081,7 +3096,7 @@ pub(super) fn emit_fetch_function(
         } else if features.needs_context {
             out.push_str("    return __pyris_on_error(err, new __PyrisContext(request, pathname, env, executionCtx));\n");
         } else {
-            out.push_str("    return (err && typeof err.getResponse === \"function\") ? err.getResponse() : new Response(\"Internal Server Error\", { status: 500 });\n");
+            out.push_str("    return __pyris_err(err);\n");
         }
         out.push_str("  }\n");
     }

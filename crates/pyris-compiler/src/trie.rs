@@ -153,6 +153,7 @@ impl TrieNode {
                     }
                     None => ParamConstraint::None,
                 };
+                let is_unconstrained = constraint == ParamConstraint::None;
                 if let Some(existing) = self
                     .param_children
                     .iter_mut()
@@ -172,7 +173,20 @@ impl TrieNode {
                 }
                 // Branch B: optional segment omitted
                 if *optional {
-                    self.insert(&segments[1..], route, regex_map);
+                    // Round 52: When this optional param is unconstrained, any match where
+                    // this param is omitted and a subsequent optional param in the same run
+                    // is present is strictly shadowed by Branch A (left-to-right greedy).
+                    // Skipping consecutive optional params eliminates unreachable dead branches
+                    // and reduces 2^k blowup on chained optional params to O(k).
+                    let mut skip = 1;
+                    if is_unconstrained {
+                        while let Some(PathSegment::Param { optional: true, .. }) =
+                            segments.get(skip)
+                        {
+                            skip += 1;
+                        }
+                    }
+                    self.insert(&segments[skip..], route, regex_map);
                 }
             }
             PathSegment::Compound {

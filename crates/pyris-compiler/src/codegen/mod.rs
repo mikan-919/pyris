@@ -300,6 +300,9 @@ pub fn generate_esm(app: &AppIR) -> String {
     if fetch_buf.contains("__NOT_FOUND_404") {
         out.push_str("const __NOT_FOUND_404 = { status: 404 };\n");
     }
+    if fetch_buf.contains("__pyris_err(") {
+        out.push_str("const __ERR_500 = { status: 500 };\nconst __pyris_err = (err) => (err && typeof err.getResponse === \"function\") ? err.getResponse() : new Response(\"Internal Server Error\", __ERR_500);\n");
+    }
     header_pool.emit_decls(&mut out);
     chain_pool.emit_decls(&mut out);
     out.push_str(&fetch_buf);

@@ -495,6 +495,15 @@ pub(super) enum InlineKind {
     Body,
     RedirectStatic(String),
     RedirectDynamic,
+    Throw,
+}
+
+pub(super) fn contains_throw(res: &InlineResponse) -> bool {
+    matches!(res.kind, InlineKind::Throw)
+        || res.steps.iter().any(|s| match s {
+            InlinedStep::EarlyReturn(er) => contains_throw(&er.res),
+            InlinedStep::Stmt(_) => false,
+        })
 }
 
 #[derive(Debug, Clone)]
@@ -838,6 +847,41 @@ fn parse_http_exception_throw<'a>(
         preamble: Vec::new(),
         steps: Vec::new(),
         has_user_call: *has_user_call,
+        is_async: false,
+    })
+}
+
+/// Round 52: Lower general `throw <expr>;` statements inside Zero-Context route handlers
+/// when no header/status mutations precede the throw. Tries fast-path `HTTPException`
+/// lowering first, then falls back to `InlineKind::Throw` with `has_user_call = true`
+/// so the outer/async `try { ... } catch (err)` always routes the error to `onError`.
+fn parse_throw_stmt<'a>(
+    arg: &'a oxc_ast::ast::Expression<'a>,
+    ctx: InlineCtx<'_>,
+    wrapped: &str,
+    has_user_call: &mut bool,
+    allow_general_throw: bool,
+) -> Option<InlineResponse> {
+    if let Some(res) = parse_http_exception_throw(arg, ctx, wrapped, has_user_call) {
+        return Some(res);
+    }
+    if !allow_general_throw {
+        return None;
+    }
+    let mut reps = Vec::new();
+    if !collect_ctx_replacements(arg, ctx, &mut reps, has_user_call) {
+        return None;
+    }
+    let body_expr = inline_fast_decode_calls(&apply_span_replacements(wrapped, arg.span(), reps)?);
+    *has_user_call = true;
+    Some(InlineResponse {
+        kind: InlineKind::Throw,
+        body_expr,
+        status: 500,
+        extra_headers: Vec::new(),
+        preamble: Vec::new(),
+        steps: Vec::new(),
+        has_user_call: true,
         is_async: false,
     })
 }
@@ -1223,7 +1267,9 @@ fn parse_inline_return_expr<'a>(
                 None
             }
         }
-        InlineKind::RedirectStatic(_) | InlineKind::RedirectDynamic => unreachable!(),
+        InlineKind::RedirectStatic(_) | InlineKind::RedirectDynamic | InlineKind::Throw => {
+            unreachable!()
+        }
     }
 }
 
@@ -1614,11 +1660,12 @@ pub(super) fn try_inline_dynamic_parts_full(
                             r
                         }
                         Statement::ThrowStatement(ts) => {
-                            parse_http_exception_throw(
+                            parse_throw_stmt(
                                 &ts.argument,
                                 make_ctx!(),
                                 &wrapped,
                                 &mut has_user_call,
+                                extra_headers.is_empty() && pre_status.is_none(),
                             )?
                         }
                         _ => return None,
@@ -1704,11 +1751,12 @@ pub(super) fn try_inline_dynamic_parts_full(
             Statement::ExpressionStatement(es) if body.statements.len() == 1 => Some(&es.expression),
             Statement::ReturnStatement(rs) => Some(rs.argument.as_ref()?),
             Statement::ThrowStatement(ts) => {
-                final_throw_res = Some(parse_http_exception_throw(
+                final_throw_res = Some(parse_throw_stmt(
                     &ts.argument,
                     make_ctx!(),
                     &wrapped,
                     &mut has_user_call,
+                    extra_headers.is_empty() && pre_status.is_none(),
                 )?);
                 None
             }
@@ -2560,6 +2608,14 @@ fn collect_ctx_replacements(
                 ..ctx
             };
             collect_ctx_replacements(body_expr, nested_ctx, out, has_user_call)
+        }
+        Expression::NewExpression(ne) => {
+            *has_user_call = true;
+            collect_ctx_replacements(&ne.callee, ctx, out, has_user_call)
+                && ne.arguments.iter().all(|a| {
+                    a.as_expression()
+                        .is_some_and(|e| collect_ctx_replacements(e, ctx, out, has_user_call))
+                })
         }
         // Any other complex expression (closures, assignments, etc.) bails out safely
         _ => false,

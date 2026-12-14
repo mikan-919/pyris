@@ -2512,4 +2512,60 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round52_chained_optional_dead_branch_zero_ctx_throw_and_err_helper() {
+        let src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+
+app.get("/opt/:a?/:b?", (c) =>
+  c.json({ a: c.req.param("a") ?? null, b: c.req.param("b") ?? null })
+);
+app.get("/boom", () => {
+  throw new Error("kaboom");
+});
+app.get("/check/:id", (c) => {
+  const id = c.req.param("id");
+  if (id === "0") throw new Error("bad id");
+  return c.text(id);
+});
+app.post("/async-a", async (c) => {
+  const body = await c.req.text();
+  return c.text(body);
+});
+app.post("/async-b", async (c) => {
+  const body = await c.req.text();
+  return c.text(body);
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r52.ts", &CompileOptions::default()).unwrap();
+        // 1. Chained unconstrained optional params `/opt/:a?/:b?` emit no dead `{"a":null,"b":"..."}` branch
+        assert!(
+            out.code.contains("{\\\"a\\\":null,\\\"b\\\":null}")
+                && !out.code.contains("{\\\"a\\\":null,\\\"b\\\":\\\"\""),
+            "expected chained optional param dead branch to be eliminated:\n{}",
+            out.code
+        );
+        // 2. General terminal and early-return `throw new Error(...)` inline Zero-Context with outer try/catch
+        assert!(
+            !out.code.contains("__PyrisContext")
+                && out.code.contains("throw new Error(\"kaboom\");")
+                && out.code.contains("if (id === \"0\") throw new Error(\"bad id\");")
+                && out.code.contains("try {"),
+            "expected general throw statements to inline Zero-Context with try/catch:\n{}",
+            out.code
+        );
+        // 3. Default 500 catch sites share `__ERR_500` and `__pyris_err(err)` instead of repeating `new Response("Internal Server Error", { status: 500 })`
+        assert!(
+            out.code.contains("const __ERR_500 = { status: 500 };")
+                && out.code.contains("const __pyris_err = (err) =>")
+                && out.code.matches("return __pyris_err(err);").count() >= 3
+                && !out.code.contains("{ status: 500 })"),
+            "expected default 500 catch sites to share __pyris_err and __ERR_500:\n{}",
+            out.code
+        );
+    }
 }

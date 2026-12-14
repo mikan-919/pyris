@@ -275,6 +275,7 @@ pub(super) fn can_inline_not_found(app: &AppIR, jsx_ctx: &JsxContext) -> Option<
     if inlined.is_async
         || !inlined.preamble.is_empty()
         || matches!(inlined.kind, InlineKind::RedirectDynamic)
+        || super::inliner::contains_throw(&inlined)
     {
         return None;
     }
@@ -320,6 +321,7 @@ pub(super) fn can_inline_on_error(app: &AppIR, jsx_ctx: &JsxContext) -> Option<I
     if inlined.is_async
         || !inlined.preamble.is_empty()
         || matches!(inlined.kind, InlineKind::RedirectDynamic)
+        || super::inliner::contains_throw(&inlined)
     {
         return None;
     }
@@ -1049,7 +1051,9 @@ pub(super) fn compute_jsx_prune_plan(
     }
     for route in &app.routes {
         for h in &route.handlers {
-            if !inlined_only.contains(&h.id) {
+            if !inlined_only.contains(&h.id)
+                || (app.on_error.is_some() && h.js_code.contains("throw"))
+            {
                 active_code.push_str(&h.js_code);
                 active_code.push('\n');
             }
