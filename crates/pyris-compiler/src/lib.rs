@@ -1722,4 +1722,70 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round38_truthy_guard_fast_json_hv_static_access_and_nf_mws() {
+        let src = r#"
+import { Hono } from "hono";
+import { validator } from "hono/validator";
+import { HTTPException } from "hono/http-exception";
+
+const app = new Hono();
+
+app.get("/guarded/:id", async (c) => {
+  const token = c.req.header("x-api-key");
+  if (!token) throw new HTTPException(401, { message: "Unauthorized" });
+  const valid = await Promise.resolve(c.req.param("id") === "42" ? "ok" : null);
+  return c.json({ token, item: valid });
+});
+
+app.get(
+  "/vh",
+  validator("header", (h, c) => {
+    const role = h["x-role"];
+    if (role !== "editor") return c.text("forbidden", 403);
+    return { role };
+  }),
+  validator("cookie", (ck) => ({ sid: ck.sid ?? "anon" })),
+  (c) => c.json({ header: c.req.valid("header"), cookie: c.req.valid("cookie") }),
+);
+
+export default app;
+"#;
+        let out = compile_source(src, "r38.ts", &CompileOptions::default()).unwrap();
+        // Truthy guard on nullish string `token` enables Fast-JSON for `{ token, item: valid }`
+        assert!(
+            out.code.contains("\"{\\\"token\\\":\" + __pyris_jstr(token) + __pyris_jkv(\"\\\"item\\\":\", (valid), \",\") + \"}\""),
+            "expected `if (!token)` truthy guard to promote header local to known_string_vars:\n{}",
+            out.code
+        );
+        // hono/validator("header" | "cookie") single static property reads skip Object.fromEntries & __pyris_cookies_obj
+        assert!(
+            !out.code.contains("Object.fromEntries(request.headers)")
+                && !out.code.contains("__pyris_cookies_obj(")
+                && out.code.contains("request.headers.get(\"x-role\") ?? undefined")
+                && out.code.contains("__pyris_get_cookie(request, \"sid\")"),
+            "expected validator header/cookie static accesses to skip full object materialization:\n{}",
+            out.code
+        );
+
+        let src_nf = r#"
+import { Hono } from "hono";
+import { logger } from "hono/logger";
+import { etag } from "hono/etag";
+const app = new Hono();
+app.use("*", logger());
+app.use("/etag/*", etag());
+app.get("/", (c) => c.text("ok"));
+export default app;
+"#;
+        let out_nf = compile_source(src_nf, "r38_nf.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out_nf.code.contains("const __nfMws = [__h_0];")
+                && out_nf.code.contains("__nfMws.push(__h_1);")
+                && !out_nf.code.contains("__nfMws === null"),
+            "expected leading global middleware to simplify __nfMws in 404 fallback:\n{}",
+            out_nf.code
+        );
+    }
 }

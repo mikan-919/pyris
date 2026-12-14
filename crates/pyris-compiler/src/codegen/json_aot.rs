@@ -318,6 +318,27 @@ pub(super) fn is_guaranteed_string_expr(js_expr: &str, known_string_vars: &HashS
     is_guaranteed_string_ast(expr, &empty, &known_refs)
 }
 
+/// Checks whether a standalone JS expression string evaluates to `string | null | undefined`.
+pub(super) fn is_string_or_nullish_expr(js_expr: &str, known_string_vars: &HashSet<String>) -> bool {
+    use oxc_ast::ast::{Expression, Statement};
+    let wrapped = format!("({js_expr});");
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return false;
+    }
+    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+        return false;
+    };
+    let expr = match &stmt.expression {
+        Expression::ParenthesizedExpression(p) => &p.expression,
+        other => other,
+    };
+    let empty: HashSet<&str> = HashSet::new();
+    let known_refs: HashSet<&str> = known_string_vars.iter().map(|s| s.as_str()).collect();
+    is_string_or_nullish_ast(expr, &empty, &known_refs)
+}
+
 /// If a guard condition has the form `ident !== "literal"` (or `"literal" !== ident`),
 /// returns `Some((ident, literal_value))` because falling through the guard proves
 /// `ident === literal_value` (a compile-time string constant).

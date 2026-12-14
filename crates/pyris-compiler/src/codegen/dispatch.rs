@@ -1036,6 +1036,240 @@ fn can_inline_header_const_into_next_guard(
     true
 }
 
+/// Rewrites `hono/validator("header" | "cookie", (v, c) => ...)` when `v` is only accessed
+/// via safe static property reads (`v.foo` or `v["foo"]`), eliminating `Object.fromEntries(request.headers)`
+/// and `__pyris_cookies_obj(request)` allocations.
+pub(super) fn try_rewrite_validator_static_access(
+    inner_stmts: &[String],
+    val_var: &str,
+    target: &str,
+    hv_prefix: &str,
+) -> Option<(Vec<String>, String)> {
+    use oxc_ast::ast::{
+        AssignmentTarget, Expression, ObjectPropertyKind, PropertyKey, Statement, UnaryOperator,
+    };
+
+    fn walk_stmt(
+        stmt: &Statement<'_>,
+        val_var: &str,
+        refs: &mut Vec<(usize, usize, String)>,
+    ) -> bool {
+        match stmt {
+            Statement::BlockStatement(blk) => {
+                blk.body.iter().all(|s| walk_stmt(s, val_var, refs))
+            }
+            Statement::VariableDeclaration(vd) => vd.declarations.iter().all(|d| {
+                d.init
+                    .as_ref()
+                    .is_none_or(|e| walk_expr(e, val_var, refs))
+            }),
+            Statement::ExpressionStatement(es) => walk_expr(&es.expression, val_var, refs),
+            Statement::ReturnStatement(rs) => rs
+                .argument
+                .as_ref()
+                .is_none_or(|e| walk_expr(e, val_var, refs)),
+            Statement::IfStatement(ifs) => {
+                walk_expr(&ifs.test, val_var, refs)
+                    && walk_stmt(&ifs.consequent, val_var, refs)
+                    && ifs
+                        .alternate
+                        .as_ref()
+                        .is_none_or(|a| walk_stmt(a, val_var, refs))
+            }
+            _ => false,
+        }
+    }
+
+    fn walk_expr(
+        expr: &Expression<'_>,
+        val_var: &str,
+        refs: &mut Vec<(usize, usize, String)>,
+    ) -> bool {
+        use oxc_span::GetSpan;
+        match expr {
+            Expression::StringLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_) => true,
+            Expression::Identifier(id) => id.name.as_str() != val_var,
+            Expression::ParenthesizedExpression(p) => walk_expr(&p.expression, val_var, refs),
+            Expression::UnaryExpression(u) => {
+                if u.operator == UnaryOperator::Delete {
+                    return false;
+                }
+                walk_expr(&u.argument, val_var, refs)
+            }
+            Expression::BinaryExpression(b) => {
+                walk_expr(&b.left, val_var, refs) && walk_expr(&b.right, val_var, refs)
+            }
+            Expression::LogicalExpression(l) => {
+                walk_expr(&l.left, val_var, refs) && walk_expr(&l.right, val_var, refs)
+            }
+            Expression::ConditionalExpression(c) => {
+                walk_expr(&c.test, val_var, refs)
+                    && walk_expr(&c.consequent, val_var, refs)
+                    && walk_expr(&c.alternate, val_var, refs)
+            }
+            Expression::SequenceExpression(s) => {
+                s.expressions.iter().all(|e| walk_expr(e, val_var, refs))
+            }
+            Expression::AwaitExpression(a) => walk_expr(&a.argument, val_var, refs),
+            Expression::NewExpression(n) => {
+                walk_expr(&n.callee, val_var, refs)
+                    && n.arguments
+                        .iter()
+                        .all(|a| a.as_expression().is_some_and(|e| walk_expr(e, val_var, refs)))
+            }
+            Expression::CallExpression(c) => {
+                walk_expr(&c.callee, val_var, refs)
+                    && c.arguments
+                        .iter()
+                        .all(|a| a.as_expression().is_some_and(|e| walk_expr(e, val_var, refs)))
+            }
+            Expression::ArrayExpression(a) => a.elements.iter().all(|el| {
+                el.as_expression()
+                    .is_some_and(|e| walk_expr(e, val_var, refs))
+            }),
+            Expression::ObjectExpression(o) => o.properties.iter().all(|prop| match prop {
+                ObjectPropertyKind::ObjectProperty(p) => {
+                    let key_ok = match &p.key {
+                        PropertyKey::StaticIdentifier(_)
+                        | PropertyKey::StaticStringLiteral(_)
+                        | PropertyKey::StringLiteral(_)
+                        | PropertyKey::NumericLiteral(_) => true,
+                        _ => false,
+                    };
+                    key_ok && walk_expr(&p.value, val_var, refs)
+                }
+                ObjectPropertyKind::SpreadProperty(sp) => walk_expr(&sp.argument, val_var, refs),
+                ObjectPropertyKind::MethodProperty(_) => false,
+            }),
+            Expression::TemplateLiteral(t) => {
+                t.expressions.iter().all(|e| walk_expr(e, val_var, refs))
+            }
+            Expression::AssignmentExpression(a) => {
+                let left_ok = match &a.left {
+                    AssignmentTarget::AssignmentTargetIdentifier(id) => id.name.as_str() != val_var,
+                    _ => false,
+                };
+                left_ok && walk_expr(&a.right, val_var, refs)
+            }
+            Expression::StaticMemberExpression(mem) => {
+                if let Expression::Identifier(id) = &mem.object {
+                    if id.name.as_str() == val_var {
+                        let span = mem.span();
+                        refs.push((
+                            span.start as usize,
+                            span.end as usize,
+                            mem.property.name.as_str().to_string(),
+                        ));
+                        return true;
+                    }
+                }
+                walk_expr(&mem.object, val_var, refs)
+            }
+            Expression::ComputedMemberExpression(mem) => {
+                if let Expression::Identifier(id) = &mem.object {
+                    if id.name.as_str() == val_var {
+                        let Expression::StringLiteral(s) = &mem.expression else {
+                            return false;
+                        };
+                        let Some(key) = s.value.as_str() else {
+                            return false;
+                        };
+                        let span = mem.span();
+                        refs.push((span.start as usize, span.end as usize, key.to_string()));
+                        return true;
+                    }
+                }
+                walk_expr(&mem.object, val_var, refs) && walk_expr(&mem.expression, val_var, refs)
+            }
+            _ => false,
+        }
+    }
+
+    let joined = inner_stmts.join(" ");
+    let prefix = "function __pyris_hv_chk() { ";
+    let suffix = " }";
+    let wrapped = format!("{prefix}{joined}{suffix}");
+    let allocator = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&allocator, &wrapped, oxc_span::SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return None;
+    }
+    let Statement::FunctionDeclaration(func) = &parsed.program.body[0] else {
+        return None;
+    };
+    let body = func.body.as_ref()?;
+    let mut refs: Vec<(usize, usize, String)> = Vec::new();
+    for s in &body.statements {
+        if !walk_stmt(s, val_var, &mut refs) {
+            return None;
+        }
+    }
+
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for (_, _, key) in &refs {
+        if target == "header" && key.as_str() != key.to_ascii_lowercase() {
+            return None;
+        }
+        if matches!(
+            key.as_str(),
+            "__proto__"
+                | "constructor"
+                | "toString"
+                | "valueOf"
+                | "hasOwnProperty"
+                | "isPrototypeOf"
+                | "propertyIsEnumerable"
+                | "toLocaleString"
+        ) {
+            return None;
+        }
+        *counts.entry(key.clone()).or_insert(0) += 1;
+    }
+    if counts.len() > 4 {
+        return None;
+    }
+
+    let mut prelude_stmts: Vec<String> = Vec::new();
+    let mut key_exprs: HashMap<String, String> = HashMap::new();
+    let mut field_idx = 0usize;
+    for (_, _, key) in &refs {
+        if key_exprs.contains_key(key) {
+            continue;
+        }
+        let lookup = if target == "header" {
+            format!("(request.headers.get({key:?}) ?? undefined)")
+        } else {
+            format!("__pyris_get_cookie(request, {key:?})")
+        };
+        if counts[key] >= 2 {
+            let local_name = format!("{hv_prefix}f{field_idx}");
+            field_idx += 1;
+            prelude_stmts.push(format!("const {local_name} = {lookup};"));
+            key_exprs.insert(key.clone(), local_name);
+        } else {
+            key_exprs.insert(key.clone(), lookup);
+        }
+    }
+
+    refs.sort_by_key(|(s, _, _)| *s);
+    let mut out = String::with_capacity(wrapped.len());
+    let mut cursor = prefix.len();
+    let end_limit = wrapped.len() - suffix.len();
+    for (s, e, key) in refs {
+        if s < cursor || e > end_limit {
+            return None;
+        }
+        out.push_str(&wrapped[cursor..s]);
+        out.push_str(&key_exprs[&key]);
+        cursor = e;
+    }
+    out.push_str(&wrapped[cursor..end_limit]);
+    Some((prelude_stmts, out))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_inlined_response_with_mws(
     out: &mut String,
@@ -1352,18 +1586,8 @@ fn emit_inlined_response_with_mws(
                         inner_stmts.push(format!("const {vn} = {{ {} }};", fields.join(", ")));
                     }
                 }
-                "header" => {
-                    if let Some(vn) = &val_var {
-                        inner_stmts.push(format!(
-                            "const {vn} = Object.fromEntries(request.headers);"
-                        ));
-                    }
-                }
-                "cookie" => {
-                    if let Some(vn) = &val_var {
-                        inner_stmts.push(format!("const {vn} = __pyris_cookies_obj(request);"));
-                    }
-                }
+                "header" => {}
+                "cookie" => {}
                 _ => return false,
             }
 
@@ -1425,6 +1649,28 @@ fn emit_inlined_response_with_mws(
                 }
             } else {
                 inner_stmts.push(format!("__pyris_valid_{target_name} = {ret_js};"));
+            }
+
+            if matches!(hv.target.as_str(), "header" | "cookie") {
+                if let Some(vn) = &val_var {
+                    if let Some((prelude_stmts, rewritten_inner)) =
+                        try_rewrite_validator_static_access(&inner_stmts, vn, hv.target.as_str(), &hv_prefix)
+                    {
+                        let mut final_stmts = prelude_stmts;
+                        final_stmts.push(rewritten_inner);
+                        target_guards.push(format!(
+                            "let __pyris_valid_{target_name}; {{ {} }}",
+                            final_stmts.join(" ")
+                        ));
+                        continue;
+                    }
+                    let decl = if hv.target == "header" {
+                        format!("const {vn} = Object.fromEntries(request.headers);")
+                    } else {
+                        format!("const {vn} = __pyris_cookies_obj(request);")
+                    };
+                    inner_stmts.insert(0, decl);
+                }
             }
 
             target_guards.push(format!(
@@ -2366,14 +2612,40 @@ pub(super) fn emit_fetch_function(
                 "    return __pyris_compose_head(__CH_{idx}, new __PyrisContext(request, pathname, env, executionCtx){nf_head_suffix});\n"
             ));
         } else {
-            out.push_str("    let __nfMws = null;\n");
             let mut sorted_mws: Vec<_> = app.middlewares.iter().collect();
             sorted_mws.sort_by_key(|m| m.order);
-            for mw in sorted_mws {
+            let mut leading_global_ids: Vec<String> = Vec::new();
+            let mut split_idx = 0usize;
+            for mw in &sorted_mws {
+                if mw.path.raw == "*" || mw.path.raw == "/*" {
+                    for h in &mw.handlers {
+                        leading_global_ids.push(h.id.clone());
+                    }
+                    split_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            let always_non_null = !leading_global_ids.is_empty();
+            if always_non_null {
+                out.push_str(&format!(
+                    "    const __nfMws = [{}];\n",
+                    leading_global_ids.join(", ")
+                ));
+            } else {
+                out.push_str("    let __nfMws = null;\n");
+            }
+            for mw in &sorted_mws[split_idx..] {
                 let push_stmts: String = mw
                     .handlers
                     .iter()
-                    .map(|h| format!("(__nfMws ??= []).push({});", h.id))
+                    .map(|h| {
+                        if always_non_null {
+                            format!("__nfMws.push({});", h.id)
+                        } else {
+                            format!("(__nfMws ??= []).push({});", h.id)
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join(" ");
                 if mw.path.raw == "*" || mw.path.raw == "/*" {
@@ -2391,14 +2663,26 @@ pub(super) fn emit_fetch_function(
                 }
             }
             if app.not_found.is_none() {
-                out.push_str(&format!(
-                    "    return __nfMws === null ? new Response(\"404 Not Found\", __NOT_FOUND_404) : __pyris_compose_head(__nfMws, new __PyrisContext(request, pathname, env, executionCtx){nf_head_suffix});\n"
-                ));
+                if always_non_null {
+                    out.push_str(&format!(
+                        "    return __pyris_compose_head(__nfMws, new __PyrisContext(request, pathname, env, executionCtx){nf_head_suffix});\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "    return __nfMws === null ? new Response(\"404 Not Found\", __NOT_FOUND_404) : __pyris_compose_head(__nfMws, new __PyrisContext(request, pathname, env, executionCtx){nf_head_suffix});\n"
+                    ));
+                }
             } else {
                 out.push_str("    const __nfC = new __PyrisContext(request, pathname, env, executionCtx);\n");
-                out.push_str(&format!(
-                    "    return __nfMws === null ? __pyris_not_found(__nfC) : __pyris_compose_head(__nfMws, __nfC{nf_head_suffix});\n"
-                ));
+                if always_non_null {
+                    out.push_str(&format!(
+                        "    return __pyris_compose_head(__nfMws, __nfC{nf_head_suffix});\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "    return __nfMws === null ? __pyris_not_found(__nfC) : __pyris_compose_head(__nfMws, __nfC{nf_head_suffix});\n"
+                    ));
+                }
             }
         }
     }

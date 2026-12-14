@@ -1221,6 +1221,7 @@ pub(super) fn try_inline_dynamic_parts_full(
     };
 
     let mut local_known_strings: Vec<String> = known_string_vars.to_vec();
+    let mut local_string_or_nullish_vars: HashSet<String> = HashSet::new();
     for p in params {
         if p.expr.starts_with("__s") && p.expr[3..].bytes().all(|b| b.is_ascii_digit()) {
             local_known_strings.push(p.expr.clone());
@@ -1291,6 +1292,11 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 &known_set,
                             ) {
                                 local_known_strings.push(id.name.to_string());
+                            } else if super::json_aot::is_string_or_nullish_expr(
+                                &rewritten_init,
+                                &known_set,
+                            ) {
+                                local_string_or_nullish_vars.insert(id.name.to_string());
                             }
                         }
                         if steps.is_empty() {
@@ -1504,6 +1510,11 @@ pub(super) fn try_inline_dynamic_parts_full(
                         super::json_aot::extract_guarded_string_eq(&cond_js)
                     {
                         local_known_strings.push(ident);
+                    } else if let Some(ident) = cond_js.trim().strip_prefix('!') {
+                        let ident = ident.trim();
+                        if local_string_or_nullish_vars.contains(ident) {
+                            local_known_strings.push(ident.to_string());
+                        }
                     }
                     if steps.is_empty() && !preamble_items.is_empty() {
                         for s in render_preamble_items(std::mem::take(&mut preamble_items)) {

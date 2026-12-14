@@ -582,9 +582,18 @@ pub(super) fn analyze_runtime_features(
             }
             if static_mws.iter().any(|m| {
                 m.z_validators.iter().any(|z| z.target == "cookie")
-                    || m.hono_validators.iter().any(|hv| hv.target == "cookie")
+                    || m.hono_validators.iter().any(|hv| {
+                        hv.target == "cookie" && hono_validator_needs_cookie_obj(hv)
+                    })
             }) {
                 needs_cookie_obj_helper = true;
+            }
+            if static_mws.iter().any(|m| {
+                m.hono_validators.iter().any(|hv| {
+                    hv.target == "cookie" && !hono_validator_needs_cookie_obj(hv)
+                })
+            }) {
+                needs_cookie_helper = true;
             }
             if static_mws.iter().any(|m| {
                 m.z_validators.iter().any(|z| z.target == "param")
@@ -1079,4 +1088,35 @@ pub(super) fn compute_jsx_prune_plan(
         skip_hono_html_import,
         kept_imports_empty,
     }
+}
+
+fn hono_validator_needs_cookie_obj(hv: &super::middleware_fusion::HonoValidatorGuard) -> bool {
+    if hv.target != "cookie" {
+        return false;
+    }
+    let Some(vi) = &hv.value_ident else {
+        return false;
+    };
+    let hv_prefix = "__pyris_hv0_";
+    let vn = vi.replace("__PYRIS_MW_", hv_prefix);
+    let mut stmts: Vec<String> = Vec::new();
+    for step in &hv.steps {
+        match step {
+            CustomMwStep::LocalConst { ident, expr } => {
+                let lid = ident.replace("__PYRIS_MW_", hv_prefix);
+                let lexpr = expr.replace("__PYRIS_MW_", hv_prefix);
+                stmts.push(format!("const {lid} = {lexpr};"));
+            }
+            CustomMwStep::Stmt(s) => stmts.push(s.replace("__PYRIS_MW_", hv_prefix)),
+            CustomMwStep::Guard { cond, res, .. } => {
+                let cjs = cond.replace("__PYRIS_MW_", hv_prefix);
+                let rjs = res.body_expr.replace("__PYRIS_MW_", hv_prefix);
+                stmts.push(format!("if ({cjs}) return {rjs};"));
+            }
+            CustomMwStep::SetVar { .. } => return true,
+        }
+    }
+    let ret = hv.return_expr.replace("__PYRIS_MW_", hv_prefix);
+    stmts.push(format!("return {ret};"));
+    super::dispatch::try_rewrite_validator_static_access(&stmts, &vn, "cookie", hv_prefix).is_none()
 }
