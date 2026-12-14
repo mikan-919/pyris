@@ -137,6 +137,6 @@ describe("Pyris Step 1: Real-world Hono API compatibility", () => {
 
     const compiled = await Bun.file(new URL("./dist/hono-api.js", import.meta.url)).text();
     expect(compiled).not.toContain("hono/validator");
-    expect(compiled).toContain('case "/v-query": { let __pyris_valid_query;');
+    expect(compiled).toContain('case "/v-query": { const __pyris_hv0_f0 =');
   });
 });

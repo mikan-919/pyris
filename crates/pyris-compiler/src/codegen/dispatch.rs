@@ -1588,9 +1588,15 @@ fn emit_inlined_response_with_mws(
             let expected_full = format!("Basic {}", ba.expected_b64);
             let expected_b64 = &ba.expected_b64;
             let msg = &ba.invalid_message;
-            target_guards.push(format!(
-                "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !/^ *basic +[^ ]+ *$/i.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr}); }}"
-            ));
+            if mw.basic_auths.len() == 1 {
+                target_guards.push(format!(
+                    "const __ba{mw_idx} = request.headers.get(\"authorization\"); if (__ba{mw_idx} !== {expected_full:?} && (!__ba{mw_idx} || !/^ *basic +[^ ]+ *$/i.test(__ba{mw_idx}) || __ba{mw_idx}.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr});"
+                ));
+            } else {
+                target_guards.push(format!(
+                    "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !/^ *basic +[^ ]+ *$/i.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr}); }}"
+                ));
+            }
         }
         // Round 21 + 32: Compile-time GET/HEAD/OPTIONS no-op elimination & known-method check skip for hono/csrf
         let is_csrf_safe =
@@ -1718,7 +1724,7 @@ fn emit_inlined_response_with_mws(
                 _ => return false,
             }
         }
-        // Round 28: Official `hono/validator` Zero-Context AOT fusion
+        // Round 28 + 51: Official `hono/validator` Zero-Context AOT fusion
         for hv in &mw.hono_validators {
             if hv.target == "json" || hv.is_async {
                 entered_async = true;
@@ -1728,6 +1734,17 @@ fn emit_inlined_response_with_mws(
             } else {
                 &mut auth_guards
             };
+            let target_count: usize = mws
+                .iter()
+                .map(|m| {
+                    m.z_validators.iter().filter(|z| z.target == hv.target).count()
+                        + m.hono_validators
+                            .iter()
+                            .filter(|h| h.target == hv.target)
+                            .count()
+                })
+                .sum();
+            let unique_hv_target = target_count == 1;
             let hv_prefix = format!("__pyris_hv{mw_idx}_");
             let mut inner_stmts: Vec<String> = Vec::new();
             let val_var = hv
@@ -1753,8 +1770,18 @@ fn emit_inlined_response_with_mws(
                     let bad_hdr = header_pool.intern(400, h_bad);
                     if let Some(vn) = &val_var {
                         inner_stmts.push(format!("let {vn};"));
+                        if unique_hv_target {
+                            inner_stmts.push(format!(
+                                "const __ct{mw_idx} = request.headers.get(\"content-type\"); if (!__ct{mw_idx} || !/^\\s*application\\/([\\w.-]+\\+)?json\\s*(?:;|$)/i.test(__ct{mw_idx})) {{ {vn} = {{}}; }} else {{ try {{ {vn} = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }}"
+                            ));
+                        } else {
+                            inner_stmts.push(format!(
+                                "{{ const __ct = request.headers.get(\"content-type\"); if (!__ct || !/^\\s*application\\/([\\w.-]+\\+)?json\\s*(?:;|$)/i.test(__ct)) {{ {vn} = {{}}; }} else {{ try {{ {vn} = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} }}"
+                            ));
+                        }
+                    } else if unique_hv_target {
                         inner_stmts.push(format!(
-                            "{{ const __ct = request.headers.get(\"content-type\"); if (!__ct || !/^\\s*application\\/([\\w.-]+\\+)?json\\s*(?:;|$)/i.test(__ct)) {{ {vn} = {{}}; }} else {{ try {{ {vn} = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} }}"
+                            "const __ct{mw_idx} = request.headers.get(\"content-type\"); if (__ct{mw_idx} && /^\\s*application\\/([\\w.-]+\\+)?json\\s*(?:;|$)/i.test(__ct{mw_idx})) {{ try {{ await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }}"
                         ));
                     } else {
                         inner_stmts.push(format!(
@@ -1797,33 +1824,48 @@ fn emit_inlined_response_with_mws(
 
             let target_name = &hv.target;
             let ret_js = hv.return_expr.replace("__PYRIS_MW_", &hv_prefix);
+            let valid_decl = if unique_hv_target {
+                format!("const __pyris_valid_{target_name}")
+            } else {
+                format!("__pyris_valid_{target_name}")
+            };
             if hv.may_return_response {
+                let hv_r = if unique_hv_target {
+                    format!("__hv_r{mw_idx}")
+                } else {
+                    "__hv_r".to_string()
+                };
+                let hvh = if unique_hv_target {
+                    format!("__hvh{mw_idx}")
+                } else {
+                    "__hvh".to_string()
+                };
                 let mut post_ops = Vec::new();
                 for outer in &mws[..mw_idx] {
                     for (k, v) in &outer.pre {
-                        post_ops.push(format!("__hvh.set({:?}, {:?});", k.to_ascii_lowercase(), v));
+                        post_ops.push(format!("{hvh}.set({:?}, {:?});", k.to_ascii_lowercase(), v));
                     }
                 }
                 for outer in mws[..mw_idx].iter().rev() {
                     for (k, v) in &outer.post {
-                        post_ops.push(format!("__hvh.set({:?}, {:?});", k.to_ascii_lowercase(), v));
+                        post_ops.push(format!("{hvh}.set({:?}, {:?});", k.to_ascii_lowercase(), v));
                     }
                     for k in &outer.post_delete {
-                        post_ops.push(format!("__hvh.delete({:?});", k.to_ascii_lowercase()));
+                        post_ops.push(format!("{hvh}.delete({:?});", k.to_ascii_lowercase()));
                     }
                 }
                 if post_ops.is_empty() {
                     inner_stmts.push(format!(
-                        "const __hv_r = {ret_js}; if (__hv_r instanceof Response) return __hv_r; __pyris_valid_{target_name} = __hv_r;"
+                        "const {hv_r} = {ret_js}; if ({hv_r} instanceof Response) return {hv_r}; {valid_decl} = {hv_r};"
                     ));
                 } else {
                     inner_stmts.push(format!(
-                        "const __hv_r = {ret_js}; if (__hv_r instanceof Response) {{ const __hvh = new Headers(__hv_r.headers); {} return new Response(__hv_r.body, {{ status: __hv_r.status, headers: __hvh }}); }} __pyris_valid_{target_name} = __hv_r;",
+                        "const {hv_r} = {ret_js}; if ({hv_r} instanceof Response) {{ const {hvh} = new Headers({hv_r}.headers); {} return new Response({hv_r}.body, {{ status: {hv_r}.status, headers: {hvh} }}); }} {valid_decl} = {hv_r};",
                         post_ops.join(" ")
                     ));
                 }
             } else {
-                inner_stmts.push(format!("__pyris_valid_{target_name} = {ret_js};"));
+                inner_stmts.push(format!("{valid_decl} = {ret_js};"));
             }
 
             if matches!(hv.target.as_str(), "query" | "header" | "cookie" | "param") {
@@ -1846,28 +1888,16 @@ fn emit_inlined_response_with_mws(
                             param_map.as_ref(),
                         )
                     {
-                        if prelude_stmts.is_empty()
-                            && hv.steps.is_empty()
-                            && !hv.may_return_response
-                        {
-                            let assign_prefix = format!("__pyris_valid_{target_name} = ");
-                            if let Some(rhs) = rewritten_inner
-                                .trim()
-                                .strip_prefix(&assign_prefix)
-                                .and_then(|s| s.strip_suffix(';'))
-                            {
-                                target_guards.push(format!(
-                                    "const __pyris_valid_{target_name} = {rhs};"
-                                ));
-                                continue;
-                            }
-                        }
                         let mut final_stmts = prelude_stmts;
                         final_stmts.push(rewritten_inner);
-                        target_guards.push(format!(
-                            "let __pyris_valid_{target_name}; {{ {} }}",
-                            final_stmts.join(" ")
-                        ));
+                        if unique_hv_target {
+                            target_guards.push(final_stmts.join(" "));
+                        } else {
+                            target_guards.push(format!(
+                                "let __pyris_valid_{target_name}; {{ {} }}",
+                                final_stmts.join(" ")
+                            ));
+                        }
                         continue;
                     }
                     let decl = if hv.target == "query" {
@@ -1892,10 +1922,14 @@ fn emit_inlined_response_with_mws(
                 }
             }
 
-            target_guards.push(format!(
-                "let __pyris_valid_{target_name}; {{ {} }}",
-                inner_stmts.join(" ")
-            ));
+            if unique_hv_target {
+                target_guards.push(inner_stmts.join(" "));
+            } else {
+                target_guards.push(format!(
+                    "let __pyris_valid_{target_name}; {{ {} }}",
+                    inner_stmts.join(" ")
+                ));
+            }
         }
     }
 
@@ -1936,6 +1970,27 @@ fn emit_inlined_response_with_mws(
                 }
             }
         }
+    } else if !inlined.is_async
+        && auth_guards.is_empty()
+        && step_stmts.is_empty()
+        && inlined.preamble.is_empty()
+    {
+        if let Some(inner_body) = inlined
+            .body_expr
+            .strip_prefix("(() => { ")
+            .and_then(|s| s.strip_suffix("; })()"))
+        {
+            if let Some((stmts_part, ret_expr)) = inner_body.rsplit_once(" return ") {
+                if !stmts_part.contains("return") {
+                    let mut cloned = inlined.clone();
+                    cloned.body_expr = ret_expr.to_string();
+                    flattened_inlined = Some(cloned);
+                    if !stmts_part.trim().is_empty() {
+                        flattened_stmts = Some(stmts_part.trim().to_string());
+                    }
+                }
+            }
+        }
     }
     let effective_inlined = flattened_inlined.as_ref().unwrap_or(inlined);
     let Some(ret_stmt) = build_inlined_return_stmt(effective_inlined, mws, head_aware, header_pool)
@@ -1963,7 +2018,11 @@ fn emit_inlined_response_with_mws(
             parts.push(async_ret);
             out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
         }
-    } else if auth_guards.is_empty() && step_stmts.is_empty() && inlined.preamble.is_empty() {
+    } else if auth_guards.is_empty()
+        && step_stmts.is_empty()
+        && inlined.preamble.is_empty()
+        && flattened_stmts.is_none()
+    {
         out.push_str(&format!("{indent}{ret_stmt}\n"));
     } else {
         let mut parts = Vec::new();
@@ -1992,6 +2051,9 @@ fn emit_inlined_response_with_mws(
             }
         }
         parts.extend(inlined.preamble.iter().cloned());
+        if let Some(fs) = flattened_stmts {
+            parts.push(fs);
+        }
         parts.push(ret_stmt);
         out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
     }
@@ -2672,9 +2734,15 @@ pub(super) fn emit_fetch_function(
                 let expected_full = format!("Basic {}", ba.expected_b64);
                 let expected_b64 = &ba.expected_b64;
                 let msg = &ba.invalid_message;
-                guards.push(format!(
-                    "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !/^ *basic +[^ ]+ *$/i.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr}); }}"
-                ));
+                if mw_val.basic_auths.len() == 1 {
+                    guards.push(format!(
+                        "const __ba{i} = request.headers.get(\"authorization\"); if (__ba{i} !== {expected_full:?} && (!__ba{i} || !/^ *basic +[^ ]+ *$/i.test(__ba{i}) || __ba{i}.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr});"
+                    ));
+                } else {
+                    guards.push(format!(
+                        "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !/^ *basic +[^ ]+ *$/i.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr}); }}"
+                    ));
+                }
             }
             for cg in &mw_val.csrf_guards {
                 let mut h = BTreeMap::new();

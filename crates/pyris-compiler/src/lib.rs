@@ -1386,12 +1386,12 @@ export default app;
             out.code
         );
         assert!(
-            out.code.contains("if (pathname === \"/search\") { let __pyris_valid_query;"),
+            out.code.contains("if (pathname === \"/search\") { const __pyris_hv0_q ="),
             "expected sync Zero-Context query validator without async IIFE:\n{}",
             out.code
         );
         assert!(
-            out.code.contains("const __pyris_valid_param =") && out.code.contains("let __pyris_valid_json;"),
+            out.code.contains("const __pyris_valid_param =") && out.code.contains("const __pyris_valid_json ="),
             "expected chained param + json validator fusion:\n{}",
             out.code
         );
@@ -1990,8 +1990,8 @@ export default app;
         let out = compile_source(src, "r42.ts", &CompileOptions::default()).unwrap();
         // 1. Zero-allocation JSON Content-Type check (no .split(";")[0].trim().toLowerCase())
         assert!(
-            out.code.contains("!__ct || !/^\\s*application\\/([\\w.-]+\\+)?json\\s*(?:;|$)/i.test(__ct)")
-                && !out.code.contains("__ct.split(\";\")"),
+            out.code.contains("!__ct0 || !/^\\s*application\\/([\\w.-]+\\+)?json\\s*(?:;|$)/i.test(__ct0)")
+                && !out.code.contains("__ct0.split(\";\")"),
             "expected zero-alloc JSON content-type regex check:\n{}",
             out.code
         );
@@ -2454,6 +2454,61 @@ export default app;
             out.code.contains("const __pyris_valid_json = __zv_res0.data;")
                 && !out.code.contains("let __pyris_valid_json;"),
             "expected unique zValidator('json') to elide let+block wrapper:\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn round51_sync_jsx_iife_flatten_hv_const_elision_and_basic_auth_unblock() {
+        let src = r#"
+import { Hono } from "hono";
+import { validator } from "hono/validator";
+import { basicAuth } from "hono/basic-auth";
+
+function Card({ name }: { name: string }) {
+  const label = `User: ${name}`;
+  return <section><h1>{label}</h1></section>;
+}
+
+const app = new Hono();
+app.get("/card/:name", (c) => c.html(<Card name={c.req.param("name")} />));
+app.get(
+  "/search",
+  validator("query", (v, c) => {
+    const q = v["q"];
+    if (typeof q !== "string" || !q) return c.json({ err: "missing" }, 400);
+    return { q: q.trim() };
+  }),
+  (c) => {
+    const { q } = c.req.valid("query");
+    return c.json({ q });
+  }
+);
+app.use("/admin/*", basicAuth({ username: "u", password: "p" }));
+app.get("/admin/ok", (c) => c.text("ok"));
+
+export default app;
+"#;
+        let out = compile_source(src, "r51.tsx", &CompileOptions::default()).unwrap();
+        // 1. Sync single-return JSX IIFE `(() => { const label = ...; return ...; })()` is flattened directly into the route branch
+        assert!(
+            out.code.contains("const label = `User:")
+                && !out.code.contains("(() => { const label ="),
+            "expected sync JSX IIFE to be flattened into route branch:\n{}",
+            out.code
+        );
+        // 2. Unique `hono/validator("query")` emits `const __pyris_valid_query =` without `let __pyris_valid_query; {`
+        assert!(
+            out.code.contains("const __pyris_valid_query =")
+                && !out.code.contains("let __pyris_valid_query;"),
+            "expected unique hono/validator to elide let+block wrapper:\n{}",
+            out.code
+        );
+        // 3. `basicAuth` uses indexed `const __ba0` without redundant `{ const __ba = ...; }` inner block
+        assert!(
+            out.code.contains("const __ba0 = request.headers.get(\"authorization\");")
+                && !out.code.contains("{ const __ba ="),
+            "expected basicAuth guard to elide redundant inner block:\n{}",
             out.code
         );
     }
