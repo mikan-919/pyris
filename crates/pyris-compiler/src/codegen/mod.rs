@@ -228,6 +228,9 @@ pub fn generate_esm(app: &AppIR) -> String {
     if fetch_buf.contains("__HTML_200") {
         features.needs_html_const = true;
     }
+    features.needs_query_val_helper = fetch_buf.contains("__pyris_query_val(");
+    features.needs_query_obj_helper =
+        has_dyn_fallback || fetch_buf.contains("__pyris_query_obj(");
 
     // 6. Tree-shaken minimal Hono-compatible runtime helpers
     out.push('\n');

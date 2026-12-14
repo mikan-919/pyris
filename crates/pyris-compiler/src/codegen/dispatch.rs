@@ -110,6 +110,18 @@ fn emit_cors_preflight_return(
         if let CorsOrigin::List(list) = &cm.origin {
             if !list.is_empty() {
                 let hdr_no = header_pool.intern(204, base.clone());
+                if list.len() <= 4 {
+                    let mut chain = hdr_no;
+                    for s in list.iter().rev() {
+                        let mut h_yes = base.clone();
+                        h_yes.insert("access-control-allow-origin".to_string(), s.clone());
+                        let hdr_yes = header_pool.intern(204, h_yes);
+                        chain = format!("__co === {s:?} ? {hdr_yes} : {chain}");
+                    }
+                    return format!(
+                        "{{ const __co = request.headers.get(\"origin\"); return new Response(null, {chain}); }}"
+                    );
+                }
                 let cond = list
                     .iter()
                     .map(|s| format!("__co === {s:?}"))
@@ -674,13 +686,28 @@ fn build_inlined_return_stmt(
                 let mut h_yes = headers;
                 h_yes.insert("access-control-allow-origin".to_string(), s.clone());
                 let hdr_yes = header_pool.intern(status, h_yes);
-                let init_var = format!(
-                    "const __h = request.headers.get(\"origin\") === {s:?} ? {hdr_yes} : {hdr_no};"
+                let init_expr = format!(
+                    "request.headers.get(\"origin\") === {s:?} ? {hdr_yes} : {hdr_no}"
                 );
                 return Some(if head_aware && !is_null_body {
-                    format!("{{ {init_var} return __isHead ? new Response(null, __h) : new Response({body_expr}, __h); }}")
+                    format!("{{ const __h = {init_expr}; return __isHead ? new Response(null, __h) : new Response({body_expr}, __h); }}")
                 } else {
-                    format!("{{ {init_var} return new Response({body_expr}, __h); }}")
+                    format!("return new Response({body_expr}, {init_expr});")
+                });
+            }
+            (CorsOrigin::List(list), None) if !list.is_empty() && list.len() <= 4 => {
+                let hdr_no = header_pool.intern(status, headers.clone());
+                let mut chain = hdr_no;
+                for s in list.iter().rev() {
+                    let mut h_yes = headers.clone();
+                    h_yes.insert("access-control-allow-origin".to_string(), s.clone());
+                    let hdr_yes = header_pool.intern(status, h_yes);
+                    chain = format!("__co === {s:?} ? {hdr_yes} : {chain}");
+                }
+                return Some(if head_aware && !is_null_body {
+                    format!("{{ const __co = request.headers.get(\"origin\"); const __h = {chain}; return __isHead ? new Response(null, __h) : new Response({body_expr}, __h); }}")
+                } else {
+                    format!("{{ const __co = request.headers.get(\"origin\"); return new Response({body_expr}, {chain}); }}")
                 });
             }
             (origin, req_id_opt) => {
@@ -1065,6 +1092,16 @@ fn can_inline_header_const_into_next_guard(
 /// Rewrites `hono/validator("header" | "cookie" | "param", (v, c) => ...)` when `v` is only accessed
 /// via safe static property reads (`v.foo` or `v["foo"]`), eliminating `Object.fromEntries(request.headers)`,
 /// `__pyris_cookies_obj(request)`, and `{ param: ... }` object allocations.
+fn emit_fast_decode(expr: &str, safe_raw: bool) -> String {
+    if safe_raw {
+        expr.to_string()
+    } else if expr.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        format!("({expr}.indexOf(\"%\") === -1 ? {expr} : __pyris_decode({expr}))")
+    } else {
+        format!("__pyris_decode({expr})")
+    }
+}
+
 pub(super) fn try_rewrite_validator_static_access(
     inner_stmts: &[String],
     val_var: &str,
@@ -1240,6 +1277,11 @@ pub(super) fn try_rewrite_validator_static_access(
         if target == "header" && key.as_str() != key.to_ascii_lowercase() {
             return None;
         }
+        if target == "query"
+            && (key.contains('%') || key.contains('+') || key.contains('&') || key.contains('='))
+        {
+            return None;
+        }
         if matches!(
             key.as_str(),
             "__proto__"
@@ -1269,16 +1311,13 @@ pub(super) fn try_rewrite_validator_static_access(
         let (lookup, cheap) = match target {
             "header" => (format!("(request.headers.get({key:?}) ?? undefined)"), false),
             "cookie" => (format!("__pyris_get_cookie(request, {key:?})"), false),
+            "query" => (
+                format!("__pyris_query_val(__url, __queryStart, {key:?})"),
+                false,
+            ),
             "param" => {
                 if let Some((expr, safe_raw)) = param_exprs.and_then(|m| m.get(key)) {
-                    if *safe_raw {
-                        (expr.clone(), true)
-                    } else {
-                        (
-                            format!("({expr}.indexOf(\"%\") === -1 ? {expr} : __pyris_decode({expr}))"),
-                            false,
-                        )
-                    }
+                    (emit_fast_decode(expr, *safe_raw), *safe_raw)
                 } else {
                     ("undefined".to_string(), true)
                 }
@@ -1569,11 +1608,7 @@ fn emit_inlined_response_with_mws(
                     let mut fields: Vec<String> = Vec::new();
                     for p in params.iter().rev() {
                         if seen.insert(p.name.as_str()) {
-                            let val = if p.safe_raw {
-                                p.expr.clone()
-                            } else {
-                                format!("__pyris_decode({})", p.expr)
-                            };
+                            let val = emit_fast_decode(&p.expr, p.safe_raw);
                             fields.push(format!("{:?}: {val}", p.name));
                         }
                     }
@@ -1640,14 +1675,7 @@ fn emit_inlined_response_with_mws(
                         ));
                     }
                 }
-                "query" => {
-                    if let Some(vn) = &val_var {
-                        inner_stmts.push(format!(
-                            "const {vn} = __pyris_query_obj(__url, __queryStart);"
-                        ));
-                    }
-                }
-                "param" | "header" | "cookie" => {}
+                "query" | "param" | "header" | "cookie" => {}
                 _ => return false,
             }
 
@@ -1711,7 +1739,7 @@ fn emit_inlined_response_with_mws(
                 inner_stmts.push(format!("__pyris_valid_{target_name} = {ret_js};"));
             }
 
-            if matches!(hv.target.as_str(), "header" | "cookie" | "param") {
+            if matches!(hv.target.as_str(), "query" | "header" | "cookie" | "param") {
                 if let Some(vn) = &val_var {
                     let param_map = if hv.target == "param" {
                         let mut map = HashMap::<String, (String, bool)>::new();
@@ -1755,7 +1783,9 @@ fn emit_inlined_response_with_mws(
                         ));
                         continue;
                     }
-                    let decl = if hv.target == "header" {
+                    let decl = if hv.target == "query" {
+                        format!("const {vn} = __pyris_query_obj(__url, __queryStart);")
+                    } else if hv.target == "header" {
                         format!("const {vn} = Object.fromEntries(request.headers);")
                     } else if hv.target == "cookie" {
                         format!("const {vn} = __pyris_cookies_obj(request);")
@@ -1764,11 +1794,7 @@ fn emit_inlined_response_with_mws(
                         let mut fields: Vec<String> = Vec::new();
                         for p in params.iter().rev() {
                             if seen.insert(p.name.as_str()) {
-                                let val = if p.safe_raw {
-                                    p.expr.clone()
-                                } else {
-                                    format!("__pyris_decode({})", p.expr)
-                                };
+                                let val = emit_fast_decode(&p.expr, p.safe_raw);
                                 fields.push(format!("{:?}: {val}", p.name));
                             }
                         }
@@ -2577,15 +2603,34 @@ pub(super) fn emit_fetch_function(
                 let guard_block = sync_guards.join(" ");
                 if *mw_path == "*" || *mw_path == "/*" {
                     out.push_str(&format!("    {guard_block}\n"));
-                } else if let Some(prefix) = mw_path.strip_suffix("/*") {
-                    let prefix_slash = format!("{prefix}/");
-                    out.push_str(&format!(
-                        "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {{ {guard_block} }}\n"
-                    ));
                 } else {
-                    out.push_str(&format!(
-                        "    if (pathname === {mw_path:?}) {{ {guard_block} }}\n"
-                    ));
+                    let path_cond = if let Some(prefix) = mw_path.strip_suffix("/*") {
+                        let prefix_slash = format!("{prefix}/");
+                        format!("(pathname === {prefix:?} || pathname.startsWith({prefix_slash:?}))")
+                    } else {
+                        format!("pathname === {mw_path:?}")
+                    };
+                    if sync_guards.len() == 1 {
+                        if let Some(after_opt) = guard_block.strip_prefix("if (method === \"OPTIONS\") ") {
+                            out.push_str(&format!(
+                                "    if (method === \"OPTIONS\" && {path_cond}) {after_opt}\n"
+                            ));
+                            continue;
+                        }
+                        if let Some(after_csrf) = guard_block.strip_prefix(
+                            "if (method !== \"GET\" && method !== \"HEAD\" && method !== \"OPTIONS\" && ",
+                        ) {
+                            out.push_str(&format!(
+                                "    if (method !== \"GET\" && method !== \"HEAD\" && method !== \"OPTIONS\" && {path_cond} && {after_csrf}\n"
+                            ));
+                            continue;
+                        }
+                    }
+                    let bare_cond = path_cond
+                        .strip_prefix('(')
+                        .and_then(|s| s.strip_suffix(')'))
+                        .unwrap_or(&path_cond);
+                    out.push_str(&format!("    if ({bare_cond}) {{ {guard_block} }}\n"));
                 }
             }
         }

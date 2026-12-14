@@ -249,6 +249,41 @@ function __pyris_query(url, qs, key) {
 }
 "#);
     }
+    if f.needs_query_val_helper {
+        out.push_str(r#"
+function __pyris_query_val(url, qs, key) {
+  if (qs === -1) return undefined;
+  const len = url.length;
+  const klen = key.length;
+  let pos = qs + 1;
+  let first = undefined;
+  let arr = undefined;
+  while (pos <= len) {
+    let amp = url.indexOf("&", pos);
+    if (amp === -1) amp = len;
+    if (amp > pos) {
+      const eq = url.indexOf("=", pos);
+      const kEnd = eq !== -1 && eq < amp ? eq : amp;
+      if (kEnd - pos === klen && url.startsWith(key, pos)) {
+        let v;
+        if (eq === -1 || eq >= amp) {
+          v = "";
+        } else {
+          const raw = url.slice(eq + 1, amp);
+          if (raw.indexOf("%") === -1 && raw.indexOf("+") === -1) v = raw;
+          else { try { v = decodeURIComponent(raw.replace(/\+/g, " ")); } catch { v = raw; } }
+        }
+        if (first === undefined) first = v;
+        else if (arr === undefined) arr = [first, v];
+        else arr.push(v);
+      }
+    }
+    pos = amp + 1;
+  }
+  return arr !== undefined ? arr : first;
+}
+"#);
+    }
     if f.needs_query_obj_helper {
         out.push_str(r#"
 function __pyris_query_obj(url, qs) {

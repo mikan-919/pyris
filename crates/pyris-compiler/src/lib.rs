@@ -1230,7 +1230,8 @@ export default app;
             out.code
         );
         assert!(
-            out.code.contains("if (method === \"OPTIONS\")"),
+            out.code.contains("if (method === \"OPTIONS\"")
+                && out.code.contains("return new Response(null,"),
             "expected AOT OPTIONS preflight guard:\n{}",
             out.code
         );
@@ -2118,6 +2119,75 @@ export default app;
         assert!(
             out.code.contains("{ if (__isHead) return new Response(null, __HTML_200); let __m0 ="),
             "expected HEAD short-circuit before pure JSX loop preamble:\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn round45_query_val_zero_obj_cors_list_pool_method_first_404_and_zod_fast_decode() {
+        let src = r#"
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+import { csrf } from "hono/csrf";
+import { validator } from "hono/validator";
+import { zValidator } from "@hono/zod-validator";
+import { z } from "zod";
+
+const ParamSchema = z.object({ id: z.string() });
+const app = new Hono();
+
+app.use("/api/*", cors({ origin: ["https://a.example", "https://b.example"], allowHeaders: ["X-Custom"] }));
+app.use("/csrf/*", csrf({ origin: "https://a.example" }));
+
+app.get(
+  "/api/search",
+  validator("query", (v, c) => {
+    const q = v.q;
+    if (!q) return c.text("missing", 400);
+    return { q, tag: v.tag };
+  }),
+  (c) => c.json(c.req.valid("query")),
+);
+
+app.get(
+  "/z/:id",
+  zValidator("param", ParamSchema),
+  (c) => c.json(c.req.valid("param")),
+);
+
+app.post("/csrf/go", (c) => c.text("ok"));
+
+export default app;
+"#;
+        let out = compile_source(src, "r45.ts", &CompileOptions::default()).unwrap();
+        // 1. `hono/validator("query")` uses zero-object-alloc `__pyris_query_val` and tree-shakes `__pyris_query_obj`
+        assert!(
+            out.code.contains("function __pyris_query_val(")
+                && out.code.contains("__pyris_query_val(__url, __queryStart, \"q\")")
+                && out.code.contains("__pyris_query_val(__url, __queryStart, \"tag\")")
+                && !out.code.contains("function __pyris_query_obj("),
+            "expected validator(\"query\") to use __pyris_query_val and tree-shake __pyris_query_obj:\n{}",
+            out.code
+        );
+        // 2. Small `CorsOrigin::List` (<= 4) pre-interns per-origin `__HDR` pools without runtime `new Headers(__HDR_`
+        assert!(
+            out.code.contains("__co === \"https://a.example\" ? __HDR_")
+                && out.code.contains("__co === \"https://b.example\" ? __HDR_")
+                && !out.code.contains("new Headers(__HDR_"),
+            "expected small CorsOrigin::List to use pre-interned __HDR pool without runtime new Headers:\n{}",
+            out.code
+        );
+        // 3. Scoped 404 CORS OPTIONS and CSRF guards check `method` before pathname prefix
+        assert!(
+            out.code.contains("if (method === \"OPTIONS\" && (pathname === \"/api\" || pathname.startsWith(\"/api/\")))")
+                && out.code.contains("if (method !== \"GET\" && method !== \"HEAD\" && method !== \"OPTIONS\" && (pathname === \"/csrf\" || pathname.startsWith(\"/csrf/\")) &&"),
+            "expected scoped 404 CORS OPTIONS and CSRF guards to short-circuit on method first:\n{}",
+            out.code
+        );
+        // 4. `@hono/zod-validator("param")` inlines fast `indexOf("%")` decode check
+        assert!(
+            out.code.contains("(__s1.indexOf(\"%\") === -1 ? __s1 : __pyris_decode(__s1))"),
+            "expected zValidator(\"param\") to inline fast indexOf(\"%\") decode:\n{}",
             out.code
         );
     }
