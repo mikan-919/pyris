@@ -1281,7 +1281,7 @@ export default app;
             out.code
         );
         assert!(
-            out.code.contains("__pyris_jkv(\"\\\"user\\\":\", (__pyris_m0_user), \"\")"),
+            out.code.contains("__pyris_jkv(\"\\\"user\\\":\", __pyris_m0_user, \"\")"),
             "expected c.set promoted directly from async local without redundant __pyris_var_0:\n{}",
             out.code
         );
@@ -1756,7 +1756,7 @@ export default app;
         let out = compile_source(src, "r38.ts", &CompileOptions::default()).unwrap();
         // Truthy guard on nullish string `token` enables Fast-JSON for `{ token, item: valid }`
         assert!(
-            out.code.contains("\"{\\\"token\\\":\" + __pyris_jstr(token) + __pyris_jkv(\"\\\"item\\\":\", (valid), \",\") + \"}\""),
+            out.code.contains("\"{\\\"token\\\":\" + __pyris_jstr(token) + __pyris_jkv(\"\\\"item\\\":\", valid, \",\") + \"}\""),
             "expected `if (!token)` truthy guard to promote header local to known_string_vars:\n{}",
             out.code
         );
@@ -1990,7 +1990,8 @@ export default app;
         let out = compile_source(src, "r42.ts", &CompileOptions::default()).unwrap();
         // 1. Zero-allocation JSON Content-Type check (no .split(";")[0].trim().toLowerCase())
         assert!(
-            out.code.contains("!__ct0 || !/^\\s*application\\/([\\w.-]+\\+)?json\\s*(?:;|$)/i.test(__ct0)")
+            out.code.contains("const __JSON_CT_RE = /^\\s*application\\/([\\w.-]+\\+)?json\\s*(?:;|$)/i;")
+                && out.code.contains("!__ct0 || !__JSON_CT_RE.test(__ct0)")
                 && !out.code.contains("__ct0.split(\";\")"),
             "expected zero-alloc JSON content-type regex check:\n{}",
             out.code
@@ -2565,6 +2566,68 @@ export default app;
                 && out.code.matches("return __pyris_err(err);").count() >= 3
                 && !out.code.contains("{ status: 500 })"),
             "expected default 500 catch sites to share __pyris_err and __ERR_500:\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn round53_hoisted_regexes_and_redundant_paren_elision() {
+        let src = r#"
+import { Hono } from "hono";
+import { basicAuth } from "hono/basic-auth";
+import { csrf } from "hono/csrf";
+import { validator } from "hono/validator";
+import { zValidator } from "@hono/zod-validator";
+import { z } from "zod";
+
+const userSchema = z.object({ name: z.string() });
+const app = new Hono();
+
+app.use("/admin/*", basicAuth({ username: "u", password: "p" }));
+app.get("/admin/a", (c) => c.text("a"));
+app.use("/csrf/*", csrf({ origin: "https://trusted.example" }));
+app.post("/csrf/go", (c) => c.json({ ok: true }));
+app.post("/z", zValidator("json", userSchema), (c) => {
+  const data = c.req.valid("json");
+  return c.json({ user: data });
+});
+app.get(
+  "/p/:id",
+  validator("param", (v) => ({ id: Number(v.id) })),
+  (c) => {
+    const p = c.req.valid("param");
+    return c.json({ id: p.id });
+  }
+);
+
+export default app;
+"#;
+        let out = compile_source(src, "r53.ts", &CompileOptions::default()).unwrap();
+        // 1. Hoisted regex constants (__JSON_CT_RE, __BASIC_AUTH_RE, __CSRF_CT_RE)
+        assert!(
+            out.code.contains("const __JSON_CT_RE =")
+                && out.code.contains("__JSON_CT_RE.test(")
+                && out.code.contains("const __BASIC_AUTH_RE =")
+                && out.code.contains("__BASIC_AUTH_RE.test(")
+                && out.code.contains("const __CSRF_CT_RE =")
+                && out.code.contains("__CSRF_CT_RE.test("),
+            "expected __JSON_CT_RE, __BASIC_AUTH_RE, and __CSRF_CT_RE to be hoisted:\n{}",
+            out.code
+        );
+        // 2. Elide redundant parens in __pyris_jkv and Zod schema.safeParseAsync
+        assert!(
+            out.code.contains("await userSchema.safeParseAsync(")
+                && !out.code.contains("await (userSchema).safeParseAsync(")
+                && out.code.contains("__pyris_jkv(\"\\\"user\\\":\", data, \"\")")
+                && !out.code.contains("__pyris_jkv(\"\\\"user\\\":\", (data), \"\")"),
+            "expected redundant parens elided in safeParseAsync and __pyris_jkv:\n{}",
+            out.code
+        );
+        // 3. Elide redundant outer parens on hono/validator object return_expr
+        assert!(
+            out.code.contains("const __pyris_valid_param = { id:")
+                && !out.code.contains("const __pyris_valid_param = ({ id:"),
+            "expected hono/validator object return_expr parens elided:\n{}",
             out.code
         );
     }

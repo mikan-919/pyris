@@ -636,14 +636,14 @@ pub(super) fn try_compile_fast_json_template(
                             }
                             chunks.push(Chunk::Lit(std::mem::take(cur_lit)));
                             chunks.push(Chunk::Dyn(format!(
-                                "__pyris_jkv_t({key_prefix:?}, ({psrc}))"
+                                "__pyris_jkv_t({key_prefix:?}, {psrc})"
                             )));
                             *has_dyn = true;
                         } else {
                             let sep = if has_guaranteed_before { "," } else { "" };
                             chunks.push(Chunk::Lit(std::mem::take(cur_lit)));
                             chunks.push(Chunk::Dyn(format!(
-                                "__pyris_jkv({key_prefix:?}, ({psrc}), {sep:?})"
+                                "__pyris_jkv({key_prefix:?}, {psrc}, {sep:?})"
                             )));
                             *has_dyn = true;
                             if !has_guaranteed_before {

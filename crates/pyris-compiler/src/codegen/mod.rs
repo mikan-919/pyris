@@ -303,6 +303,15 @@ pub fn generate_esm(app: &AppIR) -> String {
     if fetch_buf.contains("__pyris_err(") {
         out.push_str("const __ERR_500 = { status: 500 };\nconst __pyris_err = (err) => (err && typeof err.getResponse === \"function\") ? err.getResponse() : new Response(\"Internal Server Error\", __ERR_500);\n");
     }
+    if fetch_buf.contains("__JSON_CT_RE") {
+        out.push_str("const __JSON_CT_RE = /^\\s*application\\/([\\w.-]+\\+)?json\\s*(?:;|$)/i;\n");
+    }
+    if fetch_buf.contains("__BASIC_AUTH_RE") {
+        out.push_str("const __BASIC_AUTH_RE = /^ *basic +[^ ]+ *$/i;\n");
+    }
+    if fetch_buf.contains("__CSRF_CT_RE") {
+        out.push_str("const __CSRF_CT_RE = /^\\b(application\\/x-www-form-urlencoded|multipart\\/form-data|text\\/(?:plain|ping))\\b/i;\n");
+    }
     header_pool.emit_decls(&mut out);
     chain_pool.emit_decls(&mut out);
     out.push_str(&fetch_buf);

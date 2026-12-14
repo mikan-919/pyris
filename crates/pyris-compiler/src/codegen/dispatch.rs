@@ -447,7 +447,7 @@ fn emit_csrf_guard_js(cg: &CsrfGuard, hdr: &str, skip_method_check: bool) -> Str
         },
     };
     format!(
-        "if ({method_cond}{sfs_not_allowed} && {origin_not_allowed} && /^\\b(application\\/x-www-form-urlencoded|multipart\\/form-data|text\\/(?:plain|ping))\\b/i.test(request.headers.get(\"content-type\") || \"text/plain\")) return new Response(\"Forbidden\", {hdr});"
+        "if ({method_cond}{sfs_not_allowed} && {origin_not_allowed} && __CSRF_CT_RE.test(request.headers.get(\"content-type\") || \"text/plain\")) return new Response(\"Forbidden\", {hdr});"
     )
 }
 
@@ -1605,11 +1605,11 @@ fn emit_inlined_response_with_mws(
             let msg = &ba.invalid_message;
             if mw.basic_auths.len() == 1 {
                 target_guards.push(format!(
-                    "const __ba{mw_idx} = request.headers.get(\"authorization\"); if (__ba{mw_idx} !== {expected_full:?} && (!__ba{mw_idx} || !/^ *basic +[^ ]+ *$/i.test(__ba{mw_idx}) || __ba{mw_idx}.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr});"
+                    "const __ba{mw_idx} = request.headers.get(\"authorization\"); if (__ba{mw_idx} !== {expected_full:?} && (!__ba{mw_idx} || !__BASIC_AUTH_RE.test(__ba{mw_idx}) || __ba{mw_idx}.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr});"
                 ));
             } else {
                 target_guards.push(format!(
-                    "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !/^ *basic +[^ ]+ *$/i.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr}); }}"
+                    "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !__BASIC_AUTH_RE.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr}); }}"
                 ));
             }
         }
@@ -1667,14 +1667,25 @@ fn emit_inlined_response_with_mws(
                 .filter(|t| *t == zv.target.as_str())
                 .count()
                 == 1;
+            let schema_recv = if !schema.is_empty()
+                && !schema.starts_with('.')
+                && !schema.ends_with('.')
+                && schema
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b == b'.')
+            {
+                schema.to_string()
+            } else {
+                format!("({schema})")
+            };
             let emit_zv_simple = |target_name: &str, input_expr: String| -> String {
                 if unique_target {
                     format!(
-                        "const __zv_res{mw_idx} = await ({schema}).safeParseAsync({input_expr}); if (!__zv_res{mw_idx}.success) return new Response(JSON.stringify(__zv_res{mw_idx}), {json_hdr}); const __pyris_valid_{target_name} = __zv_res{mw_idx}.data;"
+                        "const __zv_res{mw_idx} = await {schema_recv}.safeParseAsync({input_expr}); if (!__zv_res{mw_idx}.success) return new Response(JSON.stringify(__zv_res{mw_idx}), {json_hdr}); const __pyris_valid_{target_name} = __zv_res{mw_idx}.data;"
                     )
                 } else {
                     format!(
-                        "let __pyris_valid_{target_name}; {{ const __zv_res = await ({schema}).safeParseAsync({input_expr}); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), {json_hdr}); __pyris_valid_{target_name} = __zv_res.data; }}"
+                        "let __pyris_valid_{target_name}; {{ const __zv_res = await {schema_recv}.safeParseAsync({input_expr}); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), {json_hdr}); __pyris_valid_{target_name} = __zv_res.data; }}"
                     )
                 }
             };
@@ -1697,11 +1708,11 @@ fn emit_inlined_response_with_mws(
                     let bad_hdr = header_pool.intern(400, h_bad);
                     if unique_target {
                         async_guards.push(format!(
-                            "const __ct{mw_idx} = request.headers.get(\"content-type\"); let __zv_in{mw_idx}; if (!__ct{mw_idx} || !/^\\s*application\\/([\\w.-]+\\+)?json\\s*(?:;|$)/i.test(__ct{mw_idx})) {{ __zv_in{mw_idx} = {{}}; }} else {{ try {{ __zv_in{mw_idx} = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} const __zv_res{mw_idx} = await ({schema}).safeParseAsync(__zv_in{mw_idx}); if (!__zv_res{mw_idx}.success) return new Response(JSON.stringify(__zv_res{mw_idx}), {json_hdr}); const __pyris_valid_json = __zv_res{mw_idx}.data;"
+                            "const __ct{mw_idx} = request.headers.get(\"content-type\"); let __zv_in{mw_idx}; if (!__ct{mw_idx} || !__JSON_CT_RE.test(__ct{mw_idx})) {{ __zv_in{mw_idx} = {{}}; }} else {{ try {{ __zv_in{mw_idx} = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} const __zv_res{mw_idx} = await {schema_recv}.safeParseAsync(__zv_in{mw_idx}); if (!__zv_res{mw_idx}.success) return new Response(JSON.stringify(__zv_res{mw_idx}), {json_hdr}); const __pyris_valid_json = __zv_res{mw_idx}.data;"
                         ));
                     } else {
                         async_guards.push(format!(
-                            "let __pyris_valid_json; {{ const __ct = request.headers.get(\"content-type\"); let __zv_in; if (!__ct || !/^\\s*application\\/([\\w.-]+\\+)?json\\s*(?:;|$)/i.test(__ct)) {{ __zv_in = {{}}; }} else {{ try {{ __zv_in = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} const __zv_res = await ({schema}).safeParseAsync(__zv_in); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), {json_hdr}); __pyris_valid_json = __zv_res.data; }}"
+                            "let __pyris_valid_json; {{ const __ct = request.headers.get(\"content-type\"); let __zv_in; if (!__ct || !__JSON_CT_RE.test(__ct)) {{ __zv_in = {{}}; }} else {{ try {{ __zv_in = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} const __zv_res = await {schema_recv}.safeParseAsync(__zv_in); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), {json_hdr}); __pyris_valid_json = __zv_res.data; }}"
                         ));
                     }
                 }
@@ -1787,20 +1798,20 @@ fn emit_inlined_response_with_mws(
                         inner_stmts.push(format!("let {vn};"));
                         if unique_hv_target {
                             inner_stmts.push(format!(
-                                "const __ct{mw_idx} = request.headers.get(\"content-type\"); if (!__ct{mw_idx} || !/^\\s*application\\/([\\w.-]+\\+)?json\\s*(?:;|$)/i.test(__ct{mw_idx})) {{ {vn} = {{}}; }} else {{ try {{ {vn} = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }}"
+                                "const __ct{mw_idx} = request.headers.get(\"content-type\"); if (!__ct{mw_idx} || !__JSON_CT_RE.test(__ct{mw_idx})) {{ {vn} = {{}}; }} else {{ try {{ {vn} = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }}"
                             ));
                         } else {
                             inner_stmts.push(format!(
-                                "{{ const __ct = request.headers.get(\"content-type\"); if (!__ct || !/^\\s*application\\/([\\w.-]+\\+)?json\\s*(?:;|$)/i.test(__ct)) {{ {vn} = {{}}; }} else {{ try {{ {vn} = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} }}"
+                                "{{ const __ct = request.headers.get(\"content-type\"); if (!__ct || !__JSON_CT_RE.test(__ct)) {{ {vn} = {{}}; }} else {{ try {{ {vn} = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} }}"
                             ));
                         }
                     } else if unique_hv_target {
                         inner_stmts.push(format!(
-                            "const __ct{mw_idx} = request.headers.get(\"content-type\"); if (__ct{mw_idx} && /^\\s*application\\/([\\w.-]+\\+)?json\\s*(?:;|$)/i.test(__ct{mw_idx})) {{ try {{ await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }}"
+                            "const __ct{mw_idx} = request.headers.get(\"content-type\"); if (__ct{mw_idx} && __JSON_CT_RE.test(__ct{mw_idx})) {{ try {{ await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }}"
                         ));
                     } else {
                         inner_stmts.push(format!(
-                            "{{ const __ct = request.headers.get(\"content-type\"); if (__ct && /^\\s*application\\/([\\w.-]+\\+)?json\\s*(?:;|$)/i.test(__ct)) {{ try {{ await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} }}"
+                            "{{ const __ct = request.headers.get(\"content-type\"); if (__ct && __JSON_CT_RE.test(__ct)) {{ try {{ await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} }}"
                         ));
                     }
                 }
@@ -1838,7 +1849,49 @@ fn emit_inlined_response_with_mws(
             }
 
             let target_name = &hv.target;
-            let ret_js = hv.return_expr.replace("__PYRIS_MW_", &hv_prefix);
+            let ret_raw = hv.return_expr.replace("__PYRIS_MW_", &hv_prefix);
+            let ret_js = {
+                let t = ret_raw.trim();
+                let mut can_strip = t.starts_with("({") && t.ends_with("})");
+                if can_strip {
+                    let bytes = t.as_bytes();
+                    let mut depth = 0i32;
+                    let mut quote: Option<u8> = None;
+                    let mut esc = false;
+                    for (idx, &b) in bytes.iter().enumerate() {
+                        if let Some(q) = quote {
+                            if esc {
+                                esc = false;
+                            } else if b == b'\\' {
+                                esc = true;
+                            } else if b == q {
+                                quote = None;
+                            }
+                            continue;
+                        }
+                        match b {
+                            b'"' | b'\'' | b'`' => quote = Some(b),
+                            b'(' => depth += 1,
+                            b')' => {
+                                depth -= 1;
+                                if depth == 0 && idx + 1 < bytes.len() {
+                                    can_strip = false;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if depth != 0 {
+                        can_strip = false;
+                    }
+                }
+                if can_strip {
+                    t[1..t.len() - 1].to_string()
+                } else {
+                    ret_raw
+                }
+            };
             let valid_decl = if unique_hv_target {
                 format!("const __pyris_valid_{target_name}")
             } else {
@@ -2751,11 +2804,11 @@ pub(super) fn emit_fetch_function(
                 let msg = &ba.invalid_message;
                 if mw_val.basic_auths.len() == 1 {
                     guards.push(format!(
-                        "const __ba{i} = request.headers.get(\"authorization\"); if (__ba{i} !== {expected_full:?} && (!__ba{i} || !/^ *basic +[^ ]+ *$/i.test(__ba{i}) || __ba{i}.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr});"
+                        "const __ba{i} = request.headers.get(\"authorization\"); if (__ba{i} !== {expected_full:?} && (!__ba{i} || !__BASIC_AUTH_RE.test(__ba{i}) || __ba{i}.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr});"
                     ));
                 } else {
                     guards.push(format!(
-                        "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !/^ *basic +[^ ]+ *$/i.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr}); }}"
+                        "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !__BASIC_AUTH_RE.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr}); }}"
                     ));
                 }
             }
