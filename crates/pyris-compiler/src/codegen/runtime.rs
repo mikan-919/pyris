@@ -249,6 +249,38 @@ function __pyris_query(url, qs, key) {
 }
 "#);
     }
+    if f.needs_queries_helper {
+        out.push_str(r#"
+function __pyris_queries(url, qs, key) {
+  if (qs === -1) return undefined;
+  let out;
+  const len = url.length;
+  const klen = key.length;
+  let pos = qs + 1;
+  while (pos <= len) {
+    let amp = url.indexOf("&", pos);
+    if (amp === -1) amp = len;
+    if (amp > pos) {
+      const eq = url.indexOf("=", pos);
+      const kEnd = eq !== -1 && eq < amp ? eq : amp;
+      if (kEnd - pos === klen && url.startsWith(key, pos)) {
+        let val;
+        if (eq === -1 || eq >= amp) val = "";
+        else {
+          const raw = url.slice(eq + 1, amp);
+          if (raw.indexOf("%") === -1 && raw.indexOf("+") === -1) val = raw;
+          else { try { val = decodeURIComponent(raw.replace(/\+/g, " ")); } catch { val = raw; } }
+        }
+        if (out === undefined) out = [val];
+        else out.push(val);
+      }
+    }
+    pos = amp + 1;
+  }
+  return out;
+}
+"#);
+    }
     if f.needs_query_val_helper {
         out.push_str(r#"
 function __pyris_query_val(url, qs, key) {
@@ -486,7 +518,8 @@ function __pyris_cookies_obj(req) {
       for (const k of sp.keys()) obj[k] = sp.getAll(k);
       return obj;
     }
-    return sp.getAll(key);
+    const vals = sp.getAll(key);
+    return vals.length > 0 ? vals : undefined;
   }
 "#);
             }

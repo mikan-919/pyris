@@ -1441,9 +1441,6 @@ pub(super) fn try_inline_dynamic_parts_full(
                             let Some(Expression::StringLiteral(v_lit)) = call.arguments[2].as_expression() else {
                                 return None;
                             };
-                            if extra_headers.iter().any(|(k, _)| k == "set-cookie") {
-                                return None;
-                            }
                             let cookie = serialize_static_cookie(
                                 n_lit.value.as_str()?,
                                 v_lit.value.as_str()?,
@@ -1459,9 +1456,6 @@ pub(super) fn try_inline_dynamic_parts_full(
                             let Some(Expression::StringLiteral(n_lit)) = call.arguments[1].as_expression() else {
                                 return None;
                             };
-                            if extra_headers.iter().any(|(k, _)| k == "set-cookie") {
-                                return None;
-                            }
                             let cookie = serialize_static_cookie(
                                 n_lit.value.as_str()?,
                                 "",
@@ -1521,7 +1515,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                         "status" if call.arguments.len() == 1 => {
                             pre_status = Some(parse_static_status_arg(&call.arguments[0])?);
                         }
-                        "header" if call.arguments.len() == 2 => {
+                        "header" if call.arguments.len() == 2 || call.arguments.len() == 3 => {
                             let Some(Expression::StringLiteral(k)) =
                                 call.arguments[0].as_expression()
                             else {
@@ -1532,10 +1526,48 @@ pub(super) fn try_inline_dynamic_parts_full(
                             else {
                                 return None;
                             };
-                            extra_headers.push((
-                                k.value.as_str()?.to_ascii_lowercase(),
-                                v.value.as_str()?.to_string(),
-                            ));
+                            let low = k.value.as_str()?.to_ascii_lowercase();
+                            let val = v.value.as_str()?.to_string();
+                            let append = if call.arguments.len() == 3 {
+                                let Some(Expression::ObjectExpression(obj)) =
+                                    call.arguments[2].as_expression()
+                                else {
+                                    return None;
+                                };
+                                let mut app_flag = false;
+                                for prop in &obj.properties {
+                                    let oxc_ast::ast::ObjectPropertyKind::ObjectProperty(p) = prop else {
+                                        return None;
+                                    };
+                                    let key_name = match &p.key {
+                                        oxc_ast::ast::PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                                        oxc_ast::ast::PropertyKey::StringLiteral(s) => s.value.as_str()?,
+                                        _ => return None,
+                                    };
+                                    if key_name == "append" {
+                                        if let Expression::BooleanLiteral(b) = &p.value {
+                                            app_flag = b.value;
+                                        } else {
+                                            return None;
+                                        }
+                                    } else {
+                                        return None;
+                                    }
+                                }
+                                app_flag
+                            } else {
+                                false
+                            };
+                            if append {
+                                // Only inline `{ append: true }` for `set-cookie`, where `new Headers([[k, v], ...])`
+                                // preserves multiple distinct Set-Cookie headers with exact Hono/Fetch parity.
+                                if low != "set-cookie" {
+                                    return None;
+                                }
+                            } else {
+                                extra_headers.retain(|(ek, _)| ek != &low);
+                            }
+                            extra_headers.push((low, val));
                         }
                         _ => return None,
                     }
@@ -2404,7 +2436,8 @@ fn collect_ctx_replacements(
                         ));
                         return true;
                     }
-                } else if (prop_name == "header" || prop_name == "query") && call.arguments.len() == 1
+                } else if (prop_name == "header" || prop_name == "query" || prop_name == "queries")
+                    && call.arguments.len() == 1
                 {
                     let is_c_req = matches!(
                         &mem.object,
@@ -2426,7 +2459,12 @@ fn collect_ctx_replacements(
                                         .chars()
                                         .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
                                 {
-                                    let rep = format!("__pyris_query(__url, __queryStart, {key:?})");
+                                    let helper = if prop_name == "queries" {
+                                        "__pyris_queries"
+                                    } else {
+                                        "__pyris_query"
+                                    };
+                                    let rep = format!("{helper}(__url, __queryStart, {key:?})");
                                     let sp = call.span();
                                     out.push((sp.start as usize, sp.end as usize, rep));
                                     return true;

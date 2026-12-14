@@ -55,6 +55,7 @@ pub(super) struct RuntimeFeatures {
     pub(super) needs_hmap: bool,
     pub(super) inline_char_classes: HashSet<InlineCharClass>,
     pub(super) needs_query_helper: bool,
+    pub(super) needs_queries_helper: bool,
     pub(super) needs_query_val_helper: bool,
     pub(super) needs_query_obj_helper: bool,
     pub(super) needs_cookie_helper: bool,
@@ -102,6 +103,7 @@ impl RuntimeFeatures {
             needs_hmap: false,
             inline_char_classes: HashSet::new(),
             needs_query_helper: true,
+            needs_queries_helper: false,
             needs_query_val_helper: false,
             needs_query_obj_helper: false,
             needs_cookie_helper: false,
@@ -384,6 +386,7 @@ pub(super) fn analyze_runtime_features(
     let mut needs_hchild = false;
     let mut needs_hmap = false;
     let mut needs_query_helper = false;
+    let mut needs_queries_helper = false;
     let mut needs_query_obj_helper = false;
     let mut needs_cookie_helper = false;
     let mut needs_cookie_obj_helper = false;
@@ -426,6 +429,9 @@ pub(super) fn analyze_runtime_features(
                         }
                         if s_ref.contains("__pyris_query(") {
                             needs_query_helper = true;
+                        }
+                        if s_ref.contains("__pyris_queries(") {
+                            needs_queries_helper = true;
                         }
                     }
                 }
@@ -577,6 +583,9 @@ pub(super) fn analyze_runtime_features(
             if all_expr.contains("__pyris_query(") {
                 needs_query_helper = true;
             }
+            if all_expr.contains("__pyris_queries(") {
+                needs_queries_helper = true;
+            }
             if all_expr.contains("__pyris_get_cookie(") {
                 needs_cookie_helper = true;
             }
@@ -656,6 +665,9 @@ pub(super) fn analyze_runtime_features(
         if nf_inlined.body_expr.contains("__pyris_query(") {
             needs_query_helper = true;
         }
+        if nf_inlined.body_expr.contains("__pyris_queries(") {
+            needs_queries_helper = true;
+        }
     } else if let Some(nf) = &app.not_found {
         all_non_inlined_code.push_str(&nf.js_code);
         all_non_inlined_code.push('\n');
@@ -691,6 +703,9 @@ pub(super) fn analyze_runtime_features(
         }
         if oe_inlined.body_expr.contains("__pyris_query(") {
             needs_query_helper = true;
+        }
+        if oe_inlined.body_expr.contains("__pyris_queries(") {
+            needs_queries_helper = true;
         }
     } else if let Some(oe) = &app.on_error {
         all_non_inlined_code.push_str(&oe.js_code);
@@ -737,6 +752,7 @@ pub(super) fn analyze_runtime_features(
             needs_hmap,
             inline_char_classes,
             needs_query_helper,
+            needs_queries_helper,
             needs_query_val_helper: false,
             needs_query_obj_helper,
             needs_cookie_helper,
@@ -764,6 +780,7 @@ pub(super) fn analyze_runtime_features(
         full.needs_hchild = needs_hchild;
         full.needs_hmap = needs_hmap;
         full.needs_query_helper = needs_query_helper;
+        full.needs_queries_helper = needs_queries_helper;
         full.needs_query_obj_helper = needs_query_obj_helper;
         full.needs_cookie_helper = needs_cookie_helper;
         full.needs_cookie_obj_helper = needs_cookie_obj_helper;
@@ -840,6 +857,7 @@ pub(super) fn analyze_runtime_features(
         needs_hmap,
         inline_char_classes,
         needs_query_helper,
+        needs_queries_helper,
         needs_query_val_helper: false,
         needs_query_obj_helper,
         needs_cookie_helper,

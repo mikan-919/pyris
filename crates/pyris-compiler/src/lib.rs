@@ -2290,4 +2290,68 @@ export default app;
             out2.code
         );
     }
+
+    #[test]
+    fn round48_zero_context_queries_and_multi_set_cookie_append() {
+        let src = r#"
+import { Hono } from "hono";
+import { setCookie, deleteCookie } from "hono/cookie";
+
+const app = new Hono();
+
+app.get("/tags", (c) => {
+  const tags = c.req.queries("tag") ?? [];
+  return c.json({ count: tags.length, first: tags[0] ?? "" });
+});
+
+app.get("/multi-cookie", (c) => {
+  setCookie(c, "a", "1", { path: "/", httpOnly: true });
+  setCookie(c, "b", "2", { path: "/" });
+  deleteCookie(c, "old", { path: "/" });
+  return c.text("ok");
+});
+
+app.get("/append-header", (c) => {
+  c.header("Set-Cookie", "x=1; Path=/", { append: true });
+  c.header("Set-Cookie", "y=2; Path=/", { append: true });
+  c.header("X-One", "first");
+  c.header("X-One", "second");
+  return c.text("done");
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r48.ts", &CompileOptions::default()).unwrap();
+        // 1. All 3 routes should inline with Zero-Context (no `class Context` needed)
+        assert!(
+            !out.code.contains("class Context"),
+            "expected zero-context compilation for queries + multi-set-cookie:\n{}",
+            out.code
+        );
+        // 2. `c.req.queries("tag")` lowers to `__pyris_queries(__url, __queryStart, "tag")`
+        assert!(
+            out.code.contains("function __pyris_queries(")
+                && out.code.contains("__pyris_queries(__url, __queryStart, \"tag\")"),
+            "expected __pyris_queries helper and call:\n{}",
+            out.code
+        );
+        // 3. Multiple `set-cookie` headers emit tuple-array `new Headers([[...]])` in `__HDR` pool
+        assert!(
+            out.code.contains("new Headers([")
+                && out.code.contains("[\"set-cookie\", \"a=1; Path=/; HttpOnly\"]")
+                && out.code.contains("[\"set-cookie\", \"b=2; Path=/\"]")
+                && out.code.contains("[\"set-cookie\", \"old=; Max-Age=0; Path=/\"]"),
+            "expected pooled multi-Set-Cookie Headers tuple array:\n{}",
+            out.code
+        );
+        // 4. `c.header("X-One", "second")` overwrites `"first"`, while `{ append: true }` keeps both Set-Cookie pairs
+        assert!(
+            out.code.contains("[\"set-cookie\", \"x=1; Path=/\"]")
+                && out.code.contains("[\"set-cookie\", \"y=2; Path=/\"]")
+                && out.code.contains("[\"x-one\", \"second\"]")
+                && !out.code.contains("[\"x-one\", \"first\"]"),
+            "expected c.header overwrite vs append semantics:\n{}",
+            out.code
+        );
+    }
 }

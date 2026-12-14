@@ -232,6 +232,7 @@ pub fn generate_esm(app: &AppIR) -> String {
     features.needs_query_obj_helper =
         has_dyn_fallback || fetch_buf.contains("__pyris_query_obj(");
     features.needs_query_helper = fetch_buf.contains("__pyris_query(");
+    features.needs_queries_helper = fetch_buf.contains("__pyris_queries(");
     features.needs_cookie_helper = fetch_buf.contains("__pyris_get_cookie(");
     features.needs_cookie_obj_helper = fetch_buf.contains("__pyris_cookies_obj(");
     features.needs_jstr_dec = fetch_buf.contains("__pyris_jstr_dec(");
@@ -378,33 +379,36 @@ pub(super) fn build_route_chain(app: &AppIR, routes: &[&RouteEntry]) -> Vec<Stri
 
 #[derive(Default)]
 pub(super) struct FusedHeaderPool {
-    entries: Vec<(u16, BTreeMap<String, String>)>,
+    entries: Vec<(u16, Vec<(String, String)>)>,
 }
 
 impl FusedHeaderPool {
     pub(super) fn intern(&mut self, status: u16, headers: BTreeMap<String, String>) -> String {
-        if status == 404 && headers.is_empty() {
+        let pairs: Vec<(String, String)> = headers.into_iter().collect();
+        self.intern_pairs(status, pairs)
+    }
+
+    pub(super) fn intern_pairs(&mut self, status: u16, pairs: Vec<(String, String)>) -> String {
+        if status == 404 && pairs.is_empty() {
             return "__NOT_FOUND_404".to_string();
         }
-        if status == 200 && headers.len() == 1 {
-            if let Some(ct) = headers.get("content-type") {
-                if ct == "application/json; charset=UTF-8" {
-                    return "__JSON_200".to_string();
-                }
-                if ct == "text/html; charset=UTF-8" {
-                    return "__HTML_200".to_string();
-                }
+        if status == 200 && pairs.len() == 1 && pairs[0].0 == "content-type" {
+            if pairs[0].1 == "application/json; charset=UTF-8" {
+                return "__JSON_200".to_string();
+            }
+            if pairs[0].1 == "text/html; charset=UTF-8" {
+                return "__HTML_200".to_string();
             }
         }
         if let Some(idx) = self
             .entries
             .iter()
-            .position(|(st, h)| *st == status && h == &headers)
+            .position(|(st, h)| *st == status && h == &pairs)
         {
             return format!("__HDR_{idx}");
         }
         let idx = self.entries.len();
-        self.entries.push((status, headers));
+        self.entries.push((status, pairs));
         format!("__HDR_{idx}")
     }
 
@@ -412,18 +416,31 @@ impl FusedHeaderPool {
         if self.entries.is_empty() {
             return;
         }
-        for (idx, (status, map)) in self.entries.iter().enumerate() {
-            if map.is_empty() {
+        for (idx, (status, pairs)) in self.entries.iter().enumerate() {
+            if pairs.is_empty() {
                 out.push_str(&format!("const __HDR_{idx} = {{ status: {status} }};\n"));
             } else {
-                let pairs: Vec<String> = map
-                    .iter()
-                    .map(|(k, v)| format!("{k:?}: {v:?}"))
-                    .collect();
-                out.push_str(&format!(
-                    "const __HDR_{idx} = {{ status: {status}, headers: new Headers({{ {} }}) }};\n",
-                    pairs.join(", ")
-                ));
+                let mut seen = HashSet::with_capacity(pairs.len());
+                let has_dups = pairs.iter().any(|(k, _)| !seen.insert(k.as_str()));
+                if has_dups {
+                    let tuples: Vec<String> = pairs
+                        .iter()
+                        .map(|(k, v)| format!("[{k:?}, {v:?}]"))
+                        .collect();
+                    out.push_str(&format!(
+                        "const __HDR_{idx} = {{ status: {status}, headers: new Headers([{}]) }};\n",
+                        tuples.join(", ")
+                    ));
+                } else {
+                    let kv: Vec<String> = pairs
+                        .iter()
+                        .map(|(k, v)| format!("{k:?}: {v:?}"))
+                        .collect();
+                    out.push_str(&format!(
+                        "const __HDR_{idx} = {{ status: {status}, headers: new Headers({{ {} }}) }};\n",
+                        kv.join(", ")
+                    ));
+                }
             }
         }
         out.push('\n');

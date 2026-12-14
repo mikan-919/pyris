@@ -664,6 +664,50 @@ fn build_inlined_return_stmt(
         }
         InlineKind::Body | InlineKind::RedirectDynamic => {}
     }
+    let mut seen_extra_keys = HashSet::with_capacity(res.extra_headers.len());
+    let has_dup_extra = res
+        .extra_headers
+        .iter()
+        .any(|(k, _)| !seen_extra_keys.insert(k.to_ascii_lowercase()));
+    if has_dup_extra {
+        if dyn_cors_origin.is_some() || dyn_req_id_hdr.is_some() {
+            return None;
+        }
+        let mut post_overwritten = HashSet::new();
+        for mw in mws.iter().rev() {
+            if let Some(cm) = &mw.cors {
+                if !matches!(cm.origin, CorsOrigin::Any) {
+                    append_vary_header(&mut headers, "Origin");
+                }
+            }
+            for (k, v) in &mw.post {
+                let low = k.to_ascii_lowercase();
+                post_overwritten.insert(low.clone());
+                headers.insert(low, v.clone());
+            }
+            for k in &mw.post_delete {
+                let low = k.to_ascii_lowercase();
+                post_overwritten.insert(low.clone());
+                headers.remove(&low);
+            }
+        }
+        let mut pairs: Vec<(String, String)> = headers
+            .into_iter()
+            .filter(|(k, _)| post_overwritten.contains(k) || !seen_extra_keys.contains(k))
+            .collect();
+        for (k, v) in &res.extra_headers {
+            let low = k.to_ascii_lowercase();
+            if !post_overwritten.contains(&low) {
+                pairs.push((low, v.clone()));
+            }
+        }
+        let init_const = header_pool.intern_pairs(status, pairs);
+        return Some(if head_aware && body_expr != "null" {
+            format!("return __isHead ? new Response(null, {init_const}) : new Response({body_expr}, {init_const});")
+        } else {
+            format!("return new Response({body_expr}, {init_const});")
+        });
+    }
     for (k, v) in &res.extra_headers {
         let low = k.to_ascii_lowercase();
         if dyn_req_id_hdr.as_deref() == Some(low.as_str()) {
@@ -1995,7 +2039,10 @@ pub(super) fn emit_fetch_function(
     out.push_str("  const __url = request.url;\n");
     out.push_str("  const __pathStart = __url.charCodeAt(4) === 58 || __url.charCodeAt(5) === 58 ? __url.indexOf(\"/\", 8) : __url.indexOf(\"/\", __url.indexOf(\"://\") + 3);\n");
     let path_decl = if app.strict { "const" } else { "let" };
-    if features.needs_query_helper || features.needs_query_obj_helper {
+    if features.needs_query_helper
+        || features.needs_query_obj_helper
+        || features.needs_queries_helper
+    {
         out.push_str("  const __queryStart = __pathStart === -1 ? -1 : __url.indexOf(\"?\", __pathStart);\n");
         out.push_str(&format!(
             "  {path_decl} pathname = __pathStart === -1 ? \"/\" : (__queryStart === -1 ? __url.slice(__pathStart) : __url.slice(__pathStart, __queryStart));\n"
