@@ -299,9 +299,9 @@ export default app;
         assert!(!out.code.contains("__PyrisContext"));
         // Pure zero-context fast path omits outer try/catch
         assert!(!out.code.contains("catch (err)"));
-        // 2-way static prefix startsWith with Radix collapse for v1/users/ and v2/echo/
-        assert!(out.code.contains("pathname.startsWith(\"v1/users/\", 5)"));
-        assert!(out.code.contains("pathname.startsWith(\"v2/echo/\", 5)"));
+        // Flattened 2-way static prefix startsWith with Radix collapse for api/v1/users/ and api/v2/echo/
+        assert!(out.code.contains("pathname.startsWith(\"api/v1/users/\", 1)"));
+        assert!(out.code.contains("pathname.startsWith(\"api/v2/echo/\", 1)"));
         // Single-const folded into Fast-JSON template + c.req.param() zero-context
         assert!(out.code.contains("__pyris_jstr_dec("));
         // Dead slice elimination for unused :unused param
@@ -1888,6 +1888,70 @@ export default app;
             out.code.contains("if (pathname === \"/any\")")
                 && !out.code.contains("default: {\n        switch (pathname)"),
             "expected default method block with <=2 static routes to emit if instead of switch:\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn round41_binary_prefix_flatten_jsx_no_empty_concat_header_cmp_and_tpl_fold() {
+        let src = r#"
+import { Hono } from "hono";
+
+const Badge = ({ label }: { label: string }) => {
+  if (!label) return null;
+  return <span>{label}</span>;
+};
+
+const app = new Hono();
+
+app.use("/fall", async (c, next) => {
+  c.set("tag", "yes");
+  await next();
+});
+
+app.get("/api/v1/items/:id", (c) => c.text(c.req.param("id")));
+app.get("/api/v2/items/:id", (c) => c.text(c.req.param("id")));
+
+app.post("/badge/:label", (c) => c.html(<Badge label={c.req.param("label")} />));
+
+app.get("/admin", (c) => {
+  if (c.req.header("x-admin") !== "secret") return c.text("no", 403);
+  if (!c.req.header("x-trace")) return c.text("trace", 400);
+  return c.text("ok");
+});
+
+app.get("/fall", (c) => c.text(`fall:${c.get("tag")}`));
+
+export default app;
+"#;
+        let out = compile_source(src, "r41.tsx", &CompileOptions::default()).unwrap();
+        // 1. Binary static prefix chain flattened (`api/` + `v1/items/` -> `api/v1/items/`)
+        assert!(
+            out.code.contains("pathname.startsWith(\"api/v1/items/\", 1)")
+                && out.code.contains("pathname.startsWith(\"api/v2/items/\", 1)")
+                && !out.code.contains("pathname.startsWith(\"api/\", 1)"),
+            "expected flattened binary static prefix startsWith:\n{}",
+            out.code
+        );
+        // 2. Guaranteed-string JSX IIFE omits redundant `"" + (...)`
+        assert!(
+            !out.code.contains("\"\" + ("),
+            "expected JSX AOT guaranteed-string IIFE to omit leading empty-string concat:\n{}",
+            out.code
+        );
+        // 3. `request.headers.get(...)` strips redundant `?? undefined` in `!== "lit"` and unary `!`
+        assert!(
+            out.code.contains("request.headers.get(\"x-admin\") !== \"secret\"")
+                && out.code.contains("!request.headers.get(\"x-trace\")")
+                && !out.code.contains("?? undefined"),
+            "expected null-insensitive header comparisons to strip ?? undefined:\n{}",
+            out.code
+        );
+        // 4. Constant-folded template literal `` `fall:${"yes"}` `` folds to `"fall:yes"`
+        assert!(
+            out.code.contains("new Response(\"fall:yes\"")
+                && !out.code.contains("`fall:"),
+            "expected constant template literal to fold to string literal:\n{}",
             out.code
         );
     }

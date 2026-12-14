@@ -399,6 +399,12 @@ pub(super) fn finalize_chunks(
     let mut parts: Vec<String> = Vec::with_capacity(merged.len());
     let mut has_string_prefix = false;
 
+    fn is_guaranteed_string_raw(e: &str) -> bool {
+        (e.starts_with("(() => {") && e.ends_with("})()"))
+            || (e.starts_with("(await (async () => {") && e.ends_with(")())"))
+            || (e.starts_with("__pyris_hmap(") && e.ends_with(')'))
+    }
+
     for chunk in &merged {
         match chunk {
             HtmlChunk::Static(s) => {
@@ -406,19 +412,33 @@ pub(super) fn finalize_chunks(
                 parts.push(format!("{s:?}"));
             }
             HtmlChunk::DynamicRaw(e) => {
-                if !has_string_prefix {
-                    parts.push("\"\"".to_string());
+                if is_guaranteed_string_raw(e) {
                     has_string_prefix = true;
+                    if merged.len() == 1 || (e.starts_with('(') && e.ends_with(')')) {
+                        parts.push(e.clone());
+                    } else {
+                        parts.push(format!("({e})"));
+                    }
+                } else {
+                    if !has_string_prefix {
+                        parts.push("\"\"".to_string());
+                        has_string_prefix = true;
+                    }
+                    parts.push(format!("({e})"));
                 }
-                parts.push(format!("({e})"));
             }
             HtmlChunk::AsyncRaw(e) => {
                 is_async = true;
-                if !has_string_prefix {
-                    parts.push("\"\"".to_string());
+                if is_guaranteed_string_raw(e) {
                     has_string_prefix = true;
+                    parts.push(e.clone());
+                } else {
+                    if !has_string_prefix {
+                        parts.push("\"\"".to_string());
+                        has_string_prefix = true;
+                    }
+                    parts.push(format!("({e})"));
                 }
-                parts.push(format!("({e})"));
             }
             HtmlChunk::DynamicEscaped(e) => {
                 has_string_prefix = true;

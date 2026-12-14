@@ -24,26 +24,73 @@ struct InlineCtx<'a> {
     official_mw: Option<&'a OfficialMwBindings>,
 }
 
-/// Simplifies `(request.headers.get("...") ?? undefined) ?? fallback` to `request.headers.get("...") ?? fallback`.
+/// Returns `true` if `s` begins with a non-nullish JS literal (`"..."`, `'...'`, `` `...` ``,
+/// numeric literal, `true`, or `false`), so `null` and `undefined` behave identically under `===`/`!==`.
+fn starts_with_non_nullish_literal(s: &str) -> bool {
+    let t = s.trim_start();
+    let Some(first) = t.as_bytes().first().copied() else {
+        return false;
+    };
+    if matches!(first, b'"' | b'\'' | b'`' | b'0'..=b'9') {
+        return true;
+    }
+    for kw in ["true", "false"] {
+        if let Some(rest) = t.strip_prefix(kw) {
+            let next_is_ident = rest
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$');
+            if !next_is_ident {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Simplifies redundant `?? undefined` on `(request.headers.get("...") ?? undefined)` in
+/// null-insensitive contexts:
+/// - `(request.headers.get(k) ?? undefined) ?? fallback` -> `request.headers.get(k) ?? fallback`
+/// - `(request.headers.get(k) ?? undefined) === <non-nullish lit>` -> `request.headers.get(k) === <lit>`
+/// - `(request.headers.get(k) ?? undefined) !== <non-nullish lit>` -> `request.headers.get(k) !== <lit>`
+/// - `!(request.headers.get(k) ?? undefined)` -> `!request.headers.get(k)`
 fn simplify_header_coalesce(s: &str) -> String {
     const PREFIX: &str = "(request.headers.get(";
-    const SUFFIX: &str = ") ?? undefined) ?? ";
-    if !s.contains(SUFFIX) {
+    const END_UNDEF: &str = ") ?? undefined)";
+    if !s.contains(END_UNDEF) {
         return s.to_string();
     }
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(start) = rest.find(PREFIX) {
-        out.push_str(&rest[..start]);
+        let before = &rest[..start];
+        out.push_str(before);
         let after_prefix = &rest[start + PREFIX.len()..];
-        if let Some(end) = after_prefix.find(SUFFIX) {
+        if let Some(end) = after_prefix.find(END_UNDEF) {
             let arg = &after_prefix[..end];
             if !arg.contains('(') && !arg.contains(')') {
-                out.push_str("request.headers.get(");
-                out.push_str(arg);
-                out.push_str(") ?? ");
-                rest = &after_prefix[end + SUFFIX.len()..];
-                continue;
+                let after_end = &after_prefix[end + END_UNDEF.len()..];
+                let trimmed_after = after_end.trim_start();
+                let is_coalesce = trimmed_after.starts_with("??");
+                let is_strict_lit_cmp = trimmed_after
+                    .strip_prefix("===")
+                    .or_else(|| trimmed_after.strip_prefix("!=="))
+                    .is_some_and(starts_with_non_nullish_literal);
+                let is_unary_not = {
+                    let prev_trim = out.trim_end();
+                    prev_trim.ends_with('!')
+                        && !prev_trim.ends_with("!=")
+                        && !trimmed_after.starts_with('.')
+                        && !trimmed_after.starts_with("?.")
+                        && !trimmed_after.starts_with('[')
+                };
+                if is_coalesce || is_strict_lit_cmp || is_unary_not {
+                    out.push_str("request.headers.get(");
+                    out.push_str(arg);
+                    out.push(')');
+                    rest = after_end;
+                    continue;
+                }
             }
         }
         out.push_str(PREFIX);
@@ -51,6 +98,40 @@ fn simplify_header_coalesce(s: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Folds a standalone template literal whose `${...}` interpolations are all string or boolean
+/// literals (e.g. `` `fall:${"yes"}` `` -> `"fall:yes"`).
+fn try_fold_const_template_literal(s: &str) -> Option<String> {
+    let t = s.trim();
+    if !(t.starts_with('`') && t.ends_with('`') && t.contains("${")) {
+        return None;
+    }
+    let wrapped = format!("({t})");
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, &wrapped, SourceType::mjs())
+        .parse_expression()
+        .ok()?;
+    let oxc_ast::ast::Expression::ParenthesizedExpression(p) = parsed else {
+        return None;
+    };
+    let oxc_ast::ast::Expression::TemplateLiteral(tpl) = &p.expression else {
+        return None;
+    };
+    let mut out = String::new();
+    for (i, q) in tpl.quasis.iter().enumerate() {
+        out.push_str(q.value.cooked.as_ref()?.as_str()?);
+        if let Some(expr) = tpl.expressions.get(i) {
+            match expr {
+                oxc_ast::ast::Expression::StringLiteral(sl) => out.push_str(sl.value.as_str()?),
+                oxc_ast::ast::Expression::BooleanLiteral(bl) => {
+                    out.push_str(if bl.value { "true" } else { "false" });
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(format!("{out:?}"))
 }
 
 /// Round 23, 24 & 26: Rewrite a safe (sync or async) expression referencing `c.req.*`, `c.env`,
@@ -1848,7 +1929,11 @@ fn apply_span_replacements(
         }
         rewritten.replace_range(rel_s..rel_e, &rep);
     }
-    Some(rewritten)
+    let simplified = simplify_header_coalesce(&rewritten);
+    if let Some(folded) = try_fold_const_template_literal(&simplified) {
+        return Some(folded);
+    }
+    Some(simplified)
 }
 
 fn match_c_param_call<'a>(

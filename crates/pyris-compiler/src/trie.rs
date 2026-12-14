@@ -341,6 +341,65 @@ fn emit_node(
         }
 
         if cur.terminal_routes.is_empty() && cur.wildcard_routes.is_empty() && cur.has_children() {
+            // Round 41: If the single-static chain lands on a 2-way static prefix split
+            // (e.g. `api/` -> `v1/`, `v2/`), flatten into `startsWith("api/v1/") / startsWith("api/v2/")`,
+            // saving 1 `startsWith` call and 1 branch on every matching route.
+            if cur.compound_children.is_empty()
+                && cur.param_children.is_empty()
+                && cur.static_children.len() == 2
+                && cur.static_children.values().all(|c| {
+                    c.terminal_routes.is_empty() && c.wildcard_routes.is_empty() && c.has_children()
+                })
+            {
+                for (i, (child_lit, child)) in cur.static_children.iter().enumerate() {
+                    let mut branch_lits = lits.clone();
+                    branch_lits.push(child_lit.as_str());
+                    let mut bcur = child;
+                    while bcur.terminal_routes.is_empty()
+                        && bcur.wildcard_routes.is_empty()
+                        && bcur.compound_children.is_empty()
+                        && bcur.param_children.is_empty()
+                        && bcur.static_children.len() == 1
+                    {
+                        let (next_lit, next_child) = bcur.static_children.iter().next().unwrap();
+                        if !next_child.terminal_routes.is_empty()
+                            || !next_child.wildcard_routes.is_empty()
+                            || !next_child.has_children()
+                        {
+                            break;
+                        }
+                        branch_lits.push(next_lit.as_str());
+                        bcur = next_child;
+                    }
+                    let p = format!("{}/", branch_lits.join("/"));
+                    let next_pos = add_offset_expr(pos_expr, p.encode_utf16().count());
+                    let sw = if let Some(base) = slash_base_var {
+                        let p_slash = format!("/{p}");
+                        format!("pathname.startsWith({p_slash:?}, {base})")
+                    } else {
+                        format!("pathname.startsWith({p:?}, {pos_expr})")
+                    };
+                    if i == 0 {
+                        out.push_str(&format!("{indent}if ({pos_guard}{sw}) {{\n"));
+                    } else {
+                        out.push_str(&format!("{indent}}} else if ({pos_guard}{sw}) {{\n"));
+                    }
+                    emit_node(
+                        out,
+                        bcur,
+                        depth + branch_lits.len(),
+                        &next_pos,
+                        true,
+                        false,
+                        &format!("{indent}  "),
+                        params,
+                        deferred_slices,
+                        emit_leaf,
+                    );
+                }
+                out.push_str(&format!("{indent}}}\n"));
+                return;
+            }
             let prefix = format!("{}/", lits.join("/"));
             let len = prefix.encode_utf16().count();
             let next_pos = add_offset_expr(pos_expr, len);
