@@ -316,6 +316,64 @@ function __pyris_query_val(url, qs, key) {
 }
 "#);
     }
+    if f.needs_query_all_helper {
+        out.push_str(r#"
+function __pyris_query_all(url, qs) {
+  if (qs === -1) return {};
+  const out = {};
+  const len = url.length;
+  let pos = qs + 1;
+  while (pos <= len) {
+    let amp = url.indexOf("&", pos);
+    if (amp === -1) amp = len;
+    if (amp > pos) {
+      const eq = url.indexOf("=", pos);
+      let rawK, rawV;
+      if (eq !== -1 && eq < amp) {
+        rawK = url.slice(pos, eq);
+        rawV = url.slice(eq + 1, amp);
+      } else {
+        rawK = url.slice(pos, amp);
+        rawV = "";
+      }
+      let k = rawK;
+      if (rawK.indexOf("%") !== -1 || rawK.indexOf("+") !== -1) {
+        try { k = decodeURIComponent(rawK.replace(/\+/g, " ")); } catch {}
+      }
+      if (!Object.prototype.hasOwnProperty.call(out, k)) {
+        let v = rawV;
+        if (rawV.indexOf("%") !== -1 || rawV.indexOf("+") !== -1) {
+          try { v = decodeURIComponent(rawV.replace(/\+/g, " ")); } catch {}
+        }
+        out[k] = v;
+      }
+    }
+    pos = amp + 1;
+  }
+  return out;
+}
+"#);
+    }
+    if f.needs_parse_body_helper {
+        out.push_str(r#"
+async function __pyris_parse_body(req) {
+  const ct = req.headers.get("content-type") || "";
+  const out = {};
+  if (ct.includes("multipart/form-data") || ct.includes("application/x-www-form-urlencoded")) {
+    const fd = await req.formData();
+    fd.forEach((value, key) => {
+      if (key in out) {
+        if (Array.isArray(out[key])) out[key].push(value);
+        else out[key] = [out[key], value];
+      } else {
+        out[key] = value;
+      }
+    });
+  }
+  return out;
+}
+"#);
+    }
     if f.needs_query_obj_helper {
         out.push_str(r#"
 function __pyris_query_obj(url, qs) {

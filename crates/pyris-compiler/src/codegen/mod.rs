@@ -233,6 +233,8 @@ pub fn generate_esm(app: &AppIR) -> String {
         has_dyn_fallback || fetch_buf.contains("__pyris_query_obj(");
     features.needs_query_helper = fetch_buf.contains("__pyris_query(");
     features.needs_queries_helper = fetch_buf.contains("__pyris_queries(");
+    features.needs_query_all_helper = fetch_buf.contains("__pyris_query_all(");
+    features.needs_parse_body_helper = fetch_buf.contains("__pyris_parse_body(");
     features.needs_cookie_helper = fetch_buf.contains("__pyris_get_cookie(");
     features.needs_cookie_obj_helper = fetch_buf.contains("__pyris_cookies_obj(");
     features.needs_jstr_dec = fetch_buf.contains("__pyris_jstr_dec(");

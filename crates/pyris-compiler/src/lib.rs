@@ -2354,4 +2354,54 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round49_zero_context_parse_body_query_all_header_all_and_get_cookie_all() {
+        let src = r#"
+import { Hono } from "hono";
+import { getCookie } from "hono/cookie";
+
+const app = new Hono();
+
+app.post("/form", async (c) => {
+  const body = await c.req.parseBody();
+  return c.json({ user: body.user, role: body.role });
+});
+
+app.get("/inspect", (c) => {
+  const q = c.req.query();
+  const h = c.req.header();
+  const ck = getCookie(c);
+  return c.json({ q, h, ck });
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r49.ts", &CompileOptions::default()).unwrap();
+        // 1. Entire app compiles Zero-Context (no __PyrisContext / __PyrisRequest) and prunes hono/cookie import
+        assert!(
+            !out.code.contains("class __PyrisContext")
+                && !out.code.contains("class __PyrisRequest")
+                && !out.code.contains("hono/cookie"),
+            "expected 100% zero-context compilation and cookie import pruning:\n{}",
+            out.code
+        );
+        // 2. `c.req.parseBody()` lowers to `__pyris_parse_body(request)`
+        assert!(
+            out.code.contains("async function __pyris_parse_body(")
+                && out.code.contains("await __pyris_parse_body(request)"),
+            "expected __pyris_parse_body helper and call:\n{}",
+            out.code
+        );
+        // 3. `c.req.query()` -> `__pyris_query_all`, `c.req.header()` -> `Object.fromEntries(request.headers)`, `getCookie(c)` -> `__pyris_cookies_obj(request)`
+        assert!(
+            out.code.contains("function __pyris_query_all(")
+                && out.code.contains("__pyris_query_all(__url, __queryStart)")
+                && out.code.contains("Object.fromEntries(request.headers)")
+                && out.code.contains("function __pyris_cookies_obj(")
+                && out.code.contains("__pyris_cookies_obj(request)"),
+            "expected zero-context query()/header()/getCookie(c) lowering:\n{}",
+            out.code
+        );
+    }
 }

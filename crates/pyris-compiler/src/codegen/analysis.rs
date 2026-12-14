@@ -56,6 +56,8 @@ pub(super) struct RuntimeFeatures {
     pub(super) inline_char_classes: HashSet<InlineCharClass>,
     pub(super) needs_query_helper: bool,
     pub(super) needs_queries_helper: bool,
+    pub(super) needs_query_all_helper: bool,
+    pub(super) needs_parse_body_helper: bool,
     pub(super) needs_query_val_helper: bool,
     pub(super) needs_query_obj_helper: bool,
     pub(super) needs_cookie_helper: bool,
@@ -104,6 +106,8 @@ impl RuntimeFeatures {
             inline_char_classes: HashSet::new(),
             needs_query_helper: true,
             needs_queries_helper: false,
+            needs_query_all_helper: false,
+            needs_parse_body_helper: false,
             needs_query_val_helper: false,
             needs_query_obj_helper: false,
             needs_cookie_helper: false,
@@ -387,6 +391,8 @@ pub(super) fn analyze_runtime_features(
     let mut needs_hmap = false;
     let mut needs_query_helper = false;
     let mut needs_queries_helper = false;
+    let mut needs_query_all_helper = false;
+    let mut needs_parse_body_helper = false;
     let mut needs_query_obj_helper = false;
     let mut needs_cookie_helper = false;
     let mut needs_cookie_obj_helper = false;
@@ -586,8 +592,17 @@ pub(super) fn analyze_runtime_features(
             if all_expr.contains("__pyris_queries(") {
                 needs_queries_helper = true;
             }
+            if all_expr.contains("__pyris_query_all(") {
+                needs_query_all_helper = true;
+            }
+            if all_expr.contains("__pyris_parse_body(") {
+                needs_parse_body_helper = true;
+            }
             if all_expr.contains("__pyris_get_cookie(") {
                 needs_cookie_helper = true;
+            }
+            if all_expr.contains("__pyris_cookies_obj(") {
+                needs_cookie_obj_helper = true;
             }
             if static_mws.iter().any(|m| {
                 m.z_validators.iter().any(|z| z.target == "query")
@@ -753,6 +768,8 @@ pub(super) fn analyze_runtime_features(
             inline_char_classes,
             needs_query_helper,
             needs_queries_helper,
+            needs_query_all_helper,
+            needs_parse_body_helper,
             needs_query_val_helper: false,
             needs_query_obj_helper,
             needs_cookie_helper,
@@ -781,6 +798,8 @@ pub(super) fn analyze_runtime_features(
         full.needs_hmap = needs_hmap;
         full.needs_query_helper = needs_query_helper;
         full.needs_queries_helper = needs_queries_helper;
+        full.needs_query_all_helper = needs_query_all_helper;
+        full.needs_parse_body_helper = needs_parse_body_helper;
         full.needs_query_obj_helper = needs_query_obj_helper;
         full.needs_cookie_helper = needs_cookie_helper;
         full.needs_cookie_obj_helper = needs_cookie_obj_helper;
@@ -858,6 +877,8 @@ pub(super) fn analyze_runtime_features(
         inline_char_classes,
         needs_query_helper,
         needs_queries_helper,
+        needs_query_all_helper,
+        needs_parse_body_helper,
         needs_query_val_helper: false,
         needs_query_obj_helper,
         needs_cookie_helper,

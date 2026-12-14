@@ -2280,6 +2280,17 @@ fn collect_ctx_replacements(
                     .official_mw
                     .is_some_and(|m| m.cookie_get.contains(fn_id.name.as_str()))
                 {
+                    if call.arguments.len() == 1
+                        && matches!(call.arguments[0].as_expression(), Some(Expression::Identifier(id)) if id.name.as_str() == c_name)
+                    {
+                        let sp = call.span();
+                        out.push((
+                            sp.start as usize,
+                            sp.end as usize,
+                            "__pyris_cookies_obj(request)".to_string(),
+                        ));
+                        return true;
+                    }
                     if (call.arguments.len() == 2 || call.arguments.len() == 3)
                         && matches!(call.arguments[0].as_expression(), Some(Expression::Identifier(id)) if id.name.as_str() == c_name)
                     {
@@ -2417,7 +2428,7 @@ fn collect_ctx_replacements(
                     }
                 } else if matches!(
                     prop_name,
-                    "json" | "text" | "arrayBuffer" | "blob" | "formData"
+                    "json" | "text" | "arrayBuffer" | "blob" | "formData" | "parseBody"
                 ) && call.arguments.is_empty()
                 {
                     let is_c_req = matches!(
@@ -2429,11 +2440,31 @@ fn collect_ctx_replacements(
                     if is_c_req {
                         *has_user_call = true;
                         let sp = call.span();
-                        out.push((
-                            sp.start as usize,
-                            sp.end as usize,
-                            format!("request.{prop_name}()"),
-                        ));
+                        let rep = if prop_name == "parseBody" {
+                            "__pyris_parse_body(request)".to_string()
+                        } else {
+                            format!("request.{prop_name}()")
+                        };
+                        out.push((sp.start as usize, sp.end as usize, rep));
+                        return true;
+                    }
+                } else if (prop_name == "header" || prop_name == "query")
+                    && call.arguments.is_empty()
+                {
+                    let is_c_req = matches!(
+                        &mem.object,
+                        Expression::StaticMemberExpression(inner)
+                            if inner.property.name.as_str() == "req"
+                                && matches!(&inner.object, Expression::Identifier(id) if id.name.as_str() == c_name)
+                    );
+                    if is_c_req {
+                        let rep = if prop_name == "header" {
+                            "Object.fromEntries(request.headers)".to_string()
+                        } else {
+                            "__pyris_query_all(__url, __queryStart)".to_string()
+                        };
+                        let sp = call.span();
+                        out.push((sp.start as usize, sp.end as usize, rep));
                         return true;
                     }
                 } else if (prop_name == "header" || prop_name == "query" || prop_name == "queries")

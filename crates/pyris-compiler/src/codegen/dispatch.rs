@@ -2042,6 +2042,7 @@ pub(super) fn emit_fetch_function(
     if features.needs_query_helper
         || features.needs_query_obj_helper
         || features.needs_queries_helper
+        || features.needs_query_all_helper
     {
         out.push_str("  const __queryStart = __pathStart === -1 ? -1 : __url.indexOf(\"?\", __pathStart);\n");
         out.push_str(&format!(
