@@ -470,10 +470,17 @@ pub(super) fn finalize_chunks(
                     is_async = true;
                 }
                 has_string_prefix = true;
-                parts.push(format!(
-                    "(({cond}) ? ({}) : ({}))",
-                    cons_html.js_expr, alt_html.js_expr
-                ));
+                let cons_js = if is_simple_atomic_js_expr(&cons_html.js_expr) {
+                    cons_html.js_expr
+                } else {
+                    format!("({})", cons_html.js_expr)
+                };
+                let alt_js = if is_simple_atomic_js_expr(&alt_html.js_expr) {
+                    alt_html.js_expr
+                } else {
+                    format!("({})", alt_html.js_expr)
+                };
+                parts.push(format!("(({cond}) ? {cons_js} : {alt_js})"));
             }
         }
     }

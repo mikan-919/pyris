@@ -660,10 +660,17 @@ fn inline_fast_decode_calls(src: &str) -> String {
                 && arg.len() > 3
                 && arg[3..].bytes().all(|b| b.is_ascii_digit())
             {
-                out.push_str(&format!(
-                    "({arg}.indexOf(\"%\") === -1 ? {arg} : __pyris_decode({arg}))"
-                ));
-                rest = &after[close + 1..];
+                let after_close = &after[close + 1..];
+                if out.ends_with('(') && after_close.starts_with(')') {
+                    out.push_str(&format!(
+                        "{arg}.indexOf(\"%\") === -1 ? {arg} : __pyris_decode({arg})"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "({arg}.indexOf(\"%\") === -1 ? {arg} : __pyris_decode({arg}))"
+                    ));
+                }
+                rest = after_close;
                 continue;
             }
         }

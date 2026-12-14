@@ -2828,4 +2828,49 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round58_all_optional_fast_json_jcat_decode_double_parens_and_jsx_cond_parens() {
+        let src = r#"
+import { Hono } from "hono";
+
+const Panel = ({ title, role }: { title: string; role: string }) => (
+  <section>
+    <h2>{title.toUpperCase()}</h2>
+    {role === "admin" ? <span>ADMIN</span> : <p>no</p>}
+  </section>
+);
+
+const app = new Hono();
+app.get("/search", (c) => c.json({ q: c.req.query("q"), tag: c.req.query("tag") }));
+app.get("/panel/:title/:role", (c) =>
+  c.html(<Panel title={c.req.param("title")} role={c.req.param("role")} />)
+);
+
+export default app;
+"#;
+        let out = compile_source(src, "r58.tsx", &CompileOptions::default()).unwrap();
+        // 1. All-optional JSON object compiles via __pyris_jcat + __pyris_jkv without JSON.stringify({ ... })
+        assert!(
+            out.code.contains("function __pyris_jcat(a, b)")
+                && out.code.contains("__pyris_jcat(__pyris_jkv(")
+                && !out.code.contains("JSON.stringify({"),
+            "expected all-optional JSON object to compile with __pyris_jcat:\n{}",
+            out.code
+        );
+        // 2. No double-wrapped `((__sN.indexOf("%") === -1 ? ...))` around fast decode
+        assert!(
+            out.code.contains("__pyris_hesc((__s1.indexOf(\"%\") === -1 ? __s1 : __pyris_decode(__s1)).toUpperCase())")
+                && !out.code.contains("((__s1.indexOf(\"%\") === -1 ? __s1 : __pyris_decode(__s1)))"),
+            "expected double parens around fast decode to be elided:\n{}",
+            out.code
+        );
+        // 3. Conditional JSX static string branches omit redundant `("...")` parens
+        assert!(
+            out.code.contains("? \"<span>ADMIN</span>\" : \"<p>no</p>\"")
+                && !out.code.contains(": (\"<p>no</p>\")"),
+            "expected JSX conditional string branches to omit redundant parens:\n{}",
+            out.code
+        );
+    }
 }

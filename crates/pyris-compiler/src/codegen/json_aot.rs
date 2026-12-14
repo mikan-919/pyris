@@ -632,7 +632,36 @@ pub(super) fn try_compile_fast_json_template(
                                 .is_some()
                             });
                             if !has_guaranteed_after {
-                                return None;
+                                // Round 58: All properties in this object are optional (none guaranteed).
+                                // Combine them with `__pyris_jcat(a, b)` = `a && b ? a + "," + b : a || b`
+                                // for zero-object-allocation Fast JSON without JSON.stringify({ ... }).
+                                if i != 0 {
+                                    return None;
+                                }
+                                let mut opt_parts: Vec<String> = Vec::with_capacity(total_props);
+                                for prop in &obj.properties {
+                                    let ObjectPropertyKind::ObjectProperty(op) = prop else {
+                                        return None;
+                                    };
+                                    let ok = match &op.key {
+                                        PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                                        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => s.value.as_str()?,
+                                        _ => return None,
+                                    };
+                                    let ospan = op.value.span();
+                                    let osrc = &wrapped[ospan.start as usize..ospan.end as usize];
+                                    let ok_prefix = format!("{ok:?}:");
+                                    opt_parts.push(format!("__pyris_jkv({ok_prefix:?}, {osrc}, \"\")"));
+                                }
+                                let mut acc = opt_parts[0].clone();
+                                for part in &opt_parts[1..] {
+                                    acc = format!("__pyris_jcat({acc}, {part})");
+                                }
+                                chunks.push(Chunk::Lit(std::mem::take(cur_lit)));
+                                chunks.push(Chunk::Dyn(acc));
+                                *has_dyn = true;
+                                cur_lit.push('}');
+                                return Some(());
                             }
                             chunks.push(Chunk::Lit(std::mem::take(cur_lit)));
                             chunks.push(Chunk::Dyn(format!(

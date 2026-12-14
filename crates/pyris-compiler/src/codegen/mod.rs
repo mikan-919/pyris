@@ -222,6 +222,11 @@ pub fn generate_esm(app: &AppIR) -> String {
         features.needs_jkv = true;
         features.needs_jstr = true;
     }
+    if fetch_buf.contains("__pyris_jcat(") {
+        features.needs_jcat = true;
+        features.needs_jkv = true;
+        features.needs_jstr = true;
+    }
     if fetch_buf.contains("__JSON_200") {
         features.needs_json_const = true;
     }
@@ -240,7 +245,8 @@ pub fn generate_esm(app: &AppIR) -> String {
     features.needs_cookie_obj_helper = fetch_buf.contains("__pyris_cookies_obj(");
     features.needs_jstr_dec = fetch_buf.contains("__pyris_jstr_dec(");
     features.needs_jnum = fetch_buf.contains("__pyris_jnum(");
-    features.needs_jkv = fetch_buf.contains("__pyris_jkv(") || features.needs_jkv_t;
+    features.needs_jkv =
+        fetch_buf.contains("__pyris_jkv(") || features.needs_jkv_t || features.needs_jcat;
     features.needs_jstr =
         fetch_buf.contains("__pyris_jstr(") || features.needs_jstr_n || features.needs_jkv;
     features.needs_hesc_dec = fetch_buf.contains("__pyris_hesc_dec(");

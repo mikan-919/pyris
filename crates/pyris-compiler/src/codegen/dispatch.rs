@@ -3179,17 +3179,15 @@ pub(super) fn emit_fetch_function(
                         "    return __nfMws === null ? new Response(\"404 Not Found\", __NOT_FOUND_404) : __pyris_compose_head(__nfMws, new __PyrisContext(request, pathname, env, executionCtx){nf_head_suffix});\n"
                     ));
                 }
+            } else if always_non_null {
+                out.push_str(&format!(
+                    "    return __pyris_compose_head(__nfMws, new __PyrisContext(request, pathname, env, executionCtx){nf_head_suffix});\n"
+                ));
             } else {
                 out.push_str("    const __nfC = new __PyrisContext(request, pathname, env, executionCtx);\n");
-                if always_non_null {
-                    out.push_str(&format!(
-                        "    return __pyris_compose_head(__nfMws, __nfC{nf_head_suffix});\n"
-                    ));
-                } else {
-                    out.push_str(&format!(
-                        "    return __nfMws === null ? __pyris_not_found(__nfC) : __pyris_compose_head(__nfMws, __nfC{nf_head_suffix});\n"
-                    ));
-                }
+                out.push_str(&format!(
+                    "    return __nfMws === null ? __pyris_not_found(__nfC) : __pyris_compose_head(__nfMws, __nfC{nf_head_suffix});\n"
+                ));
             }
         }
     }
