@@ -429,8 +429,12 @@ fn compile_jsx_call(
                     ComponentStmt::Const { name, init_expr } => {
                         let resolved_init =
                             resolve_expr_str_with_env(init_expr, &comp_env, comp.is_async)?;
-                        stmt_parts.push(format!("const {name} = {resolved_init};"));
-                        comp_env.remove(name);
+                        if let Some(folded) = try_fold_const_ascii_string_expr(&resolved_init) {
+                            comp_env.insert(name.clone(), BoundProp::Expr(folded));
+                        } else {
+                            stmt_parts.push(format!("const {name} = {resolved_init};"));
+                            comp_env.remove(name);
+                        }
                     }
                     ComponentStmt::AwaitExpr(expr_src) => {
                         let resolved_expr =
@@ -494,6 +498,11 @@ fn compile_jsx_call(
             );
             visiting.remove(comp_name);
             res?;
+            if stmt_parts.is_empty() && !any_async {
+                chunks.extend(inner_chunks);
+                inlined_components.insert(comp_name.to_string());
+                return Some(());
+            }
             let inner_compiled = finalize_chunks(inner_chunks, HashSet::new());
             let stmts = stmt_parts.join(" ");
             if any_async || inner_compiled.is_async {
@@ -1225,4 +1234,53 @@ fn compile_dynamic_child_str(
         }
     }
     chunks.push(HtmlChunk::DynamicChild(expr_src.to_string()));
+}
+
+/// Fold pure ASCII string literals and zero-arg pure string methods
+/// (`.toUpperCase()`, `.toLowerCase()`, `.trim()`, `.trimStart()`, `.trimEnd()`, `.toString()`)
+/// at compile time so `const` bindings in JSX components can be propagated without an IIFE.
+fn try_fold_const_ascii_string_expr(expr_src: &str) -> Option<String> {
+    let wrapped = format!("({expr_src});");
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return None;
+    }
+    let Statement::ExpressionStatement(es) = &parsed.program.body[0] else {
+        return None;
+    };
+    let mut e = &es.expression;
+    while let Expression::ParenthesizedExpression(p) = e {
+        e = &p.expression;
+    }
+    match e {
+        Expression::StringLiteral(s) => Some(format!("{:?}", s.value.as_str()?)),
+        Expression::CallExpression(call) if call.arguments.is_empty() => {
+            let Expression::StaticMemberExpression(mem) = &call.callee else {
+                return None;
+            };
+            let mut obj = &mem.object;
+            while let Expression::ParenthesizedExpression(p) = obj {
+                obj = &p.expression;
+            }
+            let Expression::StringLiteral(s) = obj else {
+                return None;
+            };
+            let raw = s.value.as_str()?;
+            if !raw.is_ascii() {
+                return None;
+            }
+            let folded = match mem.property.name.as_str() {
+                "toUpperCase" => raw.to_ascii_uppercase(),
+                "toLowerCase" => raw.to_ascii_lowercase(),
+                "trim" => raw.trim().to_string(),
+                "trimStart" => raw.trim_start().to_string(),
+                "trimEnd" => raw.trim_end().to_string(),
+                "toString" => raw.to_string(),
+                _ => return None,
+            };
+            Some(format!("{folded:?}"))
+        }
+        _ => None,
+    }
 }

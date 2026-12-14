@@ -744,7 +744,7 @@ export default app;
         assert!(!out.code.contains("hono/jsx/jsx-runtime"), "code:\n{}", out.code);
         assert!(!out.code.contains("class __PyrisContext"), "code:\n{}", out.code);
         assert!(out.code.contains("const heading ="), "code:\n{}", out.code);
-        assert!(out.code.contains("const upper ="), "code:\n{}", out.code);
+        assert!(out.code.contains("<span class=\\\"badge\\\">BETA</span>"), "code:\n{}", out.code);
         assert!(out.code.contains("await (async () =>"), "code:\n{}", out.code);
         // Round 15: Dependency tracking includes barrel + transitive JSX files
         let dep_names: Vec<String> = out
@@ -2188,6 +2188,59 @@ export default app;
         assert!(
             out.code.contains("(__s1.indexOf(\"%\") === -1 ? __s1 : __pyris_decode(__s1))"),
             "expected zValidator(\"param\") to inline fast indexOf(\"%\") decode:\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn round46_cors_list_omitted_hdrs_pool_zod_const_elision_compound_safe_raw_and_jsx_const_fold() {
+        let src = r#"
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+import { zValidator } from "@hono/zod-validator";
+import { z } from "zod";
+
+const SearchSchema = z.object({ q: z.string() });
+const Tag = ({ label }: { label: string }) => {
+  const normalized = label.toUpperCase();
+  return <span class="tag">{normalized}</span>;
+};
+
+const app = new Hono();
+app.use("/cors-multi/*", cors({ origin: ["https://a.example", "https://b.example"], allowMethods: ["GET", "POST"] }));
+app.get("/cors-multi/data", (c) => c.json({ ok: true }));
+app.get("/z/search", zValidator("query", SearchSchema), (c) => c.json(c.req.valid("query")));
+app.get("/items/item-:id{[0-9]+}", (c) => c.json({ itemId: Number(c.req.param("id")) }));
+app.get("/tag", (c) => c.html(<div><Tag label="aot" /></div>));
+
+export default app;
+"#;
+        let out = compile_source(src, "r46.tsx", &CompileOptions::default()).unwrap();
+        // 1. Omitted `allowHeaders` CORS `Origin::List` (<= 4) pre-interns `__HDR` on `!__rh` fast path
+        assert!(
+            out.code.contains("if (!__rh) return new Response(null, __co === \"https://a.example\" ? __HDR_"),
+            "expected omitted-allowHeaders CorsOrigin::List !__rh fast path to use pre-interned __HDR pool:\n{}",
+            out.code
+        );
+        // 2. `@hono/zod-validator("query")` emits `const __pyris_valid_query = __zv_res0.data;` without `let ...; { ... }`
+        assert!(
+            out.code.contains("const __pyris_valid_query = __zv_res0.data;")
+                && !out.code.contains("let __pyris_valid_query;"),
+            "expected zValidator(\"query\") to elide let/block wrapper:\n{}",
+            out.code
+        );
+        // 3. Constrained compound param `/items/item-:id{[0-9]+}` propagates `safe_raw` and skips `__pyris_decode`
+        assert!(
+            out.code.contains("Number(__cm_1_0[1])")
+                && !out.code.contains("__pyris_decode(__cm_1_0[1])"),
+            "expected constrained compound param to skip __pyris_decode:\n{}",
+            out.code
+        );
+        // 4. JSX component `const normalized = label.toUpperCase()` folds `"aot"` -> `"AOT"` and elides IIFE
+        assert!(
+            out.code.contains("\"<div><span class=\\\"tag\\\">AOT</span></div>\"")
+                && !out.code.contains("toUpperCase"),
+            "expected JSX const ASCII string method to fold into static HTML without IIFE:\n{}",
             out.code
         );
     }

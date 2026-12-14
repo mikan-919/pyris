@@ -864,12 +864,20 @@ fn route_dummy_params(route: &RouteEntry) -> Vec<TrieParam> {
                     safe_raw,
                 });
             }
-            PathSegment::Compound { param_names, .. } => {
-                for name in param_names {
+            PathSegment::Compound {
+                param_names,
+                param_regexes,
+                ..
+            } => {
+                for (idx, name) in param_names.iter().enumerate() {
+                    let safe_raw = param_regexes
+                        .get(idx)
+                        .and_then(|r| r.as_deref())
+                        .is_some_and(is_safe_raw_regex);
                     out.push(TrieParam {
                         name: name.clone(),
                         expr: "__s".to_string(),
-                        safe_raw: false,
+                        safe_raw,
                     });
                 }
             }

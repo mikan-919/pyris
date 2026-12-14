@@ -100,6 +100,7 @@ pub struct ParamBranch {
 #[derive(Debug, Clone)]
 pub struct CompoundBranch {
     pub param_names: Vec<String>,
+    pub param_safe_raw: Vec<bool>,
     pub regex_idx: usize,
     pub child: TrieNode,
 }
@@ -174,8 +175,16 @@ impl TrieNode {
                     self.insert(&segments[1..], route, regex_map);
                 }
             }
-            PathSegment::Compound { regex, param_names } => {
+            PathSegment::Compound {
+                regex,
+                param_names,
+                param_regexes,
+            } => {
                 let regex_idx = regex_map[regex];
+                let param_safe_raw: Vec<bool> = param_regexes
+                    .iter()
+                    .map(|r| r.as_deref().is_some_and(is_safe_raw_regex))
+                    .collect();
                 if let Some(existing) = self
                     .compound_children
                     .iter_mut()
@@ -187,6 +196,7 @@ impl TrieNode {
                     child.insert(&segments[1..], route, regex_map);
                     self.compound_children.push(CompoundBranch {
                         param_names: param_names.clone(),
+                        param_safe_raw,
                         regex_idx,
                         child,
                     });
@@ -658,7 +668,7 @@ fn emit_node(
                     params.push(TrieParam {
                         name: pname.clone(),
                         expr: format!("{match_var}[{}]", p_i + 1),
-                        safe_raw: false,
+                        safe_raw: branch.param_safe_raw.get(p_i).copied().unwrap_or(false),
                     });
                 }
                 emit_leaf_with_deferred(
@@ -944,7 +954,7 @@ fn emit_node(
                 params.push(TrieParam {
                     name: pname.clone(),
                     expr: format!("{match_var}[{}]", p_i + 1),
-                    safe_raw: false,
+                    safe_raw: branch.param_safe_raw.get(p_i).copied().unwrap_or(false),
                 });
             }
             emit_node(

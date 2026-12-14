@@ -149,8 +149,22 @@ fn emit_cors_preflight_return(
                 .map(|s| format!("__co === {s:?}"))
                 .collect::<Vec<_>>()
                 .join(" || ");
+            let no_rh_branch = if list.len() <= 4 {
+                let mut chain = hdr_no;
+                for s in list.iter().rev() {
+                    let mut h_yes = base.clone();
+                    h_yes.insert("access-control-allow-origin".to_string(), s.clone());
+                    let hdr_yes = header_pool.intern(204, h_yes);
+                    chain = format!("__co === {s:?} ? {hdr_yes} : {chain}");
+                }
+                format!("if (!__rh) return new Response(null, {chain});")
+            } else {
+                format!(
+                    "if (!__rh) {{ if (!({cond})) return new Response(null, {hdr_no}); const __ch = new Headers({hdr_no}.headers); __ch.set(\"access-control-allow-origin\", __co); return new Response(null, {{ status: 204, headers: __ch }}); }}"
+                )
+            };
             return format!(
-                "{{ const __rh = request.headers.get(\"access-control-request-headers\"); const __co = request.headers.get(\"origin\"); if (!__rh) {{ if (!({cond})) return new Response(null, {hdr_no}); const __ch = new Headers({hdr_no}.headers); __ch.set(\"access-control-allow-origin\", __co); return new Response(null, {{ status: 204, headers: __ch }}); }} const __ch = new Headers({hdr_rh}.headers); if ({cond}) __ch.set(\"access-control-allow-origin\", __co); __ch.set(\"access-control-allow-headers\", {rh_val_expr}); return new Response(null, {{ status: 204, headers: __ch }}); }}"
+                "{{ const __rh = request.headers.get(\"access-control-request-headers\"); const __co = request.headers.get(\"origin\"); {no_rh_branch} const __ch = new Headers({hdr_rh}.headers); if ({cond}) __ch.set(\"access-control-allow-origin\", __co); __ch.set(\"access-control-allow-headers\", {rh_val_expr}); return new Response(null, {{ status: 204, headers: __ch }}); }}"
             );
         }
     }
@@ -1577,6 +1591,28 @@ fn emit_inlined_response_with_mws(
             }
             let json_hdr = header_pool.intern(400, h_json);
             let schema = &zv.schema_expr;
+            let unique_target = mws
+                .iter()
+                .flat_map(|m| {
+                    m.z_validators
+                        .iter()
+                        .map(|z| z.target.as_str())
+                        .chain(m.hono_validators.iter().map(|h| h.target.as_str()))
+                })
+                .filter(|t| *t == zv.target.as_str())
+                .count()
+                == 1;
+            let emit_zv_simple = |target_name: &str, input_expr: String| -> String {
+                if unique_target {
+                    format!(
+                        "const __zv_res{mw_idx} = await ({schema}).safeParseAsync({input_expr}); if (!__zv_res{mw_idx}.success) return new Response(JSON.stringify(__zv_res{mw_idx}), {json_hdr}); const __pyris_valid_{target_name} = __zv_res{mw_idx}.data;"
+                    )
+                } else {
+                    format!(
+                        "let __pyris_valid_{target_name}; {{ const __zv_res = await ({schema}).safeParseAsync({input_expr}); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), {json_hdr}); __pyris_valid_{target_name} = __zv_res.data; }}"
+                    )
+                }
+            };
             match zv.target.as_str() {
                 "json" => {
                     let mut h_bad = BTreeMap::new();
@@ -1599,8 +1635,9 @@ fn emit_inlined_response_with_mws(
                     ));
                 }
                 "query" => {
-                    async_guards.push(format!(
-                        "let __pyris_valid_query; {{ const __zv_res = await ({schema}).safeParseAsync(__pyris_query_obj(__url, __queryStart)); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), {json_hdr}); __pyris_valid_query = __zv_res.data; }}"
+                    async_guards.push(emit_zv_simple(
+                        "query",
+                        "__pyris_query_obj(__url, __queryStart)".to_string(),
                     ));
                 }
                 "param" => {
@@ -1614,18 +1651,18 @@ fn emit_inlined_response_with_mws(
                     }
                     fields.reverse();
                     let param_obj = format!("{{ {} }}", fields.join(", "));
-                    async_guards.push(format!(
-                        "let __pyris_valid_param; {{ const __zv_res = await ({schema}).safeParseAsync({param_obj}); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), {json_hdr}); __pyris_valid_param = __zv_res.data; }}"
-                    ));
+                    async_guards.push(emit_zv_simple("param", param_obj));
                 }
                 "header" => {
-                    async_guards.push(format!(
-                        "let __pyris_valid_header; {{ const __zv_res = await ({schema}).safeParseAsync(Object.fromEntries(request.headers)); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), {json_hdr}); __pyris_valid_header = __zv_res.data; }}"
+                    async_guards.push(emit_zv_simple(
+                        "header",
+                        "Object.fromEntries(request.headers)".to_string(),
                     ));
                 }
                 "cookie" => {
-                    async_guards.push(format!(
-                        "let __pyris_valid_cookie; {{ const __zv_res = await ({schema}).safeParseAsync(__pyris_cookies_obj(request)); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), {json_hdr}); __pyris_valid_cookie = __zv_res.data; }}"
+                    async_guards.push(emit_zv_simple(
+                        "cookie",
+                        "__pyris_cookies_obj(request)".to_string(),
                     ));
                 }
                 _ => return false,

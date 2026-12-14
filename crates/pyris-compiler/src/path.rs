@@ -15,6 +15,7 @@ pub enum PathSegment {
     Compound {
         regex: String,
         param_names: Vec<String>,
+        param_regexes: Vec<Option<String>>,
     },
     /// Wildcard segment `*` matching remaining path segments.
     Wildcard,
@@ -216,6 +217,7 @@ fn parse_param_or_compound_segment(part: &str) -> Result<PathSegment, String> {
     let mut i = 0;
     let mut regex = String::new();
     let mut param_names = Vec::new();
+    let mut param_regexes = Vec::new();
 
     while i < bytes.len() {
         if bytes[i] == b':' {
@@ -252,10 +254,12 @@ fn parse_param_or_compound_segment(part: &str) -> Result<PathSegment, String> {
                 }
                 let re_body = &part[re_start..i];
                 i += 1; // skip '}'
+                param_regexes.push(Some(re_body.to_string()));
                 regex.push('(');
                 regex.push_str(re_body);
                 regex.push(')');
             } else {
+                param_regexes.push(None);
                 regex.push_str("([^/]+)");
             }
         } else {
@@ -271,7 +275,11 @@ fn parse_param_or_compound_segment(part: &str) -> Result<PathSegment, String> {
         }
     }
 
-    Ok(PathSegment::Compound { regex, param_names })
+    Ok(PathSegment::Compound {
+        regex,
+        param_names,
+        param_regexes,
+    })
 }
 
 fn parse_param_segment(rest: &str) -> Result<PathSegment, String> {
