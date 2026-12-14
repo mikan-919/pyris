@@ -2077,6 +2077,14 @@ fn inline_top_level_hmap_loops(body_expr: &mut String, preamble: &mut Vec<String
             "let {m_var} = {init_val}; for (let {i_var} = 0, {a_var} = {arr_src}, {n_var} = {a_var}.length; {i_var} < {n_var}; {i_var}++) {{ {bind_stmt}{append_stmt} }}"
         ));
         if !fused_prefix {
+            if let Some(before_paren) = seg.strip_suffix('(') {
+                if wrapped[end..end_limit].starts_with(')') {
+                    new_expr.push_str(before_paren);
+                    new_expr.push_str(&m_var);
+                    cursor = end + 1;
+                    continue;
+                }
+            }
             new_expr.push_str(seg);
             new_expr.push_str(&m_var);
             cursor = end;

@@ -875,8 +875,8 @@ export default app;
         // Early return `if` inside component IIFE
         assert!(out.code.contains("if (!status) return \"\";"), "code:\n{}", out.code);
         assert!(out.code.contains(r#"<span class=\"err\">FAIL</span>"#), "code:\n{}", out.code);
-        // Spread props single-eval binding & static override folding
-        assert!(out.code.contains("const __sp"), "code:\n{}", out.code);
+        // Spread props direct identifier lookup & static override folding
+        assert!(out.code.contains("props?.[\"status\"]"), "code:\n{}", out.code);
         assert!(out.code.contains(":pinned</span>"), "code:\n{}", out.code);
         // `.filter().map()` fused into single loop with NO `.filter(` call!
         assert!(!out.code.contains(".filter("), "code:\n{}", out.code);
@@ -2628,6 +2628,61 @@ export default app;
             out.code.contains("const __pyris_valid_param = { id:")
                 && !out.code.contains("const __pyris_valid_param = ({ id:"),
             "expected hono/validator object return_expr parens elided:\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn round54_mixed_ctx_err_helper_jsx_spread_alias_and_hmap_parens() {
+        let src = r#"
+import { Hono } from "hono";
+import { html } from "hono/html";
+
+const Badge = ({ status, label = "ok" }: { status?: string; label?: string }) => {
+  if (!status) return "";
+  return <span>{status}:{label}</span>;
+};
+
+const TAGS = [{ name: "a" }];
+const app = new Hono();
+
+// Forces __PyrisContext (c.req.routePath) while app.onError is NOT registered
+app.get("/ctx", (c) => c.text(c.req.routePath));
+app.post("/async", async (c) => {
+  const t = await c.req.text();
+  return c.text(t);
+});
+app.get("/badge", (c) => {
+  const props = { status: c.req.query("s") ?? "", label: c.req.query("l") };
+  return c.html(<Badge {...props} />);
+});
+app.get("/tpl/:slug", (c) => {
+  const slug = c.req.param("slug");
+  return c.html(html`<article><h1>${slug}</h1><ul>${TAGS.map((t) => html`<li>${t.name}</li>`)}</ul></article>`);
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r54.tsx", &CompileOptions::default()).unwrap();
+        // 1. Mixed-context app without custom onError uses __pyris_err(err) instead of allocating new __PyrisContext in catch
+        assert!(
+            out.code.contains("const __pyris_err = (err) =>")
+                && out.code.matches("return __pyris_err(err);").count() >= 2
+                && !out.code.contains("__pyris_on_error(err, new __PyrisContext("),
+            "expected mixed-context default error catches to use __pyris_err(err):\n{}",
+            out.code
+        );
+        // 2. JSX spread `<Badge {...props} />` reuses `props` directly without `const __sp0_0 = (props);`
+        assert!(
+            out.code.contains("const status = props?.[\"status\"];")
+                && !out.code.contains("const __sp0_0 = (props);"),
+            "expected simple spread identifier to skip __sp0_0 alias:\n{}",
+            out.code
+        );
+        // 3. Inlined __pyris_hmap loop strips redundant `(__m0)` parens
+        assert!(
+            out.code.contains("+ __m0 +") && !out.code.contains("+ (__m0) +"),
+            "expected inlined __pyris_hmap loop to strip redundant (__m0) parens:\n{}",
             out.code
         );
     }

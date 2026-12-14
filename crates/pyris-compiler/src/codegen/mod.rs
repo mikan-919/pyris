@@ -276,7 +276,9 @@ pub fn generate_esm(app: &AppIR) -> String {
         let needs_oe_fn = features.needs_single
             || features.needs_compose
             || features.needs_compose2
-            || (features.needs_fetch_try && can_inline_on_error(app, &jsx_ctx).is_none());
+            || (features.needs_fetch_try
+                && app.on_error.is_some()
+                && can_inline_on_error(app, &jsx_ctx).is_none());
         if needs_oe_fn {
             if let Some(oe) = &app.on_error {
                 out.push_str(&format!(

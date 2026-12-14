@@ -2193,7 +2193,7 @@ pub(super) fn emit_fetch_function(
         let mut s = String::new();
         emit_inlined_response_with_mws(&mut s, "", &oe_inlined, &[], &[], false, None, header_pool, "");
         s.trim().to_string()
-    } else if features.needs_context {
+    } else if features.needs_context && app.on_error.is_some() {
         "return __pyris_on_error(err, new __PyrisContext(request, pathname, env, executionCtx));"
             .to_string()
     } else {
@@ -3146,7 +3146,7 @@ pub(super) fn emit_fetch_function(
         out.push_str("  } catch (err) {\n");
         if let Some(oe_inlined) = can_inline_on_error(app, jsx_ctx) {
             emit_inlined_response_with_mws(out, "    ", &oe_inlined, &[], &[], false, None, header_pool, "");
-        } else if features.needs_context {
+        } else if features.needs_context && app.on_error.is_some() {
             out.push_str("    return __pyris_on_error(err, new __PyrisContext(request, pathname, env, executionCtx));\n");
         } else {
             out.push_str("    return __pyris_err(err);\n");

@@ -306,12 +306,35 @@ fn compile_jsx_call(
                 }
             } else {
                 // Round 17: Dynamic spread props (`<Comp {...props} />`) with single-eval spread bindings
+                // Round 54: Reuse simple non-shadowed identifier directly without `const __sp0_0 = (props);`
+                let mut bound_names: HashSet<&str> = HashSet::new();
+                match &comp.param {
+                    ComponentParam::None => {}
+                    ComponentParam::SingleIdent(p) => {
+                        bound_names.insert(p.as_str());
+                    }
+                    ComponentParam::Destructured(bindings) => {
+                        for (_, local_name, _) in bindings {
+                            bound_names.insert(local_name.as_str());
+                        }
+                    }
+                }
                 let mut spread_vars: Vec<(usize, String)> = Vec::new();
                 for (idx, item) in prop_items.iter().enumerate() {
                     if let PropItem::Spread(expr) = item {
-                        let var_name = format!("__sp{depth}_{}", spread_vars.len());
-                        stmt_parts.push(format!("const {var_name} = ({expr});"));
-                        spread_vars.push((idx, var_name));
+                        let trimmed = expr.trim();
+                        let is_simple_ident = !trimmed.is_empty()
+                            && !trimmed.as_bytes()[0].is_ascii_digit()
+                            && trimmed
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$');
+                        if is_simple_ident && !bound_names.contains(trimmed) {
+                            spread_vars.push((idx, trimmed.to_string()));
+                        } else {
+                            let var_name = format!("__sp{depth}_{}", spread_vars.len());
+                            stmt_parts.push(format!("const {var_name} = ({expr});"));
+                            spread_vars.push((idx, var_name));
+                        }
                     }
                 }
                 let last_spread_idx = spread_vars.last().map(|(i, _)| *i).unwrap_or(0);
