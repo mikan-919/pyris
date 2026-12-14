@@ -1845,4 +1845,50 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round40_leading_jkv_t_leaf_only_multi_param_compound_and_default_if() {
+        let src = r#"
+import { Hono } from "hono";
+
+const app = new Hono();
+
+app.post("/echo", async (c) => {
+  const body = await c.req.text();
+  return c.json({ token: c.req.header("x-token"), body });
+});
+
+app.get("/books/:id{[0-9]+}", (c) => c.text(`num-${c.req.param("id")}`));
+app.get("/books/:slug", (c) => c.text(`slug-${c.req.param("slug")}`));
+app.get("/files/:name.:ext", (c) => c.json({ name: c.req.param("name"), ext: c.req.param("ext") }));
+app.all("/any", (c) => c.text("any"));
+
+export default app;
+"#;
+        let out = compile_source(src, "r40.ts", &CompileOptions::default()).unwrap();
+        // 1. Leading unknown-type property before guaranteed property uses __pyris_jkv_t instead of JSON.stringify
+        assert!(
+            out.code.contains("function __pyris_jkv_t(k, v)")
+                && out.code.contains("__pyris_jkv_t(\"\\\"token\\\":\",")
+                && out.code.contains("\"\\\"body\\\":\" + __pyris_jstr(body) + \"}\"")
+                && !out.code.contains("JSON.stringify({"),
+            "expected leading maybe-undefined property to emit __pyris_jkv_t Fast-JSON:\n{}",
+            out.code
+        );
+        // 2. Multi-param & compound terminal-only nodes share a single slash-gated slice without __e1/__n1
+        assert!(
+            out.code.contains("if (7 < __plen && pathname.indexOf(\"/\", 7) === -1)")
+                && !out.code.contains("const __n1 =")
+                && !out.code.contains("const __e1 ="),
+            "expected leaf-only multi-param and compound trie nodes to skip __e1/__n1:\n{}",
+            out.code
+        );
+        // 3. `default:` block emits `if (pathname === ...)` instead of 1-case `switch (pathname)`
+        assert!(
+            out.code.contains("if (pathname === \"/any\")")
+                && !out.code.contains("default: {\n        switch (pathname)"),
+            "expected default method block with <=2 static routes to emit if instead of switch:\n{}",
+            out.code
+        );
+    }
 }

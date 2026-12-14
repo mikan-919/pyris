@@ -2090,28 +2090,51 @@ pub(super) fn emit_fetch_function(
         if !all_static.is_empty() || !all_dynamic.is_empty() {
             out.push_str("      default: {\n");
             if !all_static.is_empty() {
-                out.push_str("        switch (pathname) {\n");
-                for (path, entries) in &all_static {
-                    let chain = build_route_chain(app, entries);
-                    let rp = features.req_route_meta.then_some(path.as_str());
-                    out.push_str(&format!("          case {path:?}: "));
-                    emit_static_chain_return(
-                        out,
-                        &chain,
-                        false,
-                        false,
-                        None,
-                        features.needs_head_helper,
-                        handler_code_map,
-                        rp,
-                        header_pool,
-                        chain_pool,
-                        &official_mw,
-                        jsx_ctx,
-                        &async_catch,
-                    );
+                if all_static.len() <= 2 {
+                    for (path, entries) in &all_static {
+                        let chain = build_route_chain(app, entries);
+                        let rp = features.req_route_meta.then_some(path.as_str());
+                        out.push_str(&format!("        if (pathname === {path:?}) "));
+                        emit_static_chain_return(
+                            out,
+                            &chain,
+                            false,
+                            false,
+                            None,
+                            features.needs_head_helper,
+                            handler_code_map,
+                            rp,
+                            header_pool,
+                            chain_pool,
+                            &official_mw,
+                            jsx_ctx,
+                            &async_catch,
+                        );
+                    }
+                } else {
+                    out.push_str("        switch (pathname) {\n");
+                    for (path, entries) in &all_static {
+                        let chain = build_route_chain(app, entries);
+                        let rp = features.req_route_meta.then_some(path.as_str());
+                        out.push_str(&format!("          case {path:?}: "));
+                        emit_static_chain_return(
+                            out,
+                            &chain,
+                            false,
+                            false,
+                            None,
+                            features.needs_head_helper,
+                            handler_code_map,
+                            rp,
+                            header_pool,
+                            chain_pool,
+                            &official_mw,
+                            jsx_ctx,
+                            &async_catch,
+                        );
+                    }
+                    out.push_str("        }\n");
                 }
-                out.push_str("        }\n");
             }
             if !all_dynamic.is_empty() {
                 let mut all_root = TrieNode::default();

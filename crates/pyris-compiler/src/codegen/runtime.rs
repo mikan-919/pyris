@@ -78,6 +78,14 @@ function __pyris_jkv(k, v, sep) {
 }
 "#);
     }
+    if f.needs_jkv_t {
+        out.push_str(r#"
+function __pyris_jkv_t(k, v) {
+  const r = __pyris_jkv(k, v, "");
+  return r ? r + "," : "";
+}
+"#);
+    }
     if f.needs_hesc {
         out.push_str(r#"
 function __pyris_hesc_slow(s, i) {

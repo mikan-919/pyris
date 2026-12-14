@@ -609,20 +609,46 @@ pub(super) fn try_compile_fast_json_template(
                         cur_lit.truncate(saved_lit_len);
                         chunks.truncate(saved_chunks_len);
                         *has_dyn = saved_has_dyn;
-                        if !has_guaranteed_before && i + 1 < total_props {
-                            return None;
-                        }
                         let pspan = p.value.span();
                         let psrc = &wrapped[pspan.start as usize..pspan.end as usize];
                         let key_prefix = format!("{key:?}:");
-                        let sep = if has_guaranteed_before { "," } else { "" };
-                        chunks.push(Chunk::Lit(std::mem::take(cur_lit)));
-                        chunks.push(Chunk::Dyn(format!(
-                            "__pyris_jkv({key_prefix:?}, ({psrc}), {sep:?})"
-                        )));
-                        *has_dyn = true;
-                        if !has_guaranteed_before {
-                            has_maybe_empty_before = true;
+                        if !has_guaranteed_before && i + 1 < total_props {
+                            let has_guaranteed_after = obj.properties[i + 1..].iter().any(|next_prop| {
+                                let ObjectPropertyKind::ObjectProperty(np) = next_prop else {
+                                    return false;
+                                };
+                                let mut tmp_lit = String::new();
+                                let mut tmp_chunks = Vec::new();
+                                let mut tmp_dyn = false;
+                                emit_val(
+                                    &np.value,
+                                    wrapped,
+                                    safe_raw_vars,
+                                    known_string_vars,
+                                    &mut tmp_lit,
+                                    &mut tmp_chunks,
+                                    &mut tmp_dyn,
+                                )
+                                .is_some()
+                            });
+                            if !has_guaranteed_after {
+                                return None;
+                            }
+                            chunks.push(Chunk::Lit(std::mem::take(cur_lit)));
+                            chunks.push(Chunk::Dyn(format!(
+                                "__pyris_jkv_t({key_prefix:?}, ({psrc}))"
+                            )));
+                            *has_dyn = true;
+                        } else {
+                            let sep = if has_guaranteed_before { "," } else { "" };
+                            chunks.push(Chunk::Lit(std::mem::take(cur_lit)));
+                            chunks.push(Chunk::Dyn(format!(
+                                "__pyris_jkv({key_prefix:?}, ({psrc}), {sep:?})"
+                            )));
+                            *has_dyn = true;
+                            if !has_guaranteed_before {
+                                has_maybe_empty_before = true;
+                            }
                         }
                     }
                 }

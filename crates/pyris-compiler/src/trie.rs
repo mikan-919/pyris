@@ -469,16 +469,22 @@ fn emit_node(
         out.push_str(&format!("{indent}}}\n"));
     }
 
-    // Optimization 1: Leaf-only single param fast path.
-    // Avoids allocating sliced substrings when a trailing "/" exists, and skips redundant
-    // length > 0 & next_pos === -1 checks since pos < __plen && indexOf("/", pos) === -1 guarantees both.
+    // Optimization 1 & Round 40: Leaf-only param / compound fast path.
+    // When all dynamic children are terminal-only (no deeper segments or wildcards),
+    // gate once with `pos < __plen && indexOf("/", pos) === -1`, slice `__sN` once,
+    // and skip `__eN`, `__nN`, ternary slicing, and per-branch `if (__nN === -1)` checks.
     if node.static_children.is_empty()
-        && node.compound_children.is_empty()
-        && node.param_children.len() == 1
         && node.wildcard_routes.is_empty()
-        && node.param_children[0].child.is_terminal_only()
+        && (!node.compound_children.is_empty() || !node.param_children.is_empty())
+        && node
+            .compound_children
+            .iter()
+            .all(|b| b.child.is_terminal_only())
+        && node
+            .param_children
+            .iter()
+            .all(|b| b.child.is_terminal_only())
     {
-        let branch = &node.param_children[0];
         let seg_var = format!("__s{depth}");
         let guard = if depth == 0 {
             "__plen > 1".to_string()
@@ -492,38 +498,53 @@ fn emit_node(
             "{indent}if ({guard} && pathname.indexOf(\"/\", {pos_expr}) === -1) {{\n"
         ));
         let inner = format!("{indent}  ");
-        params.push(TrieParam {
-            name: branch.param_name.clone(),
-            expr: seg_var.clone(),
-            safe_raw: branch.constraint.is_safe_raw(),
-        });
-        match &branch.constraint {
-            ParamConstraint::None => {
-                // Optimization 16 & 42: Dead slice elimination & deferred parent slices at leaf
-                let mut leaf_buf = String::new();
-                emit_leaf_with_deferred(
-                    &mut leaf_buf,
-                    &inner,
-                    &branch.child.terminal_routes[0],
-                    params,
-                    deferred_slices,
-                    emit_leaf,
-                );
-                if leaf_buf.contains(&seg_var) {
-                    out.push_str(&format!(
-                        "{inner}const {seg_var} = pathname.slice({pos_expr});\n"
-                    ));
+
+        if node.compound_children.is_empty()
+            && node.param_children.len() == 1
+            && matches!(node.param_children[0].constraint, ParamConstraint::None)
+        {
+            // Optimization 16 & 42: Dead slice elimination & deferred parent slices at leaf
+            let branch = &node.param_children[0];
+            params.push(TrieParam {
+                name: branch.param_name.clone(),
+                expr: seg_var.clone(),
+                safe_raw: false,
+            });
+            let mut leaf_buf = String::new();
+            emit_leaf_with_deferred(
+                &mut leaf_buf,
+                &inner,
+                &branch.child.terminal_routes[0],
+                params,
+                deferred_slices,
+                emit_leaf,
+            );
+            if leaf_buf.contains(&seg_var) {
+                out.push_str(&format!(
+                    "{inner}const {seg_var} = pathname.slice({pos_expr});\n"
+                ));
+            }
+            out.push_str(&leaf_buf);
+            params.pop();
+        } else {
+            out.push_str(&format!(
+                "{inner}const {seg_var} = pathname.slice({pos_expr});\n"
+            ));
+            for (c_idx, branch) in node.compound_children.iter().enumerate() {
+                let match_var = format!("__cm_{depth}_{c_idx}");
+                out.push_str(&format!(
+                    "{inner}const {match_var} = __re_{}.exec({seg_var});\n",
+                    branch.regex_idx
+                ));
+                out.push_str(&format!("{inner}if ({match_var} !== null) {{\n"));
+                let pushed = branch.param_names.len();
+                for (p_i, pname) in branch.param_names.iter().enumerate() {
+                    params.push(TrieParam {
+                        name: pname.clone(),
+                        expr: format!("{match_var}[{}]", p_i + 1),
+                        safe_raw: false,
+                    });
                 }
-                out.push_str(&leaf_buf);
-            }
-            ParamConstraint::InlineClass(cls) => {
-                out.push_str(&format!(
-                    "{inner}const {seg_var} = pathname.slice({pos_expr});\n"
-                ));
-                out.push_str(&format!(
-                    "{inner}if ({}({seg_var})) {{\n",
-                    cls.helper_name()
-                ));
                 emit_leaf_with_deferred(
                     out,
                     &format!("{inner}  "),
@@ -532,25 +553,61 @@ fn emit_node(
                     deferred_slices,
                     emit_leaf,
                 );
+                for _ in 0..pushed {
+                    params.pop();
+                }
                 out.push_str(&format!("{inner}}}\n"));
             }
-            ParamConstraint::Regex { idx, .. } => {
-                out.push_str(&format!(
-                    "{inner}const {seg_var} = pathname.slice({pos_expr});\n"
-                ));
-                out.push_str(&format!("{inner}if (__re_{idx}.test({seg_var})) {{\n"));
-                emit_leaf_with_deferred(
-                    out,
-                    &format!("{inner}  "),
-                    &branch.child.terminal_routes[0],
-                    params,
-                    deferred_slices,
-                    emit_leaf,
-                );
-                out.push_str(&format!("{inner}}}\n"));
+            for branch in &node.param_children {
+                params.push(TrieParam {
+                    name: branch.param_name.clone(),
+                    expr: seg_var.clone(),
+                    safe_raw: branch.constraint.is_safe_raw(),
+                });
+                match &branch.constraint {
+                    ParamConstraint::None => {
+                        emit_leaf_with_deferred(
+                            out,
+                            &inner,
+                            &branch.child.terminal_routes[0],
+                            params,
+                            deferred_slices,
+                            emit_leaf,
+                        );
+                        params.pop();
+                        break;
+                    }
+                    ParamConstraint::InlineClass(cls) => {
+                        out.push_str(&format!(
+                            "{inner}if ({}({seg_var})) {{\n",
+                            cls.helper_name()
+                        ));
+                        emit_leaf_with_deferred(
+                            out,
+                            &format!("{inner}  "),
+                            &branch.child.terminal_routes[0],
+                            params,
+                            deferred_slices,
+                            emit_leaf,
+                        );
+                        out.push_str(&format!("{inner}}}\n"));
+                    }
+                    ParamConstraint::Regex { idx, .. } => {
+                        out.push_str(&format!("{inner}if (__re_{idx}.test({seg_var})) {{\n"));
+                        emit_leaf_with_deferred(
+                            out,
+                            &format!("{inner}  "),
+                            &branch.child.terminal_routes[0],
+                            params,
+                            deferred_slices,
+                            emit_leaf,
+                        );
+                        out.push_str(&format!("{inner}}}\n"));
+                    }
+                }
+                params.pop();
             }
         }
-        params.pop();
         out.push_str(&format!("{indent}}}\n"));
         return;
     }

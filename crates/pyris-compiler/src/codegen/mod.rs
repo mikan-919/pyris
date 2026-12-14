@@ -217,6 +217,11 @@ pub fn generate_esm(app: &AppIR) -> String {
         features.needs_jstr_n = true;
         features.needs_jstr = true;
     }
+    if fetch_buf.contains("__pyris_jkv_t(") {
+        features.needs_jkv_t = true;
+        features.needs_jkv = true;
+        features.needs_jstr = true;
+    }
     if fetch_buf.contains("__JSON_200") {
         features.needs_json_const = true;
     }
