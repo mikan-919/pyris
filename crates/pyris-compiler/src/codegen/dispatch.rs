@@ -864,6 +864,7 @@ pub(super) fn try_inline_chain(
     handler_code_map: &HashMap<String, String>,
     official_mw: &OfficialMwBindings,
     jsx_ctx: &JsxContext,
+    route_path: Option<&str>,
 ) -> Option<(InlineResponse, Vec<StaticHeaderMw>)> {
     let last_code = chain.last().and_then(|id| handler_code_map.get(id))?;
     let mut static_mws = Vec::with_capacity(chain.len().saturating_sub(1));
@@ -978,6 +979,7 @@ pub(super) fn try_inline_chain(
         &promoted_vars,
         &known_string_vars,
         Some(official_mw),
+        route_path,
     )?;
     if !static_mws.is_empty() && matches!(inlined.kind, InlineKind::RedirectDynamic) {
         return None;
@@ -2133,7 +2135,8 @@ fn emit_static_chain_return(
     known_method: Option<&str>,
     needs_head_helper: bool,
     handler_code_map: &HashMap<String, String>,
-    route_path: Option<&str>,
+    route_path: &str,
+    req_route_meta: bool,
     header_pool: &mut FusedHeaderPool,
     chain_pool: &mut ChainPool,
     official_mw: &OfficialMwBindings,
@@ -2147,6 +2150,7 @@ fn emit_static_chain_return(
         handler_code_map,
         official_mw,
         jsx_ctx,
+        Some(route_path),
     ) {
         if emit_inlined_response_with_mws(
             out,
@@ -2168,7 +2172,7 @@ fn emit_static_chain_return(
         chain,
         head_aware,
         needs_head_helper,
-        route_path,
+        req_route_meta.then_some(route_path),
         chain_pool,
     );
 }
@@ -2306,6 +2310,7 @@ pub(super) fn emit_fetch_function(
                 handler_code_map,
                 &official_mw,
                 jsx_ctx,
+                route.route_path.as_deref(),
             ) {
                 if emit_inlined_response_with_mws(
                     buf,
@@ -2403,7 +2408,6 @@ pub(super) fn emit_fetch_function(
                 let mut group_idx: HashMap<String, usize> = HashMap::new();
                 for (path, entries) in &merged_static {
                     let chain = build_route_chain(app, entries);
-                    let rp = features.req_route_meta.then_some(path.as_str());
                     let mut stmt = String::new();
                     emit_static_chain_return(
                         &mut stmt,
@@ -2413,7 +2417,8 @@ pub(super) fn emit_fetch_function(
                         Some(m.as_str()),
                         features.needs_head_helper,
                         handler_code_map,
-                        rp,
+                        path.as_str(),
+                        features.req_route_meta,
                         header_pool,
                         chain_pool,
                         &official_mw,
@@ -2461,7 +2466,7 @@ pub(super) fn emit_fetch_function(
                             order: route.order,
                             chain,
                             head_aware,
-                            route_path: features.req_route_meta.then(|| route.path.raw.clone()),
+                            route_path: Some(route.path.raw.clone()),
                         },
                         regex_map,
                     );
@@ -2493,7 +2498,6 @@ pub(super) fn emit_fetch_function(
                 let mut group_idx: HashMap<String, usize> = HashMap::new();
                 for (path, entries) in &all_static {
                     let chain = build_route_chain(app, entries);
-                    let rp = features.req_route_meta.then_some(path.as_str());
                     let mut stmt = String::new();
                     emit_static_chain_return(
                         &mut stmt,
@@ -2503,7 +2507,8 @@ pub(super) fn emit_fetch_function(
                         None,
                         features.needs_head_helper,
                         handler_code_map,
-                        rp,
+                        path.as_str(),
+                        features.req_route_meta,
                         header_pool,
                         chain_pool,
                         &official_mw,
@@ -2551,7 +2556,7 @@ pub(super) fn emit_fetch_function(
                             order: route.order,
                             chain,
                             head_aware: false,
-                            route_path: features.req_route_meta.then(|| route.path.raw.clone()),
+                            route_path: Some(route.path.raw.clone()),
                         },
                         regex_map,
                     );
@@ -2588,12 +2593,23 @@ pub(super) fn emit_fetch_function(
     global_mws.sort_by_key(|(o, _)| *o);
     let global_mw_ids: Vec<String> = global_mws.into_iter().map(|(_, id)| id).collect();
 
-    if !app.dynamic_stmts.is_empty() {
+    let has_dyn_ctx = !app.dynamic_stmts.is_empty();
+    let nf_ctx_expr = if has_dyn_ctx {
+        "__dynC"
+    } else {
+        "new __PyrisContext(request, pathname, env, executionCtx)"
+    };
+    if has_dyn_ctx {
         let head_arg = if has_get && !has_head { "__isHead" } else { "false" };
+        let dyn_mws_arg = if global_mw_ids.is_empty() {
+            "[]".to_string()
+        } else {
+            let idx = chain_pool.intern(&global_mw_ids);
+            format!("__CH_{idx}")
+        };
         out.push_str("    const __dynC = new __PyrisContext(request, pathname, env, executionCtx);\n");
         out.push_str(&format!(
-            "    const __dynRes = __pyris_dyn.dispatch({method_var}, pathname, __dynC, {head_arg}, [{}]);\n",
-            global_mw_ids.join(", ")
+            "    const __dynRes = __pyris_dyn.dispatch({method_var}, pathname, __dynC, {head_arg}, {dyn_mws_arg});\n"
         ));
         out.push_str("    if (__dynRes !== null) return __dynRes;\n");
     }
@@ -2607,7 +2623,7 @@ pub(super) fn emit_fetch_function(
             // Optimization 30: Zero-context custom notFound handler inlining
             emit_inlined_response_with_mws(out, "    ", &nf_inlined, &[], &[], false, None, header_pool, "");
         } else {
-            out.push_str("    return __pyris_not_found(new __PyrisContext(request, pathname, env, executionCtx));\n");
+            out.push_str(&format!("    return __pyris_not_found({nf_ctx_expr});\n"));
         }
     } else if fuse_404_mw {
         // Optimization 9 & Round 13: Zero-context fused 404 (static headers + auth guards)
@@ -3082,7 +3098,7 @@ pub(super) fn emit_fetch_function(
         if app.middlewares.iter().all(|m| m.path.raw == "*" || m.path.raw == "/*") {
             let idx = chain_pool.intern(&global_mw_ids);
             out.push_str(&format!(
-                "    return __pyris_compose_head(__CH_{idx}, new __PyrisContext(request, pathname, env, executionCtx){nf_head_suffix});\n"
+                "    return __pyris_compose_head(__CH_{idx}, {nf_ctx_expr}{nf_head_suffix});\n"
             ));
         } else {
             let mut sorted_mws: Vec<_> = app.middlewares.iter().collect();
@@ -3141,16 +3157,20 @@ pub(super) fn emit_fetch_function(
             if app.not_found.is_none() {
                 if always_non_null {
                     out.push_str(&format!(
-                        "    return __pyris_compose_head(__nfMws, new __PyrisContext(request, pathname, env, executionCtx){nf_head_suffix});\n"
+                        "    return __pyris_compose_head(__nfMws, {nf_ctx_expr}{nf_head_suffix});\n"
                     ));
                 } else {
                     out.push_str(&format!(
-                        "    return __nfMws === null ? new Response(\"404 Not Found\", __NOT_FOUND_404) : __pyris_compose_head(__nfMws, new __PyrisContext(request, pathname, env, executionCtx){nf_head_suffix});\n"
+                        "    return __nfMws === null ? new Response(\"404 Not Found\", __NOT_FOUND_404) : __pyris_compose_head(__nfMws, {nf_ctx_expr}{nf_head_suffix});\n"
                     ));
                 }
             } else if always_non_null {
                 out.push_str(&format!(
-                    "    return __pyris_compose_head(__nfMws, new __PyrisContext(request, pathname, env, executionCtx){nf_head_suffix});\n"
+                    "    return __pyris_compose_head(__nfMws, {nf_ctx_expr}{nf_head_suffix});\n"
+                ));
+            } else if has_dyn_ctx {
+                out.push_str(&format!(
+                    "    return __nfMws === null ? __pyris_not_found(__dynC) : __pyris_compose_head(__nfMws, __dynC{nf_head_suffix});\n"
                 ));
             } else {
                 out.push_str("    const __nfC = new __PyrisContext(request, pathname, env, executionCtx);\n");

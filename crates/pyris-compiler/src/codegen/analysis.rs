@@ -467,6 +467,7 @@ pub(super) fn analyze_runtime_features(
             handler_code_map,
             &official_mw,
             jsx_ctx,
+            Some(route.path.raw.as_str()),
         );
 
         if let Some((inlined, static_mws)) = inline_parts {
@@ -985,6 +986,7 @@ pub(super) fn find_inlined_only_handlers(
             handler_code_map,
             &official_mw,
             jsx_ctx,
+            Some(route.path.raw.as_str()),
         )
         .is_some();
         if can_inline {

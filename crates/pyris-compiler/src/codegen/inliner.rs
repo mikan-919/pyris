@@ -22,6 +22,7 @@ struct InlineCtx<'a> {
     known_string_vars: &'a [String],
     local_renames: &'a [(String, String)],
     official_mw: Option<&'a OfficialMwBindings>,
+    route_path: Option<&'a str>,
 }
 
 /// Returns `true` if `s` begins with a non-nullish JS literal (`"..."`, `'...'`, `` `...` ``,
@@ -172,6 +173,7 @@ pub(super) fn rewrite_safe_ctx_expr<'a>(
         known_string_vars: &[],
         local_renames,
         official_mw,
+        route_path: None,
     };
     let mut reps = Vec::new();
     let mut has_user_call = false;
@@ -258,6 +260,7 @@ pub(super) fn parse_mw_guard_response<'a>(
         known_string_vars: &[],
         local_renames,
         official_mw,
+        route_path: None,
     };
     let empty_jsx = JsxContext::default();
     let mut has_user_call = false;
@@ -1307,7 +1310,17 @@ pub(super) fn try_inline_dynamic_parts_with_jsx(
     jsx_ctx: &JsxContext,
     renderer_mw: Option<&JsxRendererMw>,
 ) -> Option<InlineResponse> {
-    try_inline_dynamic_parts_full(js_code, params, jsx_ctx, renderer_mw, &[], &[], &[], None)
+    try_inline_dynamic_parts_full(
+        js_code,
+        params,
+        jsx_ctx,
+        renderer_mw,
+        &[],
+        &[],
+        &[],
+        None,
+        None,
+    )
 }
 
 /// AST-verified zero-context inlining for dynamic (and static) handlers, including
@@ -1325,6 +1338,7 @@ pub(super) fn try_inline_dynamic_parts_full(
     promoted_vars: &[(String, String)],
     known_string_vars: &[String],
     official_mw: Option<&OfficialMwBindings>,
+    route_path: Option<&str>,
 ) -> Option<InlineResponse> {
     use oxc_ast::ast::{
         ArrowFunctionBody, BindingPattern, Expression, Statement, VariableDeclarationKind,
@@ -1397,6 +1411,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                 known_string_vars: &local_known_strings,
                 local_renames: &[],
                 official_mw,
+                route_path,
             }
         };
     }
@@ -2306,21 +2321,49 @@ fn collect_ctx_replacements(
             ObjectPropertyKind::MethodProperty(_) => false,
         }),
         Expression::StaticMemberExpression(mem) => {
-            // Check `c.req.path` / `c.req.method` / `c.req.url` / `c.req.raw`
+            // Round 61: Inline `c.req.matchedRoutes.length` to compile-time integer literal (`1` or `0`)
+            if mem.property.name.as_str() == "length" {
+                if let Expression::StaticMemberExpression(mr) = &mem.object {
+                    if mr.property.name.as_str() == "matchedRoutes" {
+                        if let Expression::StaticMemberExpression(req) = &mr.object {
+                            if matches!(&req.object, Expression::Identifier(obj) if obj.name.as_str() == c_name)
+                                && req.property.name.as_str() == "req"
+                            {
+                                if let Some(rp) = ctx.route_path {
+                                    let sp = mem.span();
+                                    let len = if rp.is_empty() { "0" } else { "1" };
+                                    out.push((sp.start as usize, sp.end as usize, len.to_string()));
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Check `c.req.path` / `c.req.method` / `c.req.url` / `c.req.raw` / `c.req.routePath` / `c.req.matchedRoutes`
             if let Expression::StaticMemberExpression(inner) = &mem.object {
                 if let Expression::Identifier(obj) = &inner.object {
                     if obj.name.as_str() == c_name && inner.property.name.as_str() == "req" {
                         let replacement = match mem.property.name.as_str() {
-                            "path" => Some("pathname"),
-                            "method" => Some("method"),
-                            "url" => Some("__url"),
+                            "path" => Some("pathname".to_string()),
+                            "method" => Some("method".to_string()),
+                            "url" => Some("__url".to_string()),
                             // Optimization 35: Inline `c.req.raw` directly to `request`
-                            "raw" => Some("request"),
+                            "raw" => Some("request".to_string()),
+                            // Round 61: Zero-Context `c.req.routePath` and `c.req.matchedRoutes`
+                            "routePath" => ctx.route_path.map(|rp| format!("{rp:?}")),
+                            "matchedRoutes" => ctx.route_path.map(|rp| {
+                                if rp.is_empty() {
+                                    "[]".to_string()
+                                } else {
+                                    format!("[{{ path: {rp:?}, method: method, basePath: \"\" }}]")
+                                }
+                            }),
                             _ => None,
                         };
                         if let Some(rep) = replacement {
                             let sp = mem.span();
-                            out.push((sp.start as usize, sp.end as usize, rep.to_string()));
+                            out.push((sp.start as usize, sp.end as usize, rep));
                             return true;
                         }
                         return false;

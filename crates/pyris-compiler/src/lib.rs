@@ -2979,4 +2979,64 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round61_zero_context_route_meta_and_hybrid_dync_reuse() {
+        let src = r#"
+import { Hono } from "hono";
+
+const app = new Hono();
+
+app.get("/meta/static", (c) =>
+  c.json({
+    routePath: c.req.routePath,
+    matchedCount: c.req.matchedRoutes.length,
+  })
+);
+app.get("/meta/orgs/:org/repos/:repo", (c) =>
+  c.json({
+    routePath: c.req.routePath,
+    org: c.req.param("org"),
+    repo: c.req.param("repo"),
+  })
+);
+
+export default app;
+"#;
+        let out = compile_source(src, "r61_meta.ts", &CompileOptions::default()).unwrap();
+        // 1. Both static and dynamic c.req.routePath / c.req.matchedRoutes.length inline Zero-Context and prune __PyrisContext!
+        assert!(
+            !out.code.contains("class __PyrisContext")
+                && out.code.contains(r#"new Response("{\"routePath\":\"/meta/static\",\"matchedCount\":1}", __JSON_200)"#)
+                && out.code.contains(r#"new Response("{\"routePath\":\"/meta/orgs/:org/repos/:repo\",\"org\":\"" + __pyris_jstr_dec(__s2) + "\",\"repo\":\"" + __pyris_jstr_dec(__s4) + "\"}", __JSON_200)"#),
+            "expected c.req.routePath and matchedRoutes.length to inline Zero-Context:\n{}",
+            out.code
+        );
+
+        let hybrid_src = r#"
+import { Hono } from "hono";
+
+const names = ["a", "b"];
+const app = new Hono();
+app.use("*", async (c, next) => {
+  await next();
+  c.header("x-h", "1");
+});
+app.notFound((c) => c.text("nope", 404));
+for (const n of names) {
+  app.get("/dyn/" + n, (c) => c.text(n));
+}
+
+export default app;
+"#;
+        let hout = compile_source(hybrid_src, "r61_hybrid.ts", &CompileOptions::default()).unwrap();
+        // 2. Hybrid fallback reuses __dynC and interned __CH_0 instead of allocating a second __PyrisContext or [__h_0]
+        assert!(
+            hout.code.contains("__pyris_dyn.dispatch(method, pathname, __dynC, false, __CH_0)")
+                && hout.code.contains("return __pyris_compose_head(__CH_0, __dynC);")
+                && hout.code.matches("new __PyrisContext(").count() == 1,
+            "expected hybrid fallback to reuse __dynC and __CH_0:\n{}",
+            hout.code
+        );
+    }
 }
