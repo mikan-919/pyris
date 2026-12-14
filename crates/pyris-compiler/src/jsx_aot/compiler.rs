@@ -415,9 +415,15 @@ fn compile_jsx_call(
                             };
                             if let Some(def) = default_expr {
                                 let tmp = format!("__v{depth}_{local_name}");
-                                stmt_parts.push(format!(
-                                    "const {tmp} = {lookup_expr}; const {local_name} = {tmp} !== undefined ? {tmp} : ({def});"
-                                ));
+                                if super::is_simple_atomic_js_expr(def) {
+                                    stmt_parts.push(format!(
+                                        "const {tmp} = {lookup_expr}; const {local_name} = {tmp} !== undefined ? {tmp} : {def};"
+                                    ));
+                                } else {
+                                    stmt_parts.push(format!(
+                                        "const {tmp} = {lookup_expr}; const {local_name} = {tmp} !== undefined ? {tmp} : ({def});"
+                                    ));
+                                }
                             } else {
                                 stmt_parts.push(format!("const {local_name} = {lookup_expr};"));
                             }

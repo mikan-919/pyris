@@ -1474,6 +1474,12 @@ fn parse_hono_validator_fn(
                 )?;
                 has_user_call |= used_call;
                 is_async |= used_await;
+                if value_ident.as_deref() == Some(rewritten.as_str())
+                    || local_renames.iter().any(|(_, v)| v == &rewritten)
+                {
+                    local_renames.push((orig.to_string(), rewritten));
+                    continue;
+                }
                 let renamed = format!("__PYRIS_MW_{orig}");
                 local_renames.push((orig.to_string(), renamed.clone()));
                 steps.push(CustomMwStep::LocalConst {

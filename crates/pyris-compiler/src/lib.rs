@@ -2719,4 +2719,68 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round56_header_pool_reuse_base_factor_hv_alias_and_jsx_parens() {
+        let src = r#"
+import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+import { secureHeaders } from "hono/secure-headers";
+import { validator } from "hono/validator";
+
+const Badge = ({ status, label = "ok" }: { status?: string; label?: string }) => {
+  if (!status) return "";
+  return <span>{status}:{label}</span>;
+};
+
+const TAGS = [{ name: "a" }];
+const app = new Hono();
+app.use("*", poweredBy({ serverName: "Pyris" }));
+app.use("*", secureHeaders());
+
+app.get("/a", (c) => c.json({ ok: true }));
+app.get("/b", (c) => c.json({ err: "bad" }, 400));
+app.get("/c", (c) => c.text("hi"));
+app.get("/d", (c) => c.html(<ul>{TAGS.map((t, idx) => <li data-idx={idx}>{t.name}</li>)}</ul>));
+app.get("/e", (c) => {
+  const props = { status: c.req.query("s") ?? "", label: c.req.query("l") };
+  return c.html(<Badge {...props} />);
+});
+app.post(
+  "/v",
+  validator("json", (value, c) => {
+    const body = value as { title?: string };
+    if (typeof body.title !== "string") return c.json({ error: "bad" }, 422);
+    return { title: body.title };
+  }),
+  (c) => c.json({ saved: c.req.valid("json").title }, 201),
+);
+
+export default app;
+"#;
+        let out = compile_source(src, "r56.tsx", &CompileOptions::default()).unwrap();
+        // 1. Common secureHeaders + poweredBy pairs factored into __HB_0 and identical Headers reused via .headers
+        assert!(
+            out.code.contains("const __HB_0 = {")
+                && out.code.contains("new Headers({ ...__HB_0,")
+                && out.code.contains(".headers }"),
+            "expected __HB_0 base header factoring and .headers reuse:\n{}",
+            out.code
+        );
+        // 2. hono/validator `const body = value as ...;` elides redundant `__pyris_hv0_body = __pyris_hv0_value`
+        assert!(
+            !out.code.contains("__pyris_hv0_body = __pyris_hv0_value"),
+            "expected validator TS alias to be elided:\n{}",
+            out.code
+        );
+        // 3. JSX AOT elides redundant parens on atomic attribute expr `(idx)` and default `("ok")`
+        assert!(
+            out.code.contains("+ idx +")
+                && !out.code.contains("+ (idx) +")
+                && out.code.contains(": \"ok\";")
+                && !out.code.contains(": (\"ok\");"),
+            "expected JSX AOT to elide redundant parens on atomic exprs:\n{}",
+            out.code
+        );
+    }
 }

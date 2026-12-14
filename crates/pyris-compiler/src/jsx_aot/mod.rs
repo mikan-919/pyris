@@ -426,7 +426,11 @@ pub(super) fn finalize_chunks(
                         parts.push("\"\"".to_string());
                         has_string_prefix = true;
                     }
-                    parts.push(format!("({e})"));
+                    if is_simple_atomic_js_expr(e) {
+                        parts.push(e.clone());
+                    } else {
+                        parts.push(format!("({e})"));
+                    }
                 }
             }
             HtmlChunk::AsyncRaw(e) => {
@@ -517,4 +521,49 @@ pub fn contains_ident(code: &str, ident: &str) -> bool {
 
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// True if `s` is a simple atomic JS expression (identifier, dotted member chain,
+/// quoted string literal, or non-negative numeric literal) that never needs outer parens
+/// in string concatenation or ternary alternate position.
+pub(super) fn is_simple_atomic_js_expr(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+    {
+        let q = t.as_bytes()[0];
+        let mut esc = false;
+        let mut ok = true;
+        for &b in &t.as_bytes()[1..t.len() - 1] {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == q {
+                ok = false;
+                break;
+            }
+        }
+        if ok && !esc {
+            return true;
+        }
+    }
+    if t.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && t.bytes().any(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    t.split('.').all(|seg| {
+        !seg.is_empty()
+            && seg.bytes().enumerate().all(|(i, b)| {
+                if i == 0 {
+                    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+                } else {
+                    is_ident_byte(b)
+                }
+            })
+    })
 }

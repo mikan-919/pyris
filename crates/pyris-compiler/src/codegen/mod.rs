@@ -318,7 +318,7 @@ pub fn generate_esm(app: &AppIR) -> String {
     if fetch_buf.contains("__REQ_ID_RE") {
         out.push_str("const __REQ_ID_RE = /[^\\w\\-=]/;\n");
     }
-    header_pool.emit_decls(&mut out);
+    header_pool.emit_decls(&mut out, features.needs_json_const, features.needs_html_const);
     chain_pool.emit_decls(&mut out);
     out.push_str(&fetch_buf);
 
@@ -432,13 +432,93 @@ impl FusedHeaderPool {
         format!("__HDR_{idx}")
     }
 
-    fn emit_decls(&self, out: &mut String) {
+    fn emit_decls(&self, out: &mut String, has_json_const: bool, has_html_const: bool) {
         if self.entries.is_empty() {
             return;
         }
+        // Round 56: Deduplicate identical Headers instances (reusing __JSON_200.headers,
+        // __HTML_200.headers, or an earlier __HDR_j.headers) and factor common base header
+        // maps (e.g. secureHeaders + poweredBy) into `const __HB_0 = { ... };`.
+        let mut first_by_pairs: HashMap<&[(String, String)], usize> = HashMap::new();
+        let mut reuse_source: Vec<Option<String>> = vec![None; self.entries.len()];
+        let mut non_dup_distinct: Vec<(usize, &[(String, String)])> = Vec::new();
+
+        for (idx, (_, pairs)) in self.entries.iter().enumerate() {
+            if pairs.is_empty() {
+                continue;
+            }
+            if pairs.len() == 1 && pairs[0].0 == "content-type" {
+                if has_json_const && pairs[0].1 == "application/json; charset=UTF-8" {
+                    reuse_source[idx] = Some("__JSON_200.headers".to_string());
+                    continue;
+                }
+                if has_html_const && pairs[0].1 == "text/html; charset=UTF-8" {
+                    reuse_source[idx] = Some("__HTML_200.headers".to_string());
+                    continue;
+                }
+            }
+            if let Some(&prev_idx) = first_by_pairs.get(pairs.as_slice()) {
+                reuse_source[idx] = Some(format!("__HDR_{prev_idx}.headers"));
+                continue;
+            }
+            first_by_pairs.insert(pairs.as_slice(), idx);
+            let mut seen = HashSet::with_capacity(pairs.len());
+            let has_dups = pairs.iter().any(|(k, _)| !seen.insert(k.as_str()));
+            if !has_dups {
+                non_dup_distinct.push((idx, pairs.as_slice()));
+            }
+        }
+
+        // Factor a shared base header object `__HB_0` when >= 3 distinct non-dup entries share >= 3 pairs.
+        let mut base_pairs: Vec<(String, String)> = Vec::new();
+        if non_dup_distinct.len() >= 3 {
+            let mut freq: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+            for &(_, pairs) in &non_dup_distinct {
+                for (k, v) in pairs {
+                    *freq.entry((k.as_str(), v.as_str())).or_insert(0) += 1;
+                }
+            }
+            let max_freq = freq.values().copied().max().unwrap_or(0);
+            if max_freq >= 3 {
+                let threshold = (max_freq * 3).div_ceil(4).max(3);
+                let mut used_keys: HashSet<&str> = HashSet::new();
+                let mut candidates: Vec<(String, String)> = Vec::new();
+                for ((k, v), count) in &freq {
+                    if *count >= threshold && used_keys.insert(*k) {
+                        candidates.push(((*k).to_string(), (*v).to_string()));
+                    }
+                }
+                if candidates.len() >= 3 {
+                    let superset_count = non_dup_distinct
+                        .iter()
+                        .filter(|&&(_, pairs)| {
+                            candidates
+                                .iter()
+                                .all(|bp| pairs.iter().any(|p| p == bp))
+                        })
+                        .count();
+                    if superset_count >= 3 {
+                        base_pairs = candidates;
+                    }
+                }
+            }
+        }
+
+        if !base_pairs.is_empty() {
+            let kv: Vec<String> = base_pairs
+                .iter()
+                .map(|(k, v)| format!("{k:?}: {v:?}"))
+                .collect();
+            out.push_str(&format!("const __HB_0 = {{ {} }};\n", kv.join(", ")));
+        }
+
         for (idx, (status, pairs)) in self.entries.iter().enumerate() {
             if pairs.is_empty() {
                 out.push_str(&format!("const __HDR_{idx} = {{ status: {status} }};\n"));
+            } else if let Some(src_hdrs) = &reuse_source[idx] {
+                out.push_str(&format!(
+                    "const __HDR_{idx} = {{ status: {status}, headers: {src_hdrs} }};\n"
+                ));
             } else {
                 let mut seen = HashSet::with_capacity(pairs.len());
                 let has_dups = pairs.iter().any(|(k, _)| !seen.insert(k.as_str()));
@@ -451,6 +531,24 @@ impl FusedHeaderPool {
                         "const __HDR_{idx} = {{ status: {status}, headers: new Headers([{}]) }};\n",
                         tuples.join(", ")
                     ));
+                } else if !base_pairs.is_empty()
+                    && base_pairs.iter().all(|bp| pairs.iter().any(|p| p == bp))
+                {
+                    let extra: Vec<String> = pairs
+                        .iter()
+                        .filter(|p| !base_pairs.iter().any(|bp| bp == *p))
+                        .map(|(k, v)| format!("{k:?}: {v:?}"))
+                        .collect();
+                    if extra.is_empty() {
+                        out.push_str(&format!(
+                            "const __HDR_{idx} = {{ status: {status}, headers: new Headers(__HB_0) }};\n"
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "const __HDR_{idx} = {{ status: {status}, headers: new Headers({{ ...__HB_0, {} }}) }};\n",
+                            extra.join(", ")
+                        ));
+                    }
                 } else {
                     let kv: Vec<String> = pairs
                         .iter()
