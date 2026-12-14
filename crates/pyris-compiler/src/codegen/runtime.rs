@@ -34,6 +34,13 @@ function __pyris_jstr(s) {
 }
 "#);
     }
+    if f.needs_jstr_n {
+        out.push_str(r#"
+function __pyris_jstr_n(s) {
+  return s == null ? "null" : __pyris_jstr(s);
+}
+"#);
+    }
     if f.needs_jstr_dec {
         out.push_str(r#"
 function __pyris_jstr_dec_slow(s) {

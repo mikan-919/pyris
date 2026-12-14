@@ -192,11 +192,43 @@ pub fn generate_esm(app: &AppIR) -> String {
         }
     }
 
-    // 5. Tree-shaken minimal Hono-compatible runtime helpers
+    // 5. Generate compiled fetch dispatcher first so post-codegen tree-shaking
+    //    can precisely prune unused compose/single/helper functions & constants.
+    let mut header_pool = FusedHeaderPool::default();
+    let mut chain_pool = ChainPool::default();
+    let mut fetch_buf = String::with_capacity(4096);
+    emit_fetch_function(
+        &mut fetch_buf,
+        app,
+        &regex_map,
+        &handler_code_map,
+        &features,
+        &jsx_ctx,
+        &mut header_pool,
+        &mut chain_pool,
+    );
+
+    let mut features = features;
+    let has_dyn_fallback = !app.dynamic_stmts.is_empty();
+    features.needs_single = has_dyn_fallback || fetch_buf.contains("__pyris_single(");
+    features.needs_compose2 = fetch_buf.contains("__pyris_compose2(");
+    features.needs_compose = has_dyn_fallback || fetch_buf.contains("__pyris_compose_head(");
+    if fetch_buf.contains("__pyris_jstr_n(") {
+        features.needs_jstr_n = true;
+        features.needs_jstr = true;
+    }
+    if fetch_buf.contains("__JSON_200") {
+        features.needs_json_const = true;
+    }
+    if fetch_buf.contains("__HTML_200") {
+        features.needs_html_const = true;
+    }
+
+    // 6. Tree-shaken minimal Hono-compatible runtime helpers
     out.push('\n');
     emit_runtime(&mut out, &features);
 
-    // 6. Custom or default notFound / onError helpers (Optimization 49: tree-shake when unused)
+    // 7. Custom or default notFound / onError helpers (Optimization 49: tree-shake when unused)
     if features.needs_context {
         let needs_nf_fn = features.needs_single
             || features.needs_compose
@@ -232,25 +264,12 @@ pub fn generate_esm(app: &AppIR) -> String {
         }
     }
 
-    // 7. Compiled fetch dispatcher
+    // 8. Emit dynamic fallback router, prebuilt headers, chains, and fetch dispatcher
     out.push('\n');
     if !app.dynamic_stmts.is_empty() {
         out.push_str(DYNAMIC_FALLBACK_RUNTIME_JS);
         out.push_str("\nconst __pyris_dyn = new __PyrisFallbackRouter();\n\n");
     }
-    let mut header_pool = FusedHeaderPool::default();
-    let mut chain_pool = ChainPool::default();
-    let mut fetch_buf = String::with_capacity(4096);
-    emit_fetch_function(
-        &mut fetch_buf,
-        app,
-        &regex_map,
-        &handler_code_map,
-        &features,
-        &jsx_ctx,
-        &mut header_pool,
-        &mut chain_pool,
-    );
     if fetch_buf.contains("__NOT_FOUND_404") {
         out.push_str("const __NOT_FOUND_404 = { status: 404 };\n");
     }
@@ -339,17 +358,30 @@ pub(super) struct FusedHeaderPool {
 }
 
 impl FusedHeaderPool {
-    pub(super) fn intern(&mut self, status: u16, headers: BTreeMap<String, String>) -> usize {
+    pub(super) fn intern(&mut self, status: u16, headers: BTreeMap<String, String>) -> String {
+        if status == 404 && headers.is_empty() {
+            return "__NOT_FOUND_404".to_string();
+        }
+        if status == 200 && headers.len() == 1 {
+            if let Some(ct) = headers.get("content-type") {
+                if ct == "application/json; charset=UTF-8" {
+                    return "__JSON_200".to_string();
+                }
+                if ct == "text/html; charset=UTF-8" {
+                    return "__HTML_200".to_string();
+                }
+            }
+        }
         if let Some(idx) = self
             .entries
             .iter()
             .position(|(st, h)| *st == status && h == &headers)
         {
-            return idx;
+            return format!("__HDR_{idx}");
         }
         let idx = self.entries.len();
         self.entries.push((status, headers));
-        idx
+        format!("__HDR_{idx}")
     }
 
     fn emit_decls(&self, out: &mut String) {

@@ -1788,4 +1788,61 @@ export default app;
             out_nf.code
         );
     }
+
+    #[test]
+    fn round39_jstr_n_prebuilt_const_dedup_hv_param_and_compose_shake() {
+        let src = r#"
+import { Hono } from "hono";
+import { getCookie } from "hono/cookie";
+import { validator } from "hono/validator";
+import { etag } from "hono/etag";
+
+const app = new Hono();
+
+app.get("/ck", (c) => c.json({ sid: getCookie(c, "sid") ?? null }));
+
+app.get(
+  "/vp/:id",
+  validator("param", (p) => ({ id: Number(p.id), missing: p.other })),
+  (c) => c.json({ p: c.req.valid("param") }),
+);
+
+app.use("/etag/*", etag());
+app.get("/etag/hi", (c) => c.text("hi"));
+
+export default app;
+"#;
+        let out = compile_source(src, "r39.ts", &CompileOptions::default()).unwrap();
+        // 1. Single evaluation of getCookie via __pyris_jstr_n instead of duplicate call
+        assert!(
+            out.code.contains("function __pyris_jstr_n(s)")
+                && out
+                    .code
+                    .contains("__pyris_jstr_n(__pyris_get_cookie(request, \"sid\"))"),
+            "expected non-ident nullish coalesce to use single-eval __pyris_jstr_n:\n{}",
+            out.code
+        );
+        // 2. hono/validator("param") static property access skips object allocation
+        assert!(
+            out.code.contains("Number(__pyris_decode(__s1))")
+                && out.code.contains("missing: undefined")
+                && !out.code.contains("{ \"id\": __pyris_decode(__s1) }"),
+            "expected validator('param') static property access to skip param object allocation:\n{}",
+            out.code
+        );
+        // 3. PrebuiltHeaders deduplicates against __JSON_200 and __NOT_FOUND_404
+        assert!(
+            !out.code.contains("const __HDR_0 = { status: 200, headers: new Headers({ \"content-type\": \"application/json; charset=UTF-8\" }) }")
+                && !out.code.contains("const __HDR_0 = { status: 404 }"),
+            "expected PrebuiltHeaders to reuse __JSON_200 / __NOT_FOUND_404:\n{}",
+            out.code
+        );
+        // 4. Post-codegen tree-shaking prunes unused __pyris_single and __pyris_compose_head
+        assert!(
+            !out.code.contains("function __pyris_single(")
+                && out.code.contains("function __pyris_compose2("),
+            "expected unused __pyris_single to be tree-shaken while __pyris_compose2 is kept:\n{}",
+            out.code
+        );
+    }
 }

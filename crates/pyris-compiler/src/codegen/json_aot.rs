@@ -712,9 +712,13 @@ pub(super) fn try_compile_fast_json_template(
                 let lspan = l.left.span();
                 let lsrc = &wrapped[lspan.start as usize..lspan.end as usize];
                 chunks.push(Chunk::Lit(std::mem::take(cur_lit)));
-                chunks.push(Chunk::Dyn(format!(
-                    "(({lsrc}) == null ? \"null\" : __pyris_jstr({lsrc}))"
-                )));
+                if matches!(l.left, Expression::Identifier(_)) {
+                    chunks.push(Chunk::Dyn(format!(
+                        "(({lsrc}) == null ? \"null\" : __pyris_jstr({lsrc}))"
+                    )));
+                } else {
+                    chunks.push(Chunk::Dyn(format!("__pyris_jstr_n({lsrc})")));
+                }
                 *has_dyn = true;
                 Some(())
             }

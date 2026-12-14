@@ -77,22 +77,22 @@ fn emit_cors_preflight_return(
             CorsOrigin::Any => {
                 let mut h = base.clone();
                 h.insert("access-control-allow-origin".to_string(), "*".to_string());
-                let idx = pool.intern(204, h);
-                format!("new Response(null, __HDR_{idx})")
+                let hdr = pool.intern(204, h);
+                format!("new Response(null, {hdr})")
             }
             CorsOrigin::Single(s) => {
-                let idx_no = pool.intern(204, base.clone());
+                let hdr_no = pool.intern(204, base.clone());
                 let mut h_yes = base.clone();
                 h_yes.insert("access-control-allow-origin".to_string(), s.clone());
-                let idx_yes = pool.intern(204, h_yes);
+                let hdr_yes = pool.intern(204, h_yes);
                 format!(
-                    "new Response(null, request.headers.get(\"origin\") === {s:?} ? __HDR_{idx_yes} : __HDR_{idx_no})"
+                    "new Response(null, request.headers.get(\"origin\") === {s:?} ? {hdr_yes} : {hdr_no})"
                 )
             }
             CorsOrigin::List(list) => {
-                let idx_no = pool.intern(204, base.clone());
+                let hdr_no = pool.intern(204, base.clone());
                 if list.is_empty() {
-                    return format!("new Response(null, __HDR_{idx_no})");
+                    return format!("new Response(null, {hdr_no})");
                 }
                 let cond = list
                     .iter()
@@ -100,7 +100,7 @@ fn emit_cors_preflight_return(
                     .collect::<Vec<_>>()
                     .join(" || ");
                 format!(
-                    "((__co) => {{ if (!({cond})) return new Response(null, __HDR_{idx_no}); const __ch = new Headers(__HDR_{idx_no}.headers); __ch.set(\"access-control-allow-origin\", __co); return new Response(null, {{ status: 204, headers: __ch }}); }})(request.headers.get(\"origin\"))"
+                    "((__co) => {{ if (!({cond})) return new Response(null, {hdr_no}); const __ch = new Headers({hdr_no}.headers); __ch.set(\"access-control-allow-origin\", __co); return new Response(null, {{ status: 204, headers: __ch }}); }})(request.headers.get(\"origin\"))"
                 )
             }
         }
@@ -119,22 +119,22 @@ fn emit_cors_preflight_return(
     let slow_body = match &cm.origin {
         CorsOrigin::Any => {
             with_rh.insert("access-control-allow-origin".to_string(), "*".to_string());
-            let idx = header_pool.intern(204, with_rh);
+            let hdr = header_pool.intern(204, with_rh);
             format!(
-                "const __ch = new Headers(__HDR_{idx}.headers); __ch.set(\"access-control-allow-headers\", {rh_val_expr}); return new Response(null, {{ status: 204, headers: __ch }});"
+                "const __ch = new Headers({hdr}.headers); __ch.set(\"access-control-allow-headers\", {rh_val_expr}); return new Response(null, {{ status: 204, headers: __ch }});"
             )
         }
         CorsOrigin::Single(s) => {
-            let idx = header_pool.intern(204, with_rh);
+            let hdr = header_pool.intern(204, with_rh);
             format!(
-                "const __ch = new Headers(__HDR_{idx}.headers); if (request.headers.get(\"origin\") === {s:?}) __ch.set(\"access-control-allow-origin\", {s:?}); __ch.set(\"access-control-allow-headers\", {rh_val_expr}); return new Response(null, {{ status: 204, headers: __ch }});"
+                "const __ch = new Headers({hdr}.headers); if (request.headers.get(\"origin\") === {s:?}) __ch.set(\"access-control-allow-origin\", {s:?}); __ch.set(\"access-control-allow-headers\", {rh_val_expr}); return new Response(null, {{ status: 204, headers: __ch }});"
             )
         }
         CorsOrigin::List(list) => {
-            let idx = header_pool.intern(204, with_rh);
+            let hdr = header_pool.intern(204, with_rh);
             if list.is_empty() {
                 format!(
-                    "const __ch = new Headers(__HDR_{idx}.headers); __ch.set(\"access-control-allow-headers\", {rh_val_expr}); return new Response(null, {{ status: 204, headers: __ch }});"
+                    "const __ch = new Headers({hdr}.headers); __ch.set(\"access-control-allow-headers\", {rh_val_expr}); return new Response(null, {{ status: 204, headers: __ch }});"
                 )
             } else {
                 let cond = list
@@ -143,7 +143,7 @@ fn emit_cors_preflight_return(
                     .collect::<Vec<_>>()
                     .join(" || ");
                 format!(
-                    "const __co = request.headers.get(\"origin\"); const __ch = new Headers(__HDR_{idx}.headers); if ({cond}) __ch.set(\"access-control-allow-origin\", __co); __ch.set(\"access-control-allow-headers\", {rh_val_expr}); return new Response(null, {{ status: 204, headers: __ch }});"
+                    "const __co = request.headers.get(\"origin\"); const __ch = new Headers({hdr}.headers); if ({cond}) __ch.set(\"access-control-allow-origin\", __co); __ch.set(\"access-control-allow-headers\", {rh_val_expr}); return new Response(null, {{ status: 204, headers: __ch }});"
                 )
             }
         }
@@ -362,7 +362,7 @@ fn emit_request_id_stmt(rid: &RequestIdMw) -> String {
     }
 }
 
-fn emit_csrf_guard_js(cg: &CsrfGuard, hdr_idx: usize, skip_method_check: bool) -> String {
+fn emit_csrf_guard_js(cg: &CsrfGuard, hdr: &str, skip_method_check: bool) -> String {
     let method_cond = if skip_method_check {
         String::new()
     } else {
@@ -394,7 +394,7 @@ fn emit_csrf_guard_js(cg: &CsrfGuard, hdr_idx: usize, skip_method_check: bool) -
         },
     };
     format!(
-        "if ({method_cond}{sfs_not_allowed} && {origin_not_allowed} && /^\\b(application\\/x-www-form-urlencoded|multipart\\/form-data|text\\/(?:plain|ping))\\b/i.test(request.headers.get(\"content-type\") || \"text/plain\")) return new Response(\"Forbidden\", __HDR_{hdr_idx});"
+        "if ({method_cond}{sfs_not_allowed} && {origin_not_allowed} && /^\\b(application\\/x-www-form-urlencoded|multipart\\/form-data|text\\/(?:plain|ping))\\b/i.test(request.headers.get(\"content-type\") || \"text/plain\")) return new Response(\"Forbidden\", {hdr});"
     )
 }
 
@@ -485,10 +485,10 @@ fn build_inlined_return_stmt(
                         "new Response(null)".to_string(),
                     )
                 } else {
-                    let idx = header_pool.intern(status, BTreeMap::new());
+                    let hdr = header_pool.intern(status, BTreeMap::new());
                     (
-                        format!("new Response({body_expr}, __HDR_{idx})"),
-                        format!("new Response(null, __HDR_{idx})"),
+                        format!("new Response({body_expr}, {hdr})"),
+                        format!("new Response(null, {hdr})"),
                     )
                 }
             }
@@ -504,10 +504,10 @@ fn build_inlined_return_stmt(
                         "content-type".to_string(),
                         "application/json; charset=UTF-8".to_string(),
                     );
-                    let idx = header_pool.intern(status, h);
+                    let hdr = header_pool.intern(status, h);
                     (
-                        format!("new Response({body_expr}, __HDR_{idx})"),
-                        format!("new Response(null, __HDR_{idx})"),
+                        format!("new Response({body_expr}, {hdr})"),
+                        format!("new Response(null, {hdr})"),
                     )
                 }
             }
@@ -523,18 +523,18 @@ fn build_inlined_return_stmt(
                         "content-type".to_string(),
                         "text/html; charset=UTF-8".to_string(),
                     );
-                    let idx = header_pool.intern(status, h);
+                    let hdr = header_pool.intern(status, h);
                     (
-                        format!("new Response({body_expr}, __HDR_{idx})"),
-                        format!("new Response(null, __HDR_{idx})"),
+                        format!("new Response({body_expr}, {hdr})"),
+                        format!("new Response(null, {hdr})"),
                     )
                 }
             }
             InlineKind::RedirectStatic(loc) => {
                 let mut h = BTreeMap::new();
                 h.insert("location".to_string(), loc.clone());
-                let idx = header_pool.intern(status, h);
-                let expr = format!("new Response(null, __HDR_{idx})");
+                let hdr = header_pool.intern(status, h);
+                let expr = format!("new Response(null, {hdr})");
                 (expr.clone(), expr)
             }
             InlineKind::RedirectDynamic => {
@@ -643,12 +643,12 @@ fn build_inlined_return_stmt(
     if let Some(cors_origin) = dyn_cors_origin {
         match (cors_origin, &dyn_req_id_hdr) {
             (CorsOrigin::Single(s), None) => {
-                let idx_no = header_pool.intern(status, headers.clone());
+                let hdr_no = header_pool.intern(status, headers.clone());
                 let mut h_yes = headers;
                 h_yes.insert("access-control-allow-origin".to_string(), s.clone());
-                let idx_yes = header_pool.intern(status, h_yes);
+                let hdr_yes = header_pool.intern(status, h_yes);
                 let init_var = format!(
-                    "const __h = request.headers.get(\"origin\") === {s:?} ? __HDR_{idx_yes} : __HDR_{idx_no};"
+                    "const __h = request.headers.get(\"origin\") === {s:?} ? {hdr_yes} : {hdr_no};"
                 );
                 return Some(if head_aware && !is_null_body {
                     format!("{{ {init_var} return __isHead ? new Response(null, __h) : new Response({body_expr}, __h); }}")
@@ -667,10 +667,10 @@ fn build_inlined_return_stmt(
                     _ => "false".to_string(),
                 };
                 if !headers.is_empty() {
-                    let base_idx = header_pool.intern(status, headers);
+                    let base_hdr = header_pool.intern(status, headers);
                     if let Some(req_id_key) = req_id_opt {
                         let setup = format!(
-                            "const __co = request.headers.get(\"origin\"); const __ch = new Headers(__HDR_{base_idx}.headers); __ch.set({req_id_key:?}, __pyris_req_id); if ({cond}) __ch.set(\"access-control-allow-origin\", __co); const __h = {{ status: {status}, headers: __ch }};"
+                            "const __co = request.headers.get(\"origin\"); const __ch = new Headers({base_hdr}.headers); __ch.set({req_id_key:?}, __pyris_req_id); if ({cond}) __ch.set(\"access-control-allow-origin\", __co); const __h = {{ status: {status}, headers: __ch }};"
                         );
                         return Some(if head_aware && !is_null_body {
                             format!("{{ {setup} return __isHead ? new Response(null, __h) : new Response({body_expr}, __h); }}")
@@ -679,7 +679,7 @@ fn build_inlined_return_stmt(
                         });
                     }
                     let setup = format!(
-                        "const __co = request.headers.get(\"origin\"); let __h = __HDR_{base_idx}; if ({cond}) {{ const __ch = new Headers(__HDR_{base_idx}.headers); __ch.set(\"access-control-allow-origin\", __co); __h = {{ status: {status}, headers: __ch }}; }}"
+                        "const __co = request.headers.get(\"origin\"); let __h = {base_hdr}; if ({cond}) {{ const __ch = new Headers({base_hdr}.headers); __ch.set(\"access-control-allow-origin\", __co); __h = {{ status: {status}, headers: __ch }}; }}"
                     );
                     return Some(if head_aware && !is_null_body {
                         format!("{{ {setup} return __isHead ? new Response(null, __h) : new Response({body_expr}, __h); }}")
@@ -697,8 +697,7 @@ fn build_inlined_return_stmt(
                         base_entries.join(", ")
                     )
                 } else {
-                    let idx_no = header_pool.intern(status, headers);
-                    format!("__HDR_{idx_no}")
+                    header_pool.intern(status, headers)
                 };
                 let mut matched_entries = base_entries;
                 matched_entries.push("\"access-control-allow-origin\": __co".to_string());
@@ -719,14 +718,14 @@ fn build_inlined_return_stmt(
     }
     if let Some(req_id_key) = dyn_req_id_hdr {
         if !headers.is_empty() {
-            let base_idx = header_pool.intern(status, headers);
+            let base_hdr = header_pool.intern(status, headers);
             return Some(if head_aware && !is_null_body {
                 format!(
-                    "{{ const __ch = new Headers(__HDR_{base_idx}.headers); __ch.set({req_id_key:?}, __pyris_req_id); const __h = {{ status: {status}, headers: __ch }}; return __isHead ? new Response(null, __h) : new Response({body_expr}, __h); }}"
+                    "{{ const __ch = new Headers({base_hdr}.headers); __ch.set({req_id_key:?}, __pyris_req_id); const __h = {{ status: {status}, headers: __ch }}; return __isHead ? new Response(null, __h) : new Response({body_expr}, __h); }}"
                 )
             } else {
                 format!(
-                    "{{ const __ch = new Headers(__HDR_{base_idx}.headers); __ch.set({req_id_key:?}, __pyris_req_id); return new Response({body_expr}, {{ status: {status}, headers: __ch }}); }}"
+                    "{{ const __ch = new Headers({base_hdr}.headers); __ch.set({req_id_key:?}, __pyris_req_id); return new Response({body_expr}, {{ status: {status}, headers: __ch }}); }}"
                 )
             });
         }
@@ -737,11 +736,11 @@ fn build_inlined_return_stmt(
             format!("return new Response({body_expr}, {init_expr});")
         });
     }
-    let idx = header_pool.intern(status, headers);
+    let hdr = header_pool.intern(status, headers);
     Some(if head_aware && !is_null_body {
-        format!("return __isHead ? new Response(null, __HDR_{idx}) : new Response({body_expr}, __HDR_{idx});")
+        format!("return __isHead ? new Response(null, {hdr}) : new Response({body_expr}, {hdr});")
     } else {
-        format!("return new Response({body_expr}, __HDR_{idx});")
+        format!("return new Response({body_expr}, {hdr});")
     })
 }
 
@@ -1036,14 +1035,15 @@ fn can_inline_header_const_into_next_guard(
     true
 }
 
-/// Rewrites `hono/validator("header" | "cookie", (v, c) => ...)` when `v` is only accessed
-/// via safe static property reads (`v.foo` or `v["foo"]`), eliminating `Object.fromEntries(request.headers)`
-/// and `__pyris_cookies_obj(request)` allocations.
+/// Rewrites `hono/validator("header" | "cookie" | "param", (v, c) => ...)` when `v` is only accessed
+/// via safe static property reads (`v.foo` or `v["foo"]`), eliminating `Object.fromEntries(request.headers)`,
+/// `__pyris_cookies_obj(request)`, and `{ param: ... }` object allocations.
 pub(super) fn try_rewrite_validator_static_access(
     inner_stmts: &[String],
     val_var: &str,
     target: &str,
     hv_prefix: &str,
+    param_exprs: Option<&HashMap<String, (String, bool)>>,
 ) -> Option<(Vec<String>, String)> {
     use oxc_ast::ast::{
         AssignmentTarget, Expression, ObjectPropertyKind, PropertyKey, Statement, UnaryOperator,
@@ -1239,12 +1239,23 @@ pub(super) fn try_rewrite_validator_static_access(
         if key_exprs.contains_key(key) {
             continue;
         }
-        let lookup = if target == "header" {
-            format!("(request.headers.get({key:?}) ?? undefined)")
-        } else {
-            format!("__pyris_get_cookie(request, {key:?})")
+        let (lookup, cheap) = match target {
+            "header" => (format!("(request.headers.get({key:?}) ?? undefined)"), false),
+            "cookie" => (format!("__pyris_get_cookie(request, {key:?})"), false),
+            "param" => {
+                if let Some((expr, safe_raw)) = param_exprs.and_then(|m| m.get(key)) {
+                    if *safe_raw {
+                        (expr.clone(), true)
+                    } else {
+                        (format!("__pyris_decode({expr})"), false)
+                    }
+                } else {
+                    ("undefined".to_string(), true)
+                }
+            }
+            _ => return None,
         };
-        if counts[key] >= 2 {
+        if counts[key] >= 2 && !cheap {
             let local_name = format!("{hv_prefix}f{field_idx}");
             field_idx += 1;
             prelude_stmts.push(format!("const {local_name} = {lookup};"));
@@ -1386,10 +1397,10 @@ fn emit_inlined_response_with_mws(
                     h.remove(&k.to_ascii_lowercase());
                 }
             }
-            let idx = header_pool.intern(401, h);
+            let hdr = header_pool.intern(401, h);
             let expected = format!("Bearer {tok}");
             target_guards.push(format!(
-                "if (request.headers.get(\"authorization\") !== {expected:?}) return new Response(\"Unauthorized\", __HDR_{idx});"
+                "if (request.headers.get(\"authorization\") !== {expected:?}) return new Response(\"Unauthorized\", {hdr});"
             ));
         }
         for ba in &mw.basic_auths {
@@ -1408,12 +1419,12 @@ fn emit_inlined_response_with_mws(
                     h.remove(&k.to_ascii_lowercase());
                 }
             }
-            let idx = header_pool.intern(401, h);
+            let hdr = header_pool.intern(401, h);
             let expected_full = format!("Basic {}", ba.expected_b64);
             let expected_b64 = &ba.expected_b64;
             let msg = &ba.invalid_message;
             target_guards.push(format!(
-                "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !/^ *basic +[^ ]+ *$/i.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, __HDR_{idx}); }}"
+                "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !/^ *basic +[^ ]+ *$/i.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr}); }}"
             ));
         }
         // Round 21 + 32: Compile-time GET/HEAD/OPTIONS no-op elimination & known-method check skip for hono/csrf
@@ -1432,8 +1443,8 @@ fn emit_inlined_response_with_mws(
                         h.remove(&k.to_ascii_lowercase());
                     }
                 }
-                let idx = header_pool.intern(403, h);
-                target_guards.push(emit_csrf_guard_js(cg, idx, skip_csrf_method_check));
+                let hdr = header_pool.intern(403, h);
+                target_guards.push(emit_csrf_guard_js(cg, &hdr, skip_csrf_method_check));
             }
         }
         if !mw.z_validators.is_empty() {
@@ -1457,7 +1468,7 @@ fn emit_inlined_response_with_mws(
                     h_json.remove(&k.to_ascii_lowercase());
                 }
             }
-            let json_idx = header_pool.intern(400, h_json);
+            let json_hdr = header_pool.intern(400, h_json);
             let schema = &zv.schema_expr;
             match zv.target.as_str() {
                 "json" => {
@@ -1475,14 +1486,14 @@ fn emit_inlined_response_with_mws(
                             h_bad.remove(&k.to_ascii_lowercase());
                         }
                     }
-                    let bad_idx = header_pool.intern(400, h_bad);
+                    let bad_hdr = header_pool.intern(400, h_bad);
                     async_guards.push(format!(
-                        "let __pyris_valid_json; {{ const __ct = request.headers.get(\"content-type\"); let __zv_in; if (!/^application\\/([\\w.-]+\\+)?json$/i.test(__ct ? __ct.split(\";\")[0].trim().toLowerCase() : \"\")) {{ __zv_in = {{}}; }} else {{ try {{ __zv_in = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", __HDR_{bad_idx}); }} }} const __zv_res = await ({schema}).safeParseAsync(__zv_in); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), __HDR_{json_idx}); __pyris_valid_json = __zv_res.data; }}"
+                        "let __pyris_valid_json; {{ const __ct = request.headers.get(\"content-type\"); let __zv_in; if (!/^application\\/([\\w.-]+\\+)?json$/i.test(__ct ? __ct.split(\";\")[0].trim().toLowerCase() : \"\")) {{ __zv_in = {{}}; }} else {{ try {{ __zv_in = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} const __zv_res = await ({schema}).safeParseAsync(__zv_in); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), {json_hdr}); __pyris_valid_json = __zv_res.data; }}"
                     ));
                 }
                 "query" => {
                     async_guards.push(format!(
-                        "let __pyris_valid_query; {{ const __zv_res = await ({schema}).safeParseAsync(__pyris_query_obj(__url, __queryStart)); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), __HDR_{json_idx}); __pyris_valid_query = __zv_res.data; }}"
+                        "let __pyris_valid_query; {{ const __zv_res = await ({schema}).safeParseAsync(__pyris_query_obj(__url, __queryStart)); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), {json_hdr}); __pyris_valid_query = __zv_res.data; }}"
                     ));
                 }
                 "param" => {
@@ -1501,17 +1512,17 @@ fn emit_inlined_response_with_mws(
                     fields.reverse();
                     let param_obj = format!("{{ {} }}", fields.join(", "));
                     async_guards.push(format!(
-                        "let __pyris_valid_param; {{ const __zv_res = await ({schema}).safeParseAsync({param_obj}); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), __HDR_{json_idx}); __pyris_valid_param = __zv_res.data; }}"
+                        "let __pyris_valid_param; {{ const __zv_res = await ({schema}).safeParseAsync({param_obj}); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), {json_hdr}); __pyris_valid_param = __zv_res.data; }}"
                     ));
                 }
                 "header" => {
                     async_guards.push(format!(
-                        "let __pyris_valid_header; {{ const __zv_res = await ({schema}).safeParseAsync(Object.fromEntries(request.headers)); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), __HDR_{json_idx}); __pyris_valid_header = __zv_res.data; }}"
+                        "let __pyris_valid_header; {{ const __zv_res = await ({schema}).safeParseAsync(Object.fromEntries(request.headers)); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), {json_hdr}); __pyris_valid_header = __zv_res.data; }}"
                     ));
                 }
                 "cookie" => {
                     async_guards.push(format!(
-                        "let __pyris_valid_cookie; {{ const __zv_res = await ({schema}).safeParseAsync(__pyris_cookies_obj(request)); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), __HDR_{json_idx}); __pyris_valid_cookie = __zv_res.data; }}"
+                        "let __pyris_valid_cookie; {{ const __zv_res = await ({schema}).safeParseAsync(__pyris_cookies_obj(request)); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), {json_hdr}); __pyris_valid_cookie = __zv_res.data; }}"
                     ));
                 }
                 _ => return false,
@@ -1549,15 +1560,15 @@ fn emit_inlined_response_with_mws(
                             h_bad.remove(&k.to_ascii_lowercase());
                         }
                     }
-                    let bad_idx = header_pool.intern(400, h_bad);
+                    let bad_hdr = header_pool.intern(400, h_bad);
                     if let Some(vn) = &val_var {
                         inner_stmts.push(format!("let {vn};"));
                         inner_stmts.push(format!(
-                            "{{ const __ct = request.headers.get(\"content-type\"); if (!/^application\\/([\\w.-]+\\+)?json$/i.test(__ct ? __ct.split(\";\")[0].trim().toLowerCase() : \"\")) {{ {vn} = {{}}; }} else {{ try {{ {vn} = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", __HDR_{bad_idx}); }} }} }}"
+                            "{{ const __ct = request.headers.get(\"content-type\"); if (!/^application\\/([\\w.-]+\\+)?json$/i.test(__ct ? __ct.split(\";\")[0].trim().toLowerCase() : \"\")) {{ {vn} = {{}}; }} else {{ try {{ {vn} = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} }}"
                         ));
                     } else {
                         inner_stmts.push(format!(
-                            "{{ const __ct = request.headers.get(\"content-type\"); if (/^application\\/([\\w.-]+\\+)?json$/i.test(__ct ? __ct.split(\";\")[0].trim().toLowerCase() : \"\")) {{ try {{ await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", __HDR_{bad_idx}); }} }} }}"
+                            "{{ const __ct = request.headers.get(\"content-type\"); if (/^application\\/([\\w.-]+\\+)?json$/i.test(__ct ? __ct.split(\";\")[0].trim().toLowerCase() : \"\")) {{ try {{ await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} }}"
                         ));
                     }
                 }
@@ -1568,26 +1579,7 @@ fn emit_inlined_response_with_mws(
                         ));
                     }
                 }
-                "param" => {
-                    if let Some(vn) = &val_var {
-                        let mut seen = HashSet::<&str>::new();
-                        let mut fields: Vec<String> = Vec::new();
-                        for p in params.iter().rev() {
-                            if seen.insert(p.name.as_str()) {
-                                let val = if p.safe_raw {
-                                    p.expr.clone()
-                                } else {
-                                    format!("__pyris_decode({})", p.expr)
-                                };
-                                fields.push(format!("{:?}: {val}", p.name));
-                            }
-                        }
-                        fields.reverse();
-                        inner_stmts.push(format!("const {vn} = {{ {} }};", fields.join(", ")));
-                    }
-                }
-                "header" => {}
-                "cookie" => {}
+                "param" | "header" | "cookie" => {}
                 _ => return false,
             }
 
@@ -1651,10 +1643,25 @@ fn emit_inlined_response_with_mws(
                 inner_stmts.push(format!("__pyris_valid_{target_name} = {ret_js};"));
             }
 
-            if matches!(hv.target.as_str(), "header" | "cookie") {
+            if matches!(hv.target.as_str(), "header" | "cookie" | "param") {
                 if let Some(vn) = &val_var {
+                    let param_map = if hv.target == "param" {
+                        let mut map = HashMap::<String, (String, bool)>::new();
+                        for p in params {
+                            map.insert(p.name.clone(), (p.expr.clone(), p.safe_raw));
+                        }
+                        Some(map)
+                    } else {
+                        None
+                    };
                     if let Some((prelude_stmts, rewritten_inner)) =
-                        try_rewrite_validator_static_access(&inner_stmts, vn, hv.target.as_str(), &hv_prefix)
+                        try_rewrite_validator_static_access(
+                            &inner_stmts,
+                            vn,
+                            hv.target.as_str(),
+                            &hv_prefix,
+                            param_map.as_ref(),
+                        )
                     {
                         let mut final_stmts = prelude_stmts;
                         final_stmts.push(rewritten_inner);
@@ -1666,8 +1673,23 @@ fn emit_inlined_response_with_mws(
                     }
                     let decl = if hv.target == "header" {
                         format!("const {vn} = Object.fromEntries(request.headers);")
-                    } else {
+                    } else if hv.target == "cookie" {
                         format!("const {vn} = __pyris_cookies_obj(request);")
+                    } else {
+                        let mut seen = HashSet::<&str>::new();
+                        let mut fields: Vec<String> = Vec::new();
+                        for p in params.iter().rev() {
+                            if seen.insert(p.name.as_str()) {
+                                let val = if p.safe_raw {
+                                    p.expr.clone()
+                                } else {
+                                    format!("__pyris_decode({})", p.expr)
+                                };
+                                fields.push(format!("{:?}: {val}", p.name));
+                            }
+                        }
+                        fields.reverse();
+                        format!("const {vn} = {{ {} }};", fields.join(", "))
                     };
                     inner_stmts.insert(0, decl);
                 }
@@ -2223,8 +2245,8 @@ pub(super) fn emit_fetch_function(
             "new Response(\"404 Not Found\", __NOT_FOUND_404)".to_string()
         } else {
             let h = fuse_static_mws_headers(&global_hdr_mws_for_404, Some("text/plain; charset=UTF-8"));
-            let idx = header_pool.intern(404, h);
-            format!("new Response(\"404 Not Found\", __HDR_{idx})")
+            let hdr = header_pool.intern(404, h);
+            format!("new Response(\"404 Not Found\", {hdr})")
         };
 
         let mut emitted_unconditional_404 = false;
@@ -2347,10 +2369,10 @@ pub(super) fn emit_fetch_function(
                         }
                     }
                 }
-                let idx = header_pool.intern(401, h);
+                let hdr = header_pool.intern(401, h);
                 let expected = format!("Bearer {tok}");
                 guards.push(format!(
-                    "if (request.headers.get(\"authorization\") !== {expected:?}) return new Response(\"Unauthorized\", __HDR_{idx});"
+                    "if (request.headers.get(\"authorization\") !== {expected:?}) return new Response(\"Unauthorized\", {hdr});"
                 ));
             }
             for ba in &mw_val.basic_auths {
@@ -2371,12 +2393,12 @@ pub(super) fn emit_fetch_function(
                         }
                     }
                 }
-                let idx = header_pool.intern(401, h);
+                let hdr = header_pool.intern(401, h);
                 let expected_full = format!("Basic {}", ba.expected_b64);
                 let expected_b64 = &ba.expected_b64;
                 let msg = &ba.invalid_message;
                 guards.push(format!(
-                    "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !/^ *basic +[^ ]+ *$/i.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, __HDR_{idx}); }}"
+                    "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !/^ *basic +[^ ]+ *$/i.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr}); }}"
                 ));
             }
             for cg in &mw_val.csrf_guards {
@@ -2391,8 +2413,8 @@ pub(super) fn emit_fetch_function(
                         }
                     }
                 }
-                let idx = header_pool.intern(403, h);
-                guards.push(emit_csrf_guard_js(cg, idx, false));
+                let hdr = header_pool.intern(403, h);
+                guards.push(emit_csrf_guard_js(cg, &hdr, false));
             }
             if mw_val.custom_steps_is_async {
                 let sync_block = sync_guards.join(" ");
@@ -2509,9 +2531,9 @@ pub(super) fn emit_fetch_function(
                         Some("text/plain; charset=UTF-8"),
                     );
                     headers.remove(&hdr_key);
-                    let base_idx = header_pool.intern(404, headers);
+                    let base_hdr = header_pool.intern(404, headers);
                     let body_blk = format!(
-                        "{{ {rid_stmt} const __ch = new Headers(__HDR_{base_idx}.headers); __ch.set({hdr_key:?}, __pyris_req_id); return new Response(\"404 Not Found\", {{ status: 404, headers: __ch }}); }}"
+                        "{{ {rid_stmt} const __ch = new Headers({base_hdr}.headers); __ch.set({hdr_key:?}, __pyris_req_id); return new Response(\"404 Not Found\", {{ status: 404, headers: __ch }}); }}"
                     );
                     if let Some(prefix) = rid_path.strip_suffix("/*") {
                         let prefix_slash = format!("{prefix}/");
@@ -2548,16 +2570,16 @@ pub(super) fn emit_fetch_function(
             let mut headers = fuse_static_mws_headers(&owned_hdr_mws, Some("text/plain; charset=UTF-8"));
             if let Some(hdr_key) = rid_hdr {
                 headers.remove(&hdr_key);
-                let base_idx = header_pool.intern(404, headers);
+                let base_hdr = header_pool.intern(404, headers);
                 out.push_str(&format!(
-                    "    {{ const __ch = new Headers(__HDR_{base_idx}.headers); __ch.set({hdr_key:?}, __pyris_req_id); return new Response(\"404 Not Found\", {{ status: 404, headers: __ch }}); }}\n"
+                    "    {{ const __ch = new Headers({base_hdr}.headers); __ch.set({hdr_key:?}, __pyris_req_id); return new Response(\"404 Not Found\", {{ status: 404, headers: __ch }}); }}\n"
                 ));
             } else if owned_hdr_mws.is_empty() {
                 out.push_str("    return new Response(\"404 Not Found\", __NOT_FOUND_404);\n");
             } else {
-                let idx = header_pool.intern(404, headers);
+                let hdr = header_pool.intern(404, headers);
                 out.push_str(&format!(
-                    "    return new Response(\"404 Not Found\", __HDR_{idx});\n"
+                    "    return new Response(\"404 Not Found\", {hdr});\n"
                 ));
             }
         } else if header_only_mws.is_empty() {
@@ -2569,26 +2591,26 @@ pub(super) fn emit_fetch_function(
                 .map(|(_, m)| m)
                 .collect();
             let headers = fuse_static_mws_headers(&owned_hdr_mws, Some("text/plain; charset=UTF-8"));
-            let idx = header_pool.intern(404, headers);
+            let hdr = header_pool.intern(404, headers);
             if all_hdr_global {
                 out.push_str(&format!(
-                    "    return new Response(\"404 Not Found\", __HDR_{idx});\n"
+                    "    return new Response(\"404 Not Found\", {hdr});\n"
                 ));
             } else {
                 for mw in &sorted_mws {
                     if mw.path.raw == "*" || mw.path.raw == "/*" {
                         out.push_str(&format!(
-                            "    return new Response(\"404 Not Found\", __HDR_{idx});\n"
+                            "    return new Response(\"404 Not Found\", {hdr});\n"
                         ));
                         break;
                     } else if let Some(prefix) = mw.path.raw.strip_suffix("/*") {
                         let prefix_slash = format!("{prefix}/");
                         out.push_str(&format!(
-                            "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) return new Response(\"404 Not Found\", __HDR_{idx});\n"
+                            "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) return new Response(\"404 Not Found\", {hdr});\n"
                         ));
                     } else {
                         out.push_str(&format!(
-                            "    if (pathname === {:?}) return new Response(\"404 Not Found\", __HDR_{idx});\n",
+                            "    if (pathname === {:?}) return new Response(\"404 Not Found\", {hdr});\n",
                             mw.path.raw
                         ));
                     }

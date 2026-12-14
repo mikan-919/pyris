@@ -44,6 +44,7 @@ pub(super) struct RuntimeFeatures {
     pub(super) needs_json_const: bool,
     pub(super) needs_html_const: bool,
     pub(super) needs_jstr: bool,
+    pub(super) needs_jstr_n: bool,
     pub(super) needs_jstr_dec: bool,
     pub(super) needs_jnum: bool,
     pub(super) needs_jkv: bool,
@@ -88,6 +89,7 @@ impl RuntimeFeatures {
             needs_json_const: true,
             needs_html_const: true,
             needs_jstr: true,
+            needs_jstr_n: false,
             needs_jstr_dec: true,
             needs_jnum: true,
             needs_jkv: true,
@@ -720,6 +722,7 @@ pub(super) fn analyze_runtime_features(
             needs_json_const,
             needs_html_const,
             needs_jstr,
+            needs_jstr_n: false,
             needs_jstr_dec,
             needs_jnum,
             needs_jkv,
@@ -820,6 +823,7 @@ pub(super) fn analyze_runtime_features(
         needs_json_const: needs_json_const || ctx_json,
         needs_html_const: needs_html_const || ctx_html,
         needs_jstr,
+        needs_jstr_n: false,
         needs_jstr_dec,
         needs_jnum,
         needs_jkv,
@@ -1118,5 +1122,5 @@ fn hono_validator_needs_cookie_obj(hv: &super::middleware_fusion::HonoValidatorG
     }
     let ret = hv.return_expr.replace("__PYRIS_MW_", hv_prefix);
     stmts.push(format!("return {ret};"));
-    super::dispatch::try_rewrite_validator_static_access(&stmts, &vn, "cookie", hv_prefix).is_none()
+    super::dispatch::try_rewrite_validator_static_access(&stmts, &vn, "cookie", hv_prefix, None).is_none()
 }
