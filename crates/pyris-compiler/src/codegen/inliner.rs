@@ -663,6 +663,7 @@ fn inline_fast_decode_calls(src: &str) -> String {
                 let after_close = &after[close + 1..];
                 if (out.ends_with('(') && after_close.starts_with(')'))
                     || (out.ends_with("${") && after_close.starts_with('}'))
+                    || (out.ends_with("= ") && after_close.starts_with(';'))
                 {
                     out.push_str(&format!(
                         "{arg}.indexOf(\"%\") === -1 ? {arg} : __pyris_decode({arg})"
@@ -771,7 +772,7 @@ fn render_preamble_items(items: Vec<PreambleItem>) -> Vec<String> {
         .into_iter()
         .map(|item| match item {
             PreambleItem::Const { lhs, init } => {
-                format!("const {lhs} = {};", inline_fast_decode_calls(&init))
+                inline_fast_decode_calls(&format!("const {lhs} = {init};"))
             }
             PreambleItem::Stmt(s) => format!("{};", inline_fast_decode_calls(&s)),
         })
@@ -1463,10 +1464,9 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 init: rewritten_init,
                             });
                         } else {
-                            steps.push(InlinedStep::Stmt(format!(
-                                "const {lhs_src} = {};",
-                                inline_fast_decode_calls(&rewritten_init)
-                            )));
+                            steps.push(InlinedStep::Stmt(inline_fast_decode_calls(&format!(
+                                "const {lhs_src} = {rewritten_init};"
+                            ))));
                         }
                     }
                 }
@@ -1697,6 +1697,11 @@ pub(super) fn try_inline_dynamic_parts_full(
                         }
                         _ => return None,
                     };
+                    for ident in super::json_aot::extract_guarded_typeof_string(&cond_js) {
+                        if !local_known_strings.contains(&ident) {
+                            local_known_strings.push(ident);
+                        }
+                    }
                     let guarded_header_ident: Option<String> =
                         if let Some((ident, _lit)) =
                             super::json_aot::extract_guarded_string_eq(&cond_js)

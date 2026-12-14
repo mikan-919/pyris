@@ -2930,4 +2930,53 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round60_decode_rhs_parens_typeof_guard_narrowing_and_fast_json_methods() {
+        let src = r#"
+import { Hono } from "hono";
+
+const app = new Hono();
+
+app.get("/kv/:key", (c) => {
+  const key = c.req.param("key");
+  return c.json({
+    short: key.slice(0, 4),
+    isAdmin: key.startsWith("admin_"),
+    ts: Date.now(),
+  });
+});
+
+app.post("/echo", async (c) => {
+  const { name } = await c.req.json();
+  if (typeof name !== "string" || name.length === 0) return c.json({ error: "bad" }, 400);
+  return c.json({ saved: name.trim(), len: name.length });
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r60.ts", &CompileOptions::default()).unwrap();
+        // 1. Standalone `const key = __s1.indexOf("%") === -1 ? __s1 : __pyris_decode(__s1);` omits outer parens
+        assert!(
+            out.code.contains("const key = __s1.indexOf(\"%\") === -1 ? __s1 : __pyris_decode(__s1);"),
+            "expected fast decode on const RHS to omit redundant parens:\n{}",
+            out.code
+        );
+        // 2. `.slice()` -> __pyris_jstr, `.startsWith()` & `Date.now()` -> direct concat without parens or __pyris_jkv
+        assert!(
+            out.code.contains("__pyris_jstr(key.slice(0, 4))")
+                && out.code.contains("+ key.startsWith(\"admin_\") +")
+                && out.code.contains("+ Date.now() +")
+                && !out.code.contains("__pyris_jkv"),
+            "expected .slice/.startsWith/Date.now to compile directly in Fast JSON without __pyris_jkv or extra parens:\n{}",
+            out.code
+        );
+        // 3. `if (typeof name !== "string" || ...)` narrows `name` to known string -> __pyris_jstr(name.trim()) & direct name.length
+        assert!(
+            out.code.contains("__pyris_jstr(name.trim())")
+                && out.code.contains("+ name.length +"),
+            "expected typeof string guard narrowing to emit __pyris_jstr and direct .length:\n{}",
+            out.code
+        );
+    }
 }

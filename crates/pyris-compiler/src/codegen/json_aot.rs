@@ -224,11 +224,24 @@ fn is_guaranteed_string_ast(
                 Expression::Identifier(id) => {
                     matches!(id.name.as_str(), "__pyris_decode" | "String")
                 }
-                Expression::StaticMemberExpression(mem) if call.arguments.is_empty() => {
-                    matches!(
-                        mem.property.name.as_str(),
-                        "toLowerCase" | "toUpperCase" | "trim" | "trimStart" | "trimEnd"
-                    ) && is_guaranteed_string_ast(&mem.object, safe_raw_vars, known_string_vars)
+                Expression::StaticMemberExpression(mem) => {
+                    let m = mem.property.name.as_str();
+                    ((call.arguments.is_empty()
+                        && matches!(
+                            m,
+                            "toLowerCase" | "toUpperCase" | "trim" | "trimStart" | "trimEnd"
+                        ))
+                        || matches!(
+                            m,
+                            "slice"
+                                | "substring"
+                                | "replace"
+                                | "replaceAll"
+                                | "padStart"
+                                | "padEnd"
+                                | "repeat"
+                        ))
+                        && is_guaranteed_string_ast(&mem.object, safe_raw_vars, known_string_vars)
                 }
                 _ => false,
             }
@@ -372,6 +385,58 @@ pub(super) fn extract_guarded_string_eq(cond_js: &str) -> Option<(String, String
     }
 }
 
+/// Extracts all identifier names `x` proved to be JS strings after falling through
+/// an early-return/throw guard `if (typeof x !== "string" || ...)` (or `"string" !== typeof x`).
+pub(super) fn extract_guarded_typeof_string(cond_js: &str) -> Vec<String> {
+    use oxc_ast::ast::{BinaryOperator, Expression, LogicalOperator, Statement, UnaryOperator};
+    let wrapped = format!("({cond_js});");
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return Vec::new();
+    }
+    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+        return Vec::new();
+    };
+    fn collect<'a>(e: &'a Expression<'a>, out: &mut Vec<String>) {
+        match e {
+            Expression::ParenthesizedExpression(p) => collect(&p.expression, out),
+            Expression::LogicalExpression(l) if l.operator == LogicalOperator::Or => {
+                collect(&l.left, out);
+                collect(&l.right, out);
+            }
+            Expression::BinaryExpression(bin)
+                if matches!(
+                    bin.operator,
+                    BinaryOperator::StrictInequality | BinaryOperator::Inequality
+                ) =>
+            {
+                let check = |u: &Expression<'_>, lit: &Expression<'_>| -> Option<String> {
+                    if let (Expression::UnaryExpression(un), Expression::StringLiteral(s)) = (u, lit)
+                    {
+                        if un.operator == UnaryOperator::Typeof && s.value.as_str() == Some("string")
+                        {
+                            if let Expression::Identifier(id) = &un.argument {
+                                return Some(id.name.to_string());
+                            }
+                        }
+                    }
+                    None
+                };
+                if let Some(name) =
+                    check(&bin.left, &bin.right).or_else(|| check(&bin.right, &bin.left))
+                {
+                    out.push(name);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    collect(&stmt.expression, &mut out);
+    out
+}
+
 /// If `expr_src` is a plain JS string literal (possibly parenthesized), returns its string value.
 pub(super) fn extract_js_string_literal(expr_src: &str) -> Option<String> {
     use oxc_ast::ast::{Expression, Statement};
@@ -507,10 +572,16 @@ pub(super) fn try_compile_fast_json_template(
         }
     }
 
-    fn is_guaranteed_primitive_json(e: &Expression<'_>) -> bool {
+    fn is_guaranteed_primitive_json(
+        e: &Expression<'_>,
+        safe_raw_vars: &HashSet<&str>,
+        known_string_vars: &HashSet<&str>,
+    ) -> bool {
         use oxc_ast::ast::{BinaryOperator, UnaryOperator};
         match e {
-            Expression::ParenthesizedExpression(p) => is_guaranteed_primitive_json(&p.expression),
+            Expression::ParenthesizedExpression(p) => {
+                is_guaranteed_primitive_json(&p.expression, safe_raw_vars, known_string_vars)
+            }
             Expression::UnaryExpression(u) => u.operator == UnaryOperator::LogicalNot,
             Expression::BinaryExpression(b) => matches!(
                 b.operator,
@@ -527,19 +598,38 @@ pub(super) fn try_compile_fast_json_template(
             Expression::CallExpression(call) => match &call.callee {
                 Expression::Identifier(id) => id.name.as_str() == "Boolean",
                 Expression::StaticMemberExpression(mem) => {
-                    matches!(&mem.object, Expression::Identifier(id) if id.name.as_str() == "Array")
-                        && mem.property.name.as_str() == "isArray"
+                    (matches!(&mem.object, Expression::Identifier(id) if id.name.as_str() == "Array")
+                        && mem.property.name.as_str() == "isArray")
+                        || (matches!(
+                            mem.property.name.as_str(),
+                            "startsWith" | "endsWith" | "includes"
+                        ) && is_guaranteed_string_ast(
+                            &mem.object,
+                            safe_raw_vars,
+                            known_string_vars,
+                        ))
                 }
                 _ => false,
             },
             Expression::ConditionalExpression(cond) => {
-                (is_guaranteed_primitive_json(&cond.consequent)
+                (is_guaranteed_primitive_json(&cond.consequent, safe_raw_vars, known_string_vars)
                     || matches!(cond.consequent, Expression::BooleanLiteral(_) | Expression::NumericLiteral(_) | Expression::NullLiteral(_)))
-                    && (is_guaranteed_primitive_json(&cond.alternate)
+                    && (is_guaranteed_primitive_json(&cond.alternate, safe_raw_vars, known_string_vars)
                         || matches!(cond.alternate, Expression::BooleanLiteral(_) | Expression::NumericLiteral(_) | Expression::NullLiteral(_)))
             }
             _ => false,
         }
+    }
+
+    fn is_tighter_than_add(e: &Expression<'_>) -> bool {
+        matches!(
+            e,
+            Expression::Identifier(_)
+                | Expression::StaticMemberExpression(_)
+                | Expression::ComputedMemberExpression(_)
+                | Expression::CallExpression(_)
+                | Expression::UnaryExpression(_)
+        )
     }
 
     enum Chunk {
@@ -743,16 +833,24 @@ pub(super) fn try_compile_fast_json_template(
                 *has_dyn = true;
                 Some(())
             }
-            _ if is_guaranteed_primitive_json(val) => {
+            _ if is_guaranteed_primitive_json(val, safe_raw_vars, known_string_vars) => {
                 chunks.push(Chunk::Lit(std::mem::take(cur_lit)));
-                chunks.push(Chunk::Dyn(format!("({vsrc})")));
+                if is_tighter_than_add(val) {
+                    chunks.push(Chunk::Dyn(vsrc.to_string()));
+                } else {
+                    chunks.push(Chunk::Dyn(format!("({vsrc})")));
+                }
                 *has_dyn = true;
                 Some(())
             }
             _ if classify_number_expr(val).is_some() => {
                 chunks.push(Chunk::Lit(std::mem::take(cur_lit)));
                 if classify_number_expr(val) == Some(NumKind::Finite) {
-                    chunks.push(Chunk::Dyn(format!("({vsrc})")));
+                    if is_tighter_than_add(val) {
+                        chunks.push(Chunk::Dyn(vsrc.to_string()));
+                    } else {
+                        chunks.push(Chunk::Dyn(format!("({vsrc})")));
+                    }
                 } else {
                     chunks.push(Chunk::Dyn(format!("__pyris_jnum({vsrc})")));
                 }
@@ -769,7 +867,7 @@ pub(super) fn try_compile_fast_json_template(
                 chunks.push(Chunk::Lit(std::mem::take(cur_lit)));
                 if matches!(l.left, Expression::Identifier(_)) {
                     chunks.push(Chunk::Dyn(format!(
-                        "(({lsrc}) == null ? \"null\" : __pyris_jstr({lsrc}))"
+                        "({lsrc} == null ? \"null\" : __pyris_jstr({lsrc}))"
                     )));
                 } else {
                     chunks.push(Chunk::Dyn(format!("__pyris_jstr_n({lsrc})")));
