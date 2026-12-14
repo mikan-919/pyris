@@ -804,7 +804,11 @@ fn parse_http_exception_throw<'a>(
                             other.span(),
                             reps,
                         )?);
-                        body_expr = format!("(({rewritten}) ?? \"\")");
+                        body_expr = if matches!(other, Expression::TemplateLiteral(_)) {
+                            rewritten
+                        } else {
+                            format!("(({rewritten}) ?? \"\")")
+                        };
                     }
                 },
                 "cause" => {
@@ -1587,14 +1591,68 @@ pub(super) fn try_inline_dynamic_parts_full(
                         }
                         _ => return None,
                     };
-                    if let Some((ident, _lit)) =
-                        super::json_aot::extract_guarded_string_eq(&cond_js)
-                    {
-                        local_known_strings.push(ident);
-                    } else if let Some(ident) = cond_js.trim().strip_prefix('!') {
-                        let ident = ident.trim();
-                        if local_string_or_nullish_vars.contains(ident) {
-                            local_known_strings.push(ident.to_string());
+                    let guarded_header_ident: Option<String> =
+                        if let Some((ident, _lit)) =
+                            super::json_aot::extract_guarded_string_eq(&cond_js)
+                        {
+                            local_known_strings.push(ident.clone());
+                            Some(ident)
+                        } else if let Some(ident) = cond_js.trim().strip_prefix('!') {
+                            let ident = ident.trim();
+                            if local_string_or_nullish_vars.contains(ident) {
+                                local_known_strings.push(ident.to_string());
+                            }
+                            if !ident.is_empty()
+                                && ident
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+                            {
+                                Some(ident.to_string())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                    // Round 42: When `const x = (request.headers.get("...") ?? undefined);` is
+                    // immediately followed by `if (!x) return/throw ...` or `if (x !== "lit") return/throw ...`
+                    // and the early-return body does not reference `x`, `null` vs `undefined` is unobservable.
+                    if let Some(g_ident) = guarded_header_ident {
+                        if !er_res.body_expr.contains(&g_ident) {
+                            let strip_hdr_undef = |expr: &str| -> Option<String> {
+                                let inner = expr
+                                    .trim()
+                                    .strip_prefix('(')
+                                    .and_then(|s| s.strip_suffix(')'))?
+                                    .trim();
+                                let base = inner.strip_suffix("?? undefined")?.trim();
+                                if base.starts_with("request.headers.get(") && base.ends_with(')') {
+                                    Some(base.to_string())
+                                } else {
+                                    None
+                                }
+                            };
+                            if steps.is_empty() {
+                                if let Some(PreambleItem::Const { lhs, init }) =
+                                    preamble_items.last_mut()
+                                {
+                                    if lhs == &g_ident {
+                                        if let Some(base) = strip_hdr_undef(init) {
+                                            *init = base;
+                                        }
+                                    }
+                                }
+                            } else if let Some(InlinedStep::Stmt(last_stmt)) = steps.last_mut() {
+                                let prefix = format!("const {g_ident} = ");
+                                if let Some(rest) = last_stmt
+                                    .strip_prefix(&prefix)
+                                    .and_then(|s| s.strip_suffix(';'))
+                                {
+                                    if let Some(base) = strip_hdr_undef(rest) {
+                                        *last_stmt = format!("{prefix}{base};");
+                                    }
+                                }
+                            }
                         }
                     }
                     if steps.is_empty() && !preamble_items.is_empty() {

@@ -107,15 +107,42 @@ fn emit_cors_preflight_return(
     };
 
     if cm.allow_headers.is_some() {
+        if let CorsOrigin::List(list) = &cm.origin {
+            if !list.is_empty() {
+                let hdr_no = header_pool.intern(204, base.clone());
+                let cond = list
+                    .iter()
+                    .map(|s| format!("__co === {s:?}"))
+                    .collect::<Vec<_>>()
+                    .join(" || ");
+                return format!(
+                    "{{ const __co = request.headers.get(\"origin\"); if (!({cond})) return new Response(null, {hdr_no}); const __ch = new Headers({hdr_no}.headers); __ch.set(\"access-control-allow-origin\", __co); return new Response(null, {{ status: 204, headers: __ch }}); }}"
+                );
+            }
+        }
         let resp = build_no_req_hdrs_expr(header_pool);
         return format!("return {resp};");
     }
 
     // `allowHeaders` omitted: reflect `Access-Control-Request-Headers` when present (Hono v5 parity)
-    let fast_resp = build_no_req_hdrs_expr(header_pool);
     let mut with_rh = base.clone();
     append_vary_header(&mut with_rh, "Access-Control-Request-Headers");
     let rh_val_expr = "__rh.split(\",\").map((h) => h.trim()).join(\",\")";
+    if let CorsOrigin::List(list) = &cm.origin {
+        if !list.is_empty() {
+            let hdr_no = header_pool.intern(204, base.clone());
+            let hdr_rh = header_pool.intern(204, with_rh);
+            let cond = list
+                .iter()
+                .map(|s| format!("__co === {s:?}"))
+                .collect::<Vec<_>>()
+                .join(" || ");
+            return format!(
+                "{{ const __rh = request.headers.get(\"access-control-request-headers\"); const __co = request.headers.get(\"origin\"); if (!__rh) {{ if (!({cond})) return new Response(null, {hdr_no}); const __ch = new Headers({hdr_no}.headers); __ch.set(\"access-control-allow-origin\", __co); return new Response(null, {{ status: 204, headers: __ch }}); }} const __ch = new Headers({hdr_rh}.headers); if ({cond}) __ch.set(\"access-control-allow-origin\", __co); __ch.set(\"access-control-allow-headers\", {rh_val_expr}); return new Response(null, {{ status: 204, headers: __ch }}); }}"
+            );
+        }
+    }
+    let fast_resp = build_no_req_hdrs_expr(header_pool);
     let slow_body = match &cm.origin {
         CorsOrigin::Any => {
             with_rh.insert("access-control-allow-origin".to_string(), "*".to_string());
@@ -1488,7 +1515,7 @@ fn emit_inlined_response_with_mws(
                     }
                     let bad_hdr = header_pool.intern(400, h_bad);
                     async_guards.push(format!(
-                        "let __pyris_valid_json; {{ const __ct = request.headers.get(\"content-type\"); let __zv_in; if (!/^application\\/([\\w.-]+\\+)?json$/i.test(__ct ? __ct.split(\";\")[0].trim().toLowerCase() : \"\")) {{ __zv_in = {{}}; }} else {{ try {{ __zv_in = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} const __zv_res = await ({schema}).safeParseAsync(__zv_in); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), {json_hdr}); __pyris_valid_json = __zv_res.data; }}"
+                        "let __pyris_valid_json; {{ const __ct = request.headers.get(\"content-type\"); let __zv_in; if (!__ct || !/^\\s*application\\/([\\w.-]+\\+)?json\\s*(?:;|$)/i.test(__ct)) {{ __zv_in = {{}}; }} else {{ try {{ __zv_in = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} const __zv_res = await ({schema}).safeParseAsync(__zv_in); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), {json_hdr}); __pyris_valid_json = __zv_res.data; }}"
                     ));
                 }
                 "query" => {
@@ -1564,11 +1591,11 @@ fn emit_inlined_response_with_mws(
                     if let Some(vn) = &val_var {
                         inner_stmts.push(format!("let {vn};"));
                         inner_stmts.push(format!(
-                            "{{ const __ct = request.headers.get(\"content-type\"); if (!/^application\\/([\\w.-]+\\+)?json$/i.test(__ct ? __ct.split(\";\")[0].trim().toLowerCase() : \"\")) {{ {vn} = {{}}; }} else {{ try {{ {vn} = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} }}"
+                            "{{ const __ct = request.headers.get(\"content-type\"); if (!__ct || !/^\\s*application\\/([\\w.-]+\\+)?json\\s*(?:;|$)/i.test(__ct)) {{ {vn} = {{}}; }} else {{ try {{ {vn} = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} }}"
                         ));
                     } else {
                         inner_stmts.push(format!(
-                            "{{ const __ct = request.headers.get(\"content-type\"); if (/^application\\/([\\w.-]+\\+)?json$/i.test(__ct ? __ct.split(\";\")[0].trim().toLowerCase() : \"\")) {{ try {{ await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} }}"
+                            "{{ const __ct = request.headers.get(\"content-type\"); if (__ct && /^\\s*application\\/([\\w.-]+\\+)?json\\s*(?:;|$)/i.test(__ct)) {{ try {{ await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} }}"
                         ));
                     }
                 }

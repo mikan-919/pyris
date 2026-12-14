@@ -1955,4 +1955,64 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round42_zero_alloc_json_ct_http_exc_tpl_guarded_hdr_const_and_cors_list() {
+        let src = r#"
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+import { validator } from "hono/validator";
+import { HTTPException } from "hono/http-exception";
+
+const app = new Hono();
+
+app.use("/multi/*", cors({ origin: ["https://a.example.com", "https://b.example.com"] }));
+app.get("/multi/ping", (c) => c.json({ ok: true }));
+
+app.post(
+  "/items",
+  validator("json", (v, c) => {
+    if (!v || typeof v.name !== "string") return c.json({ err: "bad" }, 400);
+    return { name: v.name };
+  }),
+  (c) => c.json(c.req.valid("json")),
+);
+
+app.get("/guarded/:id", async (c) => {
+  const token = c.req.header("x-api-key");
+  if (!token) throw new HTTPException(401, { message: `Missing key for ${c.req.param("id")}` });
+  return c.json({ token });
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r42.ts", &CompileOptions::default()).unwrap();
+        // 1. Zero-allocation JSON Content-Type check (no .split(";")[0].trim().toLowerCase())
+        assert!(
+            out.code.contains("!__ct || !/^\\s*application\\/([\\w.-]+\\+)?json\\s*(?:;|$)/i.test(__ct)")
+                && !out.code.contains("__ct.split(\";\")"),
+            "expected zero-alloc JSON content-type regex check:\n{}",
+            out.code
+        );
+        // 2. HTTPException TemplateLiteral message omits redundant `?? ""`
+        assert!(
+            out.code.contains("new Response(`Missing key for ")
+                && !out.code.contains(") ?? \"\""),
+            "expected HTTPException template literal message to omit ?? \"\":\n{}",
+            out.code
+        );
+        // 3. Guarded header const (`if (!token) throw ...`) strips redundant `?? undefined`
+        assert!(
+            out.code.contains("const token = request.headers.get(\"x-api-key\");")
+                && !out.code.contains("?? undefined"),
+            "expected guarded header const to strip ?? undefined:\n{}",
+            out.code
+        );
+        // 4. CORS Origin::List preflight emits direct block without `((__co) => ...)` IIFE
+        assert!(
+            !out.code.contains("((__co) =>"),
+            "expected CORS Origin::List preflight to avoid IIFE closure allocation:\n{}",
+            out.code
+        );
+    }
 }
