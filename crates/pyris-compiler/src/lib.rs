@@ -2783,4 +2783,49 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round57_ctx_ctor_inline_custom_err_hoist_and_header_parens() {
+        let src = r#"
+import { Hono } from "hono";
+import { logger } from "hono/logger";
+
+const app = new Hono();
+app.use("/logged/*", logger());
+app.onError((err, c) => c.json({ error: err.message }, 500));
+
+app.get("/logged/ping", (c) => c.text(c.req.routePath));
+app.get("/logged/items/:id", (c) => c.json({ id: c.req.param("id"), rp: c.req.routePath }));
+app.post("/echo", async (c) => {
+  const body = await c.req.text();
+  return c.json({ token: c.req.header("x-token"), body });
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r57.ts", &CompileOptions::default()).unwrap();
+        // 1. __PyrisContext passes routePath & params directly in constructor, eliding `c._routePath =` / `c._p =`
+        assert!(
+            out.code.contains("new __PyrisContext(request, pathname, env, executionCtx, \"/logged/ping\")")
+                && out.code.contains("new __PyrisContext(request, pathname, env, executionCtx, \"/logged/items/:id\", { \"id\": __s2 })")
+                && !out.code.contains("c._routePath =")
+                && !out.code.contains("c._p ="),
+            "expected __PyrisContext constructor inlining for routePath & params:\n{}",
+            out.code
+        );
+        // 2. Custom Zero-Context onError used at 2+ catch sites is hoisted into `const __pyris_err = (err) => ...`
+        assert!(
+            out.code.contains("const __pyris_err = (err) => new Response(")
+                && out.code.matches("return __pyris_err(err);").count() >= 2,
+            "expected custom Zero-Context onError to hoist into __pyris_err:\n{}",
+            out.code
+        );
+        // 3. Standalone `(request.headers.get("x-token") ?? undefined)` strips redundant outer parens inside __pyris_jkv_t
+        assert!(
+            out.code.contains("__pyris_jkv_t(\"\\\"token\\\":\", request.headers.get(\"x-token\") ?? undefined)")
+                && !out.code.contains("(request.headers.get(\"x-token\") ?? undefined)"),
+            "expected standalone header coalesce arg to strip outer parens:\n{}",
+            out.code
+        );
+    }
 }

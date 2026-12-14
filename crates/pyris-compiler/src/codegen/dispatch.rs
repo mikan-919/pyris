@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ir::{AppIR, HttpMethod, RouteEntry};
 use crate::jsx_aot::{self, JsxContext, JsxRendererMw};
-use crate::trie::{TrieNode, TrieParam, TrieRoute, emit_params, emit_trie};
+use crate::trie::{TrieNode, TrieParam, TrieRoute, emit_trie};
 
 use super::{ChainPool, FusedHeaderPool, build_route_chain};
 use super::analysis::{RuntimeFeatures, can_fuse_404_middlewares, can_inline_not_found, can_inline_on_error};
@@ -483,6 +483,37 @@ fn emit_chain_return_with_ctx(
     }
 }
 
+fn build_ctx_ctor(
+    req_route_meta: bool,
+    req_param: bool,
+    route_path: Option<&str>,
+    params: &[TrieParam],
+) -> String {
+    let has_params = req_param && !params.is_empty();
+    let rp_opt = if req_route_meta { route_path } else { None };
+    let mut s = String::from("new __PyrisContext(request, pathname, env, executionCtx");
+    if req_route_meta {
+        if has_params {
+            let rp = rp_opt.unwrap_or("");
+            let fields: Vec<String> = params
+                .iter()
+                .map(|p| format!("{:?}: {}", p.name, p.expr))
+                .collect();
+            s.push_str(&format!(", {rp:?}, {{ {} }}", fields.join(", ")));
+        } else if let Some(rp) = rp_opt {
+            s.push_str(&format!(", {rp:?}"));
+        }
+    } else if has_params {
+        let fields: Vec<String> = params
+            .iter()
+            .map(|p| format!("{:?}: {}", p.name, p.expr))
+            .collect();
+        s.push_str(&format!(", {{ {} }}", fields.join(", ")));
+    }
+    s.push(')');
+    s
+}
+
 fn emit_chain_return(
     out: &mut String,
     indent: &str,
@@ -498,24 +529,21 @@ fn emit_chain_return(
     } else {
         String::new()
     };
-    let rp_stmt = match route_path {
-        Some(rp) => format!(" c._routePath = {rp:?};"),
-        None => String::new(),
-    };
+    let ctx_ctor = build_ctx_ctor(route_path.is_some(), false, route_path, &[]);
     if chain.len() == 1 {
         let h = &chain[0];
         out.push_str(&format!(
-            "{indent}{{ const c = new __PyrisContext(request, pathname, env, executionCtx);{rp_stmt} return __pyris_single({h}(c, __pyris_noop_next), c{head_suffix}); }}\n"
+            "{indent}{{ const c = {ctx_ctor}; return __pyris_single({h}(c, __pyris_noop_next), c{head_suffix}); }}\n"
         ));
     } else if chain.len() == 2 {
         out.push_str(&format!(
-            "{indent}{{ const c = new __PyrisContext(request, pathname, env, executionCtx);{rp_stmt} return __pyris_compose2({}, {}, c{head_suffix}); }}\n",
+            "{indent}return __pyris_compose2({}, {}, {ctx_ctor}{head_suffix});\n",
             chain[0], chain[1]
         ));
     } else {
         let idx = chain_pool.intern(chain);
         out.push_str(&format!(
-            "{indent}{{ const c = new __PyrisContext(request, pathname, env, executionCtx);{rp_stmt} return __pyris_compose_head(__CH_{idx}, c{head_suffix}); }}\n"
+            "{indent}return __pyris_compose_head(__CH_{idx}, {ctx_ctor}{head_suffix});\n"
         ));
     }
 }
@@ -2187,12 +2215,15 @@ pub(super) fn emit_fetch_function(
     jsx_ctx: &JsxContext,
     header_pool: &mut FusedHeaderPool,
     chain_pool: &mut ChainPool,
-) {
+) -> Option<String> {
     let official_mw = collect_official_mw_bindings(app);
-    let async_catch = if let Some(oe_inlined) = can_inline_on_error(app, jsx_ctx) {
+    let custom_oe_stmt: Option<String> = can_inline_on_error(app, jsx_ctx).map(|oe_inlined| {
         let mut s = String::new();
         emit_inlined_response_with_mws(&mut s, "", &oe_inlined, &[], &[], false, None, header_pool, "");
         s.trim().to_string()
+    });
+    let async_catch = if let Some(ref stmt) = custom_oe_stmt {
+        stmt.clone()
     } else if features.needs_context && app.on_error.is_some() {
         "return __pyris_on_error(err, new __PyrisContext(request, pathname, env, executionCtx));"
             .to_string()
@@ -2322,21 +2353,41 @@ pub(super) fn emit_fetch_function(
                     return;
                 }
             }
-            buf.push_str(&format!(
-                "{ind}const c = new __PyrisContext(request, pathname, env, executionCtx);\n"
-            ));
-            if let Some(rp) = &route.route_path {
-                buf.push_str(&format!("{ind}c._routePath = {rp:?};\n"));
-            }
-            emit_params(buf, ind, params);
-            emit_chain_return_with_ctx(
-                buf,
-                ind,
-                &route.chain,
-                route.head_aware,
-                features.needs_head_helper,
-                chain_pool,
+            let ctx_ctor = build_ctx_ctor(
+                features.req_route_meta,
+                features.req_param,
+                route.route_path.as_deref(),
+                params,
             );
+            if route.chain.len() == 1 {
+                buf.push_str(&format!("{ind}const c = {ctx_ctor};\n"));
+                emit_chain_return_with_ctx(
+                    buf,
+                    ind,
+                    &route.chain,
+                    route.head_aware,
+                    features.needs_head_helper,
+                    chain_pool,
+                );
+            } else {
+                let head_arg = if route.head_aware { "__isHead" } else { "false" };
+                let head_suffix = if features.needs_head_helper {
+                    format!(", {head_arg}")
+                } else {
+                    String::new()
+                };
+                if route.chain.len() == 2 {
+                    buf.push_str(&format!(
+                        "{ind}return __pyris_compose2({}, {}, {ctx_ctor}{head_suffix});\n",
+                        route.chain[0], route.chain[1]
+                    ));
+                } else {
+                    let idx = chain_pool.intern(&route.chain);
+                    buf.push_str(&format!(
+                        "{ind}return __pyris_compose_head(__CH_{idx}, {ctx_ctor}{head_suffix});\n"
+                    ));
+                }
+            }
         });
     };
 
@@ -3145,8 +3196,8 @@ pub(super) fn emit_fetch_function(
 
     if features.needs_fetch_try {
         out.push_str("  } catch (err) {\n");
-        if let Some(oe_inlined) = can_inline_on_error(app, jsx_ctx) {
-            emit_inlined_response_with_mws(out, "    ", &oe_inlined, &[], &[], false, None, header_pool, "");
+        if let Some(ref stmt) = custom_oe_stmt {
+            out.push_str(&format!("    {stmt}\n"));
         } else if features.needs_context && app.on_error.is_some() {
             out.push_str("    return __pyris_on_error(err, new __PyrisContext(request, pathname, env, executionCtx));\n");
         } else {
@@ -3155,4 +3206,23 @@ pub(super) fn emit_fetch_function(
         out.push_str("  }\n");
     }
     out.push_str("}\n");
+
+    // Round 57: Hoist pure single-return custom Zero-Context onError into const __pyris_err = (err) => ...
+    // when the identical catch statement appears at 2+ catch sites (outer catch + async route catches).
+    if let Some(ref stmt) = custom_oe_stmt {
+        if let Some(expr) = stmt.strip_prefix("return ").and_then(|r| r.strip_suffix(";")) {
+            let pure_in_err = !crate::jsx_aot::contains_ident(expr, "request")
+                && !crate::jsx_aot::contains_ident(expr, "pathname")
+                && !crate::jsx_aot::contains_ident(expr, "env")
+                && !crate::jsx_aot::contains_ident(expr, "executionCtx")
+                && !crate::jsx_aot::contains_ident(expr, "__url")
+                && !crate::jsx_aot::contains_ident(expr, "__queryStart")
+                && !crate::jsx_aot::contains_ident(expr, "method");
+            if pure_in_err && out.matches(stmt.as_str()).count() >= 2 {
+                *out = out.replace(stmt.as_str(), "return __pyris_err(err);");
+                return Some(expr.to_string());
+            }
+        }
+    }
+    None
 }

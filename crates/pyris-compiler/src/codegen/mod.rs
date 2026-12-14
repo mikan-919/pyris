@@ -197,7 +197,7 @@ pub fn generate_esm(app: &AppIR) -> String {
     let mut header_pool = FusedHeaderPool::default();
     let mut chain_pool = ChainPool::default();
     let mut fetch_buf = String::with_capacity(4096);
-    emit_fetch_function(
+    let custom_err_expr = emit_fetch_function(
         &mut fetch_buf,
         app,
         &regex_map,
@@ -303,7 +303,7 @@ pub fn generate_esm(app: &AppIR) -> String {
     if fetch_buf.contains("__NOT_FOUND_404") {
         out.push_str("const __NOT_FOUND_404 = { status: 404 };\n");
     }
-    if fetch_buf.contains("__pyris_err(") {
+    if custom_err_expr.is_none() && fetch_buf.contains("__pyris_err(") {
         out.push_str("const __ERR_500 = { status: 500 };\nconst __pyris_err = (err) => (err && typeof err.getResponse === \"function\") ? err.getResponse() : new Response(\"Internal Server Error\", __ERR_500);\n");
     }
     if fetch_buf.contains("__JSON_CT_RE") {
@@ -319,6 +319,9 @@ pub fn generate_esm(app: &AppIR) -> String {
         out.push_str("const __REQ_ID_RE = /[^\\w\\-=]/;\n");
     }
     header_pool.emit_decls(&mut out, features.needs_json_const, features.needs_html_const);
+    if let Some(expr) = &custom_err_expr {
+        out.push_str(&format!("const __pyris_err = (err) => {expr};\n"));
+    }
     chain_pool.emit_decls(&mut out);
     out.push_str(&fetch_buf);
 

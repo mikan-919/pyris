@@ -91,6 +91,24 @@ pub(super) fn simplify_header_coalesce(s: &str) -> String {
                     rest = after_end;
                     continue;
                 }
+                // Round 57: Strip redundant outer parens when `(request.headers.get(k) ?? undefined)`
+                // stands alone as a call argument or RHS of `= ...;`.
+                let prev_trim = out.trim_end();
+                let is_standalone_arg = (prev_trim.ends_with(',') || prev_trim.ends_with('('))
+                    && (trimmed_after.starts_with(',') || trimmed_after.starts_with(')'));
+                let is_assign_rhs = prev_trim.ends_with('=')
+                    && !prev_trim.ends_with("==")
+                    && !prev_trim.ends_with("!=")
+                    && !prev_trim.ends_with("<=")
+                    && !prev_trim.ends_with(">=")
+                    && trimmed_after.starts_with(';');
+                if is_standalone_arg || is_assign_rhs {
+                    out.push_str("request.headers.get(");
+                    out.push_str(arg);
+                    out.push_str(") ?? undefined");
+                    rest = after_end;
+                    continue;
+                }
             }
         }
         out.push_str(PREFIX);
@@ -994,7 +1012,7 @@ fn parse_inline_return_expr<'a>(
         } else if let Some(fast_tpl) =
             try_compile_fast_json_template(&rewritten, &safe_raw_vars, &known_string_vars)
         {
-            inline_fast_decode_calls(&fast_tpl)
+            simplify_header_coalesce(&inline_fast_decode_calls(&fast_tpl))
         } else {
             format!("JSON.stringify({})", inline_fast_decode_calls(&rewritten))
         };
@@ -1148,7 +1166,7 @@ fn parse_inline_return_expr<'a>(
             } else if let Some(fast_tpl) =
                 try_compile_fast_json_template(&rewritten, &safe_raw_vars, &known_string_vars)
             {
-                inline_fast_decode_calls(&fast_tpl)
+                simplify_header_coalesce(&inline_fast_decode_calls(&fast_tpl))
             } else {
                 format!("JSON.stringify({})", inline_fast_decode_calls(&rewritten))
             };

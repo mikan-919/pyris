@@ -642,12 +642,20 @@ function __pyris_cookies_obj(req) {
         }
 
         // Optimization 26: Trim unused fields from __PyrisContext constructor for smaller hidden class
-        out.push_str("\nclass __PyrisContext {\n  constructor(raw, path, env, executionCtx) {\n    this._raw = raw;\n    this._path = path;\n");
+        let ctor_params = match (f.req_route_meta, f.req_param) {
+            (true, true) => "raw, path, env, executionCtx, routePath = \"\", params = null",
+            (true, false) => "raw, path, env, executionCtx, routePath = \"\"",
+            (false, true) => "raw, path, env, executionCtx, params = null",
+            (false, false) => "raw, path, env, executionCtx",
+        };
+        out.push_str(&format!(
+            "\nclass __PyrisContext {{\n  constructor({ctor_params}) {{\n    this._raw = raw;\n    this._path = path;\n"
+        ));
         if f.req_param {
-            out.push_str("    this._p = null;\n");
+            out.push_str("    this._p = params;\n");
         }
         if f.req_route_meta {
-            out.push_str("    this._routePath = \"\";\n");
+            out.push_str("    this._routePath = routePath;\n");
         }
         if f.needs_request {
             out.push_str("    this._req = null;\n");
