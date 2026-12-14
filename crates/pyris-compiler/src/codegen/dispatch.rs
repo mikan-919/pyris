@@ -1274,7 +1274,10 @@ pub(super) fn try_rewrite_validator_static_access(
                     if *safe_raw {
                         (expr.clone(), true)
                     } else {
-                        (format!("__pyris_decode({expr})"), false)
+                        (
+                            format!("({expr}.indexOf(\"%\") === -1 ? {expr} : __pyris_decode({expr}))"),
+                            false,
+                        )
                     }
                 } else {
                     ("undefined".to_string(), true)
@@ -1307,6 +1310,41 @@ pub(super) fn try_rewrite_validator_static_access(
     out.push_str(&wrapped[cursor..end_limit]);
     if target == "header" {
         out = super::inliner::simplify_header_coalesce(&out);
+        // Round 44: Strip redundant `?? undefined` on `const <id> = (request.headers.get("...") ?? undefined);`
+        // when immediately followed by `if (!<id>) return ...;` or `if (<id> !== "lit") return ...;`
+        // and the guard return does not reference `<id>`.
+        let trimmed = out.trim_start();
+        if let Some(after_const) = trimmed.strip_prefix("const ") {
+            if let Some((lhs, rest_after_eq)) = after_const.split_once(" = ") {
+                let ident = lhs.trim();
+                if !ident.is_empty()
+                    && ident
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+                {
+                    if let Some((init_expr, after_semi)) = rest_after_eq.split_once(';') {
+                        if let Some(base) = strip_header_nullish_undef(init_expr) {
+                            let guard_str = after_semi.trim_start();
+                            if let Some(after_if) = guard_str.strip_prefix("if (") {
+                                if let Some((cond, after_cond)) = after_if.split_once(") return ") {
+                                    let cond_t = cond.trim();
+                                    let is_null_insensitive_guard = cond_t == format!("!{ident}")
+                                        || super::json_aot::extract_guarded_string_eq(cond_t)
+                                            .is_some_and(|(id, _)| id == ident);
+                                    if is_null_insensitive_guard {
+                                        if let Some((ret_expr, _)) = after_cond.split_once(';') {
+                                            if !contains_js_ident(ret_expr, ident) {
+                                                out = format!("const {ident} = {base};{after_semi}");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     Some((prelude_stmts, out))
 }
@@ -1693,6 +1731,22 @@ fn emit_inlined_response_with_mws(
                             param_map.as_ref(),
                         )
                     {
+                        if prelude_stmts.is_empty()
+                            && hv.steps.is_empty()
+                            && !hv.may_return_response
+                        {
+                            let assign_prefix = format!("__pyris_valid_{target_name} = ");
+                            if let Some(rhs) = rewritten_inner
+                                .trim()
+                                .strip_prefix(&assign_prefix)
+                                .and_then(|s| s.strip_suffix(';'))
+                            {
+                                target_guards.push(format!(
+                                    "const __pyris_valid_{target_name} = {rhs};"
+                                ));
+                                continue;
+                            }
+                        }
                         let mut final_stmts = prelude_stmts;
                         final_stmts.push(rewritten_inner);
                         target_guards.push(format!(
@@ -1773,6 +1827,28 @@ fn emit_inlined_response_with_mws(
         let mut parts = Vec::new();
         parts.extend(auth_guards);
         parts.extend(step_stmts);
+        // Round 44: For pure JSX render preambles (`let __m...` / `const __hd...`) with no user calls,
+        // hoist `if (__isHead) return <head_resp>;` before the preamble so HEAD skips the render loop.
+        let can_hoist_head = head_aware
+            && !inlined.preamble.is_empty()
+            && !inlined.has_user_call
+            && inlined.preamble.iter().all(|p| {
+                p.starts_with("let __m") || p.starts_with("const __hd")
+            });
+        if can_hoist_head {
+            if let Some(after_q) = ret_stmt
+                .strip_prefix("return __isHead ? ")
+                .and_then(|s| s.strip_suffix(';'))
+            {
+                if let Some((head_resp, get_resp)) = after_q.split_once(" : ") {
+                    parts.push(format!("if (__isHead) return {head_resp};"));
+                    parts.extend(inlined.preamble.iter().cloned());
+                    parts.push(format!("return {get_resp};"));
+                    out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
+                    return true;
+                }
+            }
+        }
         parts.extend(inlined.preamble.iter().cloned());
         parts.push(ret_stmt);
         out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));

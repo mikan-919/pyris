@@ -1390,7 +1390,7 @@ export default app;
             out.code
         );
         assert!(
-            out.code.contains("let __pyris_valid_param;") && out.code.contains("let __pyris_valid_json;"),
+            out.code.contains("const __pyris_valid_param =") && out.code.contains("let __pyris_valid_json;"),
             "expected chained param + json validator fusion:\n{}",
             out.code
         );
@@ -1763,7 +1763,7 @@ export default app;
         assert!(
             !out.code.contains("Object.fromEntries(request.headers)")
                 && !out.code.contains("__pyris_cookies_obj(")
-                && out.code.contains("request.headers.get(\"x-role\") ?? undefined")
+                && out.code.contains("request.headers.get(\"x-role\")")
                 && out.code.contains("__pyris_get_cookie(request, \"sid\")"),
             "expected validator header/cookie static accesses to skip full object materialization:\n{}",
             out.code
@@ -1824,7 +1824,7 @@ export default app;
         );
         // 2. hono/validator("param") static property access skips object allocation
         assert!(
-            out.code.contains("Number(__pyris_decode(__s1))")
+            out.code.contains("Number((__s1.indexOf(\"%\") === -1 ? __s1 : __pyris_decode(__s1)))")
                 && out.code.contains("missing: undefined")
                 && !out.code.contains("{ \"id\": __pyris_decode(__s1) }"),
             "expected validator('param') static property access to skip param object allocation:\n{}",
@@ -2065,6 +2065,59 @@ export default app;
             out.code.contains("request.headers.get(\"x-role\") !== \"editor\"")
                 && !out.code.contains("?? undefined"),
             "expected hono/validator header strict comparison to strip ?? undefined:\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn round44_validator_const_elision_fast_decode_guarded_hdr_and_jsx_head_short_circuit() {
+        let src = r#"
+import { Hono } from "hono";
+import { validator } from "hono/validator";
+
+const ITEMS = [{ name: "a" }, { name: "b" }];
+const app = new Hono();
+
+app.get(
+  "/v-multi/:id",
+  validator("param", (v) => ({ id: Number(v.id) })),
+  validator("header", (v, c) => {
+    const role = v["x-role"];
+    if (role !== "editor") return c.text("forbidden", 403);
+    return { role };
+  }),
+  (c) => c.json({ param: c.req.valid("param"), header: c.req.valid("header") }),
+);
+
+app.get("/list", (c) => c.html(<ul>{ITEMS.map((i) => <li>{i.name}</li>)}</ul>));
+
+export default app;
+"#;
+        let out = compile_source(src, "r44.tsx", &CompileOptions::default()).unwrap();
+        // 1. Single-expression `hono/validator("param")` emits `const __pyris_valid_param = ...;` directly
+        assert!(
+            out.code.contains("const __pyris_valid_param = ")
+                && !out.code.contains("let __pyris_valid_param;"),
+            "expected single-expression validator to emit const directly:\n{}",
+            out.code
+        );
+        // 2. `hono/validator("param")` inlines fast `indexOf("%")` decode check
+        assert!(
+            out.code.contains("(__s1.indexOf(\"%\") === -1 ? __s1 : __pyris_decode(__s1))"),
+            "expected validator param to inline fast indexOf(\"%\") decode:\n{}",
+            out.code
+        );
+        // 3. Guarded header `const` in `hono/validator("header")` strips `?? undefined`
+        assert!(
+            out.code.contains("= request.headers.get(\"x-role\");")
+                && !out.code.contains("?? undefined"),
+            "expected guarded header const in validator to strip ?? undefined:\n{}",
+            out.code
+        );
+        // 4. Pure JSX `.map()` route hoists `if (__isHead) return new Response(null, __HTML_200);` before loop
+        assert!(
+            out.code.contains("{ if (__isHead) return new Response(null, __HTML_200); let __m0 ="),
+            "expected HEAD short-circuit before pure JSX loop preamble:\n{}",
             out.code
         );
     }
