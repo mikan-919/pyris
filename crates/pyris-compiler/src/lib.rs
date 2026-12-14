@@ -1056,7 +1056,7 @@ export default app;
             out.code
         );
         assert!(
-            out.code.contains("__ch.set(\"x-trace-id\", __pyris_req_id)"),
+            out.code.contains("__r.headers.set(\"x-trace-id\", __pyris_req_id)"),
             "expected dynamic x-trace-id header:\n{}",
             out.code
         );
@@ -1514,8 +1514,10 @@ export default app;
             out.code
         );
         assert!(
-            out.code.contains("new Headers(__HDR_0.headers)"),
-            "expected dynamic header route to clone prebuilt __HDR_0.headers:\n{}",
+            out.code.contains("new Response(\"{\\\"id\\\":\\\"\" + __pyris_req_id + \"\\\"}\", __HDR_0)")
+                && out.code.contains("__r.headers.set(\"x-request-id\", __pyris_req_id)")
+                && !out.code.contains("new Headers(__HDR_0.headers)"),
+            "expected dynamic header route to mutate Response headers directly from prebuilt __HDR_0:\n{}",
             out.code
         );
     }
@@ -3037,6 +3039,45 @@ export default app;
                 && hout.code.matches("new __PyrisContext(").count() == 1,
             "expected hybrid fallback to reuse __dynC and __CH_0:\n{}",
             hout.code
+        );
+    }
+
+    #[test]
+    fn round62_regex_scanners_and_single_clone_dynamic_headers() {
+        let src = r#"
+import { Hono } from "hono";
+import { requestId } from "hono/request-id";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono();
+app.use("*", poweredBy());
+app.use("/trace/*", requestId());
+
+app.get("/trace/:id{[0-9]+}", (c) => {
+  const tag = c.req.header("x-tag") ?? "none";
+  return c.json({ id: c.req.param("id"), reqId: c.get("requestId"), tag });
+});
+app.get("/users/:name", (c) => c.html(<h1>{c.req.param("name")}</h1>));
+
+export default app;
+"#;
+        let out = compile_source(src, "r62.tsx", &CompileOptions::default()).unwrap();
+        // 1. Regex-accelerated string scanners and char-class helper
+        assert!(
+            out.code.contains("const __PYRIS_JSTR_RE = ")
+                && out.code.contains("const __PYRIS_HESC_RE = ")
+                && out.code.contains("const __PYRIS_HDEC_RE = ")
+                && out.code.contains("const __PYRIS_DIGITS_RE = ")
+                && out.code.contains("s.search(__PYRIS_HESC_RE)"),
+            "expected regex-accelerated runtime helpers:\n{}",
+            out.code
+        );
+        // 2. Single-clone dynamic header mutation via Response.headers.set (no new Headers(__HDR_N.headers))
+        assert!(
+            out.code.contains("__r.headers.set(\"x-request-id\", __pyris_req_id)")
+                && !out.code.contains("new Headers(__HDR_"),
+            "expected single-clone Response.headers.set without new Headers(__HDR_N.headers):\n{}",
+            out.code
         );
     }
 }

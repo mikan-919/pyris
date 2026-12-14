@@ -25,12 +25,9 @@ function __pyris_decode(v) {
     }
     if f.needs_jstr {
         out.push_str(r#"
+const __PYRIS_JSTR_RE = /[\x00-\x1f"\\]/;
 function __pyris_jstr(s) {
-  for (let i = 0, n = s.length; i < n; i++) {
-    const c = s.charCodeAt(i);
-    if (c <= 92 && (c < 32 || c === 34 || c === 92)) return JSON.stringify(s);
-  }
-  return '"' + s + '"';
+  return __PYRIS_JSTR_RE.test(s) ? JSON.stringify(s) : '"' + s + '"';
 }
 "#);
     }
@@ -43,16 +40,11 @@ function __pyris_jstr_n(s) {
     }
     if f.needs_jstr_dec {
         out.push_str(r#"
-function __pyris_jstr_dec_slow(s) {
+const __PYRIS_JDEC_RE = /[\x00-\x1f"%\\]/;
+function __pyris_jstr_dec(s) {
+  if (!__PYRIS_JDEC_RE.test(s)) return s;
   if (s.indexOf("%") !== -1) { try { s = decodeURIComponent(s); } catch {} }
   return JSON.stringify(s).slice(1, -1);
-}
-function __pyris_jstr_dec(s) {
-  for (let i = 0, n = s.length; i < n; i++) {
-    const c = s.charCodeAt(i);
-    if (c <= 92 && (c < 32 || c === 34 || c === 37 || c === 92)) return __pyris_jstr_dec_slow(s);
-  }
-  return s;
 }
 "#);
     }
@@ -93,6 +85,7 @@ function __pyris_jcat(a, b) { return a && b ? a + "," + b : a || b; }
     }
     if f.needs_hesc {
         out.push_str(r#"
+const __PYRIS_HESC_RE = /[&<>"']/;
 function __pyris_hesc_slow(s, i) {
   let r = s.slice(0, i), l = i;
   for (let n = s.length; i < n; i++) {
@@ -112,11 +105,8 @@ function __pyris_hesc_slow(s, i) {
 }
 function __pyris_hesc(s) {
   if (typeof s !== "string") s = String(s);
-  for (let i = 0, n = s.length; i < n; i++) {
-    const c = s.charCodeAt(i);
-    if (c <= 62 && (c === 34 || c === 38 || c === 39 || c === 60 || c === 62)) return __pyris_hesc_slow(s, i);
-  }
-  return s;
+  const i = s.search(__PYRIS_HESC_RE);
+  return i === -1 ? s : __pyris_hesc_slow(s, i);
 }
 "#);
     }
@@ -124,11 +114,8 @@ function __pyris_hesc(s) {
         out.push_str(r#"
 function __pyris_hchild(v) {
   if (typeof v === "string") {
-    for (let i = 0, n = v.length; i < n; i++) {
-      const c = v.charCodeAt(i);
-      if (c <= 62 && (c === 34 || c === 38 || c === 39 || c === 60 || c === 62)) return __pyris_hesc_slow(v, i);
-    }
-    return v;
+    const i = v.search(__PYRIS_HESC_RE);
+    return i === -1 ? v : __pyris_hesc_slow(v, i);
   }
   if (v == null || typeof v === "boolean") return "";
   if (typeof v === "number") return "" + v;
@@ -143,16 +130,11 @@ function __pyris_hchild(v) {
     }
     if f.needs_hesc_dec {
         out.push_str(r#"
-function __pyris_hesc_dec_slow(s) {
+const __PYRIS_HDEC_RE = /[&<>"'%]/;
+function __pyris_hesc_dec(s) {
+  if (!__PYRIS_HDEC_RE.test(s)) return s;
   if (s.indexOf("%") !== -1) { try { s = decodeURIComponent(s); } catch {} }
   return __pyris_hesc(s);
-}
-function __pyris_hesc_dec(s) {
-  for (let i = 0, n = s.length; i < n; i++) {
-    const c = s.charCodeAt(i);
-    if (c <= 62 && (c === 34 || c === 37 || c === 38 || c === 39 || c === 60 || c === 62)) return __pyris_hesc_dec_slow(s);
-  }
-  return s;
 }
 "#);
     }
@@ -167,67 +149,32 @@ function __pyris_hmap(a, f) {
     }
     if f.inline_char_classes.contains(&InlineCharClass::Digits) {
         out.push_str(r#"
-function __pyris_is_digits(s) {
-  const n = s.length;
-  if (n === 0) return false;
-  for (let i = 0; i < n; i++) {
-    const c = s.charCodeAt(i);
-    if (c < 48 || c > 57) return false;
-  }
-  return true;
-}
+const __PYRIS_DIGITS_RE = /^[0-9]+$/;
+function __pyris_is_digits(s) { return __PYRIS_DIGITS_RE.test(s); }
 "#);
     }
     if f.inline_char_classes.contains(&InlineCharClass::Hex) {
         out.push_str(r#"
-function __pyris_is_hex(s) {
-  const n = s.length;
-  if (n === 0) return false;
-  for (let i = 0; i < n; i++) {
-    const c = s.charCodeAt(i);
-    if (!((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102))) return false;
-  }
-  return true;
-}
+const __PYRIS_HEX_RE = /^[0-9a-fA-F]+$/;
+function __pyris_is_hex(s) { return __PYRIS_HEX_RE.test(s); }
 "#);
     }
     if f.inline_char_classes.contains(&InlineCharClass::HexLower) {
         out.push_str(r#"
-function __pyris_is_hex_lower(s) {
-  const n = s.length;
-  if (n === 0) return false;
-  for (let i = 0; i < n; i++) {
-    const c = s.charCodeAt(i);
-    if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) return false;
-  }
-  return true;
-}
+const __PYRIS_HEX_LOWER_RE = /^[0-9a-f]+$/;
+function __pyris_is_hex_lower(s) { return __PYRIS_HEX_LOWER_RE.test(s); }
 "#);
     }
     if f.inline_char_classes.contains(&InlineCharClass::Slug) {
         out.push_str(r#"
-function __pyris_is_slug(s) {
-  const n = s.length;
-  if (n === 0) return false;
-  for (let i = 0; i < n; i++) {
-    const c = s.charCodeAt(i);
-    if (!((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 45)) return false;
-  }
-  return true;
-}
+const __PYRIS_SLUG_RE = /^[a-z0-9-]+$/;
+function __pyris_is_slug(s) { return __PYRIS_SLUG_RE.test(s); }
 "#);
     }
     if f.inline_char_classes.contains(&InlineCharClass::Word) {
         out.push_str(r#"
-function __pyris_is_word(s) {
-  const n = s.length;
-  if (n === 0) return false;
-  for (let i = 0; i < n; i++) {
-    const c = s.charCodeAt(i);
-    if (!((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95)) return false;
-  }
-  return true;
-}
+const __PYRIS_WORD_RE = /^\w+$/;
+function __pyris_is_word(s) { return __PYRIS_WORD_RE.test(s); }
 "#);
     }
     if f.needs_query_helper {
