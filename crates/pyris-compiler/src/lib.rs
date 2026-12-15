@@ -3761,7 +3761,7 @@ app.use("*", async (c, next) => {
   await next();
   c.header("x-powered-by", "Pyris");
 });
-app.get("/boom", () => { throw new Error("kaboom"); });
+app.get("/custom", (c) => { c.res = new Response("custom"); });
 app.notFound((c) => c.json({ error: "not_found", path: c.req.path }, 404));
 app.onError((err, c) => c.json({ error: err.message }, 500));
 export default app;
@@ -3837,6 +3837,44 @@ export default app;
                 && out.code.contains("param: { name: string; ext?: string }"),
             "unexpected generated RPC client:\n{}",
             out.code
+        );
+    }
+
+    #[test]
+    fn round76_zero_context_throw_with_static_mw_and_fast_hesc() {
+        let src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("*", async (c, next) => {
+  await next();
+  c.header("x-powered-by", "Pyris");
+});
+app.get("/boom", () => { throw new Error("kaboom"); });
+app.onError((err, c) => c.json({ error: err.message }, 500));
+export default app;
+"#;
+        let out = compile_source(src, "r76_throw.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("class __PyrisContext")
+                && !out.code.contains("__pyris_compose")
+                && !out.code.contains("const __h_")
+                && out.code.contains("const err = new Error(\"kaboom\");")
+                && out.code.contains("\"x-powered-by\": \"Pyris\""),
+            "expected throw route with static mw + onError to fuse 100% Zero-Context and prune dead handlers:\n{}",
+            out.code
+        );
+
+        let jsx_src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/hi/:name", (c) => c.html(<h1>{c.req.param("name")}</h1>));
+export default app;
+"#;
+        let out_jsx = compile_source(jsx_src, "r76_jsx.tsx", &CompileOptions::default()).unwrap();
+        assert!(
+            out_jsx.code.contains("if (n < 48)") && out_jsx.code.contains("c <= 62"),
+            "expected length-gated <48 fast HTML escape scan:\n{}",
+            out_jsx.code
         );
     }
 }

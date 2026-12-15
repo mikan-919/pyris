@@ -715,6 +715,7 @@ pub(super) fn analyze_runtime_features(
         }
     }
 
+    let inlined_oe_for_throw = can_inline_on_error(app, jsx_ctx).filter(|oe| oe.steps.is_empty());
     for route in &app.routes {
         if !route.path.is_static() {
             has_dynamic_route = true;
@@ -731,6 +732,7 @@ pub(super) fn analyze_runtime_features(
             &official_mw,
             jsx_ctx,
             Some(route.path.raw.as_str()),
+            inlined_oe_for_throw.as_ref(),
         );
 
         if let Some((inlined, static_mws)) = inline_parts {
@@ -1275,10 +1277,8 @@ pub(super) fn find_inlined_only_handlers(
             }
         }
     }
-    if let Some(oe) = &app.on_error {
-        used_directly.insert(oe.id.clone());
-    }
-
+    let inlined_oe_opt = can_inline_on_error(app, jsx_ctx);
+    let inlined_oe_for_throw = inlined_oe_opt.as_ref().filter(|oe| oe.steps.is_empty());
     let mut has_non_inlined_route = false;
     for route in &app.routes {
         let chain = build_route_chain(app, &[route]);
@@ -1293,6 +1293,7 @@ pub(super) fn find_inlined_only_handlers(
             &official_mw,
             jsx_ctx,
             Some(route.path.raw.as_str()),
+            inlined_oe_for_throw,
         )
         .is_some();
         if can_inline {
@@ -1304,6 +1305,18 @@ pub(super) fn find_inlined_only_handlers(
             for id in chain {
                 used_directly.insert(id);
             }
+        }
+    }
+
+    if let Some(oe) = &app.on_error {
+        if !has_non_inlined_route
+            && app.dynamic_stmts.is_empty()
+            && (app.middlewares.is_empty() || fuse_404_mw)
+            && inlined_oe_opt.is_some()
+        {
+            inlined_ids.insert(oe.id.clone());
+        } else {
+            used_directly.insert(oe.id.clone());
         }
     }
 

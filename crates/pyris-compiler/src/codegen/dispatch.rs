@@ -604,8 +604,17 @@ fn build_inlined_return_stmt(
     mws: &[StaticHeaderMw],
     head_aware: bool,
     header_pool: &mut FusedHeaderPool,
+    inlined_on_error: Option<&InlineResponse>,
 ) -> Option<String> {
     if matches!(res.kind, InlineKind::Throw) {
+        let has_static_hdr_mw = mws
+            .iter()
+            .any(|m| !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty());
+        if has_static_hdr_mw {
+            let oe = inlined_on_error?;
+            let oe_ret = build_inlined_return_stmt(oe, mws, head_aware, header_pool, None)?;
+            return Some(format!("{{ const err = {}; {oe_ret} }}", res.body_expr));
+        }
         return Some(format!("throw {};", res.body_expr));
     }
     let status = res.status;
@@ -947,6 +956,7 @@ pub(super) fn try_inline_chain(
     official_mw: &OfficialMwBindings,
     jsx_ctx: &JsxContext,
     route_path: Option<&str>,
+    inlined_on_error: Option<&InlineResponse>,
 ) -> Option<(InlineResponse, Vec<StaticHeaderMw>)> {
     let last_code = chain.last().and_then(|id| handler_code_map.get(id))?;
     let mut static_mws = Vec::with_capacity(chain.len().saturating_sub(1));
@@ -1077,16 +1087,16 @@ pub(super) fn try_inline_chain(
     {
         return None;
     }
-    if super::inliner::contains_throw(&inlined)
-        && static_mws.iter().any(|m| {
-            !m.pre.is_empty()
-                || !m.post.is_empty()
-                || !m.post_delete.is_empty()
-                || m.cors.is_some()
-                || !m.request_ids.is_empty()
-        })
-    {
-        return None;
+    if super::inliner::contains_throw(&inlined) {
+        let has_dyn_hdr_mw = static_mws
+            .iter()
+            .any(|m| m.cors.is_some() || !m.request_ids.is_empty());
+        let has_static_hdr_mw = static_mws
+            .iter()
+            .any(|m| !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty());
+        if has_dyn_hdr_mw || (has_static_hdr_mw && inlined_on_error.is_none()) {
+            return None;
+        }
     }
     if static_mws.iter().any(|m| {
         !m.z_validators.is_empty()
@@ -1136,7 +1146,7 @@ fn emit_custom_guard_return(
             ..Default::default()
         })
         .collect();
-    build_inlined_return_stmt(&rewritten_res, &eff_mws, head_aware, header_pool)
+    build_inlined_return_stmt(&rewritten_res, &eff_mws, head_aware, header_pool, None)
 }
 
 fn emit_sync_404_guards(
@@ -1781,6 +1791,7 @@ fn emit_inlined_response_with_mws(
     known_method: Option<&str>,
     header_pool: &mut FusedHeaderPool,
     async_catch: &str,
+    inlined_on_error: Option<&InlineResponse>,
 ) -> bool {
     let mut auth_guards = Vec::new();
     let mut async_guards = Vec::new();
@@ -2361,8 +2372,13 @@ fn emit_inlined_response_with_mws(
         match step {
             InlinedStep::Stmt(s) => step_stmts.push(s.clone()),
             InlinedStep::EarlyReturn(er) => {
-                let Some(er_ret) = build_inlined_return_stmt(&er.res, mws, head_aware, header_pool)
-                else {
+                let Some(er_ret) = build_inlined_return_stmt(
+                    &er.res,
+                    mws,
+                    head_aware,
+                    header_pool,
+                    inlined_on_error,
+                ) else {
                     return false;
                 };
                 step_stmts.push(format!("if ({}) {er_ret}", er.cond));
@@ -2416,8 +2432,13 @@ fn emit_inlined_response_with_mws(
         }
     }
     let effective_inlined = flattened_inlined.as_ref().unwrap_or(inlined);
-    let Some(ret_stmt) = build_inlined_return_stmt(effective_inlined, mws, head_aware, header_pool)
-    else {
+    let Some(ret_stmt) = build_inlined_return_stmt(
+        effective_inlined,
+        mws,
+        head_aware,
+        header_pool,
+        inlined_on_error,
+    ) else {
         return false;
     };
 
@@ -2499,6 +2520,7 @@ fn emit_static_chain_return(
     official_mw: &OfficialMwBindings,
     jsx_ctx: &JsxContext,
     async_catch: &str,
+    inlined_on_error: Option<&InlineResponse>,
 ) {
     if let Some((inlined, mws)) = try_inline_chain(
         chain,
@@ -2508,6 +2530,7 @@ fn emit_static_chain_return(
         official_mw,
         jsx_ctx,
         Some(route_path),
+        inlined_on_error,
     ) {
         if emit_inlined_response_with_mws(
             out,
@@ -2519,6 +2542,7 @@ fn emit_static_chain_return(
             known_method,
             header_pool,
             async_catch,
+            inlined_on_error,
         ) {
             return;
         }
@@ -2546,9 +2570,24 @@ pub(super) fn emit_fetch_function(
     chain_pool: &mut ChainPool,
 ) -> Option<String> {
     let official_mw = collect_official_mw_bindings(app);
-    let custom_oe_stmt: Option<String> = can_inline_on_error(app, jsx_ctx).map(|oe_inlined| {
+    let inlined_oe_opt = can_inline_on_error(app, jsx_ctx);
+    let inlined_oe_for_throw = inlined_oe_opt
+        .as_ref()
+        .filter(|oe| oe.steps.is_empty());
+    let custom_oe_stmt: Option<String> = inlined_oe_opt.as_ref().map(|oe_inlined| {
         let mut s = String::new();
-        emit_inlined_response_with_mws(&mut s, "", &oe_inlined, &[], &[], false, None, header_pool, "");
+        emit_inlined_response_with_mws(
+            &mut s,
+            "",
+            oe_inlined,
+            &[],
+            &[],
+            false,
+            None,
+            header_pool,
+            "",
+            None,
+        );
         s.trim().to_string()
     });
     let async_catch = if let Some(ref stmt) = custom_oe_stmt {
@@ -2668,6 +2707,7 @@ pub(super) fn emit_fetch_function(
                 &official_mw,
                 jsx_ctx,
                 route.route_path.as_deref(),
+                inlined_oe_for_throw,
             ) {
                 if emit_inlined_response_with_mws(
                     buf,
@@ -2679,6 +2719,7 @@ pub(super) fn emit_fetch_function(
                     known_method,
                     header_pool,
                     &async_catch,
+                    inlined_oe_for_throw,
                 ) {
                     return;
                 }
@@ -2781,6 +2822,7 @@ pub(super) fn emit_fetch_function(
                         &official_mw,
                         jsx_ctx,
                         &async_catch,
+                        inlined_oe_for_throw,
                     );
                     if let Some(&idx) = group_idx.get(&stmt) {
                         groups[idx].0.push(path.as_str());
@@ -2871,6 +2913,7 @@ pub(super) fn emit_fetch_function(
                         &official_mw,
                         jsx_ctx,
                         &async_catch,
+                        inlined_oe_for_throw,
                     );
                     if let Some(&idx) = group_idx.get(&stmt) {
                         groups[idx].0.push(path.as_str());
@@ -2978,7 +3021,7 @@ pub(super) fn emit_fetch_function(
             out.push_str("    return new Response(\"404 Not Found\", __NOT_FOUND_404);\n");
         } else if let Some(nf_inlined) = can_inline_not_found(app, jsx_ctx) {
             // Optimization 30: Zero-context custom notFound handler inlining
-            emit_inlined_response_with_mws(out, "    ", &nf_inlined, &[], &[], false, None, header_pool, "");
+            emit_inlined_response_with_mws(out, "    ", &nf_inlined, &[], &[], false, None, header_pool, "", None);
         } else {
             out.push_str(&format!("    return __pyris_not_found({nf_ctx_expr});\n"));
         }
@@ -3059,7 +3102,7 @@ pub(super) fn emit_fetch_function(
         let global_404_ret_stmt = if app.not_found.is_none() && global_hdr_mws_for_404.is_empty() {
             "return new Response(\"404 Not Found\", __NOT_FOUND_404);".to_string()
         } else {
-            build_inlined_return_stmt(&base_nf_res, &global_hdr_mws_for_404, false, header_pool)
+            build_inlined_return_stmt(&base_nf_res, &global_hdr_mws_for_404, false, header_pool, None)
                 .unwrap_or_else(|| {
                     "return new Response(\"404 Not Found\", __NOT_FOUND_404);".to_string()
                 })
@@ -3409,7 +3452,7 @@ pub(super) fn emit_fetch_function(
                 ..Default::default()
             });
             if let Some(cors_nf_stmt) =
-                build_inlined_return_stmt(&base_nf_res, &nf_mws, false, header_pool)
+                build_inlined_return_stmt(&base_nf_res, &nf_mws, false, header_pool, None)
             {
                 if cors_path == "*" || cors_path == "/*" {
                     out.push_str(&format!("    {cors_nf_stmt}\n"));
@@ -3439,7 +3482,7 @@ pub(super) fn emit_fetch_function(
                         ..Default::default()
                     });
                     if let Some(ret) =
-                        build_inlined_return_stmt(&base_nf_res, &scoped_mws, false, header_pool)
+                        build_inlined_return_stmt(&base_nf_res, &scoped_mws, false, header_pool, None)
                     {
                         let inner = ret
                             .strip_prefix("{ ")
@@ -3474,7 +3517,7 @@ pub(super) fn emit_fetch_function(
             if app.not_found.is_none() {
                 "return new Response(\"404 Not Found\", __NOT_FOUND_404);".to_string()
             } else {
-                build_inlined_return_stmt(&base_nf_res, &[], false, hp).unwrap_or_else(|| {
+                build_inlined_return_stmt(&base_nf_res, &[], false, hp, None).unwrap_or_else(|| {
                     "return new Response(\"404 Not Found\", __NOT_FOUND_404);".to_string()
                 })
             }
@@ -3497,7 +3540,7 @@ pub(super) fn emit_fetch_function(
                     ..Default::default()
                 });
                 if let Some(ret) =
-                    build_inlined_return_stmt(&base_nf_res, &owned_hdr_mws, false, header_pool)
+                    build_inlined_return_stmt(&base_nf_res, &owned_hdr_mws, false, header_pool, None)
                 {
                     out.push_str(&format!("    {ret}\n"));
                 }
@@ -3505,7 +3548,7 @@ pub(super) fn emit_fetch_function(
                 let bare = make_bare_404_ret(header_pool);
                 out.push_str(&format!("    {bare}\n"));
             } else if let Some(ret) =
-                build_inlined_return_stmt(&base_nf_res, &owned_hdr_mws, false, header_pool)
+                build_inlined_return_stmt(&base_nf_res, &owned_hdr_mws, false, header_pool, None)
             {
                 out.push_str(&format!("    {ret}\n"));
             }
@@ -3518,7 +3561,7 @@ pub(super) fn emit_fetch_function(
                 .filter(|(_, m)| !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty())
                 .map(|(_, m)| m)
                 .collect();
-            let ret = build_inlined_return_stmt(&base_nf_res, &owned_hdr_mws, false, header_pool)
+            let ret = build_inlined_return_stmt(&base_nf_res, &owned_hdr_mws, false, header_pool, None)
                 .unwrap_or_else(|| make_bare_404_ret(header_pool));
             if all_hdr_global {
                 out.push_str(&format!("    {ret}\n"));
@@ -3622,6 +3665,7 @@ pub(super) fn emit_fetch_function(
                             None,
                             header_pool,
                             &async_catch,
+                            None,
                         ) {
                             let trimmed = mw_body.trim();
                             let cond = if let Some(prefix) = mw.path.raw.strip_suffix("/*") {

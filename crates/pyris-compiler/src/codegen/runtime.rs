@@ -105,6 +105,14 @@ function __pyris_hesc_slow(s, i) {
 }
 function __pyris_hesc(s) {
   if (typeof s !== "string") s = String(s);
+  const n = s.length;
+  if (n < 48) {
+    for (let i = 0; i < n; i++) {
+      const c = s.charCodeAt(i);
+      if (c <= 62 && (c === 38 || c === 60 || c === 62 || c === 34 || c === 39)) return __pyris_hesc_slow(s, i);
+    }
+    return s;
+  }
   const i = s.search(__PYRIS_HESC_RE);
   return i === -1 ? s : __pyris_hesc_slow(s, i);
 }
@@ -114,6 +122,14 @@ function __pyris_hesc(s) {
         out.push_str(r#"
 function __pyris_hchild(v) {
   if (typeof v === "string") {
+    const n = v.length;
+    if (n < 48) {
+      for (let i = 0; i < n; i++) {
+        const c = v.charCodeAt(i);
+        if (c <= 62 && (c === 38 || c === 60 || c === 62 || c === 34 || c === 39)) return __pyris_hesc_slow(v, i);
+      }
+      return v;
+    }
     const i = v.search(__PYRIS_HESC_RE);
     return i === -1 ? v : __pyris_hesc_slow(v, i);
   }
@@ -134,6 +150,14 @@ const __PYRIS_HDEC_RE = /[&<>"'%]/;
 function __pyris_hesc_dec(s) {
   if (!__PYRIS_HDEC_RE.test(s)) return s;
   if (s.indexOf("%") !== -1) { try { s = decodeURIComponent(s); } catch {} }
+  const n = s.length;
+  if (n < 48) {
+    for (let i = 0; i < n; i++) {
+      const c = s.charCodeAt(i);
+      if (c <= 62 && (c === 38 || c === 60 || c === 62 || c === 34 || c === 39)) return __pyris_hesc_slow(s, i);
+    }
+    return s;
+  }
   const i = s.search(__PYRIS_HESC_RE);
   return i === -1 ? s : __pyris_hesc_slow(s, i);
 }
