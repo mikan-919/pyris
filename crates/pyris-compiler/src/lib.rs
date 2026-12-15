@@ -3530,4 +3530,61 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round73_known_official_import_runtime_tree_shaking() {
+        // 1. App using official `hono/etag` + `hono/timing` + `hono/timeout` does NOT fall back
+        //    to RuntimeFeatures::full() — unused query/parseBody/valid/render/redirect helpers are pruned.
+        let src_known = r#"
+import { Hono } from "hono";
+import { etag } from "hono/etag";
+import { timing } from "hono/timing";
+import { timeout } from "hono/timeout";
+const app = new Hono();
+app.use("/etag", etag());
+app.use("/timed", timing());
+app.use("/slow", timeout(100));
+app.get("/etag", (c) => c.text("cached"));
+app.get("/timed", (c) => c.json({ ok: true }));
+app.get("/slow", (c) => c.text("ok"));
+export default app;
+"#;
+        let out_k = compile_source(src_known, "r73_known.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out_k.code.contains("class __PyrisContext")
+                && out_k.code.contains("class __PyrisRequest")
+                && !out_k.code.contains("function __pyris_query(")
+                && !out_k.code.contains("function __pyris_queries(")
+                && !out_k.code.contains("function __pyris_query_all(")
+                && !out_k.code.contains("function __pyris_queries_all(")
+                && !out_k.code.contains("parseBody()")
+                && !out_k.code.contains("addValidatedData(")
+                && !out_k.code.contains("setRenderer(")
+                && !out_k.code.contains("redirect(")
+                && out_k.code.contains("header(name)")
+                && out_k.code.contains("set(key, value)"),
+            "expected known official imports to tree-shake unused runtime methods:\n{}",
+            out_k.code
+        );
+
+        // 2. App with an unknown external middleware import still conservatively keeps full runtime.
+        let src_unknown = r#"
+import { Hono } from "hono";
+import { customMw } from "some-third-party-mw";
+const app = new Hono();
+app.use("*", customMw());
+app.get("/", (c) => c.text("ok"));
+export default app;
+"#;
+        let out_u =
+            compile_source(src_unknown, "r73_unknown.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out_u.code.contains("query(key)")
+                && out_u.code.contains("queries(key)")
+                && out_u.code.contains("parseBody()")
+                && out_u.code.contains("setRenderer("),
+            "expected unknown external import to keep conservative full runtime:\n{}",
+            out_u.code
+        );
+    }
 }

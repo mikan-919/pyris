@@ -571,7 +571,7 @@ pub(super) fn analyze_runtime_features(
     handler_code_map: &HashMap<String, String>,
     inlined_only_handlers: &HashSet<String>,
     jsx_ctx: &JsxContext,
-    kept_imports_empty: bool,
+    kept_imports: &[String],
 ) -> RuntimeFeatures {
     let has_get = app.routes.iter().any(|r| r.method == HttpMethod::Get);
     let has_head = app.routes.iter().any(|r| r.method == HttpMethod::Head);
@@ -1030,10 +1030,14 @@ pub(super) fn analyze_runtime_features(
         };
     }
 
-    // Conservative fallback when external imports remain or dynamic fallback registrations exist,
-    // since imported middlewares/helpers (e.g. hono/cors, hono/cookie, hono/validator)
-    // may call arbitrary Context/HonoRequest methods.
-    if !kept_imports_empty || !app.dynamic_stmts.is_empty() {
+    // Conservative fallback when unknown external imports remain or dynamic fallback registrations
+    // exist. Known official `hono/*` & `zod` imports contribute only their verified Context/Request
+    // surface so unused runtime methods and query helpers can still be tree-shaken.
+    let mut imp_f = KnownImportFeatures::default();
+    let all_imports_known = kept_imports
+        .iter()
+        .all(|imp| apply_known_import_features(imp, &mut imp_f));
+    if !all_imports_known || !app.dynamic_stmts.is_empty() {
         let mut full = RuntimeFeatures::full(has_head_auto);
         full.inline_char_classes = inline_char_classes;
         full.needs_jstr = needs_jstr;
@@ -1059,7 +1063,7 @@ pub(super) fn analyze_runtime_features(
     let req_param = has_dynamic_route || needs_decode_inline || src.contains(".param(");
     let req_query = src.contains(".query(");
     let req_queries = src.contains(".queries(");
-    let req_header = src.contains(".header(");
+    let req_header = imp_f.req_header || src.contains(".header(");
     let req_body = src.contains(".json(")
         || src.contains(".text(")
         || src.contains(".arrayBuffer(")
@@ -1069,27 +1073,30 @@ pub(super) fn analyze_runtime_features(
     let req_validated =
         src.contains(".valid(") || src.contains(".addValidatedData(") || src.contains("bodyCache");
     let req_route_meta = src.contains(".routePath") || src.contains(".matchedRoutes");
-    let needs_request = src.contains(".req")
+    let needs_request = imp_f.needs_request
+        || src.contains(".req")
         || src.contains(".param(")
         || req_parse_body
         || req_validated
         || req_route_meta;
 
-    let ctx_header_merge = !app.middlewares.is_empty()
+    let ctx_header_merge = imp_f.ctx_header_merge
+        || !app.middlewares.is_empty()
         || src.contains(".header(")
         || src.contains(".res")
         || src.contains(".newResponse(");
-    let ctx_var = src.contains(".set(") || src.contains(".get(") || src.contains(".var");
+    let ctx_var = imp_f.ctx_var || src.contains(".set(") || src.contains(".get(") || src.contains(".var");
     let ctx_json = src.contains(".json(");
-    let ctx_body = src.contains(".body(");
+    let ctx_body = imp_f.ctx_body || src.contains(".body(");
     let ctx_redirect = src.contains(".redirect(");
-    let ctx_new_response = src.contains(".newResponse(");
+    let ctx_new_response = imp_f.ctx_new_response || src.contains(".newResponse(");
     let ctx_not_found = src.contains(".notFound(");
-    let ctx_render = src.contains(".render(")
+    let ctx_render = imp_f.ctx_render
+        || src.contains(".render(")
         || src.contains(".setRenderer(")
         || src.contains(".setLayout(")
         || src.contains(".getLayout(");
-    let ctx_html = src.contains(".html(") || ctx_render;
+    let ctx_html = imp_f.ctx_html || src.contains(".html(") || ctx_render;
     let ctx_text = true; // default notFound / onError use c.text()
 
     RuntimeFeatures {
@@ -1248,13 +1255,103 @@ pub(super) fn find_inlined_only_handlers(
         .collect()
 }
 
+#[derive(Default)]
+struct KnownImportFeatures {
+    needs_request: bool,
+    req_header: bool,
+    ctx_header_merge: bool,
+    ctx_var: bool,
+    ctx_body: bool,
+    ctx_new_response: bool,
+    ctx_render: bool,
+    ctx_html: bool,
+}
+
+fn extract_import_source(imp: &str) -> Option<&str> {
+    let trimmed = imp.trim().trim_end_matches(';').trim_end();
+    let quote = trimmed.as_bytes().last().copied()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let without_end = &trimmed[..trimmed.len() - 1];
+    let start = without_end.rfind(quote as char)?;
+    Some(&without_end[start + 1..])
+}
+
+fn apply_known_import_features(imp: &str, f: &mut KnownImportFeatures) -> bool {
+    let Some(src) = extract_import_source(imp) else {
+        return false;
+    };
+    match src {
+        "zod"
+        | "hono/http-exception"
+        | "hono/timeout"
+        | "hono/jsx"
+        | "hono/jsx/jsx-runtime"
+        | "hono/jsx/jsx-dev-runtime"
+        | "hono/html" => true,
+        "hono/powered-by" | "hono/secure-headers" => {
+            f.ctx_header_merge = true;
+            true
+        }
+        "hono/etag" | "hono/compress" | "hono/bearer-auth" | "hono/basic-auth" | "hono/csrf" => {
+            f.needs_request = true;
+            f.req_header = true;
+            f.ctx_header_merge = true;
+            true
+        }
+        "hono/cors" => {
+            f.needs_request = true;
+            f.req_header = true;
+            f.ctx_header_merge = true;
+            f.ctx_body = true;
+            true
+        }
+        "hono/logger" => {
+            f.needs_request = true;
+            true
+        }
+        "hono/timing" => {
+            f.ctx_var = true;
+            f.ctx_header_merge = true;
+            true
+        }
+        "hono/jwt" | "hono/request-id" => {
+            f.needs_request = true;
+            f.req_header = true;
+            f.ctx_var = true;
+            f.ctx_header_merge = true;
+            true
+        }
+        "hono/streaming" => {
+            f.needs_request = true;
+            f.ctx_header_merge = true;
+            f.ctx_new_response = true;
+            true
+        }
+        "hono/cookie" => {
+            f.needs_request = true;
+            f.ctx_header_merge = true;
+            true
+        }
+        "hono/jsx-renderer" => {
+            f.ctx_render = true;
+            f.ctx_html = true;
+            f.ctx_body = true;
+            f.ctx_header_merge = true;
+            true
+        }
+        _ => false,
+    }
+}
+
 pub(super) struct JsxPrunePlan {
     pub(super) skipped_stmt_indices: HashSet<usize>,
     pub(super) skipped_import_indices: HashSet<usize>,
     pub(super) skip_jsx_runtime_import: bool,
     pub(super) skip_jsx_renderer_import: bool,
     pub(super) skip_hono_html_import: bool,
-    pub(super) kept_imports_empty: bool,
+    pub(super) kept_imports: Vec<String>,
 }
 
 pub(super) fn compute_jsx_prune_plan(
@@ -1273,7 +1370,7 @@ pub(super) fn compute_jsx_prune_plan(
             skip_jsx_runtime_import: false,
             skip_jsx_renderer_import: false,
             skip_hono_html_import: false,
-            kept_imports_empty: app.passthrough_imports.is_empty(),
+            kept_imports: Vec::new(),
         };
     }
 
@@ -1393,12 +1490,18 @@ pub(super) fn compute_jsx_prune_plan(
         }
     }
 
-    let kept_imports_empty = app.passthrough_imports.iter().enumerate().all(|(idx, imp)| {
-        skipped_import_indices.contains(&idx)
-            || (skip_jsx_runtime_import && jsx_aot::is_jsx_runtime_import(imp))
-            || (skip_jsx_renderer_import && jsx_aot::is_jsx_renderer_only_import(imp))
-            || (skip_hono_html_import && jsx_aot::is_hono_html_only_import(imp))
-    });
+    let kept_imports: Vec<String> = app
+        .passthrough_imports
+        .iter()
+        .enumerate()
+        .filter(|(idx, imp)| {
+            !(skipped_import_indices.contains(idx)
+                || (skip_jsx_runtime_import && jsx_aot::is_jsx_runtime_import(imp))
+                || (skip_jsx_renderer_import && jsx_aot::is_jsx_renderer_only_import(imp))
+                || (skip_hono_html_import && jsx_aot::is_hono_html_only_import(imp)))
+        })
+        .map(|(_, imp)| imp.clone())
+        .collect();
 
     JsxPrunePlan {
         skipped_stmt_indices,
@@ -1406,7 +1509,7 @@ pub(super) fn compute_jsx_prune_plan(
         skip_jsx_runtime_import,
         skip_jsx_renderer_import,
         skip_hono_html_import,
-        kept_imports_empty,
+        kept_imports,
     }
 }
 

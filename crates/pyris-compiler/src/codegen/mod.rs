@@ -81,7 +81,7 @@ pub fn generate_esm(app: &AppIR) -> String {
         &handler_code_map,
         &inlined_only,
         &jsx_ctx,
-        prune.kept_imports_empty,
+        &prune.kept_imports,
     );
 
     // 1. Passthrough imports (pruning unused hono/jsx, hono/jsx-renderer, hono/html, and inlined cross-file JSX imports)
