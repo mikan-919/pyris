@@ -3268,8 +3268,8 @@ export default app;
                 && !out.code.contains("__nfMws")
                 && out.code.contains("if (pathname === \"/guard\" || pathname.startsWith(\"/guard/\"))")
                 && out.code.contains("if (pathname === \"/guard/admin\" || pathname.startsWith(\"/guard/admin/\"))")
-                && out.code.contains("if (pathname === \"/etag\" || pathname.startsWith(\"/etag/\")) return __pyris_compose_head(__CH_"),
-            "expected connected guard/SetVar 404 fusion, HTTPException pruning, and __CH_ single-unfused dispatch:\n{}",
+                && out.code.contains("if (pathname === \"/etag\" || pathname.startsWith(\"/etag/\")) return __pyris_compose2(__h_0, __h_1,"),
+            "expected connected guard/SetVar 404 fusion, HTTPException pruning, and __pyris_compose2 single-unfused dispatch:\n{}",
             out.code
         );
     }
@@ -3323,8 +3323,72 @@ export default app;
                 && out.code.contains("if (pathname === \"/guard\" || pathname.startsWith(\"/guard/\")) {")
                 && out.code.contains("if (pathname === \"/guard/admin\" || pathname.startsWith(\"/guard/admin/\")) {")
                 && out.code.contains("x-admin-post")
-                && out.code.contains("if (pathname === \"/etag\" || pathname.startsWith(\"/etag/\")) return __pyris_compose_head(__CH_"),
+                && out.code.contains("if (pathname === \"/etag\" || pathname.startsWith(\"/etag/\")) return __pyris_compose2(__h_0, __h_1,"),
             "expected nested prefix-chain static-header + guard 404 fusion:\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn round69_disjoint_unfused_404_fast_path_and_pre_header_throw_parity() {
+        let src = r#"
+import { Hono } from "hono";
+import { logger } from "hono/logger";
+import { timing } from "hono/timing";
+import { compress } from "hono/compress";
+import { bearerAuth } from "hono/bearer-auth";
+import { HTTPException } from "hono/http-exception";
+
+const app = new Hono();
+app.use("/logged/*", logger());
+app.use("/timed/*", timing());
+app.use("/compressed/*", compress());
+app.use("/pre-throw/*", async (c, next) => {
+  c.header("X-Outer-Pre", "1");
+  await next();
+  c.header("X-Outer-Post", "2");
+});
+app.use("/pre-throw/exc/*", async (c, next) => {
+  if (!c.req.header("x-ok")) throw new HTTPException(403, { message: "Denied" });
+  await next();
+});
+app.use("/pre-bearer/*", async (c, next) => {
+  c.header("X-Outer-Pre", "1");
+  await next();
+  c.header("X-Outer-Post", "2");
+});
+app.use("/pre-bearer/api/*", bearerAuth({ token: "tok" }));
+app.get("/logged/a", (c) => c.text("a"));
+app.get("/timed/b", (c) => c.text("b"));
+app.get("/compressed/c", (c) => c.text("c"));
+app.get("/pre-throw/exc/x", (c) => c.text("ok"));
+app.get("/pre-bearer/api/y", (c) => c.text("ok"));
+
+export default app;
+"#;
+        let out = compile_source(src, "r69.ts", &CompileOptions::default()).unwrap();
+        // 1. Pairwise-disjoint unfused scoped middlewares (/logged/*, /timed/*, /compressed/*)
+        //    use direct early-return __pyris_single without __nfMws or __pyris_compose_head.
+        assert!(
+            !out.code.contains("__nfMws")
+                && !out.code.contains("function __pyris_compose_head")
+                && out.code.contains("if (pathname === \"/logged\" || pathname.startsWith(\"/logged/\")) return __pyris_single(")
+                && out.code.contains("if (pathname === \"/timed\" || pathname.startsWith(\"/timed/\")) return __pyris_single(")
+                && out.code.contains("if (pathname === \"/compressed\" || pathname.startsWith(\"/compressed/\")) return __pyris_single("),
+            "expected pairwise-disjoint unfused 404 fast path without __nfMws / __pyris_compose_head:\n{}",
+            out.code
+        );
+        // 2. Outer pre header (x-outer-pre) is preserved on both HTTPException (403, sharing __HDR_1.headers)
+        //    and bearerAuth (401) to match Hono v5 parity.
+        assert!(
+            out.code.contains("const __HDR_1 = { status: 200, headers: new Headers({ \"content-type\": \"text/plain; charset=UTF-8\", \"x-outer-post\": \"2\", \"x-outer-pre\": \"1\" }) };")
+                && out.code.contains("const __HDR_2 = { status: 403, headers: __HDR_1.headers };"),
+            "expected x-outer-pre preserved on 403 HTTPException:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("\"www-authenticate\": \"Bearer realm=\\\"\\\"\", \"x-outer-post\": \"2\", \"x-outer-pre\": \"1\""),
+            "expected x-outer-pre preserved on 401 bearerAuth:\n{}",
             out.code
         );
     }

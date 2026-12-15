@@ -1007,7 +1007,7 @@ pub(super) fn try_inline_chain(
 
 fn emit_custom_guard_return(
     res: &InlineResponse,
-    is_throw: bool,
+    _is_throw: bool,
     outer_mws: &[&StaticHeaderMw],
     mw_prefix: &str,
     head_aware: bool,
@@ -1026,11 +1026,7 @@ fn emit_custom_guard_return(
     let eff_mws: Vec<StaticHeaderMw> = outer_mws
         .iter()
         .map(|outer| StaticHeaderMw {
-            pre: if is_throw {
-                Vec::new()
-            } else {
-                outer.pre.clone()
-            },
+            pre: outer.pre.clone(),
             post: outer.post.clone(),
             post_delete: outer.post_delete.clone(),
             cors: outer.cors.clone(),
@@ -1116,6 +1112,11 @@ fn emit_sync_404_guards(
         let mut h = BTreeMap::new();
         h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
         h.insert("www-authenticate".to_string(), "Bearer realm=\"\"".to_string());
+        for outer in outer_refs {
+            for (k, v) in &outer.pre {
+                h.insert(k.to_ascii_lowercase(), v.clone());
+            }
+        }
         for outer in outer_refs.iter().rev() {
             for (k, v) in &outer.post {
                 h.insert(k.to_ascii_lowercase(), v.clone());
@@ -1138,6 +1139,11 @@ fn emit_sync_404_guards(
             "www-authenticate".to_string(),
             format!("Basic realm=\"{escaped_realm}\""),
         );
+        for outer in outer_refs {
+            for (k, v) in &outer.pre {
+                h.insert(k.to_ascii_lowercase(), v.clone());
+            }
+        }
         for outer in outer_refs.iter().rev() {
             for (k, v) in &outer.post {
                 h.insert(k.to_ascii_lowercase(), v.clone());
@@ -1161,6 +1167,11 @@ fn emit_sync_404_guards(
     }
     for cg in &mw_val.csrf_guards {
         let mut h = BTreeMap::new();
+        for outer in outer_refs {
+            for (k, v) in &outer.pre {
+                h.insert(k.to_ascii_lowercase(), v.clone());
+            }
+        }
         for outer in outer_refs.iter().rev() {
             for (k, v) in &outer.post {
                 h.insert(k.to_ascii_lowercase(), v.clone());
@@ -1772,6 +1783,11 @@ fn emit_inlined_response_with_mws(
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
             h.insert("www-authenticate".to_string(), "Bearer realm=\"\"".to_string());
+            for outer in &mws[..mw_idx] {
+                for (k, v) in &outer.pre {
+                    h.insert(k.to_ascii_lowercase(), v.clone());
+                }
+            }
             for outer in mws[..mw_idx].iter().rev() {
                 for (k, v) in &outer.post {
                     h.insert(k.to_ascii_lowercase(), v.clone());
@@ -1794,6 +1810,11 @@ fn emit_inlined_response_with_mws(
                 "www-authenticate".to_string(),
                 format!("Basic realm=\"{escaped_realm}\""),
             );
+            for outer in &mws[..mw_idx] {
+                for (k, v) in &outer.pre {
+                    h.insert(k.to_ascii_lowercase(), v.clone());
+                }
+            }
             for outer in mws[..mw_idx].iter().rev() {
                 for (k, v) in &outer.post {
                     h.insert(k.to_ascii_lowercase(), v.clone());
@@ -1824,6 +1845,11 @@ fn emit_inlined_response_with_mws(
         if !is_csrf_safe {
             for cg in &mw.csrf_guards {
                 let mut h = BTreeMap::new();
+                for outer in &mws[..mw_idx] {
+                    for (k, v) in &outer.pre {
+                        h.insert(k.to_ascii_lowercase(), v.clone());
+                    }
+                }
                 for outer in mws[..mw_idx].iter().rev() {
                     for (k, v) in &outer.post {
                         h.insert(k.to_ascii_lowercase(), v.clone());
@@ -3006,6 +3032,13 @@ pub(super) fn emit_fetch_function(
                 let mut h = BTreeMap::new();
                 h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
                 h.insert("www-authenticate".to_string(), "Bearer realm=\"\"".to_string());
+                for (op, outer) in &parsed_entries[..i] {
+                    if *op == "*" || *op == "/*" {
+                        for (k, v) in &outer.pre {
+                            h.insert(k.to_ascii_lowercase(), v.clone());
+                        }
+                    }
+                }
                 for (op, outer) in parsed_entries[..i].iter().rev() {
                     if *op == "*" || *op == "/*" {
                         for (k, v) in &outer.post {
@@ -3030,6 +3063,13 @@ pub(super) fn emit_fetch_function(
                     "www-authenticate".to_string(),
                     format!("Basic realm=\"{escaped_realm}\""),
                 );
+                for (op, outer) in &parsed_entries[..i] {
+                    if *op == "*" || *op == "/*" {
+                        for (k, v) in &outer.pre {
+                            h.insert(k.to_ascii_lowercase(), v.clone());
+                        }
+                    }
+                }
                 for (op, outer) in parsed_entries[..i].iter().rev() {
                     if *op == "*" || *op == "/*" {
                         for (k, v) in &outer.post {
@@ -3056,6 +3096,13 @@ pub(super) fn emit_fetch_function(
             }
             for cg in &mw_val.csrf_guards {
                 let mut h = BTreeMap::new();
+                for (op, outer) in &parsed_entries[..i] {
+                    if *op == "*" || *op == "/*" {
+                        for (k, v) in &outer.pre {
+                            h.insert(k.to_ascii_lowercase(), v.clone());
+                        }
+                    }
+                }
                 for (op, outer) in parsed_entries[..i].iter().rev() {
                     if *op == "*" || *op == "/*" {
                         for (k, v) in &outer.post {
@@ -3490,54 +3537,71 @@ pub(super) fn emit_fetch_function(
                 && !has_dyn_ctx
                 && !rest.iter().any(|m| m.path.raw == "*" || m.path.raw == "/*");
 
-            // Round 66 & 67: Single remaining scoped middleware uses __pyris_single (0 globals)
-            // or interned __CH_N + Zero-Context global 404 (pure static globals), eliminating __nfMws.
-            if leading_global_ids.is_empty()
-                && rest.len() == 1
-                && rest[0].handlers.len() == 1
+            // Round 66, 67 & 69: Pairwise-disjoint remaining scoped middlewares use direct early-return
+            // __pyris_single / __pyris_compose2 / __CH_N (0 globals or pure static globals), eliminating
+            // __nfMws array allocation and tree-shaking __pyris_compose_head when no chain has 3+ handlers.
+            let all_rest_disjoint_simple = !rest.is_empty()
                 && app.not_found.is_none()
                 && !has_dyn_ctx
-                && rest[0].path.raw != "*"
-                && rest[0].path.raw != "/*"
+                && rest.iter().all(|m| {
+                    m.path.raw != "*"
+                        && m.path.raw != "/*"
+                        && is_simple_static_mw_path(&m.path.raw)
+                })
+                && (0..rest.len()).all(|i| {
+                    ((i + 1)..rest.len())
+                        .all(|j| !mw_paths_can_overlap(&rest[i].path.raw, &rest[j].path.raw))
+                });
+            if all_rest_disjoint_simple && (leading_global_ids.is_empty() || lazy_global_static_404)
             {
-                let h_id = &rest[0].handlers[0].id;
-                let cond = if let Some(prefix) = rest[0].path.raw.strip_suffix("/*") {
-                    let prefix_slash = format!("{prefix}/");
-                    format!("pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})")
-                } else {
-                    format!("pathname === {:?}", rest[0].path.raw)
-                };
-                out.push_str(&format!(
-                    "    if ({cond}) return __pyris_single({h_id}, {nf_ctx_expr}{nf_head_suffix});\n"
-                ));
-                out.push_str("    return new Response(\"404 Not Found\", __NOT_FOUND_404);\n");
-            } else if lazy_global_static_404 && rest.len() == 1 {
-                let mut chain_ids = leading_global_ids.clone();
-                for h in &rest[0].handlers {
-                    chain_ids.push(h.id.clone());
+                for mw in rest {
+                    let mut chain_ids = leading_global_ids.clone();
+                    for h in &mw.handlers {
+                        chain_ids.push(h.id.clone());
+                    }
+                    let cond = if let Some(prefix) = mw.path.raw.strip_suffix("/*") {
+                        let prefix_slash = format!("{prefix}/");
+                        format!("pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})")
+                    } else {
+                        format!("pathname === {:?}", mw.path.raw)
+                    };
+                    match chain_ids.len() {
+                        1 => {
+                            out.push_str(&format!(
+                                "    if ({cond}) return __pyris_single({}, {nf_ctx_expr}{nf_head_suffix});\n",
+                                chain_ids[0]
+                            ));
+                        }
+                        2 => {
+                            out.push_str(&format!(
+                                "    if ({cond}) return __pyris_compose2({}, {}, {nf_ctx_expr}{nf_head_suffix});\n",
+                                chain_ids[0], chain_ids[1]
+                            ));
+                        }
+                        _ => {
+                            let ch_idx = chain_pool.intern(&chain_ids);
+                            out.push_str(&format!(
+                                "    if ({cond}) return __pyris_compose_head(__CH_{ch_idx}, {nf_ctx_expr}{nf_head_suffix});\n"
+                            ));
+                        }
+                    }
                 }
-                let ch_idx = chain_pool.intern(&chain_ids);
-                let cond = if let Some(prefix) = rest[0].path.raw.strip_suffix("/*") {
-                    let prefix_slash = format!("{prefix}/");
-                    format!("pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})")
+                if leading_global_ids.is_empty() {
+                    out.push_str("    return new Response(\"404 Not Found\", __NOT_FOUND_404);\n");
                 } else {
-                    format!("pathname === {:?}", rest[0].path.raw)
-                };
-                let headers = fuse_static_mws_headers(
-                    &global_static_404_mws,
-                    Some("text/plain; charset=UTF-8"),
-                );
-                let global_404_hdr = if headers.is_empty() {
-                    "__NOT_FOUND_404".to_string()
-                } else {
-                    header_pool.intern(404, headers)
-                };
-                out.push_str(&format!(
-                    "    if ({cond}) return __pyris_compose_head(__CH_{ch_idx}, {nf_ctx_expr}{nf_head_suffix});\n"
-                ));
-                out.push_str(&format!(
-                    "    return new Response(\"404 Not Found\", {global_404_hdr});\n"
-                ));
+                    let headers = fuse_static_mws_headers(
+                        &global_static_404_mws,
+                        Some("text/plain; charset=UTF-8"),
+                    );
+                    let global_404_hdr = if headers.is_empty() {
+                        "__NOT_FOUND_404".to_string()
+                    } else {
+                        header_pool.intern(404, headers)
+                    };
+                    out.push_str(&format!(
+                        "    return new Response(\"404 Not Found\", {global_404_hdr});\n"
+                    ));
+                }
             } else {
                 let always_non_null = !leading_global_ids.is_empty() && !lazy_global_static_404;
                 if always_non_null {
