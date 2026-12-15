@@ -3587,4 +3587,65 @@ export default app;
             out_u.code
         );
     }
+
+    #[test]
+    fn round74_zero_context_zero_url_app_mount() {
+        // 1. app.mount("/legacy", legacyFetch) without middlewares compiles Zero-Context & Zero-URL.
+        let src_prefix = r#"
+import { Hono } from "hono";
+const legacyFetch = (req: Request) => new Response(new URL(req.url).pathname);
+const app = new Hono();
+app.mount("/legacy", legacyFetch);
+export default app;
+"#;
+        let out_p =
+            compile_source(src_prefix, "r74_prefix.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out_p.code.contains("class __PyrisContext")
+                && !out_p.code.contains("__pyris_single")
+                && !out_p.code.contains("new URL(c.req.url)")
+                && out_p.code.contains("(legacyFetch)(new Request(__url.slice(0, __pathStart)"),
+            "expected app.mount('/legacy', ...) to compile Zero-Context & Zero-URL:\n{}",
+            out_p.code
+        );
+
+        // 2. app.mount("/", rootFetch) compiles Zero-Context directly without rebuilding Request.
+        let src_root = r#"
+import { Hono } from "hono";
+const rootFetch = (req: Request) => new Response(req.url);
+const app = new Hono();
+app.mount("/", rootFetch);
+export default app;
+"#;
+        let out_r = compile_source(src_root, "r74_root.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out_r.code.contains("class __PyrisContext")
+                && !out_r.code.contains("__pyris_single")
+                && out_r
+                    .code
+                    .contains("return (rootFetch)(request, env, executionCtx);"),
+            "expected app.mount('/', ...) to compile Zero-Context directly:\n{}",
+            out_r.code
+        );
+
+        // 3. app.mount("/legacy", legacyFetch) WITH fused static header middleware still avoids
+        //    `new URL(c.req.url)` while preserving middleware header execution via fallback.
+        let src_mw = r#"
+import { Hono } from "hono";
+import { secureHeaders } from "hono/secure-headers";
+const legacyFetch = (req: Request) => new Response(new URL(req.url).pathname);
+const app = new Hono();
+app.use("*", secureHeaders());
+app.mount("/legacy", legacyFetch);
+export default app;
+"#;
+        let out_m = compile_source(src_mw, "r74_mw.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out_m.code.contains("new URL(c.req.url)")
+                && out_m.code.contains("indexOf(\"/\", 8)")
+                && out_m.code.contains("class __PyrisContext"),
+            "expected app.mount with middleware to use zero-URL slicing in fallback wrapper:\n{}",
+            out_m.code
+        );
+    }
 }

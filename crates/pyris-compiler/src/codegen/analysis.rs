@@ -512,7 +512,7 @@ pub(super) fn can_inline_not_found(app: &AppIR, jsx_ctx: &JsxContext) -> Option<
     let inlined = try_inline_dynamic_parts_with_jsx(&nf.js_code, &[], jsx_ctx, None)?;
     if inlined.is_async
         || !inlined.preamble.is_empty()
-        || matches!(inlined.kind, InlineKind::RedirectDynamic)
+        || matches!(inlined.kind, InlineKind::RedirectDynamic | InlineKind::RawResponse)
         || super::inliner::contains_throw(&inlined)
     {
         return None;
@@ -558,7 +558,7 @@ pub(super) fn can_inline_on_error(app: &AppIR, jsx_ctx: &JsxContext) -> Option<I
     let inlined = try_inline_dynamic_parts_with_jsx(&synthetic, &[], jsx_ctx, None)?;
     if inlined.is_async
         || !inlined.preamble.is_empty()
-        || matches!(inlined.kind, InlineKind::RedirectDynamic)
+        || matches!(inlined.kind, InlineKind::RedirectDynamic | InlineKind::RawResponse)
         || super::inliner::contains_throw(&inlined)
     {
         return None;

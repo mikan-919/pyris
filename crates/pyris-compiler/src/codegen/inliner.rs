@@ -516,6 +516,7 @@ pub(super) enum InlineKind {
     Body,
     RedirectStatic(String),
     RedirectDynamic,
+    RawResponse,
     Throw,
 }
 
@@ -1298,7 +1299,10 @@ fn parse_inline_return_expr<'a>(
                 None
             }
         }
-        InlineKind::RedirectStatic(_) | InlineKind::RedirectDynamic | InlineKind::Throw => {
+        InlineKind::RedirectStatic(_)
+        | InlineKind::RedirectDynamic
+        | InlineKind::RawResponse
+        | InlineKind::Throw => {
             unreachable!()
         }
     }
@@ -1343,6 +1347,44 @@ pub(super) fn try_inline_dynamic_parts_full(
     use oxc_ast::ast::{
         ArrowFunctionBody, BindingPattern, Expression, Statement, VariableDeclarationKind,
     };
+
+    // Round 74: Zero-Context + Zero-URL inlining for `app.mount()` fetch wrappers.
+    if let Some(rest) = js_code
+        .strip_prefix("(c) => (")
+        .and_then(|s| s.strip_suffix(")(c.req.raw, c.env, c.executionCtx)"))
+    {
+        return Some(InlineResponse {
+            kind: InlineKind::RawResponse,
+            body_expr: format!("({rest})(request, env, executionCtx)"),
+            status: 200,
+            extra_headers: Vec::new(),
+            preamble: Vec::new(),
+            steps: Vec::new(),
+            has_user_call: true,
+            is_async: false,
+        });
+    }
+    const MOUNT_PREFIX: &str = "(c) => { const __u = c.req.url, __ps = __u.indexOf(\"/\", 8), __q = __u.indexOf(\"?\", __ps); return (";
+    if let Some(after_prefix) = js_code.strip_prefix(MOUNT_PREFIX) {
+        if let Some((handler_src, tail)) = after_prefix.split_once(")(new Request(__u.slice(0, __ps) + (c.req.path.length === ") {
+            if let Some((strip_len_str, _)) = tail.split_once(" ? ") {
+                if let Ok(strip_len) = strip_len_str.parse::<usize>() {
+                    return Some(InlineResponse {
+                        kind: InlineKind::RawResponse,
+                        body_expr: format!(
+                            "({handler_src})(new Request(__url.slice(0, __pathStart) + (pathname.length === {strip_len} ? (__q === -1 ? \"/\" : \"/\" + __url.slice(__q)) : __url.slice(__pathStart + {strip_len})), request), env, executionCtx)"
+                        ),
+                        status: 200,
+                        extra_headers: Vec::new(),
+                        preamble: Vec::new(),
+                        steps: Vec::new(),
+                        has_user_call: true,
+                        is_async: false,
+                    });
+                }
+            }
+        }
+    }
 
     let wrapped = format!("({js_code});");
     let allocator = Allocator::default();

@@ -598,6 +598,7 @@ fn build_inlined_return_stmt(
                 );
                 (expr.clone(), expr)
             }
+            InlineKind::RawResponse => (body_expr.clone(), body_expr.clone()),
             InlineKind::Throw => unreachable!(),
         };
         return Some(if head_aware && get_expr != head_expr {
@@ -607,7 +608,7 @@ fn build_inlined_return_stmt(
         });
     }
 
-    if matches!(res.kind, InlineKind::RedirectDynamic) {
+    if matches!(res.kind, InlineKind::RedirectDynamic | InlineKind::RawResponse) {
         return None;
     }
     let mut headers = BTreeMap::new();
@@ -665,7 +666,10 @@ fn build_inlined_return_stmt(
         InlineKind::RedirectStatic(loc) => {
             headers.insert("location".to_string(), loc.clone());
         }
-        InlineKind::Body | InlineKind::RedirectDynamic | InlineKind::Throw => {}
+        InlineKind::Body
+        | InlineKind::RedirectDynamic
+        | InlineKind::RawResponse
+        | InlineKind::Throw => {}
     }
     let mut seen_extra_keys = HashSet::with_capacity(res.extra_headers.len());
     let has_dup_extra = res
@@ -979,7 +983,9 @@ pub(super) fn try_inline_chain(
         Some(official_mw),
         route_path,
     )?;
-    if !static_mws.is_empty() && matches!(inlined.kind, InlineKind::RedirectDynamic) {
+    if !static_mws.is_empty()
+        && matches!(inlined.kind, InlineKind::RedirectDynamic | InlineKind::RawResponse)
+    {
         return None;
     }
     if super::inliner::contains_throw(&inlined)

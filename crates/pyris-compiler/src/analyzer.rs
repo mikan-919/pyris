@@ -738,7 +738,7 @@ impl<'a> Analyzer<'a> {
                 } else {
                     let strip_len = normalized.len();
                     format!(
-                        "(c) => {{ const __u = new URL(c.req.url); __u.pathname = __u.pathname.slice({strip_len}) || \"/\"; return ({handler_src})(new Request(__u.toString(), c.req.raw), c.env, c.executionCtx); }}"
+                        "(c) => {{ const __u = c.req.url, __ps = __u.indexOf(\"/\", 8), __q = __u.indexOf(\"?\", __ps); return ({handler_src})(new Request(__u.slice(0, __ps) + (c.req.path.length === {strip_len} ? (__q === -1 ? \"/\" : \"/\" + __u.slice(__q)) : __u.slice(__ps + {strip_len})), c.req.raw), c.env, c.executionCtx); }}"
                     )
                 };
                 let hid = format!("{}__h_{}", self.handler_prefix, self.handler_counter);
