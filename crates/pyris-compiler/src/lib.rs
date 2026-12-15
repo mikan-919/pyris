@@ -3158,4 +3158,34 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round65_indexof_query_and_cookie_jump_ahead() {
+        let src = r#"
+import { Hono } from "hono";
+import { getCookie } from "hono/cookie";
+
+const app = new Hono();
+app.get("/search", (c) => c.json({ q: c.req.query("q"), tags: c.req.queries("tag") }));
+app.get("/me", (c) => c.json({ sid: getCookie(c, "sid") }));
+
+export default app;
+"#;
+        let out = compile_source(src, "r65.ts", &CompileOptions::default()).unwrap();
+        // 1. Shared __PYRIS_QDEC_RE and indexOf(key, qs + 1) jump-ahead in __pyris_query / __pyris_queries
+        assert!(
+            out.code.contains("const __PYRIS_QDEC_RE = /[+%]/;")
+                && out.code.contains("let idx = url.indexOf(key, qs + 1);")
+                && out.code.contains("if (!__PYRIS_QDEC_RE.test(raw)) return raw;"),
+            "expected __PYRIS_QDEC_RE and indexOf jump-ahead in query helpers:\n{}",
+            out.code
+        );
+        // 2. indexOf(name) jump-ahead in __pyris_get_cookie
+        assert!(
+            out.code.contains("let idx = header.indexOf(name);")
+                && out.code.contains("if (b < 0 || header.charCodeAt(b) === 59)"),
+            "expected indexOf(name) jump-ahead in __pyris_get_cookie:\n{}",
+            out.code
+        );
+    }
 }

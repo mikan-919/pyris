@@ -178,25 +178,34 @@ const __PYRIS_WORD_RE = /^\w+$/;
 function __pyris_is_word(s) { return __PYRIS_WORD_RE.test(s); }
 "#);
     }
+    if f.needs_query_helper
+        || f.needs_queries_helper
+        || f.needs_query_val_helper
+        || f.needs_query_all_helper
+        || f.needs_queries_all_helper
+        || f.needs_query_obj_helper
+    {
+        out.push_str("\nconst __PYRIS_QDEC_RE = /[+%]/;\n");
+    }
     if f.needs_query_helper {
         out.push_str(r#"
 function __pyris_query(url, qs, key) {
   if (qs === -1) return undefined;
-  const len = url.length;
-  const klen = key.length;
-  let pos = qs + 1;
-  while (pos <= len) {
-    let amp = url.indexOf("&", pos);
-    if (amp === -1) amp = len;
-    const eq = url.indexOf("=", pos);
-    const kEnd = eq !== -1 && eq < amp ? eq : amp;
-    if (kEnd - pos === klen && url.startsWith(key, pos)) {
-      if (eq === -1 || eq >= amp) return "";
-      const raw = url.slice(eq + 1, amp);
-      if (raw.indexOf("%") === -1 && raw.indexOf("+") === -1) return raw;
-      try { return decodeURIComponent(raw.replace(/\+/g, " ")); } catch { return raw; }
+  const len = url.length, klen = key.length;
+  let idx = url.indexOf(key, qs + 1);
+  while (idx !== -1) {
+    if (idx === qs + 1 || url.charCodeAt(idx - 1) === 38) {
+      const after = idx + klen;
+      if (after === len || url.charCodeAt(after) === 38) return "";
+      if (url.charCodeAt(after) === 61) {
+        let amp = url.indexOf("&", after + 1);
+        if (amp === -1) amp = len;
+        const raw = url.slice(after + 1, amp);
+        if (!__PYRIS_QDEC_RE.test(raw)) return raw;
+        try { return decodeURIComponent(raw.replace(/\+/g, " ")); } catch { return raw; }
+      }
     }
-    pos = amp + 1;
+    idx = idx < len ? url.indexOf(key, idx + 1) : -1;
   }
   return undefined;
 }
@@ -207,28 +216,30 @@ function __pyris_query(url, qs, key) {
 function __pyris_queries(url, qs, key) {
   if (qs === -1) return undefined;
   let out;
-  const len = url.length;
-  const klen = key.length;
-  let pos = qs + 1;
-  while (pos <= len) {
-    let amp = url.indexOf("&", pos);
-    if (amp === -1) amp = len;
-    if (amp > pos) {
-      const eq = url.indexOf("=", pos);
-      const kEnd = eq !== -1 && eq < amp ? eq : amp;
-      if (kEnd - pos === klen && url.startsWith(key, pos)) {
-        let val;
-        if (eq === -1 || eq >= amp) val = "";
-        else {
-          const raw = url.slice(eq + 1, amp);
-          if (raw.indexOf("%") === -1 && raw.indexOf("+") === -1) val = raw;
-          else { try { val = decodeURIComponent(raw.replace(/\+/g, " ")); } catch { val = raw; } }
-        }
+  const len = url.length, klen = key.length;
+  let idx = url.indexOf(key, qs + 1);
+  while (idx !== -1) {
+    if (idx === qs + 1 || url.charCodeAt(idx - 1) === 38) {
+      const after = idx + klen;
+      const ch = after < len ? url.charCodeAt(after) : -1;
+      if (ch === 61) {
+        let amp = url.indexOf("&", after + 1);
+        if (amp === -1) amp = len;
+        const raw = url.slice(after + 1, amp);
+        let val = raw;
+        if (__PYRIS_QDEC_RE.test(raw)) { try { val = decodeURIComponent(raw.replace(/\+/g, " ")); } catch {} }
         if (out === undefined) out = [val];
         else out.push(val);
+        idx = amp < len ? url.indexOf(key, amp + 1) : -1;
+        continue;
+      } else if ((ch === 38 || ch === -1) && klen > 0) {
+        if (out === undefined) out = [""];
+        else out.push("");
+        idx = after < len ? url.indexOf(key, after + 1) : -1;
+        continue;
       }
     }
-    pos = amp + 1;
+    idx = idx < len ? url.indexOf(key, idx + 1) : -1;
   }
   return out;
 }
@@ -238,32 +249,34 @@ function __pyris_queries(url, qs, key) {
         out.push_str(r#"
 function __pyris_query_val(url, qs, key) {
   if (qs === -1) return undefined;
-  const len = url.length;
-  const klen = key.length;
-  let pos = qs + 1;
-  let first = undefined;
-  let arr = undefined;
-  while (pos <= len) {
-    let amp = url.indexOf("&", pos);
-    if (amp === -1) amp = len;
-    if (amp > pos) {
-      const eq = url.indexOf("=", pos);
-      const kEnd = eq !== -1 && eq < amp ? eq : amp;
-      if (kEnd - pos === klen && url.startsWith(key, pos)) {
-        let v;
-        if (eq === -1 || eq >= amp) {
+  const len = url.length, klen = key.length;
+  let first = undefined, arr = undefined;
+  let idx = url.indexOf(key, qs + 1);
+  while (idx !== -1) {
+    if (idx === qs + 1 || url.charCodeAt(idx - 1) === 38) {
+      const after = idx + klen;
+      const ch = after < len ? url.charCodeAt(after) : -1;
+      if (ch === 61 || ((ch === 38 || ch === -1) && klen > 0)) {
+        let v, nextPos;
+        if (ch !== 61) {
           v = "";
+          nextPos = after + 1;
         } else {
-          const raw = url.slice(eq + 1, amp);
-          if (raw.indexOf("%") === -1 && raw.indexOf("+") === -1) v = raw;
+          let amp = url.indexOf("&", after + 1);
+          if (amp === -1) amp = len;
+          const raw = url.slice(after + 1, amp);
+          if (!__PYRIS_QDEC_RE.test(raw)) v = raw;
           else { try { v = decodeURIComponent(raw.replace(/\+/g, " ")); } catch { v = raw; } }
+          nextPos = amp + 1;
         }
         if (first === undefined) first = v;
         else if (arr === undefined) arr = [first, v];
         else arr.push(v);
+        idx = nextPos <= len ? url.indexOf(key, nextPos) : -1;
+        continue;
       }
     }
-    pos = amp + 1;
+    idx = idx < len ? url.indexOf(key, idx + 1) : -1;
   }
   return arr !== undefined ? arr : first;
 }
@@ -290,12 +303,12 @@ function __pyris_query_all(url, qs) {
         rawV = "";
       }
       let k = rawK;
-      if (rawK.indexOf("%") !== -1 || rawK.indexOf("+") !== -1) {
+      if (__PYRIS_QDEC_RE.test(rawK)) {
         try { k = decodeURIComponent(rawK.replace(/\+/g, " ")); } catch {}
       }
       if (!Object.prototype.hasOwnProperty.call(out, k)) {
         let v = rawV;
-        if (rawV.indexOf("%") !== -1 || rawV.indexOf("+") !== -1) {
+        if (__PYRIS_QDEC_RE.test(rawV)) {
           try { v = decodeURIComponent(rawV.replace(/\+/g, " ")); } catch {}
         }
         out[k] = v;
@@ -328,11 +341,11 @@ function __pyris_queries_all(url, qs) {
         rawV = "";
       }
       let k = rawK;
-      if (rawK.indexOf("%") !== -1 || rawK.indexOf("+") !== -1) {
+      if (__PYRIS_QDEC_RE.test(rawK)) {
         try { k = decodeURIComponent(rawK.replace(/\+/g, " ")); } catch {}
       }
       let v = rawV;
-      if (rawV.indexOf("%") !== -1 || rawV.indexOf("+") !== -1) {
+      if (__PYRIS_QDEC_RE.test(rawV)) {
         try { v = decodeURIComponent(rawV.replace(/\+/g, " ")); } catch {}
       }
       if (Object.prototype.hasOwnProperty.call(out, k)) out[k].push(v);
@@ -385,11 +398,11 @@ function __pyris_query_obj(url, qs) {
         rawV = "";
       }
       let k = rawK;
-      if (rawK.indexOf("%") !== -1 || rawK.indexOf("+") !== -1) {
+      if (__PYRIS_QDEC_RE.test(rawK)) {
         try { k = decodeURIComponent(rawK.replace(/\+/g, " ")); } catch {}
       }
       let v = rawV;
-      if (rawV.indexOf("%") !== -1 || rawV.indexOf("+") !== -1) {
+      if (__PYRIS_QDEC_RE.test(rawV)) {
         try { v = decodeURIComponent(rawV.replace(/\+/g, " ")); } catch {}
       }
       if (Object.prototype.hasOwnProperty.call(out, k)) {
@@ -411,17 +424,19 @@ function __pyris_query_obj(url, qs) {
 function __pyris_get_cookie(req, name) {
   const header = req.headers.get("cookie");
   if (!header) return undefined;
-  const len = header.length, nlen = name.length;
-  let pos = 0;
-  while (pos < len) {
-    while (pos < len && header.charCodeAt(pos) <= 32) pos++;
-    let semi = header.indexOf(";", pos);
-    if (semi === -1) semi = len;
-    const eq = header.indexOf("=", pos);
-    if (eq !== -1 && eq < semi) {
-      let ke = eq;
-      while (ke > pos && header.charCodeAt(ke - 1) <= 32) ke--;
-      if (ke - pos === nlen && header.startsWith(name, pos)) {
+  const nlen = name.length;
+  if (!nlen) return undefined;
+  const len = header.length;
+  let idx = header.indexOf(name);
+  while (idx !== -1) {
+    let b = idx - 1;
+    while (b >= 0 && header.charCodeAt(b) <= 32) b--;
+    if (b < 0 || header.charCodeAt(b) === 59) {
+      let eq = idx + nlen;
+      while (eq < len && header.charCodeAt(eq) <= 32) eq++;
+      if (eq < len && header.charCodeAt(eq) === 61) {
+        let semi = header.indexOf(";", eq + 1);
+        if (semi === -1) semi = len;
         let vs = eq + 1, ve = semi;
         while (vs < ve && header.charCodeAt(vs) <= 32) vs++;
         while (ve > vs && header.charCodeAt(ve - 1) <= 32) ve--;
@@ -435,7 +450,7 @@ function __pyris_get_cookie(req, name) {
         return v;
       }
     }
-    pos = semi + 1;
+    idx = header.indexOf(name, idx + 1);
   }
   return undefined;
 }
