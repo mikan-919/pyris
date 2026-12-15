@@ -644,10 +644,7 @@ function __pyris_cookies_obj(req) {
 
         if f.ctx_header_merge {
             out.push_str(r#"  _mergeExistingHeaders(val) {
-    let hasAny = false;
-    this._res.headers.forEach(() => { hasAny = true; });
-    if (!hasAny) return val;
-    let headers = val.headers;
+    const headers = val.headers;
     try {
       this._res.headers.forEach((v, k) => {
         if (!headers.has(k)) headers.set(k, v);
@@ -709,10 +706,12 @@ function __pyris_cookies_obj(req) {
             out.push_str(r#"  newResponse(data, arg, headers) {
     const status = typeof arg === "number" ? arg : (arg && arg.status) ?? this._status;
     const extra = typeof arg === "object" && arg !== null && "headers" in arg ? arg.headers : headers;
-    const h = this._headers ? new Headers(this._headers) : new Headers();
+    const h = this._headers || new Headers();
+    this._headers = null;
     if (extra) {
-      const eh = extra instanceof Headers ? extra : new Headers(extra);
-      eh.forEach((v, k) => h.set(k, v));
+      if (extra instanceof Headers) extra.forEach((v, k) => h.set(k, v));
+      else if (Array.isArray(extra)) for (let i = 0; i < extra.length; i++) h.set(extra[i][0], extra[i][1]);
+      else for (const k in extra) h.set(k, extra[k]);
     }
     const res = new Response(data, { status, headers: h });
     this._res = res;
@@ -724,23 +723,24 @@ function __pyris_cookies_obj(req) {
 
         if f.ctx_var {
             out.push_str(r#"  set(key, value) {
-    if (this._var === null) this._var = new Map();
-    this._var.set(key, value);
+    if (this._var === null) this._var = {};
+    this._var[key] = value;
   }
   get(key) {
-    return this._var ? this._var.get(key) : undefined;
+    return this._var !== null && Object.hasOwn(this._var, key) ? this._var[key] : undefined;
   }
   get var() {
-    return this._var ? Object.fromEntries(this._var) : {};
+    return this._var || {};
   }
 "#);
         }
 
         out.push_str(r#"  _buildHeaders(contentType, extra) {
-    const h = this._headers ? new Headers(this._headers) : new Headers();
+    const h = this._headers || new Headers();
+    this._headers = null;
     if (contentType && !h.has("content-type")) h.set("content-type", contentType);
     if (extra) {
-      for (const [k, v] of Object.entries(extra)) h.set(k, v);
+      for (const k in extra) h.set(k, extra[k]);
     }
     return h;
   }
@@ -817,7 +817,8 @@ function __pyris_cookies_obj(req) {
         }
         if f.ctx_redirect {
             out.push_str(r#"  redirect(location, status = 302) {
-    const h = this._headers ? new Headers(this._headers) : new Headers();
+    const h = this._headers || new Headers();
+    this._headers = null;
     h.set("location", location);
     return this._finalize(new Response(null, { status, headers: h }));
   }

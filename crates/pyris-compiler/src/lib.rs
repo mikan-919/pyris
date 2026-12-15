@@ -3496,4 +3496,38 @@ export default app;
             out_qs.code
         );
     }
+
+    #[test]
+    fn round72_zero_clone_ctx_headers_plain_var_and_single_pass_merge() {
+        let src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("*", async (c, next) => {
+  try {
+    c.header("x-req", "1");
+    c.set("user", "alice");
+    await next();
+  } catch (e) {
+    throw e;
+  }
+});
+app.get("/hi", (c) => c.json({ user: c.get("user"), v: c.var.user }, 200, { "x-extra": "1" }));
+app.get("/go", (c) => c.redirect("/hi"));
+export default app;
+"#;
+        let out = compile_source(src, "r72.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out.code.contains("class __PyrisContext")
+                && !out.code.contains("new Headers(this._headers)")
+                && !out.code.contains("new Map()")
+                && !out.code.contains("Object.fromEntries(this._var)")
+                && !out.code.contains("Object.entries(extra)")
+                && !out.code.contains("let hasAny = false;")
+                && out.code.contains("const h = this._headers || new Headers();")
+                && out.code.contains("Object.hasOwn(this._var, key)")
+                && out.code.contains("for (const k in extra) h.set(k, extra[k]);"),
+            "expected zero-clone _headers reuse, plain object _var, and single-pass _mergeExistingHeaders:\n{}",
+            out.code
+        );
+    }
 }
