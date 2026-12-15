@@ -270,18 +270,38 @@ pub(super) fn can_fuse_404_middlewares(
     true
 }
 
-/// Round 66: When full 404 fusion is blocked by an unrelated unfused middleware (e.g. `etag()`
-/// or `serveStatic()`), identify scoped middlewares whose path does not overlap any other
-/// non-global middleware and whose handlers are all statically fusable around a 404 response.
+#[derive(Default)]
+pub(super) struct Disjoint404Plan {
+    /// Scoped middlewares disjoint from all other non-global middlewares (emit early-return 404).
+    pub(super) early_return_orders: HashSet<usize>,
+    /// Overlapping pure sync-guard / SetVar-only / renderer middlewares disjoint from all unfused
+    /// middlewares (emit fallthrough guards only, or nothing if SetVar-only).
+    pub(super) fallthrough_guard_orders: HashSet<usize>,
+}
+
+impl Disjoint404Plan {
+    pub(super) fn contains(&self, order: usize) -> bool {
+        self.early_return_orders.contains(&order) || self.fallthrough_guard_orders.contains(&order)
+    }
+    pub(super) fn is_empty(&self) -> bool {
+        self.early_return_orders.is_empty() && self.fallthrough_guard_orders.is_empty()
+    }
+}
+
+/// Round 66 & 67: When full 404 fusion is blocked by an unrelated unfused middleware (e.g. `etag()`
+/// or `serveStatic()`), identify:
+/// 1. Disjoint scoped middlewares whose handlers are all statically fusable around a 404 response.
+/// 2. Connected groups of overlapping pure sync-guard / SetVar-only / renderer middlewares that
+///    do not overlap any unfused or header-mutating middleware.
 pub(super) fn find_disjoint_fusable_404_mws(
     app: &AppIR,
     handler_code_map: &HashMap<String, String>,
     official_mw: &OfficialMwBindings,
     jsx_ctx: &JsxContext,
-) -> HashSet<usize> {
-    let mut out = HashSet::new();
+) -> Disjoint404Plan {
+    let mut plan = Disjoint404Plan::default();
     if app.not_found.is_some() || !app.dynamic_stmts.is_empty() || app.middlewares.is_empty() {
-        return out;
+        return plan;
     }
     let globals_pure_static = app
         .middlewares
@@ -305,13 +325,14 @@ pub(super) fn find_disjoint_fusable_404_mws(
                 })
         });
     if !globals_pure_static {
-        return out;
+        return plan;
     }
     let non_global: Vec<_> = app
         .middlewares
         .iter()
         .filter(|mw| mw.path.raw != "*" && mw.path.raw != "/*")
         .collect();
+    let mut pure_guard_candidates = HashSet::new();
     for mw in &non_global {
         if mw.handlers.is_empty() || !super::dispatch::is_simple_static_mw_path(&mw.path.raw) {
             continue;
@@ -320,11 +341,9 @@ pub(super) fn find_disjoint_fusable_404_mws(
             other.order != mw.order
                 && super::dispatch::mw_paths_can_overlap(&mw.path.raw, &other.path.raw)
         });
-        if overlaps_other {
-            continue;
-        }
         let mut has_cors = false;
         let mut has_rid = false;
+        let mut is_pure_sync_guard_or_setvar = true;
         let all_fusable = mw.handlers.iter().all(|h| {
             let Some(mc) = handler_code_map.get(&h.id) else {
                 return false;
@@ -337,6 +356,16 @@ pub(super) fn find_disjoint_fusable_404_mws(
             };
             if !m.z_validators.is_empty() || !m.hono_validators.is_empty() {
                 return false;
+            }
+            if !m.pre.is_empty()
+                || !m.post.is_empty()
+                || !m.post_delete.is_empty()
+                || m.cors.is_some()
+                || !m.request_ids.is_empty()
+                || m.custom_steps_is_async
+                || m.custom_steps_has_user_call
+            {
+                is_pure_sync_guard_or_setvar = false;
             }
             if m.cors.is_some() {
                 if has_cors {
@@ -352,11 +381,38 @@ pub(super) fn find_disjoint_fusable_404_mws(
             }
             true
         });
-        if all_fusable && !(has_cors && has_rid) {
-            out.insert(mw.order);
+        if !all_fusable || (has_cors && has_rid) {
+            continue;
+        }
+        if !overlaps_other {
+            plan.early_return_orders.insert(mw.order);
+        } else if is_pure_sync_guard_or_setvar {
+            pure_guard_candidates.insert(mw.order);
         }
     }
-    out
+    // Fixed-point prune: keep only pure_guard_candidates whose overlapping neighbors are ALL also in pure_guard_candidates.
+    loop {
+        let mut removed = Vec::new();
+        for &order in &pure_guard_candidates {
+            let mw = non_global.iter().find(|m| m.order == order).unwrap();
+            let overlaps_non_candidate = non_global.iter().any(|other| {
+                other.order != order
+                    && !pure_guard_candidates.contains(&other.order)
+                    && super::dispatch::mw_paths_can_overlap(&mw.path.raw, &other.path.raw)
+            });
+            if overlaps_non_candidate {
+                removed.push(order);
+            }
+        }
+        if removed.is_empty() {
+            break;
+        }
+        for o in removed {
+            pure_guard_candidates.remove(&o);
+        }
+    }
+    plan.fallthrough_guard_orders = pure_guard_candidates;
+    plan
 }
 
 pub(super) fn can_inline_not_found(app: &AppIR, jsx_ctx: &JsxContext) -> Option<InlineResponse> {
@@ -1041,7 +1097,7 @@ pub(super) fn find_inlined_only_handlers(
     let official_mw = collect_official_mw_bindings(app);
     let fuse_404_mw = can_fuse_404_middlewares(app, handler_code_map, &official_mw, jsx_ctx);
     let disjoint_404_orders = if fuse_404_mw {
-        HashSet::new()
+        Disjoint404Plan::default()
     } else {
         find_disjoint_fusable_404_mws(app, handler_code_map, &official_mw, jsx_ctx)
     };
@@ -1050,7 +1106,7 @@ pub(super) fn find_inlined_only_handlers(
 
     for mw in &app.middlewares {
         for h in &mw.handlers {
-            if fuse_404_mw || disjoint_404_orders.contains(&mw.order) {
+            if fuse_404_mw || disjoint_404_orders.contains(mw.order) {
                 inlined_ids.insert(h.id.clone());
             } else {
                 used_directly.insert(h.id.clone());

@@ -3224,4 +3224,53 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round67_connected_guard_setvar_404_fusion_and_single_unfused_chain_elision() {
+        let src = r#"
+import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+import { etag } from "hono/etag";
+import { HTTPException } from "hono/http-exception";
+
+const app = new Hono();
+app.use("*", poweredBy({ serverName: "Pyris" }));
+app.use("/etag/*", etag());
+app.use("/ctx/*", async (c, next) => {
+  c.set("role", "member");
+  await next();
+});
+app.use("/ctx/admin/*", async (c, next) => {
+  c.set("role", "admin");
+  await next();
+});
+app.use("/guard/*", async (c, next) => {
+  const key = c.req.header("x-api-key");
+  if (key !== "secret") return c.json({ error: "unauth" }, 401);
+  await next();
+});
+app.use("/guard/admin/*", async (c, next) => {
+  const role = c.req.header("x-role");
+  if (role !== "root") throw new HTTPException(403, { message: "Forbidden" });
+  await next();
+});
+app.get("/etag/hi", (c) => c.text("hi"));
+app.get("/ctx/admin/me", (c) => c.json({ role: c.get("role") }));
+app.get("/guard/admin/stats", (c) => c.json({ ok: true }));
+
+export default app;
+"#;
+        let out = compile_source(src, "r67.ts", &CompileOptions::default()).unwrap();
+        // 1. Overlapping /ctx/* + /ctx/admin/* (SetVar-only) and /guard/* + /guard/admin/* (sync guards)
+        //    are fused on 404, pruning HTTPException import and emitting no __nfMws array.
+        assert!(
+            !out.code.contains("hono/http-exception")
+                && !out.code.contains("__nfMws")
+                && out.code.contains("if (pathname === \"/guard\" || pathname.startsWith(\"/guard/\"))")
+                && out.code.contains("if (pathname === \"/guard/admin\" || pathname.startsWith(\"/guard/admin/\"))")
+                && out.code.contains("if (pathname === \"/etag\" || pathname.startsWith(\"/etag/\")) return __pyris_compose_head(__CH_"),
+            "expected connected guard/SetVar 404 fusion, HTTPException pruning, and __CH_ single-unfused dispatch:\n{}",
+            out.code
+        );
+    }
 }
