@@ -3437,4 +3437,63 @@ export default app;
             out_nf.code
         );
     }
+
+    #[test]
+    fn round71_zero_alloc_pyris_request_query_and_queries() {
+        // 1. Context-fallback route using c.req.query() uses zero-alloc __pyris_query / __pyris_query_all,
+        //    omits _searchParams / this._url / new URL, and tree-shakes queries() helpers.
+        let src_query = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/search", (c) => {
+  try {
+    return c.json({ q: c.req.query("q") ?? "" });
+  } catch {
+    return c.text("err", 500);
+  }
+});
+export default app;
+"#;
+        let out_q = compile_source(src_query, "r71_q.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out_q.code.contains("class __PyrisRequest")
+                && !out_q.code.contains("_searchParams")
+                && !out_q.code.contains("this._url")
+                && !out_q.code.contains("new URL(")
+                && out_q.code.contains("function __pyris_query(")
+                && out_q.code.contains("function __pyris_query_all(")
+                && !out_q.code.contains("function __pyris_queries(")
+                && !out_q.code.contains("function __pyris_queries_all(")
+                && !out_q.code.contains("queries(key)"),
+            "expected zero-alloc __PyrisRequest.query without URL allocation or queries helpers:\n{}",
+            out_q.code
+        );
+
+        // 2. Context-fallback route using c.req.queries() emits only queries() helpers and tree-shakes query() helpers.
+        let src_queries = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/tags", (c) => {
+  try {
+    return c.json({ tags: c.req.queries("tag") ?? [] });
+  } catch {
+    return c.text("err", 500);
+  }
+});
+export default app;
+"#;
+        let out_qs = compile_source(src_queries, "r71_qs.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out_qs.code.contains("class __PyrisRequest")
+                && !out_qs.code.contains("_searchParams")
+                && !out_qs.code.contains("new URL(")
+                && out_qs.code.contains("function __pyris_queries(")
+                && out_qs.code.contains("function __pyris_queries_all(")
+                && !out_qs.code.contains("function __pyris_query(")
+                && !out_qs.code.contains("function __pyris_query_all(")
+                && !out_qs.code.contains("  query(key)"),
+            "expected zero-alloc __PyrisRequest.queries without query() helpers:\n{}",
+            out_qs.code
+        );
+    }
 }

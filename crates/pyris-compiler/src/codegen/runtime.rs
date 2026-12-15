@@ -500,9 +500,6 @@ function __pyris_cookies_obj(req) {
             if f.req_route_meta {
                 out.push_str("    this._routePath = routePath || \"\";\n");
             }
-            if f.req_query {
-                out.push_str("    this._url = null;\n");
-            }
             if f.req_validated {
                 out.push_str("    this._validated = null;\n");
             }
@@ -558,31 +555,18 @@ function __pyris_cookies_obj(req) {
 "#);
             }
             if f.req_query {
-                out.push_str(r#"  _searchParams() {
-    if (this._url === null) this._url = new URL(this.raw.url);
-    return this._url.searchParams;
+                out.push_str(r#"  query(key) {
+    const u = this.raw.url;
+    const qs = u.indexOf("?", 8);
+    return key === undefined ? __pyris_query_all(u, qs) : __pyris_query(u, qs, key);
   }
-  query(key) {
-    const sp = this._searchParams();
-    if (key === undefined) {
-      const obj = {};
-      for (const [k, v] of sp.entries()) {
-        if (!(k in obj)) obj[k] = v;
-      }
-      return obj;
-    }
-    const v = sp.get(key);
-    return v === null ? undefined : v;
-  }
-  queries(key) {
-    const sp = this._searchParams();
-    if (key === undefined) {
-      const obj = {};
-      for (const k of sp.keys()) obj[k] = sp.getAll(k);
-      return obj;
-    }
-    const vals = sp.getAll(key);
-    return vals.length > 0 ? vals : undefined;
+"#);
+            }
+            if f.req_queries {
+                out.push_str(r#"  queries(key) {
+    const u = this.raw.url;
+    const qs = u.indexOf("?", 8);
+    return key === undefined ? __pyris_queries_all(u, qs) : __pyris_queries(u, qs, key);
   }
 "#);
             }

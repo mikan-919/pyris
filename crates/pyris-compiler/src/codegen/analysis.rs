@@ -26,6 +26,7 @@ pub(super) struct RuntimeFeatures {
     pub(super) needs_request: bool,
     pub(super) req_param: bool,
     pub(super) req_query: bool,
+    pub(super) req_queries: bool,
     pub(super) req_header: bool,
     pub(super) req_body: bool,
     pub(super) req_parse_body: bool,
@@ -78,6 +79,7 @@ impl RuntimeFeatures {
             needs_request: true,
             req_param: true,
             req_query: true,
+            req_queries: true,
             req_header: true,
             req_body: true,
             req_parse_body: true,
@@ -981,6 +983,7 @@ pub(super) fn analyze_runtime_features(
             needs_request: false,
             req_param: needs_decode_inline,
             req_query: false,
+            req_queries: false,
             req_header: false,
             req_body: false,
             req_parse_body: false,
@@ -1054,7 +1057,8 @@ pub(super) fn analyze_runtime_features(
 
     let src = &all_non_inlined_code;
     let req_param = has_dynamic_route || needs_decode_inline || src.contains(".param(");
-    let req_query = src.contains(".query(") || src.contains(".queries(");
+    let req_query = src.contains(".query(");
+    let req_queries = src.contains(".queries(");
     let req_header = src.contains(".header(");
     let req_body = src.contains(".json(")
         || src.contains(".text(")
@@ -1093,6 +1097,7 @@ pub(super) fn analyze_runtime_features(
         needs_request,
         req_param,
         req_query,
+        req_queries,
         req_header,
         req_body,
         req_parse_body,
