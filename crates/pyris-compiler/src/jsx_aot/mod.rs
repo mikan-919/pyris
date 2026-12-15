@@ -394,12 +394,57 @@ pub(super) fn finalize_chunks(
         }
     }
 
+    let has_static = merged.iter().any(|c| matches!(c, HtmlChunk::Static(_)));
+    let dyn_count = merged
+        .iter()
+        .filter(|c| !matches!(c, HtmlChunk::Static(_)))
+        .count();
+    let has_hmap = merged.iter().any(|c| {
+        matches!(c, HtmlChunk::DynamicRaw(e) | HtmlChunk::AsyncRaw(e) if e.contains("__pyris_hmap("))
+    });
+    let use_template = has_static && dyn_count >= 2 && !has_hmap;
+
     let mut needs_hesc = false;
     let mut needs_hesc_dec = false;
     let mut needs_hchild = false;
     let mut is_async = false;
     let mut parts: Vec<String> = Vec::with_capacity(merged.len());
+    let mut tpl = if use_template {
+        String::from("`")
+    } else {
+        String::new()
+    };
     let mut has_string_prefix = false;
+
+    fn escape_tpl_quasi(s: &str, out: &mut String) {
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => out.push_str("\\\\"),
+                b'`' => out.push_str("\\`"),
+                b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'{' => {
+                    out.push_str("\\${");
+                    i += 1;
+                }
+                b'\r' => out.push_str("\\r"),
+                b'\n' => out.push_str("\\n"),
+                _ => {
+                    let ch = s[i..].chars().next().unwrap();
+                    if ch == '\u{2028}' {
+                        out.push_str("\\u2028");
+                    } else if ch == '\u{2029}' {
+                        out.push_str("\\u2029");
+                    } else {
+                        out.push(ch);
+                    }
+                    i += ch.len_utf8();
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
 
     fn is_guaranteed_string_raw(e: &str) -> bool {
         (e.starts_with("(() => {") && e.ends_with("})()"))
@@ -411,10 +456,18 @@ pub(super) fn finalize_chunks(
         match chunk {
             HtmlChunk::Static(s) => {
                 has_string_prefix = true;
-                parts.push(format!("{s:?}"));
+                if use_template {
+                    escape_tpl_quasi(s, &mut tpl);
+                } else {
+                    parts.push(format!("{s:?}"));
+                }
             }
             HtmlChunk::DynamicRaw(e) => {
-                if is_guaranteed_string_raw(e) {
+                if use_template {
+                    tpl.push_str("${");
+                    tpl.push_str(e);
+                    tpl.push('}');
+                } else if is_guaranteed_string_raw(e) {
                     has_string_prefix = true;
                     if merged.len() == 1 || (e.starts_with('(') && e.ends_with(')')) {
                         parts.push(e.clone());
@@ -435,7 +488,11 @@ pub(super) fn finalize_chunks(
             }
             HtmlChunk::AsyncRaw(e) => {
                 is_async = true;
-                if is_guaranteed_string_raw(e) {
+                if use_template {
+                    tpl.push_str("${");
+                    tpl.push_str(e);
+                    tpl.push('}');
+                } else if is_guaranteed_string_raw(e) {
                     has_string_prefix = true;
                     parts.push(e.clone());
                 } else {
@@ -448,20 +505,33 @@ pub(super) fn finalize_chunks(
             }
             HtmlChunk::DynamicEscaped(e) => {
                 has_string_prefix = true;
-                if let Some(param_var) = extract_decode_param_var(e) {
+                let expr = if let Some(param_var) = extract_decode_param_var(e) {
                     needs_hesc_dec = true;
                     needs_hesc = true;
-                    parts.push(format!("__pyris_hesc_dec({param_var})"));
+                    format!("__pyris_hesc_dec({param_var})")
                 } else {
                     needs_hesc = true;
-                    parts.push(format!("__pyris_hesc({e})"));
+                    format!("__pyris_hesc({e})")
+                };
+                if use_template {
+                    tpl.push_str("${");
+                    tpl.push_str(&expr);
+                    tpl.push('}');
+                } else {
+                    parts.push(expr);
                 }
             }
             HtmlChunk::DynamicChild(e) => {
                 needs_hesc = true;
                 needs_hchild = true;
                 has_string_prefix = true;
-                parts.push(format!("__pyris_hchild({e})"));
+                if use_template {
+                    tpl.push_str("${__pyris_hchild(");
+                    tpl.push_str(e);
+                    tpl.push_str(")}");
+                } else {
+                    parts.push(format!("__pyris_hchild({e})"));
+                }
             }
             HtmlChunk::Conditional { cond, cons, alt } => {
                 let cons_html = finalize_chunks(cons.clone(), HashSet::new());
@@ -485,12 +555,27 @@ pub(super) fn finalize_chunks(
                 } else {
                     cond.clone()
                 };
-                parts.push(format!("({cond_js} ? {cons_js} : {alt_js})"));
+                if use_template {
+                    tpl.push_str("${");
+                    tpl.push_str(&cond_js);
+                    tpl.push_str(" ? ");
+                    tpl.push_str(&cons_js);
+                    tpl.push_str(" : ");
+                    tpl.push_str(&alt_js);
+                    tpl.push('}');
+                } else {
+                    parts.push(format!("({cond_js} ? {cons_js} : {alt_js})"));
+                }
             }
         }
     }
 
-    let js_expr = parts.join(" + ");
+    let js_expr = if use_template {
+        tpl.push('`');
+        tpl
+    } else {
+        parts.join(" + ")
+    };
     let needs_hmap = js_expr.contains("__pyris_hmap(");
     let needs_hchild = needs_hchild || js_expr.contains("__pyris_hchild(");
     let needs_hesc_dec = needs_hesc_dec || js_expr.contains("__pyris_hesc_dec(");

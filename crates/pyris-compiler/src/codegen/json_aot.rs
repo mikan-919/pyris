@@ -899,13 +899,75 @@ pub(super) fn try_compile_fast_json_template(
         return None;
     }
 
+    let jdec_seg_count = chunks
+        .iter()
+        .filter(|c| match c {
+            Chunk::Dyn(d) => d
+                .strip_prefix("__pyris_jstr_dec(__s")
+                .and_then(|r| r.strip_suffix(')'))
+                .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())),
+            _ => false,
+        })
+        .count();
+
     let parts: Vec<String> = chunks
-        .into_iter()
+        .iter()
         .filter_map(|c| match c {
             Chunk::Lit(s) if s.is_empty() => None,
             Chunk::Lit(s) => Some(format!("{s:?}")),
-            Chunk::Dyn(d) => Some(d),
+            Chunk::Dyn(d) => Some(d.clone()),
         })
         .collect();
-    Some(parts.join(" + "))
+    let slow_expr = parts.join(" + ");
+
+    if jdec_seg_count >= 2 {
+        let mut tpl = String::from("`");
+        for c in &chunks {
+            match c {
+                Chunk::Lit(s) => {
+                    let bytes = s.as_bytes();
+                    let mut i = 0;
+                    while i < bytes.len() {
+                        match bytes[i] {
+                            b'\\' => tpl.push_str("\\\\"),
+                            b'`' => tpl.push_str("\\`"),
+                            b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'{' => {
+                                tpl.push_str("\\${");
+                                i += 1;
+                            }
+                            b'\r' => tpl.push_str("\\r"),
+                            b'\n' => tpl.push_str("\\n"),
+                            _ => {
+                                let ch = s[i..].chars().next().unwrap();
+                                tpl.push(ch);
+                                i += ch.len_utf8();
+                                continue;
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+                Chunk::Dyn(d) => {
+                    tpl.push_str("${");
+                    if let Some(inner) = d
+                        .strip_prefix("__pyris_jstr_dec(")
+                        .and_then(|r| r.strip_suffix(')'))
+                        .filter(|seg| {
+                            seg.strip_prefix("__s")
+                                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                        })
+                    {
+                        tpl.push_str(inner);
+                    } else {
+                        tpl.push_str(d);
+                    }
+                    tpl.push('}');
+                }
+            }
+        }
+        tpl.push('`');
+        return Some(format!("__PYRIS_JDEC_RE.test(pathname) ? {slow_expr} : {tpl}"));
+    }
+
+    Some(slow_expr)
 }

@@ -534,7 +534,7 @@ export default app;
         assert!(!out.code.contains("const Panel"));
         assert!(!out.code.contains("const Tag"));
         // Static style folded with Hono v5 unitless/px parity (margin-top:0px, z-index:5)
-        assert!(out.code.contains("style=\\\"background-color:#fff;padding:8px;margin-top:0px;z-index:5\\\""));
+        assert!(out.code.contains("style=\"background-color:#fff;padding:8px;margin-top:0px;z-index:5\""));
         // Constant-folded ternary `true ? <u>on</u> : <s>off</s>`
         assert!(out.code.contains("<u>on</u>"));
         assert!(!out.code.contains("<s>off</s>"));
@@ -2775,9 +2775,9 @@ export default app;
             "expected validator TS alias to be elided:\n{}",
             out.code
         );
-        // 3. JSX AOT elides redundant parens on atomic attribute expr `(idx)` and default `("ok")`
+        // 3. JSX AOT elides redundant parens on atomic attribute expr `idx` and default `("ok")`
         assert!(
-            out.code.contains("+ idx +")
+            out.code.contains("`<li data-idx=\"${idx}\">${__pyris_hchild(t.name)}</li>`")
                 && !out.code.contains("+ (idx) +")
                 && out.code.contains(": \"ok\";")
                 && !out.code.contains(": (\"ok\");"),
@@ -3010,7 +3010,7 @@ export default app;
         assert!(
             !out.code.contains("class __PyrisContext")
                 && out.code.contains(r#"new Response("{\"routePath\":\"/meta/static\",\"matchedCount\":1}", __JSON_200)"#)
-                && out.code.contains(r#"new Response("{\"routePath\":\"/meta/orgs/:org/repos/:repo\",\"org\":\"" + __pyris_jstr_dec(__s2) + "\",\"repo\":\"" + __pyris_jstr_dec(__s4) + "\"}", __JSON_200)"#),
+                && out.code.contains(r#"__PYRIS_JDEC_RE.test(pathname) ? "{\"routePath\":\"/meta/orgs/:org/repos/:repo\",\"org\":\"" + __pyris_jstr_dec(__s2) + "\",\"repo\":\"" + __pyris_jstr_dec(__s4) + "\"}" : `{"routePath":"/meta/orgs/:org/repos/:repo","org":"${__s2}","repo":"${__s4}"}`"#),
             "expected c.req.routePath and matchedRoutes.length to inline Zero-Context:\n{}",
             out.code
         );
@@ -3077,6 +3077,50 @@ export default app;
             out.code.contains("__r.headers.set(\"x-request-id\", __pyris_req_id)")
                 && !out.code.contains("new Headers(__HDR_"),
             "expected single-clone Response.headers.set without new Headers(__HDR_N.headers):\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn round63_jsx_template_literals_and_multi_param_pathname_fast_path() {
+        let src = r#"
+import { Hono } from "hono";
+
+const ITEMS = [{ name: "a", active: true }];
+const app = new Hono();
+
+app.get("/orgs/:org/repos/:repo/issues/:num", (c) =>
+  c.json({
+    org: c.req.param("org"),
+    repo: c.req.param("repo"),
+    num: c.req.param("num"),
+  })
+);
+app.get("/list", (c) =>
+  c.html(
+    <ul class="items">
+      {ITEMS.map((item, idx) => (
+        <li data-idx={idx} class={item.active ? "on" : "off"}>
+          <strong>{item.name}</strong>
+        </li>
+      ))}
+    </ul>
+  )
+);
+
+export default app;
+"#;
+        let out = compile_source(src, "r63.tsx", &CompileOptions::default()).unwrap();
+        // 1. Multi-param Fast JSON guards pathname once via __PYRIS_JDEC_RE.test(pathname) and emits a template literal fast path
+        assert!(
+            out.code.contains(r#"__PYRIS_JDEC_RE.test(pathname) ? "{\"org\":\"" + __pyris_jstr_dec(__s1) + "\",\"repo\":\"" + __pyris_jstr_dec(__s3) + "\",\"num\":\"" + __pyris_jstr_dec(__s5) + "\"}" : `{"org":"${__s1}","repo":"${__s3}","num":"${__s5}"}`"#),
+            "expected multi-param pathname fast-path guard with template literal:\n{}",
+            out.code
+        );
+        // 2. Multi-interpolation JSX .map() body emits a single template literal without escaped quotes
+        assert!(
+            out.code.contains(r#"__m0 += `<li data-idx="${idx}" class="${item.active ? "on" : "off"}"><strong>${__pyris_hchild(item.name)}</strong></li>`;"#),
+            "expected JSX .map() body to emit a template literal:\n{}",
             out.code
         );
     }
