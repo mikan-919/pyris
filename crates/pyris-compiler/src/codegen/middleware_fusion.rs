@@ -42,6 +42,23 @@ pub(super) struct RequestIdMw {
     pub(super) header_name: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TrailingSlashKind {
+    Trim,
+    Append,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TrailingSlashMw {
+    pub(super) kind: TrailingSlashKind,
+    pub(super) always_redirect: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BodyLimitGuard {
+    pub(super) max_size: u64,
+}
+
 pub(super) enum CustomMwStep {
     /// `const __PYRIS_MW_<name> = <expr>;` (alpha-renamed per middleware at emit time)
     LocalConst { ident: String, expr: String },
@@ -86,6 +103,8 @@ pub(super) struct StaticHeaderMw {
     pub(super) hono_validators: Vec<HonoValidatorGuard>,
     pub(super) csrf_guards: Vec<CsrfGuard>,
     pub(super) request_ids: Vec<RequestIdMw>,
+    pub(super) trailing_slashes: Vec<TrailingSlashMw>,
+    pub(super) body_limits: Vec<BodyLimitGuard>,
     pub(super) custom_steps: Vec<CustomMwStep>,
     pub(super) custom_steps_has_user_call: bool,
     pub(super) custom_steps_is_async: bool,
@@ -104,12 +123,41 @@ pub(super) struct OfficialMwBindings {
     basic_auth: HashSet<String>,
     zod_validator: HashSet<String>,
     hono_validator: HashSet<String>,
-    csrf: HashSet<String>,
+    pub(super) csrf: HashSet<String>,
     request_id: HashSet<String>,
+    trim_trailing_slash: HashSet<String>,
+    append_trailing_slash: HashSet<String>,
+    body_limit: HashSet<String>,
     pub(super) cookie_get: HashSet<String>,
     pub(super) cookie_set: HashSet<String>,
     pub(super) cookie_delete: HashSet<String>,
     pub(super) http_exception: HashSet<String>,
+}
+
+fn eval_const_u64_expr(expr: &oxc_ast::ast::Expression<'_>) -> Option<u64> {
+    use oxc_ast::ast::{BinaryOperator, Expression};
+    match expr {
+        Expression::NumericLiteral(n) => {
+            if n.value >= 0.0 && n.value.fract() == 0.0 && n.value <= (u64::MAX as f64) {
+                Some(n.value as u64)
+            } else {
+                None
+            }
+        }
+        Expression::ParenthesizedExpression(p) => eval_const_u64_expr(&p.expression),
+        Expression::BinaryExpression(b) => {
+            let l = eval_const_u64_expr(&b.left)?;
+            let r = eval_const_u64_expr(&b.right)?;
+            match b.operator {
+                BinaryOperator::Multiplication => l.checked_mul(r),
+                BinaryOperator::Addition => l.checked_add(r),
+                BinaryOperator::Subtraction => l.checked_sub(r),
+                BinaryOperator::Division if r != 0 && l % r == 0 => Some(l / r),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn encode_base64(input: &[u8]) -> String {
@@ -160,6 +208,8 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/http-exception"
             | "hono/csrf"
             | "hono/request-id"
+            | "hono/trailing-slash"
+            | "hono/body-limit"
             | "hono/validator"
             | "@hono/zod-validator"
     ) {
@@ -291,6 +341,17 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                     out.hono_validator.insert(local);
                 } else if src == "hono/request-id" && imported == "requestId" {
                     out.request_id.insert(local);
+                } else if src == "hono/trailing-slash" {
+                    if imported == "trimTrailingSlash" {
+                        out.trim_trailing_slash.insert(local);
+                    } else if imported == "appendTrailingSlash" {
+                        out.append_trailing_slash.insert(local);
+                    }
+                } else if src == "hono/body-limit"
+                    && imported == "bodyLimit"
+                    && app.on_error.is_none()
+                {
+                    out.body_limit.insert(local);
                 } else if src == "hono/csrf"
                     && imported == "csrf"
                     && app.on_error.is_none()
@@ -360,6 +421,8 @@ pub(super) fn extract_static_header_middleware(
                         hono_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
+                        trailing_slashes: Vec::new(),
+                        body_limits: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -412,6 +475,8 @@ pub(super) fn extract_static_header_middleware(
                         hono_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
+                        trailing_slashes: Vec::new(),
+                        body_limits: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -568,6 +633,8 @@ pub(super) fn extract_static_header_middleware(
                         hono_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
+                        trailing_slashes: Vec::new(),
+                        body_limits: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -800,6 +867,8 @@ pub(super) fn extract_static_header_middleware(
                         hono_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
+                        trailing_slashes: Vec::new(),
+                        body_limits: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -874,6 +943,8 @@ pub(super) fn extract_static_header_middleware(
                         hono_validators: Vec::new(),
                         csrf_guards: Vec::new(),
                         request_ids: Vec::new(),
+                        trailing_slashes: Vec::new(),
+                        body_limits: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1036,6 +1107,90 @@ pub(super) fn extract_static_header_middleware(
                         limit_length,
                         header_name,
                     }],
+                    ..Default::default()
+                });
+            }
+            if official.trim_trailing_slash.contains(name)
+                || official.append_trailing_slash.contains(name)
+            {
+                let kind = if official.trim_trailing_slash.contains(name) {
+                    TrailingSlashKind::Trim
+                } else {
+                    TrailingSlashKind::Append
+                };
+                if call.arguments.len() > 1 {
+                    return None;
+                }
+                let mut always_redirect = false;
+                if let Some(arg0) = call.arguments.first() {
+                    let Some(Expression::ObjectExpression(obj)) = arg0.as_expression() else {
+                        return None;
+                    };
+                    for prop in &obj.properties {
+                        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                            return None;
+                        };
+                        let key = match &p.key {
+                            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                                s.value.as_str()?
+                            }
+                            _ => return None,
+                        };
+                        match key {
+                            "alwaysRedirect" => {
+                                let Expression::BooleanLiteral(b) = &p.value else {
+                                    return None;
+                                };
+                                always_redirect = b.value;
+                            }
+                            // `skip` or unknown options fall back to Hono runtime
+                            _ => return None,
+                        }
+                    }
+                }
+                return Some(StaticHeaderMw {
+                    trailing_slashes: vec![TrailingSlashMw {
+                        kind,
+                        always_redirect,
+                    }],
+                    ..Default::default()
+                });
+            }
+            if official.body_limit.contains(name) {
+                if call.arguments.len() != 1 {
+                    return None;
+                }
+                let Some(Expression::ObjectExpression(obj)) = call.arguments[0].as_expression()
+                else {
+                    return None;
+                };
+                let mut max_size: Option<u64> = None;
+                for prop in &obj.properties {
+                    let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                        return None;
+                    };
+                    let key = match &p.key {
+                        PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                            s.value.as_str()?
+                        }
+                        _ => return None,
+                    };
+                    match key {
+                        "maxSize" => {
+                            max_size = eval_const_u64_expr(&p.value);
+                            if max_size.is_none() {
+                                return None;
+                            }
+                        }
+                        // custom `onError` or unknown options fall back to Hono runtime
+                        _ => return None,
+                    }
+                }
+                let max_size = max_size?;
+                return Some(StaticHeaderMw {
+                    body_limits: vec![BodyLimitGuard { max_size }],
                     ..Default::default()
                 });
             }

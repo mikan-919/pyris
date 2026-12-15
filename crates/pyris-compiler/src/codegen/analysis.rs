@@ -65,6 +65,7 @@ pub(super) struct RuntimeFeatures {
     pub(super) needs_query_obj_helper: bool,
     pub(super) needs_cookie_helper: bool,
     pub(super) needs_cookie_obj_helper: bool,
+    pub(super) needs_body_limit_helper: bool,
     pub(super) needs_compose: bool,
     pub(super) needs_compose2: bool,
     pub(super) needs_single: bool,
@@ -118,6 +119,7 @@ impl RuntimeFeatures {
             needs_query_obj_helper: false,
             needs_cookie_helper: false,
             needs_cookie_obj_helper: false,
+            needs_body_limit_helper: false,
             needs_compose: true,
             needs_compose2: true,
             needs_single: true,
@@ -151,6 +153,8 @@ pub(super) fn can_fuse_404_middlewares(
                             && m.hono_validators.is_empty()
                             && m.csrf_guards.is_empty()
                             && m.request_ids.is_empty()
+                            && m.trailing_slashes.is_empty()
+                            && m.body_limits.is_empty()
                             && !m.custom_steps_has_user_call
                             && !m.custom_steps.iter().any(|s| matches!(s, CustomMwStep::Guard { .. }))
                     }) || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
@@ -215,11 +219,18 @@ pub(super) fn can_fuse_404_middlewares(
                         scoped_rid_paths.push(mw.path.raw.as_str());
                     }
                 }
-                if m.custom_steps_is_async {
+                if m.custom_steps_is_async || !m.body_limits.is_empty() {
                     if !super::dispatch::is_simple_static_mw_path(&mw.path.raw) {
                         return false;
                     }
-                    async_mw_indices.push((idx, mw.path.raw.as_str()));
+                    if m.custom_steps_is_async {
+                        async_mw_indices.push((idx, mw.path.raw.as_str()));
+                    }
+                }
+                if !m.trailing_slashes.is_empty()
+                    && !super::dispatch::is_simple_static_mw_path(&mw.path.raw)
+                {
+                    return false;
                 }
                 let is_scoped_only = m.pre.is_empty()
                     && m.post.is_empty()
@@ -229,6 +240,8 @@ pub(super) fn can_fuse_404_middlewares(
                         || !m.basic_auths.is_empty()
                         || !m.csrf_guards.is_empty()
                         || !m.request_ids.is_empty()
+                        || !m.trailing_slashes.is_empty()
+                        || !m.body_limits.is_empty()
                         || !m.custom_steps.is_empty());
                 if !is_global && !is_scoped_only {
                     return false;
@@ -345,6 +358,8 @@ pub(super) fn find_disjoint_fusable_404_mws(
                                 && m.z_validators.is_empty()
                                 && m.hono_validators.is_empty()
                                 && m.csrf_guards.is_empty()
+                                && m.trailing_slashes.is_empty()
+                                && m.body_limits.is_empty()
                                 && m.request_ids.is_empty()
                                 && m.custom_steps.is_empty()
                         }) || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
@@ -1052,6 +1067,7 @@ pub(super) fn analyze_runtime_features(
             needs_query_obj_helper,
             needs_cookie_helper,
             needs_cookie_obj_helper,
+            needs_body_limit_helper: false,
             needs_compose: false,
             needs_compose2: false,
             needs_single: false,
@@ -1189,6 +1205,7 @@ pub(super) fn analyze_runtime_features(
         needs_query_obj_helper,
         needs_cookie_helper,
         needs_cookie_obj_helper,
+        needs_body_limit_helper: false,
         needs_compose,
         needs_compose2,
         needs_single,
@@ -1360,7 +1377,7 @@ fn apply_known_import_features(imp: &str, f: &mut KnownImportFeatures) -> bool {
             f.ctx_body = true;
             true
         }
-        "hono/logger" => {
+        "hono/logger" | "hono/body-limit" => {
             f.needs_request = true;
             true
         }

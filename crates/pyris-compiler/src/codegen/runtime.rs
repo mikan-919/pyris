@@ -456,6 +456,31 @@ function __pyris_get_cookie(req, name) {
 }
 "#);
     }
+    if f.needs_body_limit_helper {
+        out.push_str(
+            r#"
+async function __pyris_body_limit(req, max) {
+  let size = 0;
+  let buf = new Uint8Array(0);
+  const reader = req.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const off = size;
+    size += value.length;
+    if (size > max) { reader.cancel().catch(() => {}); return null; }
+    if (size > buf.length) {
+      const g = new Uint8Array(Math.min(max, Math.max(size, buf.length * 2)));
+      g.set(buf.subarray(0, off));
+      buf = g;
+    }
+    buf.set(value, off);
+  }
+  return new Request(req, { body: buf.subarray(0, size) });
+}
+"#,
+        );
+    }
     if f.needs_cookie_obj_helper {
         out.push_str(r#"
 function __pyris_cookies_obj(req) {

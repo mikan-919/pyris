@@ -15,7 +15,8 @@ use super::analysis::{
 use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_full};
 use super::middleware_fusion::{
     CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, OfficialMwBindings, RequestIdMw, StaticHeaderMw,
-    collect_official_mw_bindings, extract_static_header_middleware, fuse_static_mws_headers,
+    TrailingSlashKind, TrailingSlashMw, collect_official_mw_bindings,
+    extract_static_header_middleware, fuse_static_mws_headers,
 };
 
 fn append_vary_header(headers: &mut BTreeMap<String, String>, token: &str) {
@@ -260,6 +261,8 @@ fn is_pure_static_header_mw(m: &StaticHeaderMw) -> bool {
         && m.hono_validators.is_empty()
         && m.csrf_guards.is_empty()
         && m.request_ids.is_empty()
+        && m.trailing_slashes.is_empty()
+        && m.body_limits.is_empty()
         && m.custom_steps.is_empty()
 }
 
@@ -273,8 +276,9 @@ fn is_options_noop_mw(m: &StaticHeaderMw) -> bool {
         && m.z_validators.is_empty()
         && m.hono_validators.is_empty()
         && m.request_ids.is_empty()
+        && m.body_limits.is_empty()
         && m.custom_steps.is_empty()
-        && !m.csrf_guards.is_empty()
+        && (!m.csrf_guards.is_empty() || !m.trailing_slashes.is_empty())
 }
 
 fn emit_options_preflight_fast_path(
@@ -417,6 +421,81 @@ fn emit_request_id_stmt(rid: &RequestIdMw) -> String {
     } else {
         "const __pyris_req_id = crypto.randomUUID();".to_string()
     }
+}
+
+fn emit_trailing_slash_guard_js(
+    ts: &TrailingSlashMw,
+    outer_mws: &[&StaticHeaderMw],
+    skip_method_check: bool,
+) -> String {
+    let method_cond = if skip_method_check {
+        String::new()
+    } else {
+        "(method === \"GET\" || method === \"HEAD\") && ".to_string()
+    };
+    let (path_cond, loc_expr) = match ts.kind {
+        TrailingSlashKind::Trim => (
+            "pathname.length > 1 && pathname.charCodeAt(pathname.length - 1) === 47",
+            "__url.slice(0, __pathStart + pathname.length - 1) + __url.slice(__pathStart + pathname.length)",
+        ),
+        TrailingSlashKind::Append => (
+            "pathname.charCodeAt(pathname.length - 1) !== 47",
+            "__url.slice(0, __pathStart + pathname.length) + \"/\" + __url.slice(__pathStart + pathname.length)",
+        ),
+    };
+    let mut h = BTreeMap::new();
+    for outer in outer_mws {
+        for (k, v) in &outer.pre {
+            h.insert(k.to_ascii_lowercase(), v.clone());
+        }
+    }
+    for outer in outer_mws.iter().rev() {
+        for (k, v) in &outer.post {
+            h.insert(k.to_ascii_lowercase(), v.clone());
+        }
+        for k in &outer.post_delete {
+            h.remove(&k.to_ascii_lowercase());
+        }
+    }
+    h.remove("location");
+    if h.is_empty() {
+        format!(
+            "if ({method_cond}{path_cond}) return new Response(null, {{ status: 301, headers: {{ location: {loc_expr} }} }});"
+        )
+    } else {
+        let mut pairs = Vec::with_capacity(h.len() + 1);
+        for (k, v) in &h {
+            pairs.push(format!("{k:?}: {v:?}"));
+        }
+        pairs.push(format!("location: {loc_expr}"));
+        format!(
+            "if ({method_cond}{path_cond}) return new Response(null, {{ status: 301, headers: {{ {} }} }});",
+            pairs.join(", ")
+        )
+    }
+}
+
+fn emit_body_limit_413_hdr(
+    outer_mws: &[&StaticHeaderMw],
+    header_pool: &mut FusedHeaderPool,
+) -> String {
+    let mut h = BTreeMap::new();
+    for outer in outer_mws {
+        for (k, v) in &outer.pre {
+            h.insert(k.to_ascii_lowercase(), v.clone());
+        }
+    }
+    h.entry("content-type".to_string())
+        .or_insert_with(|| "text/plain; charset=UTF-8".to_string());
+    for outer in outer_mws.iter().rev() {
+        for (k, v) in &outer.post {
+            h.insert(k.to_ascii_lowercase(), v.clone());
+        }
+        for k in &outer.post_delete {
+            h.remove(&k.to_ascii_lowercase());
+        }
+    }
+    header_pool.intern(413, h)
 }
 
 fn emit_csrf_guard_js(cg: &CsrfGuard, hdr: &str, skip_method_check: bool) -> String {
@@ -986,6 +1065,15 @@ pub(super) fn try_inline_chain(
     )?;
     if !static_mws.is_empty()
         && matches!(inlined.kind, InlineKind::RedirectDynamic | InlineKind::RawResponse)
+    {
+        return None;
+    }
+    if static_mws.iter().any(|m| {
+        m.trailing_slashes.iter().any(|ts| !ts.always_redirect)
+    }) && (inlined.status == 404
+        || inlined.steps.iter().any(|st| {
+            matches!(st, InlinedStep::EarlyReturn(er) if er.res.status == 404)
+        }))
     {
         return None;
     }
@@ -1867,6 +1955,37 @@ fn emit_inlined_response_with_mws(
                 }
                 let hdr = header_pool.intern(403, h);
                 target_guards.push(emit_csrf_guard_js(cg, &hdr, skip_csrf_method_check));
+            }
+        }
+        // Round 76 (v0.6.0): hono/trailing-slash alwaysRedirect pre-guard (GET/HEAD only)
+        let is_get_or_head = head_aware || matches!(known_method, Some("GET" | "HEAD"));
+        let is_non_get_head = matches!(known_method, Some(m) if m != "GET" && m != "HEAD");
+        if !is_non_get_head {
+            for ts in &mw.trailing_slashes {
+                if ts.always_redirect {
+                    let outer_refs: Vec<&StaticHeaderMw> = mws[..mw_idx].iter().collect();
+                    target_guards.push(emit_trailing_slash_guard_js(ts, &outer_refs, is_get_or_head));
+                }
+            }
+        }
+        // Round 76 (v0.6.0): hono/body-limit Zero-Context guard (sync Content-Length fast path + async stream fallback)
+        if !is_get_or_head && !mw.body_limits.is_empty() {
+            let outer_refs: Vec<&StaticHeaderMw> = mws[..mw_idx].iter().collect();
+            let bl_entries: Vec<(u64, String)> = mw
+                .body_limits
+                .iter()
+                .map(|bl| (bl.max_size, emit_body_limit_413_hdr(&outer_refs, header_pool)))
+                .collect();
+            for &(max_sz, ref hdr_413) in &bl_entries {
+                target_guards.push(format!(
+                    "if (request.body && request.headers.has(\"content-length\") && !request.headers.has(\"transfer-encoding\") && parseInt(request.headers.get(\"content-length\") || \"0\", 10) > {max_sz}) return new Response(\"Payload Too Large\", {hdr_413});"
+                ));
+            }
+            entered_async = true;
+            for &(max_sz, ref hdr_413) in &bl_entries {
+                async_guards.push(format!(
+                    "if (request.body && (!request.headers.has(\"content-length\") || request.headers.has(\"transfer-encoding\"))) {{ const __bl = await __pyris_body_limit(request, {max_sz}); if (__bl === null) return new Response(\"Payload Too Large\", {hdr_413}); request = __bl; }}"
+                ));
             }
         }
         if !mw.z_validators.is_empty() {
@@ -2958,6 +3077,8 @@ pub(super) fn emit_fetch_function(
                 && mw_val.bearer_tokens.is_empty()
                 && mw_val.basic_auths.is_empty()
                 && mw_val.csrf_guards.is_empty()
+                && !mw_val.trailing_slashes.iter().any(|ts| ts.always_redirect)
+                && mw_val.body_limits.is_empty()
                 && !has_custom_guard
             {
                 continue;
@@ -3140,6 +3261,28 @@ pub(super) fn emit_fetch_function(
                 let hdr = header_pool.intern(403, h);
                 guards.push(emit_csrf_guard_js(cg, &hdr, false));
             }
+            for ts in &mw_val.trailing_slashes {
+                if ts.always_redirect {
+                    let outer_global: Vec<&StaticHeaderMw> = parsed_entries[..i]
+                        .iter()
+                        .filter(|(op, _)| *op == "*" || *op == "/*")
+                        .map(|(_, outer)| outer)
+                        .collect();
+                    guards.push(emit_trailing_slash_guard_js(ts, &outer_global, false));
+                }
+            }
+            for bl in &mw_val.body_limits {
+                let outer_global: Vec<&StaticHeaderMw> = parsed_entries[..i]
+                    .iter()
+                    .filter(|(op, _)| *op == "*" || *op == "/*")
+                    .map(|(_, outer)| outer)
+                    .collect();
+                let hdr_413 = emit_body_limit_413_hdr(&outer_global, header_pool);
+                let max_sz = bl.max_size;
+                guards.push(format!(
+                    "if (request.body) {{ if (request.headers.has(\"content-length\") && !request.headers.has(\"transfer-encoding\")) {{ if (parseInt(request.headers.get(\"content-length\") || \"0\", 10) > {max_sz}) return new Response(\"Payload Too Large\", {hdr_413}); }} else {{ return (async () => {{ try {{ const __bl = await __pyris_body_limit(request, {max_sz}); if (__bl === null) return new Response(\"Payload Too Large\", {hdr_413}); {global_404_ret_stmt} }} catch (err) {{ {async_catch} }} }})(); }} }}"
+                ));
+            }
             if mw_val.custom_steps_is_async {
                 let sync_block = sync_guards.join(" ");
                 let async_block = async_guards.join(" ");
@@ -3200,6 +3343,34 @@ pub(super) fn emit_fetch_function(
                         .and_then(|s| s.strip_suffix(')'))
                         .unwrap_or(&path_cond);
                     out.push_str(&format!("    if ({bare_cond}) {{ {guard_block} }}\n"));
+                }
+            }
+        }
+
+        // Round 76 (v0.6.0): Post-next hono/trailing-slash (!alwaysRedirect) on 404 in onion unwind order
+        if !emitted_unconditional_404 && base_nf_res.status == 404 {
+            for (i, (mw_path, mw_val)) in parsed_entries.iter().enumerate().rev() {
+                for ts in &mw_val.trailing_slashes {
+                    if !ts.always_redirect {
+                        let outer_global: Vec<&StaticHeaderMw> = parsed_entries[..i]
+                            .iter()
+                            .filter(|(op, _)| *op == "*" || *op == "/*")
+                            .map(|(_, outer)| outer)
+                            .collect();
+                        let guard = emit_trailing_slash_guard_js(ts, &outer_global, false);
+                        if *mw_path == "*" || *mw_path == "/*" {
+                            out.push_str(&format!("    {guard}\n"));
+                        } else if let Some(prefix) = mw_path.strip_suffix("/*") {
+                            let prefix_slash = format!("{prefix}/");
+                            out.push_str(&format!(
+                                "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {{ {guard} }}\n"
+                            ));
+                        } else {
+                            out.push_str(&format!(
+                                "    if (pathname === {mw_path:?}) {{ {guard} }}\n"
+                            ));
+                        }
+                    }
                 }
             }
         }

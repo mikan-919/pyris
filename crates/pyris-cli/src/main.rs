@@ -1,19 +1,21 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, Stdio};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
-use pyris_compiler::{CompileOptions, compile_file};
+use pyris_compiler::{CompileOptions, compile_file, generate_client_file};
 
 fn print_help() {
     println!("pyris {}", env!("CARGO_PKG_VERSION"));
     println!("Ahead-of-time compiler for Hono-compatible applications\n");
     println!("USAGE:");
     println!("  pyris build <entry> [-o|--out <file>] [--minify] [--sourcemap] [--strict] [--inspect] [--watch] [--json]");
-    println!("  pyris dev <entry> [-p|--port <port>] [--strict]");
+    println!("  pyris client <entry> [-o|--out <file>]");
+    println!("  pyris dev <entry> [-p|--port <port>] [--host <host>] [--runtime bun|node] [--strict] [--no-log]");
     println!("  pyris --version");
     println!("  pyris --help");
 }
@@ -30,6 +32,9 @@ fn main() {
         }
         Some("build") => {
             run_build(&args[1..]);
+        }
+        Some("client") => {
+            run_client(&args[1..]);
         }
         Some("dev") => {
             run_dev(&args[1..]);
@@ -314,10 +319,169 @@ fn collect_mtimes(dir: &Path, out: &mut HashMap<PathBuf, SystemTime>) {
     }
 }
 
+fn run_client(args: &[String]) {
+    let mut entry: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--out" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: missing value for `--out`");
+                    process::exit(1);
+                };
+                out_path = Some(PathBuf::from(val));
+            }
+            arg if arg.starts_with('-') => {
+                eprintln!("error: unknown option `{arg}`");
+                process::exit(1);
+            }
+            arg => {
+                if entry.is_none() {
+                    entry = Some(PathBuf::from(arg));
+                } else {
+                    eprintln!("error: unexpected positional argument `{arg}`");
+                    process::exit(1);
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let Some(entry_path) = entry else {
+        eprintln!("error: missing <entry> argument for `pyris client`");
+        process::exit(1);
+    };
+
+    let t0 = Instant::now();
+    match generate_client_file(&entry_path) {
+        Ok(output) => {
+            for diag in &output.diagnostics {
+                eprintln!("{diag}");
+            }
+            match out_path {
+                Some(path) => {
+                    if let Some(parent) = path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            if let Err(err) = fs::create_dir_all(parent) {
+                                eprintln!(
+                                    "error: failed to create output directory `{}`: {err}",
+                                    parent.display()
+                                );
+                                process::exit(1);
+                            }
+                        }
+                    }
+                    if let Err(err) = fs::write(&path, &output.code) {
+                        eprintln!("error: failed to write `{}`: {err}", path.display());
+                        process::exit(1);
+                    }
+                    println!(
+                        "pyris: generated typed RPC client `{}` -> `{}` ({} routes, {:.1}ms)",
+                        entry_path.display(),
+                        path.display(),
+                        output.route_count,
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                None => {
+                    print!("{}", output.code);
+                }
+            }
+        }
+        Err(diags) => {
+            for diag in diags {
+                eprintln!("{diag}");
+            }
+            process::exit(1);
+        }
+    }
+}
+
+fn generate_dev_runner_js(host: &str, port: u16, log_requests: bool) -> String {
+    let host_json = json_escape(host);
+    let log_flag = if log_requests { "true" } else { "false" };
+    format!(
+        r#"let currentApp = (await import("./dev-app.mjs?v=0")).default;
+const host = {host_json};
+const port = {port};
+const logRequests = {log_flag};
+
+async function handleFetch(req) {{
+  const t0 = performance.now();
+  try {{
+    const res = await currentApp.fetch(req);
+    if (logRequests) {{
+      const ms = (performance.now() - t0).toFixed(1);
+      const url = new URL(req.url);
+      console.log(`  ${{req.method}} ${{url.pathname}}${{url.search}} ${{res.status}} ${{ms}}ms`);
+    }}
+    return res;
+  }} catch (err) {{
+    console.error("pyris dev: unhandled error:", err);
+    return new Response("Internal Server Error", {{ status: 500 }});
+  }}
+}}
+
+if (typeof process !== "undefined" && process.stdin) {{
+  process.stdin.setEncoding("utf8");
+  let buf = "";
+  process.stdin.on("data", async (chunk) => {{
+    buf += chunk;
+    let idx;
+    while ((idx = buf.indexOf("\n")) !== -1) {{
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (line.startsWith("reload ")) {{
+        const gen = line.slice(7).trim();
+        const t0 = performance.now();
+        try {{
+          const mod = await import(`./dev-app.mjs?v=${{gen}}`);
+          currentApp = mod.default;
+          const ms = (performance.now() - t0).toFixed(1);
+          console.log(`pyris dev: hot-reloaded v${{gen}} in ${{ms}}ms (zero-downtime)`);
+        }} catch (err) {{
+          console.error("pyris dev: hot-reload failed (keeping previous build):", err);
+        }}
+      }}
+    }}
+  }});
+  process.stdin.on("end", () => process.exit(0));
+  process.stdin.on("close", () => process.exit(0));
+}}
+
+if (typeof Bun !== "undefined") {{
+  const server = Bun.serve({{ hostname: host, port, fetch: handleFetch }});
+  console.log(`pyris dev: listening on http://${{host}}:${{server.port}} (Bun, hot-reload enabled)`);
+}} else {{
+  const http = await import("node:http");
+  const server = http.createServer(async (req, res) => {{
+    const url = `http://${{req.headers.host || host + ":" + port}}${{req.url || "/"}}`;
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length > 0 && req.method !== "GET" && req.method !== "HEAD" ? Buffer.concat(chunks) : undefined;
+    const webReq = new Request(url, {{ method: req.method, headers: req.headers, body }});
+    const webRes = await handleFetch(webReq);
+    res.statusCode = webRes.status;
+    webRes.headers.forEach((v, k) => res.setHeader(k, v));
+    const outBuf = Buffer.from(await webRes.arrayBuffer());
+    res.end(outBuf);
+  }});
+  server.listen(port, host, () => console.log(`pyris dev: listening on http://${{host}}:${{port}} (Node.js, hot-reload enabled)`));
+}}
+"#
+    )
+}
+
 fn run_dev(args: &[String]) {
     let mut entry: Option<PathBuf> = None;
     let mut port: u16 = 3000;
+    let mut host = String::from("127.0.0.1");
+    let mut runtime_override: Option<String> = None;
     let mut strict = false;
+    let mut log_requests = true;
 
     let mut i = 0;
     while i < args.len() {
@@ -336,7 +500,28 @@ fn run_dev(args: &[String]) {
                     }
                 }
             }
+            "--host" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: missing value for `--host`");
+                    process::exit(1);
+                };
+                host = val.clone();
+            }
+            "--runtime" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: missing value for `--runtime`");
+                    process::exit(1);
+                };
+                if val != "bun" && val != "node" {
+                    eprintln!("error: `--runtime` must be `bun` or `node`, got `{val}`");
+                    process::exit(1);
+                }
+                runtime_override = Some(val.clone());
+            }
             "--strict" => strict = true,
+            "--no-log" => log_requests = false,
             arg if arg.starts_with('-') => {
                 eprintln!("error: unknown option `{arg}`");
                 process::exit(1);
@@ -372,43 +557,18 @@ fn run_dev(args: &[String]) {
         sourcemap: true,
     };
 
-    let runner_code = format!(
-        r#"import app from "./dev-app.mjs";
-const port = {port};
-// Exit automatically when parent `pyris dev` terminates and closes stdin
-if (typeof process !== "undefined" && process.stdin) {{
-  process.stdin.resume();
-  process.stdin.on("end", () => process.exit(0));
-  process.stdin.on("close", () => process.exit(0));
-}}
-if (typeof Bun !== "undefined") {{
-  const server = Bun.serve({{ port, fetch: app.fetch }});
-  console.log(`pyris dev: listening on http://localhost:${{server.port}} (Bun)`);
-}} else {{
-  const http = await import("node:http");
-  const server = http.createServer(async (req, res) => {{
-    const url = `http://${{req.headers.host || "localhost:" + port}}${{req.url || "/"}}`;
-    const chunks = [];
-    for await (const c of req) chunks.push(c);
-    const body = chunks.length > 0 && req.method !== "GET" && req.method !== "HEAD" ? Buffer.concat(chunks) : undefined;
-    const webReq = new Request(url, {{ method: req.method, headers: req.headers, body }});
-    const webRes = await app.fetch(webReq);
-    res.statusCode = webRes.status;
-    webRes.headers.forEach((v, k) => res.setHeader(k, v));
-    const buf = Buffer.from(await webRes.arrayBuffer());
-    res.end(buf);
-  }});
-  server.listen(port, () => console.log(`pyris dev: listening on http://localhost:${{port}} (Node.js)`));
-}}
-"#
-    );
+    let runner_code = generate_dev_runner_js(&host, port, log_requests);
     if let Err(err) = fs::write(&runner_js, runner_code) {
         eprintln!("error: failed to write dev runner: {err}");
         process::exit(1);
     }
 
-    let runtime = detect_js_runtime();
+    let runtime = runtime_override
+        .as_deref()
+        .unwrap_or_else(|| detect_js_runtime())
+        .to_string();
     let mut child: Option<Child> = None;
+    let mut reload_gen: u64 = 0;
 
     let mut tracked_deps = match build_once(&entry_path, Some(&out_js), &options, false, false) {
         Some(deps) => {
@@ -436,28 +596,52 @@ if (typeof Bun !== "undefined") {{
         );
     }
 
+    let dotenv_path = PathBuf::from(".env");
     let mut prev = snapshot_dev_mtimes(&watch_root, &tracked_deps);
     loop {
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(Duration::from_millis(150));
         let mut next = snapshot_dev_mtimes(&watch_root, &tracked_deps);
         if next != prev {
-            // Debounce rapid multi-file saves (150ms quiet window)
+            // Debounce rapid multi-file saves (100ms quiet window)
             loop {
-                thread::sleep(Duration::from_millis(150));
+                thread::sleep(Duration::from_millis(100));
                 let settled = snapshot_dev_mtimes(&watch_root, &tracked_deps);
                 if settled == next {
                     break;
                 }
                 next = settled;
             }
+            let env_changed = prev.get(&dotenv_path) != next.get(&dotenv_path);
+            let t0 = Instant::now();
             println!("pyris dev: change detected, rebuilding...");
             if let Some(new_deps) = build_once(&entry_path, Some(&out_js), &options, false, false) {
                 tracked_deps = new_deps;
-                if let Some(mut c) = child.take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
+                let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                reload_gen += 1;
+                let hot_reloaded = if !env_changed {
+                    if let Some(ref mut c) = child {
+                        if let Some(ref mut stdin) = c.stdin {
+                            writeln!(stdin, "reload {reload_gen}").is_ok()
+                                && stdin.flush().is_ok()
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                if hot_reloaded {
+                    println!("pyris dev: rebuilt in {build_ms:.1}ms");
+                } else {
+                    if let Some(mut c) = child.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                    child = spawn_dev_server(&runtime, &runner_js);
                 }
-                child = spawn_dev_server(&runtime, &runner_js);
             }
             prev = snapshot_dev_mtimes(&watch_root, &tracked_deps);
         }
@@ -605,5 +789,18 @@ export default app;
         assert!(snap2.values().any(|t| *t > UNIX_EPOCH));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn generate_dev_runner_emits_hot_reload_and_host() {
+        let code = generate_dev_runner_js("0.0.0.0", 4123, true);
+        assert!(code.contains("const host = \"0.0.0.0\";"));
+        assert!(code.contains("const port = 4123;"));
+        assert!(code.contains("const logRequests = true;"));
+        assert!(code.contains("line.startsWith(\"reload \")"));
+        assert!(code.contains("import(`./dev-app.mjs?v=${gen}`)"));
+
+        let quiet = generate_dev_runner_js("127.0.0.1", 3000, false);
+        assert!(quiet.contains("const logRequests = false;"));
     }
 }

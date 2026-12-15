@@ -4,6 +4,7 @@
 //! builds a static route IR, and emits pre-compiled ESM `fetch` dispatch handlers.
 
 pub mod analyzer;
+pub mod client_gen;
 pub mod codegen;
 pub mod diagnostics;
 pub mod ir;
@@ -115,6 +116,58 @@ pub fn compile_file(
         code,
         sourcemap,
         app: analyzed.app,
+        diagnostics: analyzed.diagnostics,
+        dependencies: analyzed.dependencies,
+    })
+}
+
+/// Output produced by the AOT RPC client generator (`pyris client`).
+#[derive(Debug, Clone)]
+pub struct ClientOutput {
+    pub code: String,
+    pub route_count: usize,
+    pub diagnostics: Vec<Diagnostic>,
+    pub dependencies: Vec<PathBuf>,
+}
+
+/// Generate a lightweight typed TypeScript RPC client from Hono-compatible source code.
+pub fn generate_client_source(
+    source: &str,
+    filename: &str,
+) -> Result<ClientOutput, Vec<Diagnostic>> {
+    let analyzed = analyzer::analyze_source(source, filename)?;
+    let has_errors = analyzed
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error);
+    if has_errors {
+        return Err(analyzed.diagnostics);
+    }
+    let route_count = analyzed.app.routes.len();
+    let code = client_gen::generate_client_ts(&analyzed.app);
+    Ok(ClientOutput {
+        code,
+        route_count,
+        diagnostics: analyzed.diagnostics,
+        dependencies: Vec::new(),
+    })
+}
+
+/// Generate a lightweight typed TypeScript RPC client from an entry file (resolving cross-file `app.route()`).
+pub fn generate_client_file(entry_path: &Path) -> Result<ClientOutput, Vec<Diagnostic>> {
+    let analyzed = project::analyze_project(entry_path)?;
+    let has_errors = analyzed
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error);
+    if has_errors {
+        return Err(analyzed.diagnostics);
+    }
+    let route_count = analyzed.app.routes.len();
+    let code = client_gen::generate_client_ts(&analyzed.app);
+    Ok(ClientOutput {
+        code,
+        route_count,
         diagnostics: analyzed.diagnostics,
         dependencies: analyzed.dependencies,
     })
@@ -3720,6 +3773,70 @@ export default app;
                 && out_m.code.contains("\"{\\\"error\\\":\\\"not_found\\\",\\\"path\\\":\""),
             "expected mixed app to fuse 404 and keep Context.json for onError:\n{}",
             out_m.code
+        );
+    }
+
+    #[test]
+    fn feature_trailing_slash_and_body_limit_fusion() {
+        let src = r#"
+import { Hono } from "hono";
+import { trimTrailingSlash, appendTrailingSlash } from "hono/trailing-slash";
+import { bodyLimit } from "hono/body-limit";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono();
+app.use("*", poweredBy({ serverName: "Pyris" }));
+app.use("*", trimTrailingSlash());
+app.use("/docs/*", appendTrailingSlash({ alwaysRedirect: true }));
+app.use("/upload/*", bodyLimit({ maxSize: 16 * 1024 }));
+app.get("/hello", (c) => c.text("world"));
+app.get("/docs/guide/", (c) => c.text("guide"));
+app.post("/upload/data", async (c) => c.text(await c.req.text()));
+export default app;
+"#;
+        let out = compile_source(src, "f_ts_bl.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("class __PyrisContext")
+                && !out.code.contains("hono/trailing-slash")
+                && !out.code.contains("hono/body-limit")
+                && !out.code.contains("hono/powered-by")
+                && out.code.contains("status: 301")
+                && out.code.contains("16384")
+                && out.code.contains("async function __pyris_body_limit(req, max)")
+                && out.code.contains("Payload Too Large"),
+            "expected trailing-slash + body-limit to fuse 100% Zero-Context and prune imports:\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn feature_aot_rpc_client_generation() {
+        let src = r#"
+import { Hono } from "hono";
+
+const app = new Hono();
+app.get("/health", (c) => c.json({ ok: true, uptime: 42 }));
+app.get("/users/:id", (c) => c.json({ id: c.req.param("id"), active: true }));
+app.post("/users", async (c) => {
+  const body = await c.req.json();
+  return c.json({ created: true, name: "ok" }, 201);
+});
+app.get("/files/:name/:ext?", (c) => c.json({ name: c.req.param("name") }));
+export default app;
+"#;
+        let out = generate_client_source(src, "rpc.ts").unwrap();
+        assert_eq!(out.route_count, 4);
+        assert!(
+            out.code.contains("export interface PyrisClient")
+                && out.code.contains("export function createClient(")
+                && out.code.contains("health: {")
+                && out.code.contains("Promise<PyrisResponse<{ ok: boolean; uptime: number }>>")
+                && out.code.contains("param: { id: string }")
+                && out.code.contains("Promise<PyrisResponse<{ id: string; active: boolean }>>")
+                && out.code.contains("json?: unknown")
+                && out.code.contains("param: { name: string; ext?: string }"),
+            "unexpected generated RPC client:\n{}",
+            out.code
         );
     }
 }
