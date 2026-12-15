@@ -1785,10 +1785,10 @@ export default app;
 "#;
         let out_nf = compile_source(src_nf, "r38_nf.ts", &CompileOptions::default()).unwrap();
         assert!(
-            out_nf.code.contains("const __nfMws = [__h_0];")
-                && out_nf.code.contains("__nfMws.push(__h_1);")
-                && !out_nf.code.contains("__nfMws === null"),
-            "expected leading global middleware to simplify __nfMws in 404 fallback:\n{}",
+            !out_nf.code.contains("__nfMws")
+                && out_nf.code.contains("if (pathname === \"/etag\" || pathname.startsWith(\"/etag/\")) return __pyris_compose2(__h_0, __h_1,")
+                && out_nf.code.contains("return __pyris_compose2(__h_0, __pyris_not_found,"),
+            "expected leading global middleware + single scoped 404 to use direct __pyris_compose2 without __nfMws:\n{}",
             out_nf.code
         );
     }
@@ -1841,12 +1841,12 @@ export default app;
             "expected PrebuiltHeaders to reuse __JSON_200 / __NOT_FOUND_404:\n{}",
             out.code
         );
-        // 4. Post-codegen tree-shaking prunes unused __pyris_compose_head while keeping __pyris_single and __pyris_compose2
+        // 4. Post-codegen tree-shaking prunes unused __pyris_compose_head and __pyris_single while keeping __pyris_compose2
         assert!(
             !out.code.contains("function __pyris_compose_head(")
-                && out.code.contains("function __pyris_single(")
+                && !out.code.contains("function __pyris_single(")
                 && out.code.contains("function __pyris_compose2("),
-            "expected unused __pyris_compose_head to be tree-shaken while __pyris_single and __pyris_compose2 are kept:\n{}",
+            "expected unused __pyris_compose_head and __pyris_single to be tree-shaken while __pyris_compose2 is kept:\n{}",
             out.code
         );
     }
@@ -2288,10 +2288,11 @@ app.get("/onion/test", (c) => c.text("ok"));
 export default app;
 "#;
         let out2 = compile_source(src2, "r47_nf.ts", &CompileOptions::default()).unwrap();
-        // 3. Consecutive same-path scoped middlewares in 404 fallback coalesce into a single `if` + `.push(a, b)`
+        // 3. Consecutive same-path scoped middlewares in 404 fallback coalesce into direct __pyris_compose2 without __nfMws
         assert!(
-            out2.code.contains("if (pathname === \"/onion\" || pathname.startsWith(\"/onion/\")) { (__nfMws ??= []).push(__h_0, __h_1); }"),
-            "expected consecutive same-path 404 middlewares to coalesce:\n{}",
+            !out2.code.contains("__nfMws")
+                && out2.code.contains("if (pathname === \"/onion\" || pathname.startsWith(\"/onion/\")) return __pyris_compose2(__h_0, __h_1,"),
+            "expected consecutive same-path 404 middlewares to coalesce into __pyris_compose2:\n{}",
             out2.code
         );
     }
@@ -3214,13 +3215,14 @@ export default app;
             "expected disjoint /csrf/* 404 fusion and hono/csrf import pruning:\n{}",
             out.code
         );
-        // 2. Single remaining unfused scoped middleware (/etag/*) uses __pyris_single directly
+        // 2. Single remaining unfused scoped middleware (/etag/*) uses __pyris_compose2(..., __pyris_not_found, ...)
         //    without __nfMws array or __pyris_compose_head.
         assert!(
-            out.code.contains("if (pathname === \"/etag\" || pathname.startsWith(\"/etag/\")) return __pyris_single(")
+            out.code.contains("if (pathname === \"/etag\" || pathname.startsWith(\"/etag/\")) return __pyris_compose2(")
+                && out.code.contains(", __pyris_not_found,")
                 && !out.code.contains("__nfMws")
                 && !out.code.contains("__pyris_compose_head"),
-            "expected single remaining scoped 404 mw to use __pyris_single without __nfMws/compose:\n{}",
+            "expected single remaining scoped 404 mw to use __pyris_compose2 without __nfMws/compose_head:\n{}",
             out.code
         );
     }
@@ -3368,13 +3370,13 @@ export default app;
 "#;
         let out = compile_source(src, "r69.ts", &CompileOptions::default()).unwrap();
         // 1. Pairwise-disjoint unfused scoped middlewares (/logged/*, /timed/*, /compressed/*)
-        //    use direct early-return __pyris_single without __nfMws or __pyris_compose_head.
+        //    use direct early-return __pyris_compose2(..., __pyris_not_found, ...) without __nfMws or __pyris_compose_head.
         assert!(
             !out.code.contains("__nfMws")
                 && !out.code.contains("function __pyris_compose_head")
-                && out.code.contains("if (pathname === \"/logged\" || pathname.startsWith(\"/logged/\")) return __pyris_single(")
-                && out.code.contains("if (pathname === \"/timed\" || pathname.startsWith(\"/timed/\")) return __pyris_single(")
-                && out.code.contains("if (pathname === \"/compressed\" || pathname.startsWith(\"/compressed/\")) return __pyris_single("),
+                && out.code.contains("if (pathname === \"/logged\" || pathname.startsWith(\"/logged/\")) return __pyris_compose2(__h_0, __pyris_not_found,")
+                && out.code.contains("if (pathname === \"/timed\" || pathname.startsWith(\"/timed/\")) return __pyris_compose2(__h_1, __pyris_not_found,")
+                && out.code.contains("if (pathname === \"/compressed\" || pathname.startsWith(\"/compressed/\")) return __pyris_compose2(__h_2, __pyris_not_found,"),
             "expected pairwise-disjoint unfused 404 fast path without __nfMws / __pyris_compose_head:\n{}",
             out.code
         );
@@ -3390,6 +3392,49 @@ export default app;
             out.code.contains("\"www-authenticate\": \"Bearer realm=\\\"\\\"\", \"x-outer-post\": \"2\", \"x-outer-pre\": \"1\""),
             "expected x-outer-pre preserved on 401 bearerAuth:\n{}",
             out.code
+        );
+    }
+
+    #[test]
+    fn round70_coalesced_disjoint_and_nested_chain_unfused_404_fast_path() {
+        // 1. Nested prefix chain of unfused middlewares (/api/* -> /api/users/*) eliminates __nfMws
+        //    and emits nested if + direct __pyris_compose2 / __pyris_single.
+        let src_nested = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/api/*", async (c, next) => { await next(); c.res.headers.set("x-api", "1"); });
+app.use("/api/users/*", async (c, next) => { await next(); c.res.headers.set("x-users", "1"); });
+app.get("/api/users/me", (c) => c.text("me"));
+export default app;
+"#;
+        let out_nested = compile_source(src_nested, "r70_nested.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out_nested.code.contains("__nfMws")
+                && out_nested.code.contains("if (pathname === \"/api\" || pathname.startsWith(\"/api/\")) { if (pathname === \"/api/users\" || pathname.startsWith(\"/api/users/\")) return __pyris_compose2(__h_0, __h_1,")
+                && out_nested.code.contains("return __pyris_compose2(__h_0, __pyris_not_found,"),
+            "expected nested prefix-chain unfused 404 fast path without __nfMws:\n{}",
+            out_nested.code
+        );
+
+        // 2. Non-static global middleware + custom notFound + disjoint scoped middleware eliminates
+        //    __nfMws and __pyris_compose_head via __pyris_compose2(__h_0, __pyris_not_found, ...).
+        let src_nf = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("*", async (c, next) => { await next(); c.res.headers.set("x-g", "1"); });
+app.use("/admin/*", async (c, next) => { await next(); c.res.headers.set("x-a", "1"); });
+app.notFound((c) => c.json({ error: "nf" }, 404));
+app.get("/hi", (c) => c.text("hi"));
+export default app;
+"#;
+        let out_nf = compile_source(src_nf, "r70_nf.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out_nf.code.contains("__nfMws")
+                && !out_nf.code.contains("function __pyris_compose_head")
+                && out_nf.code.contains("if (pathname === \"/admin\" || pathname.startsWith(\"/admin/\")) return __pyris_compose2(__h_0, __h_1,")
+                && out_nf.code.contains("return __pyris_compose2(__h_0, __pyris_not_found,"),
+            "expected custom notFound + global mw 404 fast path without __nfMws / __pyris_compose_head:\n{}",
+            out_nf.code
         );
     }
 }

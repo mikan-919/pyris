@@ -3537,58 +3537,111 @@ pub(super) fn emit_fetch_function(
                 && !has_dyn_ctx
                 && !rest.iter().any(|m| m.path.raw == "*" || m.path.raw == "/*");
 
-            // Round 66, 67 & 69: Pairwise-disjoint remaining scoped middlewares use direct early-return
-            // __pyris_single / __pyris_compose2 / __CH_N (0 globals or pure static globals), eliminating
-            // __nfMws array allocation and tree-shaking __pyris_compose_head when no chain has 3+ handlers.
-            let all_rest_disjoint_simple = !rest.is_empty()
-                && app.not_found.is_none()
-                && !has_dyn_ctx
-                && rest.iter().all(|m| {
-                    m.path.raw != "*"
-                        && m.path.raw != "/*"
-                        && is_simple_static_mw_path(&m.path.raw)
-                })
-                && (0..rest.len()).all(|i| {
-                    ((i + 1)..rest.len())
-                        .all(|j| !mw_paths_can_overlap(&rest[i].path.raw, &rest[j].path.raw))
-                });
-            if all_rest_disjoint_simple && (leading_global_ids.is_empty() || lazy_global_static_404)
-            {
-                for mw in rest {
-                    let mut chain_ids = leading_global_ids.clone();
-                    for h in &mw.handlers {
-                        chain_ids.push(h.id.clone());
-                    }
-                    let cond = if let Some(prefix) = mw.path.raw.strip_suffix("/*") {
-                        let prefix_slash = format!("{prefix}/");
-                        format!("pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})")
-                    } else {
-                        format!("pathname === {:?}", mw.path.raw)
-                    };
-                    match chain_ids.len() {
-                        1 => {
-                            out.push_str(&format!(
-                                "    if ({cond}) return __pyris_single({}, {nf_ctx_expr}{nf_head_suffix});\n",
-                                chain_ids[0]
-                            ));
+            // Round 66, 67, 69 & 70: Coalesced pairwise-disjoint or strictly nested prefix-chain
+            // remaining scoped middlewares emit direct early-return __pyris_single / __pyris_compose2
+            // / __CH_N calls (including with custom notFound and non-static global middlewares),
+            // eliminating __nfMws array allocation and tree-shaking __pyris_compose_head.
+            let mut coalesced_rest: Vec<(&str, Vec<String>)> = Vec::new();
+            for mw in rest {
+                let raw_path = mw.path.raw.as_str();
+                if let Some((last_path, last_ids)) = coalesced_rest.last_mut() {
+                    if *last_path == raw_path {
+                        for h in &mw.handlers {
+                            last_ids.push(h.id.clone());
                         }
-                        2 => {
-                            out.push_str(&format!(
-                                "    if ({cond}) return __pyris_compose2({}, {}, {nf_ctx_expr}{nf_head_suffix});\n",
-                                chain_ids[0], chain_ids[1]
-                            ));
-                        }
-                        _ => {
-                            let ch_idx = chain_pool.intern(&chain_ids);
-                            out.push_str(&format!(
-                                "    if ({cond}) return __pyris_compose_head(__CH_{ch_idx}, {nf_ctx_expr}{nf_head_suffix});\n"
-                            ));
-                        }
+                        continue;
                     }
                 }
-                if leading_global_ids.is_empty() {
-                    out.push_str("    return new Response(\"404 Not Found\", __NOT_FOUND_404);\n");
+                coalesced_rest.push((
+                    raw_path,
+                    mw.handlers.iter().map(|h| h.id.clone()).collect(),
+                ));
+            }
+            let all_rest_simple = !coalesced_rest.is_empty()
+                && !has_dyn_ctx
+                && coalesced_rest.iter().all(|(p, _)| {
+                    *p != "*" && *p != "/*" && is_simple_static_mw_path(p)
+                });
+            let all_rest_disjoint = all_rest_simple
+                && (0..coalesced_rest.len()).all(|i| {
+                    ((i + 1)..coalesced_rest.len()).all(|j| {
+                        !mw_paths_can_overlap(coalesced_rest[i].0, coalesced_rest[j].0)
+                    })
+                });
+            let all_rest_nested_chain = all_rest_simple
+                && coalesced_rest.len() >= 2
+                && (0..coalesced_rest.len()).all(|i| {
+                    ((i + 1)..coalesced_rest.len()).all(|j| {
+                        super::analysis::is_nested_mw_path(
+                            coalesced_rest[j].0,
+                            coalesced_rest[i].0,
+                        )
+                    })
+                });
+            let emit_404_call = |chain_ids: &[String], chain_pool: &mut ChainPool| -> String {
+                match chain_ids.len() {
+                    0 => {
+                        if app.not_found.is_some() {
+                            format!("__pyris_not_found({nf_ctx_expr})")
+                        } else {
+                            "new Response(\"404 Not Found\", __NOT_FOUND_404)".to_string()
+                        }
+                    }
+                    1 => format!(
+                        "__pyris_compose2({}, __pyris_not_found, {nf_ctx_expr}{nf_head_suffix})",
+                        chain_ids[0]
+                    ),
+                    2 => format!(
+                        "__pyris_compose2({}, {}, {nf_ctx_expr}{nf_head_suffix})",
+                        chain_ids[0], chain_ids[1]
+                    ),
+                    _ => {
+                        let ch_idx = chain_pool.intern(chain_ids);
+                        format!("__pyris_compose_head(__CH_{ch_idx}, {nf_ctx_expr}{nf_head_suffix})")
+                    }
+                }
+            };
+            if all_rest_disjoint || all_rest_nested_chain {
+                if all_rest_disjoint {
+                    for (raw_path, h_ids) in &coalesced_rest {
+                        let mut chain_ids = leading_global_ids.clone();
+                        chain_ids.extend(h_ids.iter().cloned());
+                        let cond = if let Some(prefix) = raw_path.strip_suffix("/*") {
+                            let prefix_slash = format!("{prefix}/");
+                            format!("pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})")
+                        } else {
+                            format!("pathname === {raw_path:?}")
+                        };
+                        let call = emit_404_call(&chain_ids, chain_pool);
+                        out.push_str(&format!("    if ({cond}) return {call};\n"));
+                    }
                 } else {
+                    // Strictly nested prefix chain: emit nested `if` blocks from outer to inner.
+                    let mut acc_chains: Vec<Vec<String>> = Vec::with_capacity(coalesced_rest.len());
+                    let mut cur = leading_global_ids.clone();
+                    for (_, h_ids) in &coalesced_rest {
+                        cur.extend(h_ids.iter().cloned());
+                        acc_chains.push(cur.clone());
+                    }
+                    let mut nested_stmt = String::new();
+                    for level in (0..coalesced_rest.len()).rev() {
+                        let raw_path = coalesced_rest[level].0;
+                        let cond = if let Some(prefix) = raw_path.strip_suffix("/*") {
+                            let prefix_slash = format!("{prefix}/");
+                            format!("pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})")
+                        } else {
+                            format!("pathname === {raw_path:?}")
+                        };
+                        let call = emit_404_call(&acc_chains[level], chain_pool);
+                        if nested_stmt.is_empty() {
+                            nested_stmt = format!("if ({cond}) return {call};");
+                        } else {
+                            nested_stmt = format!("if ({cond}) {{ {nested_stmt} return {call}; }}");
+                        }
+                    }
+                    out.push_str(&format!("    {nested_stmt}\n"));
+                }
+                if lazy_global_static_404 {
                     let headers = fuse_static_mws_headers(
                         &global_static_404_mws,
                         Some("text/plain; charset=UTF-8"),
@@ -3601,6 +3654,9 @@ pub(super) fn emit_fetch_function(
                     out.push_str(&format!(
                         "    return new Response(\"404 Not Found\", {global_404_hdr});\n"
                     ));
+                } else {
+                    let fallback = emit_404_call(&leading_global_ids, chain_pool);
+                    out.push_str(&format!("    return {fallback};\n"));
                 }
             } else {
                 let always_non_null = !leading_global_ids.is_empty() && !lazy_global_static_404;

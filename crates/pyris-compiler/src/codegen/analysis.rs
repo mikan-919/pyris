@@ -299,13 +299,13 @@ impl Disjoint404Plan {
     }
 }
 
-fn is_nested_mw_path(inner: &str, outer: &str) -> bool {
+pub(super) fn is_nested_mw_path(inner: &str, outer: &str) -> bool {
     if inner == outer {
         return true;
     }
     if let Some(prefix) = outer.strip_suffix("/*") {
         let prefix_slash = format!("{prefix}/");
-        return inner.starts_with(&prefix_slash);
+        return inner == prefix || inner.starts_with(&prefix_slash);
     }
     false
 }
