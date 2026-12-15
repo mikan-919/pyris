@@ -544,6 +544,132 @@ fn emit_node(
         return;
     }
 
+    // Round 64: Zero-alloc O(1) integer jump table `switch (pathname.charCodeAt(base))` when all
+    // static children at a constant offset have distinct ASCII first bytes (eliminates `indexOf("/")`
+    // scan and `pathname.slice()` allocation on every dynamic dispatch and 404).
+    if !has_terminal
+        && node.wildcard_routes.is_empty()
+        && node.compound_children.is_empty()
+        && node.param_children.is_empty()
+        && node.static_children.len() >= 3
+        && (depth == 0 || pos_known_valid)
+    {
+        if let Ok(base) = pos_expr.parse::<usize>() {
+            let mut seen_first: std::collections::HashSet<u8> =
+                std::collections::HashSet::with_capacity(node.static_children.len());
+            let all_distinct_ascii = node.static_children.iter().all(|(lit, child)| {
+                !lit.is_empty()
+                    && lit.is_ascii()
+                    && seen_first.insert(lit.as_bytes()[0])
+                    && (child.wildcard_routes.is_empty()
+                        || (child.terminal_routes.is_empty() && !child.has_children()))
+            });
+            if all_distinct_ascii {
+                out.push_str(&format!("{indent}switch (pathname.charCodeAt({base})) {{\n"));
+                let case_ind = format!("{indent}  ");
+                let body_ind = format!("{indent}    ");
+                let inner_ind = format!("{indent}      ");
+                for (lit, child) in &node.static_children {
+                    let b0 = lit.as_bytes()[0];
+                    out.push_str(&format!("{case_ind}case {b0}: {{\n"));
+                    let end_len = base + lit.len();
+                    let next_pos = (end_len + 1).to_string();
+                    let mut case_buf = String::new();
+                    if !child.wildcard_routes.is_empty() {
+                        // Pure wildcard child (e.g. /static/* matches /static and /static/...)
+                        let lit_slash = format!("{lit}/");
+                        case_buf.push_str(&format!(
+                            "{body_ind}if (pathname.startsWith({lit_slash:?}, {base}) || (__plen === {end_len} && pathname.startsWith({lit:?}, {base}))) {{\n"
+                        ));
+                        emit_leaf_with_deferred(
+                            &mut case_buf,
+                            &inner_ind,
+                            &child.wildcard_routes[0],
+                            params,
+                            deferred_slices,
+                            emit_leaf,
+                        );
+                        case_buf.push_str(&format!("{body_ind}}}\n"));
+                    } else if !child.terminal_routes.is_empty() {
+                        case_buf.push_str(&format!(
+                            "{body_ind}if (__plen === {end_len} && pathname.startsWith({lit:?}, {base})) {{\n"
+                        ));
+                        emit_leaf_with_deferred(
+                            &mut case_buf,
+                            &inner_ind,
+                            &child.terminal_routes[0],
+                            params,
+                            deferred_slices,
+                            emit_leaf,
+                        );
+                        if child.has_children() {
+                            let lit_slash = format!("{lit}/");
+                            case_buf.push_str(&format!(
+                                "{body_ind}}} else if (pathname.startsWith({lit_slash:?}, {base})) {{\n"
+                            ));
+                            emit_node(
+                                &mut case_buf,
+                                child,
+                                depth + 1,
+                                &next_pos,
+                                true,
+                                true,
+                                &inner_ind,
+                                params,
+                                deferred_slices,
+                                emit_leaf,
+                            );
+                        }
+                        case_buf.push_str(&format!("{body_ind}}}\n"));
+                    } else {
+                        // Children-only: collapse single-child static chains
+                        let mut lits = vec![lit.as_str()];
+                        let mut cur = child;
+                        while cur.terminal_routes.is_empty()
+                            && cur.wildcard_routes.is_empty()
+                            && cur.compound_children.is_empty()
+                            && cur.param_children.is_empty()
+                            && cur.static_children.len() == 1
+                        {
+                            let (next_lit, next_child) = cur.static_children.iter().next().unwrap();
+                            if !next_child.terminal_routes.is_empty()
+                                || !next_child.wildcard_routes.is_empty()
+                                || !next_child.has_children()
+                            {
+                                break;
+                            }
+                            lits.push(next_lit.as_str());
+                            cur = next_child;
+                        }
+                        let p = format!("{}/", lits.join("/"));
+                        let chain_next_pos = (base + p.encode_utf16().count()).to_string();
+                        case_buf.push_str(&format!(
+                            "{body_ind}if (pathname.startsWith({p:?}, {base})) {{\n"
+                        ));
+                        emit_node(
+                            &mut case_buf,
+                            cur,
+                            depth + lits.len(),
+                            &chain_next_pos,
+                            true,
+                            false,
+                            &inner_ind,
+                            params,
+                            deferred_slices,
+                            emit_leaf,
+                        );
+                        case_buf.push_str(&format!("{body_ind}}}\n"));
+                    }
+                    out.push_str(&case_buf);
+                    out.push_str(&format!("{body_ind}break;\n"));
+                    out.push_str(&format!("{case_ind}}}\n"));
+                }
+                out.push_str(&format!("{indent}}}\n"));
+                return;
+            }
+        }
+    }
+
     // Optimization 33: Hoist `const __pN = __eK + len` once when `pos_expr` is an offset expression
     let hoisted_pos_var;
     let pos_expr = if pos_expr.contains('+') && (has_terminal || has_children) {

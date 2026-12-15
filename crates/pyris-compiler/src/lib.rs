@@ -1623,7 +1623,8 @@ export default app;
             out.code
         );
         assert!(
-            out.code.contains("case \"ssr\":")
+            out.code.contains("switch (pathname.charCodeAt(1))")
+                && out.code.contains("case 115:")
                 && out.code.contains("pathname.startsWith(\"users/\", 5)")
                 && out.code.contains("if (11 < __plen && pathname.indexOf(\"/\", 11) === -1)")
                 && !out.code.contains("const __n0 ="),
@@ -1648,9 +1649,9 @@ export default app;
         let out = compile_source(src, "r35.ts", &CompileOptions::default()).unwrap();
         assert!(
             !out.code.contains("const __n0 =")
-                && out.code.contains("if (__e0 === -1)")
+                && out.code.contains("if (__plen === 8 && pathname.startsWith(\"animals\", 1))")
                 && out.code.contains("if (9 < __plen && pathname.indexOf(\"/\", 9) === -1)"),
-            "expected terminal+child static case (/animals/:type?) to use __e0 === -1 and constant offset 9 without __n0:\n{}",
+            "expected terminal+child static case (/animals/:type?) to use __plen === 8 and constant offset 9 without __n0:\n{}",
             out.code
         );
         assert!(
@@ -3121,6 +3122,39 @@ export default app;
         assert!(
             out.code.contains(r#"__m0 += `<li data-idx="${idx}" class="${item.active ? "on" : "off"}"><strong>${__pyris_hchild(item.name)}</strong></li>`;"#),
             "expected JSX .map() body to emit a template literal:\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn round64_charcode_trie_jump_table_and_switch_hesc_slow() {
+        let src = r#"
+import { Hono } from "hono";
+
+const app = new Hono();
+app.get("/animals/:type?", (c) => c.text(c.req.param("type") ?? "all"));
+app.get("/orgs/:org/repos/:repo", (c) => c.json({ org: c.req.param("org"), repo: c.req.param("repo") }));
+app.get("/posts/:id{[0-9]+}", (c) => c.text(c.req.param("id")));
+app.get("/static/*", (c) => c.text(c.req.path));
+app.get("/users/:name", (c) => c.html(<h1>{c.req.param("name")}</h1>));
+
+export default app;
+"#;
+        let out = compile_source(src, "r64.tsx", &CompileOptions::default()).unwrap();
+        // 1. Distinct-first-byte static children at depth 0 emit O(1) charCodeAt(1) jump table without pathname.slice(1, __e0)
+        assert!(
+            out.code.contains("switch (pathname.charCodeAt(1))")
+                && out.code.contains("case 97:")
+                && out.code.contains("case 117:")
+                && !out.code.contains("const __s0 ="),
+            "expected charCodeAt(1) jump table without __s0 slice:\n{}",
+            out.code
+        );
+        // 2. __pyris_hesc_slow uses switch(s.charCodeAt(i)) and __pyris_hesc_dec searches directly
+        assert!(
+            out.code.contains("switch (s.charCodeAt(i))")
+                && out.code.contains("const i = s.search(__PYRIS_HESC_RE);"),
+            "expected switch-based __pyris_hesc_slow and direct __pyris_hesc_dec search:\n{}",
             out.code
         );
     }

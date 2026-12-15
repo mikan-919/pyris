@@ -89,15 +89,15 @@ const __PYRIS_HESC_RE = /[&<>"']/;
 function __pyris_hesc_slow(s, i) {
   let r = s.slice(0, i), l = i;
   for (let n = s.length; i < n; i++) {
-    const c = s.charCodeAt(i);
-    if (c > 62) continue;
     let e;
-    if (c === 38) e = "&amp;";
-    else if (c === 60) e = "&lt;";
-    else if (c === 62) e = "&gt;";
-    else if (c === 34) e = "&quot;";
-    else if (c === 39) e = "&#39;";
-    else continue;
+    switch (s.charCodeAt(i)) {
+      case 38: e = "&amp;"; break;
+      case 60: e = "&lt;"; break;
+      case 62: e = "&gt;"; break;
+      case 34: e = "&quot;"; break;
+      case 39: e = "&#39;"; break;
+      default: continue;
+    }
     r += s.slice(l, i) + e;
     l = i + 1;
   }
@@ -134,7 +134,8 @@ const __PYRIS_HDEC_RE = /[&<>"'%]/;
 function __pyris_hesc_dec(s) {
   if (!__PYRIS_HDEC_RE.test(s)) return s;
   if (s.indexOf("%") !== -1) { try { s = decodeURIComponent(s); } catch {} }
-  return __pyris_hesc(s);
+  const i = s.search(__PYRIS_HESC_RE);
+  return i === -1 ? s : __pyris_hesc_slow(s, i);
 }
 "#);
     }
