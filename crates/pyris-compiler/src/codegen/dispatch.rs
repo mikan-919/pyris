@@ -7,7 +7,10 @@ use crate::jsx_aot::{self, JsxContext, JsxRendererMw};
 use crate::trie::{TrieNode, TrieParam, TrieRoute, emit_trie};
 
 use super::{ChainPool, FusedHeaderPool, build_route_chain};
-use super::analysis::{RuntimeFeatures, can_fuse_404_middlewares, can_inline_not_found, can_inline_on_error};
+use super::analysis::{
+    RuntimeFeatures, can_fuse_404_middlewares, can_inline_not_found, can_inline_on_error,
+    find_disjoint_fusable_404_mws,
+};
 use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_full};
 use super::middleware_fusion::{
     CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, OfficialMwBindings, RequestIdMw, StaticHeaderMw,
@@ -3098,9 +3101,94 @@ pub(super) fn emit_fetch_function(
         } else {
             let mut sorted_mws: Vec<_> = app.middlewares.iter().collect();
             sorted_mws.sort_by_key(|m| m.order);
+
+            // Round 66: Selectively fuse disjoint scoped middlewares on 404 so an unrelated
+            // unfused middleware (e.g. etag/serveStatic) does not block tree-shaking or Zero-Context 404.
+            let disjoint_404_orders =
+                find_disjoint_fusable_404_mws(app, handler_code_map, &official_mw, jsx_ctx);
+            let mut global_static_404_mws: Vec<StaticHeaderMw> = Vec::new();
+            if !disjoint_404_orders.is_empty() {
+                for mw in &sorted_mws {
+                    if mw.path.raw == "*" || mw.path.raw == "/*" {
+                        for h in &mw.handlers {
+                            if let Some(m) = handler_code_map
+                                .get(&h.id)
+                                .and_then(|mc| extract_static_header_middleware(mc, &official_mw))
+                            {
+                                global_static_404_mws.push(m);
+                            }
+                        }
+                    }
+                }
+                let nf_res = InlineResponse {
+                    kind: InlineKind::Text,
+                    body_expr: "\"404 Not Found\"".to_string(),
+                    status: 404,
+                    extra_headers: Vec::new(),
+                    preamble: Vec::new(),
+                    steps: Vec::new(),
+                    has_user_call: false,
+                    is_async: false,
+                };
+                for mw in &sorted_mws {
+                    if !disjoint_404_orders.contains(&mw.order) {
+                        continue;
+                    }
+                    let mut chain_mws: Vec<StaticHeaderMw> = global_static_404_mws
+                        .iter()
+                        .map(|g| StaticHeaderMw {
+                            pre: g.pre.clone(),
+                            post: g.post.clone(),
+                            post_delete: g.post_delete.clone(),
+                            ..Default::default()
+                        })
+                        .collect();
+                    for h in &mw.handlers {
+                        if let Some(m) = handler_code_map
+                            .get(&h.id)
+                            .and_then(|mc| extract_static_header_middleware(mc, &official_mw))
+                        {
+                            chain_mws.push(m);
+                        }
+                    }
+                    let mut mw_body = String::new();
+                    if emit_inlined_response_with_mws(
+                        &mut mw_body,
+                        "",
+                        &nf_res,
+                        &chain_mws,
+                        &[],
+                        false,
+                        None,
+                        header_pool,
+                        &async_catch,
+                    ) {
+                        let trimmed = mw_body.trim();
+                        let cond = if let Some(prefix) = mw.path.raw.strip_suffix("/*") {
+                            let prefix_slash = format!("{prefix}/");
+                            format!("pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})")
+                        } else {
+                            format!("pathname === {:?}", mw.path.raw)
+                        };
+                        if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+                            || (trimmed.starts_with("return ") && trimmed.matches(';').count() == 1)
+                        {
+                            out.push_str(&format!("    if ({cond}) {trimmed}\n"));
+                        } else {
+                            out.push_str(&format!("    if ({cond}) {{ {trimmed} }}\n"));
+                        }
+                    }
+                }
+            }
+
+            let remaining_mws: Vec<_> = sorted_mws
+                .into_iter()
+                .filter(|mw| !disjoint_404_orders.contains(&mw.order))
+                .collect();
+
             let mut leading_global_ids: Vec<String> = Vec::new();
             let mut split_idx = 0usize;
-            for mw in &sorted_mws {
+            for mw in &remaining_mws {
                 if mw.path.raw == "*" || mw.path.raw == "/*" {
                     for h in &mw.handlers {
                         leading_global_ids.push(h.id.clone());
@@ -3110,68 +3198,116 @@ pub(super) fn emit_fetch_function(
                     break;
                 }
             }
-            let always_non_null = !leading_global_ids.is_empty();
-            if always_non_null {
-                out.push_str(&format!(
-                    "    const __nfMws = [{}];\n",
-                    leading_global_ids.join(", ")
-                ));
-            } else {
-                out.push_str("    let __nfMws = null;\n");
-            }
-            let rest = &sorted_mws[split_idx..];
-            let mut idx = 0usize;
-            while idx < rest.len() {
-                let raw_path = rest[idx].path.raw.as_str();
-                let mut handler_ids: Vec<&str> = Vec::new();
-                while idx < rest.len() && rest[idx].path.raw.as_str() == raw_path {
-                    for h in &rest[idx].handlers {
-                        handler_ids.push(h.id.as_str());
-                    }
-                    idx += 1;
-                }
-                let args = handler_ids.join(", ");
-                let push_stmt = if always_non_null {
-                    format!("__nfMws.push({args});")
-                } else {
-                    format!("(__nfMws ??= []).push({args});")
-                };
-                if raw_path == "*" || raw_path == "/*" {
-                    out.push_str(&format!("    {push_stmt}\n"));
-                } else if let Some(prefix) = raw_path.strip_suffix("/*") {
+            let rest = &remaining_mws[split_idx..];
+
+            // Round 66: Single remaining scoped middleware with 0 global middlewares uses __pyris_single directly
+            if leading_global_ids.is_empty()
+                && rest.len() == 1
+                && rest[0].handlers.len() == 1
+                && app.not_found.is_none()
+                && !has_dyn_ctx
+                && rest[0].path.raw != "*"
+                && rest[0].path.raw != "/*"
+            {
+                let h_id = &rest[0].handlers[0].id;
+                let cond = if let Some(prefix) = rest[0].path.raw.strip_suffix("/*") {
                     let prefix_slash = format!("{prefix}/");
+                    format!("pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})")
+                } else {
+                    format!("pathname === {:?}", rest[0].path.raw)
+                };
+                out.push_str(&format!(
+                    "    if ({cond}) return __pyris_single({h_id}, {nf_ctx_expr}{nf_head_suffix});\n"
+                ));
+                out.push_str("    return new Response(\"404 Not Found\", __NOT_FOUND_404);\n");
+            } else {
+                // Round 66: When global middlewares are pure static-header/renderer (verified by
+                // non-empty disjoint_404_orders), keep __nfMws lazy so unmatched 404s stay Zero-Context.
+                let lazy_global_static_404 = !disjoint_404_orders.is_empty()
+                    && !leading_global_ids.is_empty()
+                    && app.not_found.is_none()
+                    && !has_dyn_ctx
+                    && !rest.iter().any(|m| m.path.raw == "*" || m.path.raw == "/*");
+                let always_non_null = !leading_global_ids.is_empty() && !lazy_global_static_404;
+                if always_non_null {
                     out.push_str(&format!(
-                        "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {{ {push_stmt} }}\n"
+                        "    const __nfMws = [{}];\n",
+                        leading_global_ids.join(", ")
                     ));
                 } else {
-                    out.push_str(&format!(
-                        "    if (pathname === {raw_path:?}) {{ {push_stmt} }}\n"
-                    ));
+                    out.push_str("    let __nfMws = null;\n");
                 }
-            }
-            if app.not_found.is_none() {
-                if always_non_null {
+                let init_arr = if lazy_global_static_404 {
+                    format!("[{}]", leading_global_ids.join(", "))
+                } else {
+                    "[]".to_string()
+                };
+                let mut idx = 0usize;
+                while idx < rest.len() {
+                    let raw_path = rest[idx].path.raw.as_str();
+                    let mut handler_ids: Vec<&str> = Vec::new();
+                    while idx < rest.len() && rest[idx].path.raw.as_str() == raw_path {
+                        for h in &rest[idx].handlers {
+                            handler_ids.push(h.id.as_str());
+                        }
+                        idx += 1;
+                    }
+                    let args = handler_ids.join(", ");
+                    let push_stmt = if always_non_null {
+                        format!("__nfMws.push({args});")
+                    } else {
+                        format!("(__nfMws ??= {init_arr}).push({args});")
+                    };
+                    if raw_path == "*" || raw_path == "/*" {
+                        out.push_str(&format!("    {push_stmt}\n"));
+                    } else if let Some(prefix) = raw_path.strip_suffix("/*") {
+                        let prefix_slash = format!("{prefix}/");
+                        out.push_str(&format!(
+                            "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {{ {push_stmt} }}\n"
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "    if (pathname === {raw_path:?}) {{ {push_stmt} }}\n"
+                        ));
+                    }
+                }
+                if app.not_found.is_none() {
+                    if always_non_null {
+                        out.push_str(&format!(
+                            "    return __pyris_compose_head(__nfMws, {nf_ctx_expr}{nf_head_suffix});\n"
+                        ));
+                    } else if lazy_global_static_404 {
+                        let headers = fuse_static_mws_headers(
+                            &global_static_404_mws,
+                            Some("text/plain; charset=UTF-8"),
+                        );
+                        let global_404_hdr = if headers.is_empty() {
+                            "__NOT_FOUND_404".to_string()
+                        } else {
+                            header_pool.intern(404, headers)
+                        };
+                        out.push_str(&format!(
+                            "    return __nfMws === null ? new Response(\"404 Not Found\", {global_404_hdr}) : __pyris_compose_head(__nfMws, {nf_ctx_expr}{nf_head_suffix});\n"
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "    return __nfMws === null ? new Response(\"404 Not Found\", __NOT_FOUND_404) : __pyris_compose_head(__nfMws, {nf_ctx_expr}{nf_head_suffix});\n"
+                        ));
+                    }
+                } else if always_non_null {
                     out.push_str(&format!(
                         "    return __pyris_compose_head(__nfMws, {nf_ctx_expr}{nf_head_suffix});\n"
                     ));
-                } else {
+                } else if has_dyn_ctx {
                     out.push_str(&format!(
-                        "    return __nfMws === null ? new Response(\"404 Not Found\", __NOT_FOUND_404) : __pyris_compose_head(__nfMws, {nf_ctx_expr}{nf_head_suffix});\n"
+                        "    return __nfMws === null ? __pyris_not_found(__dynC) : __pyris_compose_head(__nfMws, __dynC{nf_head_suffix});\n"
+                    ));
+                } else {
+                    out.push_str("    const __nfC = new __PyrisContext(request, pathname, env, executionCtx);\n");
+                    out.push_str(&format!(
+                        "    return __nfMws === null ? __pyris_not_found(__nfC) : __pyris_compose_head(__nfMws, __nfC{nf_head_suffix});\n"
                     ));
                 }
-            } else if always_non_null {
-                out.push_str(&format!(
-                    "    return __pyris_compose_head(__nfMws, {nf_ctx_expr}{nf_head_suffix});\n"
-                ));
-            } else if has_dyn_ctx {
-                out.push_str(&format!(
-                    "    return __nfMws === null ? __pyris_not_found(__dynC) : __pyris_compose_head(__nfMws, __dynC{nf_head_suffix});\n"
-                ));
-            } else {
-                out.push_str("    const __nfC = new __PyrisContext(request, pathname, env, executionCtx);\n");
-                out.push_str(&format!(
-                    "    return __nfMws === null ? __pyris_not_found(__nfC) : __pyris_compose_head(__nfMws, __nfC{nf_head_suffix});\n"
-                ));
             }
         }
     }

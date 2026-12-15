@@ -1841,11 +1841,12 @@ export default app;
             "expected PrebuiltHeaders to reuse __JSON_200 / __NOT_FOUND_404:\n{}",
             out.code
         );
-        // 4. Post-codegen tree-shaking prunes unused __pyris_single and __pyris_compose_head
+        // 4. Post-codegen tree-shaking prunes unused __pyris_compose_head while keeping __pyris_single and __pyris_compose2
         assert!(
-            !out.code.contains("function __pyris_single(")
+            !out.code.contains("function __pyris_compose_head(")
+                && out.code.contains("function __pyris_single(")
                 && out.code.contains("function __pyris_compose2("),
-            "expected unused __pyris_single to be tree-shaken while __pyris_compose2 is kept:\n{}",
+            "expected unused __pyris_compose_head to be tree-shaken while __pyris_single and __pyris_compose2 are kept:\n{}",
             out.code
         );
     }
@@ -3185,6 +3186,41 @@ export default app;
             out.code.contains("let idx = header.indexOf(name);")
                 && out.code.contains("if (b < 0 || header.charCodeAt(b) === 59)"),
             "expected indexOf(name) jump-ahead in __pyris_get_cookie:\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn round66_disjoint_404_mw_fusion_import_pruning_and_single_nf_fast_path() {
+        let src = r#"
+import { Hono } from "hono";
+import { csrf } from "hono/csrf";
+import { etag } from "hono/etag";
+
+const app = new Hono();
+app.use("/csrf/*", csrf({ origin: "https://trusted.example" }));
+app.use("/etag/*", etag());
+app.post("/csrf/submit", (c) => c.json({ ok: true }));
+app.get("/etag/hello", (c) => c.text("hello"));
+
+export default app;
+"#;
+        let out = compile_source(src, "r66.ts", &CompileOptions::default()).unwrap();
+        // 1. Disjoint /csrf/* middleware is fused on 404 even though /etag/* is unfused,
+        //    so `import { csrf } from "hono/csrf"` is completely pruned.
+        assert!(
+            !out.code.contains("hono/csrf")
+                && out.code.contains("if (pathname === \"/csrf\" || pathname.startsWith(\"/csrf/\"))"),
+            "expected disjoint /csrf/* 404 fusion and hono/csrf import pruning:\n{}",
+            out.code
+        );
+        // 2. Single remaining unfused scoped middleware (/etag/*) uses __pyris_single directly
+        //    without __nfMws array or __pyris_compose_head.
+        assert!(
+            out.code.contains("if (pathname === \"/etag\" || pathname.startsWith(\"/etag/\")) return __pyris_single(")
+                && !out.code.contains("__nfMws")
+                && !out.code.contains("__pyris_compose_head"),
+            "expected single remaining scoped 404 mw to use __pyris_single without __nfMws/compose:\n{}",
             out.code
         );
     }

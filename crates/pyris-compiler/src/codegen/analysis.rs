@@ -270,6 +270,95 @@ pub(super) fn can_fuse_404_middlewares(
     true
 }
 
+/// Round 66: When full 404 fusion is blocked by an unrelated unfused middleware (e.g. `etag()`
+/// or `serveStatic()`), identify scoped middlewares whose path does not overlap any other
+/// non-global middleware and whose handlers are all statically fusable around a 404 response.
+pub(super) fn find_disjoint_fusable_404_mws(
+    app: &AppIR,
+    handler_code_map: &HashMap<String, String>,
+    official_mw: &OfficialMwBindings,
+    jsx_ctx: &JsxContext,
+) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    if app.not_found.is_some() || !app.dynamic_stmts.is_empty() || app.middlewares.is_empty() {
+        return out;
+    }
+    let globals_pure_static = app
+        .middlewares
+        .iter()
+        .filter(|mw| mw.path.raw == "*" || mw.path.raw == "/*")
+        .all(|mw| {
+            !mw.handlers.is_empty()
+                && mw.handlers.iter().all(|h| {
+                    handler_code_map.get(&h.id).is_some_and(|mc| {
+                        extract_static_header_middleware(mc, official_mw).is_some_and(|m| {
+                            m.cors.is_none()
+                                && m.bearer_tokens.is_empty()
+                                && m.basic_auths.is_empty()
+                                && m.z_validators.is_empty()
+                                && m.hono_validators.is_empty()
+                                && m.csrf_guards.is_empty()
+                                && m.request_ids.is_empty()
+                                && m.custom_steps.is_empty()
+                        }) || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
+                    })
+                })
+        });
+    if !globals_pure_static {
+        return out;
+    }
+    let non_global: Vec<_> = app
+        .middlewares
+        .iter()
+        .filter(|mw| mw.path.raw != "*" && mw.path.raw != "/*")
+        .collect();
+    for mw in &non_global {
+        if mw.handlers.is_empty() || !super::dispatch::is_simple_static_mw_path(&mw.path.raw) {
+            continue;
+        }
+        let overlaps_other = non_global.iter().any(|other| {
+            other.order != mw.order
+                && super::dispatch::mw_paths_can_overlap(&mw.path.raw, &other.path.raw)
+        });
+        if overlaps_other {
+            continue;
+        }
+        let mut has_cors = false;
+        let mut has_rid = false;
+        let all_fusable = mw.handlers.iter().all(|h| {
+            let Some(mc) = handler_code_map.get(&h.id) else {
+                return false;
+            };
+            if jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some() {
+                return true;
+            }
+            let Some(m) = extract_static_header_middleware(mc, official_mw) else {
+                return false;
+            };
+            if !m.z_validators.is_empty() || !m.hono_validators.is_empty() {
+                return false;
+            }
+            if m.cors.is_some() {
+                if has_cors {
+                    return false;
+                }
+                has_cors = true;
+            }
+            if !m.request_ids.is_empty() {
+                if has_rid || m.request_ids.len() > 1 {
+                    return false;
+                }
+                has_rid = true;
+            }
+            true
+        });
+        if all_fusable && !(has_cors && has_rid) {
+            out.insert(mw.order);
+        }
+    }
+    out
+}
+
 pub(super) fn can_inline_not_found(app: &AppIR, jsx_ctx: &JsxContext) -> Option<InlineResponse> {
     if !app.middlewares.is_empty() || !app.dynamic_stmts.is_empty() {
         return None;
@@ -951,12 +1040,17 @@ pub(super) fn find_inlined_only_handlers(
 ) -> HashSet<String> {
     let official_mw = collect_official_mw_bindings(app);
     let fuse_404_mw = can_fuse_404_middlewares(app, handler_code_map, &official_mw, jsx_ctx);
+    let disjoint_404_orders = if fuse_404_mw {
+        HashSet::new()
+    } else {
+        find_disjoint_fusable_404_mws(app, handler_code_map, &official_mw, jsx_ctx)
+    };
     let mut used_directly = HashSet::<String>::new();
     let mut inlined_ids = HashSet::<String>::new();
 
     for mw in &app.middlewares {
         for h in &mw.handlers {
-            if fuse_404_mw {
+            if fuse_404_mw || disjoint_404_orders.contains(&mw.order) {
                 inlined_ids.insert(h.id.clone());
             } else {
                 used_directly.insert(h.id.clone());
