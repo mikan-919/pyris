@@ -3273,4 +3273,59 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round68_nested_prefix_chain_header_and_guard_404_fusion() {
+        let src = r#"
+import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+import { etag } from "hono/etag";
+import { HTTPException } from "hono/http-exception";
+
+const app = new Hono();
+app.use("*", poweredBy({ serverName: "Pyris" }));
+app.use("/etag/*", etag());
+app.use("/ctx/*", async (c, next) => {
+  c.set("role", "member");
+  c.header("X-Ctx-Fused", "yes");
+  await next();
+});
+app.use("/ctx/admin/*", async (c, next) => {
+  c.set("role", "admin");
+  await next();
+});
+app.use("/guard/*", async (c, next) => {
+  c.header("X-Guard-Pre", "checked");
+  const key = c.req.header("x-api-key");
+  if (key !== "secret") return c.json({ error: "unauth" }, 401);
+  await next();
+  c.header("X-Guard-Post", "after");
+});
+app.use("/guard/admin/*", async (c, next) => {
+  const role = c.req.header("x-role");
+  if (role !== "root") throw new HTTPException(403, { message: "Forbidden" });
+  c.header("X-Admin-Post", "1");
+  await next();
+});
+app.get("/etag/hi", (c) => c.text("hi"));
+app.get("/ctx/admin/me", (c) => c.json({ role: c.get("role") }));
+app.get("/guard/admin/stats", (c) => c.json({ ok: true }));
+
+export default app;
+"#;
+        let out = compile_source(src, "r68.ts", &CompileOptions::default()).unwrap();
+        // 1. Nested prefix chains with static headers (/ctx/* -> /ctx/admin/* and
+        //    /guard/* -> /guard/admin/*) fuse on 404, pruning HTTPException and __nfMws.
+        assert!(
+            !out.code.contains("hono/http-exception")
+                && !out.code.contains("__nfMws")
+                && out.code.contains("if (pathname === \"/ctx\" || pathname.startsWith(\"/ctx/\")) return new Response(\"404 Not Found\", __HDR_")
+                && out.code.contains("if (pathname === \"/guard\" || pathname.startsWith(\"/guard/\")) {")
+                && out.code.contains("if (pathname === \"/guard/admin\" || pathname.startsWith(\"/guard/admin/\")) {")
+                && out.code.contains("x-admin-post")
+                && out.code.contains("if (pathname === \"/etag\" || pathname.startsWith(\"/etag/\")) return __pyris_compose_head(__CH_"),
+            "expected nested prefix-chain static-header + guard 404 fusion:\n{}",
+            out.code
+        );
+    }
 }

@@ -277,15 +277,37 @@ pub(super) struct Disjoint404Plan {
     /// Overlapping pure sync-guard / SetVar-only / renderer middlewares disjoint from all unfused
     /// middlewares (emit fallthrough guards only, or nothing if SetVar-only).
     pub(super) fallthrough_guard_orders: HashSet<usize>,
+    /// Round 68: Connected nested prefix chains of sync static-header + guard/SetVar middlewares
+    /// (sorted by registration order, each inner path nested under all outer paths in the group),
+    /// disjoint from all middlewares outside the group.
+    pub(super) nested_chain_groups: Vec<Vec<usize>>,
 }
 
 impl Disjoint404Plan {
     pub(super) fn contains(&self, order: usize) -> bool {
-        self.early_return_orders.contains(&order) || self.fallthrough_guard_orders.contains(&order)
+        self.early_return_orders.contains(&order)
+            || self.fallthrough_guard_orders.contains(&order)
+            || self
+                .nested_chain_groups
+                .iter()
+                .any(|g| g.contains(&order))
     }
     pub(super) fn is_empty(&self) -> bool {
-        self.early_return_orders.is_empty() && self.fallthrough_guard_orders.is_empty()
+        self.early_return_orders.is_empty()
+            && self.fallthrough_guard_orders.is_empty()
+            && self.nested_chain_groups.is_empty()
     }
+}
+
+fn is_nested_mw_path(inner: &str, outer: &str) -> bool {
+    if inner == outer {
+        return true;
+    }
+    if let Some(prefix) = outer.strip_suffix("/*") {
+        let prefix_slash = format!("{prefix}/");
+        return inner.starts_with(&prefix_slash);
+    }
+    false
 }
 
 /// Round 66 & 67: When full 404 fusion is blocked by an unrelated unfused middleware (e.g. `etag()`
@@ -333,6 +355,7 @@ pub(super) fn find_disjoint_fusable_404_mws(
         .filter(|mw| mw.path.raw != "*" && mw.path.raw != "/*")
         .collect();
     let mut pure_guard_candidates = HashSet::new();
+    let mut nested_hdr_candidates = HashSet::new();
     for mw in &non_global {
         if mw.handlers.is_empty() || !super::dispatch::is_simple_static_mw_path(&mw.path.raw) {
             continue;
@@ -344,6 +367,7 @@ pub(super) fn find_disjoint_fusable_404_mws(
         let mut has_cors = false;
         let mut has_rid = false;
         let mut is_pure_sync_guard_or_setvar = true;
+        let mut is_sync_hdr_or_guard = true;
         let all_fusable = mw.handlers.iter().all(|h| {
             let Some(mc) = handler_code_map.get(&h.id) else {
                 return false;
@@ -357,14 +381,14 @@ pub(super) fn find_disjoint_fusable_404_mws(
             if !m.z_validators.is_empty() || !m.hono_validators.is_empty() {
                 return false;
             }
-            if !m.pre.is_empty()
-                || !m.post.is_empty()
-                || !m.post_delete.is_empty()
-                || m.cors.is_some()
+            if m.cors.is_some()
                 || !m.request_ids.is_empty()
                 || m.custom_steps_is_async
                 || m.custom_steps_has_user_call
             {
+                is_sync_hdr_or_guard = false;
+                is_pure_sync_guard_or_setvar = false;
+            } else if !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty() {
                 is_pure_sync_guard_or_setvar = false;
             }
             if m.cors.is_some() {
@@ -388,6 +412,9 @@ pub(super) fn find_disjoint_fusable_404_mws(
             plan.early_return_orders.insert(mw.order);
         } else if is_pure_sync_guard_or_setvar {
             pure_guard_candidates.insert(mw.order);
+            nested_hdr_candidates.insert(mw.order);
+        } else if is_sync_hdr_or_guard {
+            nested_hdr_candidates.insert(mw.order);
         }
     }
     // Fixed-point prune: keep only pure_guard_candidates whose overlapping neighbors are ALL also in pure_guard_candidates.
@@ -412,6 +439,66 @@ pub(super) fn find_disjoint_fusable_404_mws(
         }
     }
     plan.fallthrough_guard_orders = pure_guard_candidates;
+
+    // Round 68: Connected nested prefix chains with static headers (excluding those already handled
+    // by fallthrough_guard_orders).
+    for &o in &plan.fallthrough_guard_orders {
+        nested_hdr_candidates.remove(&o);
+    }
+    loop {
+        let mut removed = Vec::new();
+        for &order in &nested_hdr_candidates {
+            let mw = non_global.iter().find(|m| m.order == order).unwrap();
+            let overlaps_outside = non_global.iter().any(|other| {
+                other.order != order
+                    && !nested_hdr_candidates.contains(&other.order)
+                    && super::dispatch::mw_paths_can_overlap(&mw.path.raw, &other.path.raw)
+            });
+            if overlaps_outside {
+                removed.push(order);
+            }
+        }
+        if removed.is_empty() {
+            break;
+        }
+        for o in removed {
+            nested_hdr_candidates.remove(&o);
+        }
+    }
+    let mut visited = HashSet::new();
+    let mut sorted_candidates: Vec<usize> = nested_hdr_candidates.iter().copied().collect();
+    sorted_candidates.sort_unstable();
+    for start in sorted_candidates {
+        if !visited.insert(start) {
+            continue;
+        }
+        let mut comp = vec![start];
+        let mut queue = vec![start];
+        while let Some(cur) = queue.pop() {
+            let cur_mw = non_global.iter().find(|m| m.order == cur).unwrap();
+            for &cand in &nested_hdr_candidates {
+                if !visited.contains(&cand) {
+                    let cand_mw = non_global.iter().find(|m| m.order == cand).unwrap();
+                    if super::dispatch::mw_paths_can_overlap(&cur_mw.path.raw, &cand_mw.path.raw) {
+                        visited.insert(cand);
+                        comp.push(cand);
+                        queue.push(cand);
+                    }
+                }
+            }
+        }
+        comp.sort_unstable();
+        let is_nested_chain = (0..comp.len()).all(|i| {
+            let outer = non_global.iter().find(|m| m.order == comp[i]).unwrap();
+            ((i + 1)..comp.len()).all(|j| {
+                let inner = non_global.iter().find(|m| m.order == comp[j]).unwrap();
+                is_nested_mw_path(&inner.path.raw, &outer.path.raw)
+            })
+        });
+        if is_nested_chain && !comp.is_empty() {
+            plan.nested_chain_groups.push(comp);
+        }
+    }
     plan
 }
 

@@ -1048,6 +1048,213 @@ fn emit_custom_guard_return(
     build_inlined_return_stmt(&rewritten_res, &eff_mws, head_aware, header_pool)
 }
 
+fn emit_sync_404_guards(
+    mw_val: &StaticHeaderMw,
+    outer_refs: &[&StaticHeaderMw],
+    nf_prefix: &str,
+    ba_var: &str,
+    header_pool: &mut FusedHeaderPool,
+    guards: &mut Vec<String>,
+) {
+    let has_guard = mw_val
+        .custom_steps
+        .iter()
+        .any(|s| matches!(s, CustomMwStep::Guard { .. }));
+    if has_guard {
+        let skip_all_setvars = vec![true; mw_val.custom_steps.len()];
+        let mut pending_inline_header: Option<(String, String)> = None;
+        for (step_idx, step) in mw_val.custom_steps.iter().enumerate() {
+            match step {
+                CustomMwStep::LocalConst { ident, expr } => {
+                    if let Some(bare_hdr) = strip_header_nullish_undef(expr) {
+                        if can_inline_header_const_into_next_guard(
+                            &mw_val.custom_steps,
+                            step_idx,
+                            ident,
+                            &skip_all_setvars,
+                        ) {
+                            pending_inline_header =
+                                Some((ident.clone(), bare_hdr.to_string()));
+                            continue;
+                        }
+                    }
+                    let local_id = ident.replace("__PYRIS_MW_", nf_prefix);
+                    let local_expr = expr.replace("__PYRIS_MW_", nf_prefix);
+                    guards.push(format!("const {local_id} = {local_expr};"));
+                }
+                CustomMwStep::Stmt(stmt) => {
+                    guards.push(stmt.replace("__PYRIS_MW_", nf_prefix));
+                }
+                CustomMwStep::Guard {
+                    cond,
+                    res,
+                    is_throw,
+                } => {
+                    let cond_raw =
+                        if let Some((inl_id, inl_expr)) = pending_inline_header.take() {
+                            cond.replace(&inl_id, &inl_expr)
+                        } else {
+                            cond.clone()
+                        };
+                    let cond_js = cond_raw.replace("__PYRIS_MW_", nf_prefix);
+                    if let Some(ret_stmt) = emit_custom_guard_return(
+                        res,
+                        *is_throw,
+                        outer_refs,
+                        nf_prefix,
+                        false,
+                        header_pool,
+                    ) {
+                        guards.push(format!("if ({cond_js}) {ret_stmt}"));
+                    }
+                }
+                CustomMwStep::SetVar { .. } => {}
+            }
+        }
+    }
+    for tok in &mw_val.bearer_tokens {
+        let mut h = BTreeMap::new();
+        h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
+        h.insert("www-authenticate".to_string(), "Bearer realm=\"\"".to_string());
+        for outer in outer_refs.iter().rev() {
+            for (k, v) in &outer.post {
+                h.insert(k.to_ascii_lowercase(), v.clone());
+            }
+            for k in &outer.post_delete {
+                h.remove(&k.to_ascii_lowercase());
+            }
+        }
+        let hdr = header_pool.intern(401, h);
+        let expected = format!("Bearer {tok}");
+        guards.push(format!(
+            "if (request.headers.get(\"authorization\") !== {expected:?}) return new Response(\"Unauthorized\", {hdr});"
+        ));
+    }
+    for (bi, ba) in mw_val.basic_auths.iter().enumerate() {
+        let mut h = BTreeMap::new();
+        h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
+        let escaped_realm = ba.realm.replace('\\', "\\\\").replace('"', "\\\"");
+        h.insert(
+            "www-authenticate".to_string(),
+            format!("Basic realm=\"{escaped_realm}\""),
+        );
+        for outer in outer_refs.iter().rev() {
+            for (k, v) in &outer.post {
+                h.insert(k.to_ascii_lowercase(), v.clone());
+            }
+            for k in &outer.post_delete {
+                h.remove(&k.to_ascii_lowercase());
+            }
+        }
+        let hdr = header_pool.intern(401, h);
+        let expected_full = format!("Basic {}", ba.expected_b64);
+        let expected_b64 = &ba.expected_b64;
+        let msg = &ba.invalid_message;
+        let var = if bi == 0 {
+            ba_var.to_string()
+        } else {
+            format!("{ba_var}_{bi}")
+        };
+        guards.push(format!(
+            "const {var} = request.headers.get(\"authorization\"); if ({var} !== {expected_full:?} && (!{var} || !__BASIC_AUTH_RE.test({var}) || {var}.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr});"
+        ));
+    }
+    for cg in &mw_val.csrf_guards {
+        let mut h = BTreeMap::new();
+        for outer in outer_refs.iter().rev() {
+            for (k, v) in &outer.post {
+                h.insert(k.to_ascii_lowercase(), v.clone());
+            }
+            for k in &outer.post_delete {
+                h.remove(&k.to_ascii_lowercase());
+            }
+        }
+        let hdr = header_pool.intern(403, h);
+        guards.push(emit_csrf_guard_js(cg, &hdr, false));
+    }
+}
+
+fn emit_nested_404_level(
+    levels: &[(String, Vec<StaticHeaderMw>)],
+    level_idx: usize,
+    outer_chain: &[StaticHeaderMw],
+    parent_headers: &BTreeMap<String, String>,
+    group_idx: usize,
+    header_pool: &mut FusedHeaderPool,
+) -> Option<String> {
+    let (path_raw, level_mws) = &levels[level_idx];
+    let mut cur_chain: Vec<StaticHeaderMw> = outer_chain
+        .iter()
+        .map(|g| StaticHeaderMw {
+            pre: g.pre.clone(),
+            post: g.post.clone(),
+            post_delete: g.post_delete.clone(),
+            ..Default::default()
+        })
+        .collect();
+    let mut stmts: Vec<String> = Vec::new();
+    for (sub_i, mw_val) in level_mws.iter().enumerate() {
+        let outer_refs: Vec<&StaticHeaderMw> = cur_chain.iter().collect();
+        let nf_prefix = format!("__pyris_nfg{group_idx}_{level_idx}_{sub_i}_");
+        let ba_var = format!("__bag{group_idx}_{level_idx}_{sub_i}");
+        emit_sync_404_guards(
+            mw_val,
+            &outer_refs,
+            &nf_prefix,
+            &ba_var,
+            header_pool,
+            &mut stmts,
+        );
+        cur_chain.push(StaticHeaderMw {
+            pre: mw_val.pre.clone(),
+            post: mw_val.post.clone(),
+            post_delete: mw_val.post_delete.clone(),
+            ..Default::default()
+        });
+    }
+    let cur_headers = fuse_static_mws_headers(&cur_chain, Some("text/plain; charset=UTF-8"));
+    let inner_stmt = if level_idx + 1 < levels.len() {
+        emit_nested_404_level(
+            levels,
+            level_idx + 1,
+            &cur_chain,
+            &cur_headers,
+            group_idx,
+            header_pool,
+        )
+    } else {
+        None
+    };
+    if let Some(inner) = inner_stmt {
+        stmts.push(inner);
+    }
+    let headers_differ = cur_headers != *parent_headers;
+    if stmts.is_empty() && !headers_differ {
+        return None;
+    }
+    if headers_differ {
+        let cur_404_hdr = if cur_headers.is_empty() {
+            "__NOT_FOUND_404".to_string()
+        } else {
+            header_pool.intern(404, cur_headers)
+        };
+        stmts.push(format!(
+            "return new Response(\"404 Not Found\", {cur_404_hdr});"
+        ));
+    }
+    let cond = if let Some(prefix) = path_raw.strip_suffix("/*") {
+        let prefix_slash = format!("{prefix}/");
+        format!("pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})")
+    } else {
+        format!("pathname === {path_raw:?}")
+    };
+    if stmts.len() == 1 && stmts[0].starts_with("return ") {
+        Some(format!("if ({cond}) {}", stmts[0]))
+    } else {
+        Some(format!("if ({cond}) {{ {} }}", stmts.join(" ")))
+    }
+}
+
 fn is_js_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
@@ -3183,120 +3390,20 @@ pub(super) fn emit_fetch_function(
                         // their guards (SetVar-only emits nothing on 404).
                         let mut guards: Vec<String> = Vec::new();
                         let nf_prefix = format!("__pyris_nf{mw_i}_");
+                        let ba_var = format!("__ba{mw_i}");
                         for h in &mw.handlers {
-                            let Some(mw_val) = handler_code_map
+                            if let Some(mw_val) = handler_code_map
                                 .get(&h.id)
                                 .and_then(|mc| extract_static_header_middleware(mc, &official_mw))
-                            else {
-                                continue;
-                            };
-                            let has_guard = mw_val
-                                .custom_steps
-                                .iter()
-                                .any(|s| matches!(s, CustomMwStep::Guard { .. }));
-                            if has_guard {
-                                let skip_all_setvars = vec![true; mw_val.custom_steps.len()];
-                                let mut pending_inline_header: Option<(String, String)> = None;
-                                for (step_idx, step) in mw_val.custom_steps.iter().enumerate() {
-                                    match step {
-                                        CustomMwStep::LocalConst { ident, expr } => {
-                                            if let Some(bare_hdr) = strip_header_nullish_undef(expr) {
-                                                if can_inline_header_const_into_next_guard(
-                                                    &mw_val.custom_steps,
-                                                    step_idx,
-                                                    ident,
-                                                    &skip_all_setvars,
-                                                ) {
-                                                    pending_inline_header =
-                                                        Some((ident.clone(), bare_hdr.to_string()));
-                                                    continue;
-                                                }
-                                            }
-                                            let local_id = ident.replace("__PYRIS_MW_", &nf_prefix);
-                                            let local_expr = expr.replace("__PYRIS_MW_", &nf_prefix);
-                                            guards.push(format!("const {local_id} = {local_expr};"));
-                                        }
-                                        CustomMwStep::Stmt(stmt) => {
-                                            guards.push(stmt.replace("__PYRIS_MW_", &nf_prefix));
-                                        }
-                                        CustomMwStep::Guard {
-                                            cond,
-                                            res,
-                                            is_throw,
-                                        } => {
-                                            let cond_raw =
-                                                if let Some((inl_id, inl_expr)) = pending_inline_header.take() {
-                                                    cond.replace(&inl_id, &inl_expr)
-                                                } else {
-                                                    cond.clone()
-                                                };
-                                            let cond_js = cond_raw.replace("__PYRIS_MW_", &nf_prefix);
-                                            if let Some(ret_stmt) = emit_custom_guard_return(
-                                                res,
-                                                *is_throw,
-                                                &global_refs,
-                                                &nf_prefix,
-                                                false,
-                                                header_pool,
-                                            ) {
-                                                guards.push(format!("if ({cond_js}) {ret_stmt}"));
-                                            }
-                                        }
-                                        CustomMwStep::SetVar { .. } => {}
-                                    }
-                                }
-                            }
-                            for tok in &mw_val.bearer_tokens {
-                                let mut h = BTreeMap::new();
-                                h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
-                                h.insert("www-authenticate".to_string(), "Bearer realm=\"\"".to_string());
-                                for outer in global_refs.iter().rev() {
-                                    for (k, v) in &outer.post {
-                                        h.insert(k.to_ascii_lowercase(), v.clone());
-                                    }
-                                    for k in &outer.post_delete {
-                                        h.remove(&k.to_ascii_lowercase());
-                                    }
-                                }
-                                let hdr = header_pool.intern(401, h);
-                                let expected = format!("Bearer {tok}");
-                                guards.push(format!(
-                                    "if (request.headers.get(\"authorization\") !== {expected:?}) return new Response(\"Unauthorized\", {hdr});"
-                                ));
-                            }
-                            for ba in &mw_val.basic_auths {
-                                let mut h = BTreeMap::new();
-                                h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
-                                let escaped_realm = ba.realm.replace('\\', "\\\\").replace('"', "\\\"");
-                                h.insert("www-authenticate".to_string(), format!("Basic realm=\"{escaped_realm}\""));
-                                for outer in global_refs.iter().rev() {
-                                    for (k, v) in &outer.post {
-                                        h.insert(k.to_ascii_lowercase(), v.clone());
-                                    }
-                                    for k in &outer.post_delete {
-                                        h.remove(&k.to_ascii_lowercase());
-                                    }
-                                }
-                                let hdr = header_pool.intern(401, h);
-                                let expected_full = format!("Basic {}", ba.expected_b64);
-                                let expected_b64 = &ba.expected_b64;
-                                let msg = &ba.invalid_message;
-                                guards.push(format!(
-                                    "const __ba{mw_i} = request.headers.get(\"authorization\"); if (__ba{mw_i} !== {expected_full:?} && (!__ba{mw_i} || !__BASIC_AUTH_RE.test(__ba{mw_i}) || __ba{mw_i}.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr});"
-                                ));
-                            }
-                            for cg in &mw_val.csrf_guards {
-                                let mut h = BTreeMap::new();
-                                for outer in global_refs.iter().rev() {
-                                    for (k, v) in &outer.post {
-                                        h.insert(k.to_ascii_lowercase(), v.clone());
-                                    }
-                                    for k in &outer.post_delete {
-                                        h.remove(&k.to_ascii_lowercase());
-                                    }
-                                }
-                                let hdr = header_pool.intern(403, h);
-                                guards.push(emit_csrf_guard_js(cg, &hdr, false));
+                            {
+                                emit_sync_404_guards(
+                                    &mw_val,
+                                    &global_refs,
+                                    &nf_prefix,
+                                    &ba_var,
+                                    header_pool,
+                                    &mut guards,
+                                );
                             }
                         }
                         if !guards.is_empty() {
@@ -3308,6 +3415,51 @@ pub(super) fn emit_fetch_function(
                                 format!("pathname === {:?}", mw.path.raw)
                             };
                             out.push_str(&format!("    if ({cond}) {{ {guard_block} }}\n"));
+                        }
+                    }
+                }
+                // Round 68: Connected nested prefix chains with static headers + guards/SetVar.
+                if !disjoint_404_plan.nested_chain_groups.is_empty() {
+                    let global_headers = fuse_static_mws_headers(
+                        &global_static_404_mws,
+                        Some("text/plain; charset=UTF-8"),
+                    );
+                    for (group_idx, group_orders) in
+                        disjoint_404_plan.nested_chain_groups.iter().enumerate()
+                    {
+                        let mut levels: Vec<(String, Vec<StaticHeaderMw>)> = Vec::new();
+                        for &order in group_orders {
+                            let Some(mw) = sorted_mws.iter().find(|m| m.order == order) else {
+                                continue;
+                            };
+                            let mut extracted: Vec<StaticHeaderMw> = Vec::new();
+                            for h in &mw.handlers {
+                                if let Some(mw_val) = handler_code_map
+                                    .get(&h.id)
+                                    .and_then(|mc| extract_static_header_middleware(mc, &official_mw))
+                                {
+                                    extracted.push(mw_val);
+                                }
+                            }
+                            if let Some((last_path, last_mws)) = levels.last_mut() {
+                                if *last_path == mw.path.raw {
+                                    last_mws.extend(extracted);
+                                    continue;
+                                }
+                            }
+                            levels.push((mw.path.raw.clone(), extracted));
+                        }
+                        if !levels.is_empty() {
+                            if let Some(stmt) = emit_nested_404_level(
+                                &levels,
+                                0,
+                                &global_static_404_mws,
+                                &global_headers,
+                                group_idx,
+                                header_pool,
+                            ) {
+                                out.push_str(&format!("    {stmt}\n"));
+                            }
                         }
                     }
                 }
