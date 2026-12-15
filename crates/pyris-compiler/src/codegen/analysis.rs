@@ -133,7 +133,10 @@ pub(super) fn can_fuse_404_middlewares(
     official_mw: &OfficialMwBindings,
     jsx_ctx: &JsxContext,
 ) -> bool {
-    if app.not_found.is_some() || !app.dynamic_stmts.is_empty() || app.middlewares.is_empty() {
+    if !app.dynamic_stmts.is_empty() || app.middlewares.is_empty() {
+        return false;
+    }
+    if app.not_found.is_some() && can_inline_not_found_body(app, jsx_ctx).is_none() {
         return false;
     }
     let all_pure_static = app.middlewares.iter().all(|mw| {
@@ -504,20 +507,31 @@ pub(super) fn find_disjoint_fusable_404_mws(
     plan
 }
 
-pub(super) fn can_inline_not_found(app: &AppIR, jsx_ctx: &JsxContext) -> Option<InlineResponse> {
-    if !app.middlewares.is_empty() || !app.dynamic_stmts.is_empty() {
+pub(super) fn can_inline_not_found_body(app: &AppIR, jsx_ctx: &JsxContext) -> Option<InlineResponse> {
+    if !app.dynamic_stmts.is_empty() {
         return None;
     }
     let nf = app.not_found.as_ref()?;
     let inlined = try_inline_dynamic_parts_with_jsx(&nf.js_code, &[], jsx_ctx, None)?;
     if inlined.is_async
         || !inlined.preamble.is_empty()
-        || matches!(inlined.kind, InlineKind::RedirectDynamic | InlineKind::RawResponse)
+        || !inlined.steps.is_empty()
+        || matches!(
+            inlined.kind,
+            InlineKind::RedirectDynamic | InlineKind::RawResponse | InlineKind::Throw
+        )
         || super::inliner::contains_throw(&inlined)
     {
         return None;
     }
     Some(inlined)
+}
+
+pub(super) fn can_inline_not_found(app: &AppIR, jsx_ctx: &JsxContext) -> Option<InlineResponse> {
+    if !app.middlewares.is_empty() {
+        return None;
+    }
+    can_inline_not_found_body(app, jsx_ctx)
 }
 
 // Optimization 39: Zero-context inlining for simple `(err, c) => c.json(...)` / `c.text(...)` onError handlers
@@ -893,7 +907,11 @@ pub(super) fn analyze_runtime_features(
         }
     }
 
-    let inlined_nf = can_inline_not_found(app, jsx_ctx);
+    let inlined_nf = if app.middlewares.is_empty() || fuse_404_mw {
+        can_inline_not_found_body(app, jsx_ctx)
+    } else {
+        None
+    };
     if let Some(nf_inlined) = &inlined_nf {
         if nf_inlined.has_user_call {
             has_user_call = true;
@@ -927,6 +945,18 @@ pub(super) fn analyze_runtime_features(
         }
         if nf_inlined.body_expr.contains("__pyris_queries(") {
             needs_queries_helper = true;
+        }
+        if nf_inlined.body_expr.contains("__pyris_query_all(") {
+            needs_query_all_helper = true;
+        }
+        if nf_inlined.body_expr.contains("__pyris_queries_all(") {
+            needs_queries_all_helper = true;
+        }
+        if nf_inlined.body_expr.contains("__pyris_get_cookie(") {
+            needs_cookie_helper = true;
+        }
+        if nf_inlined.body_expr.contains("__pyris_cookies_obj(") {
+            needs_cookie_obj_helper = true;
         }
     } else if let Some(nf) = &app.not_found {
         all_non_inlined_code.push_str(&nf.js_code);
@@ -1028,6 +1058,22 @@ pub(super) fn analyze_runtime_features(
             needs_head_helper: false,
             needs_fetch_try: has_user_call || app.on_error.is_some(),
         };
+    }
+
+    // When __PyrisContext is emitted, __pyris_compose* / __pyris_single may still invoke
+    // __pyris_not_found(c) or __pyris_on_error(err, c) with a Context instance, so ensure
+    // any Context/Request methods used by custom notFound/onError are retained on __PyrisContext.
+    if inlined_nf.is_some() {
+        if let Some(nf) = &app.not_found {
+            all_non_inlined_code.push_str(&nf.js_code);
+            all_non_inlined_code.push('\n');
+        }
+    }
+    if inlined_oe.is_some() {
+        if let Some(oe) = &app.on_error {
+            all_non_inlined_code.push_str(&oe.js_code);
+            all_non_inlined_code.push('\n');
+        }
     }
 
     // Conservative fallback when unknown external imports remain or dynamic fallback registrations
@@ -1212,17 +1258,11 @@ pub(super) fn find_inlined_only_handlers(
             }
         }
     }
-    if let Some(nf) = &app.not_found {
-        if can_inline_not_found(app, jsx_ctx).is_some() {
-            inlined_ids.insert(nf.id.clone());
-        } else {
-            used_directly.insert(nf.id.clone());
-        }
-    }
     if let Some(oe) = &app.on_error {
         used_directly.insert(oe.id.clone());
     }
 
+    let mut has_non_inlined_route = false;
     for route in &app.routes {
         let chain = build_route_chain(app, &[route]);
         let dummy_params = route_dummy_params(route);
@@ -1243,9 +1283,22 @@ pub(super) fn find_inlined_only_handlers(
                 inlined_ids.insert(id);
             }
         } else {
+            has_non_inlined_route = true;
             for id in chain {
                 used_directly.insert(id);
             }
+        }
+    }
+
+    if let Some(nf) = &app.not_found {
+        if !has_non_inlined_route
+            && app.dynamic_stmts.is_empty()
+            && (app.middlewares.is_empty() || fuse_404_mw)
+            && can_inline_not_found_body(app, jsx_ctx).is_some()
+        {
+            inlined_ids.insert(nf.id.clone());
+        } else {
+            used_directly.insert(nf.id.clone());
         }
     }
 

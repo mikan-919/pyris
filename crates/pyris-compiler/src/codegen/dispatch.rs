@@ -8,7 +8,8 @@ use crate::trie::{TrieNode, TrieParam, TrieRoute, emit_trie};
 
 use super::{ChainPool, FusedHeaderPool, build_route_chain};
 use super::analysis::{
-    RuntimeFeatures, can_fuse_404_middlewares, can_inline_not_found, can_inline_on_error,
+    RuntimeFeatures, can_fuse_404_middlewares, can_inline_not_found, can_inline_not_found_body,
+    can_inline_on_error,
     find_disjoint_fusable_404_mws,
 };
 use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_full};
@@ -2906,7 +2907,23 @@ pub(super) fn emit_fetch_function(
             out.push_str(&format!("    {rid_stmt}\n"));
         }
 
-        // Precompute global-header 404 expression for async custom guard fallthrough
+        // Round 75: Base 404 response (default text or Zero-Context custom app.notFound)
+        let base_nf_res = if let Some(custom_nf) = can_inline_not_found_body(app, jsx_ctx) {
+            custom_nf
+        } else {
+            InlineResponse {
+                kind: InlineKind::Text,
+                body_expr: "\"404 Not Found\"".to_string(),
+                status: 404,
+                extra_headers: Vec::new(),
+                preamble: Vec::new(),
+                steps: Vec::new(),
+                has_user_call: false,
+                is_async: false,
+            }
+        };
+
+        // Precompute global-header 404 return statement for async custom guard fallthrough
         let global_hdr_mws_for_404: Vec<StaticHeaderMw> = parsed_entries
             .iter()
             .filter(|(p, m)| {
@@ -2920,12 +2937,13 @@ pub(super) fn emit_fetch_function(
                 ..Default::default()
             })
             .collect();
-        let global_404_resp_expr = if global_hdr_mws_for_404.is_empty() {
-            "new Response(\"404 Not Found\", __NOT_FOUND_404)".to_string()
+        let global_404_ret_stmt = if app.not_found.is_none() && global_hdr_mws_for_404.is_empty() {
+            "return new Response(\"404 Not Found\", __NOT_FOUND_404);".to_string()
         } else {
-            let h = fuse_static_mws_headers(&global_hdr_mws_for_404, Some("text/plain; charset=UTF-8"));
-            let hdr = header_pool.intern(404, h);
-            format!("new Response(\"404 Not Found\", {hdr})")
+            build_inlined_return_stmt(&base_nf_res, &global_hdr_mws_for_404, false, header_pool)
+                .unwrap_or_else(|| {
+                    "return new Response(\"404 Not Found\", __NOT_FOUND_404);".to_string()
+                })
         };
 
         let mut emitted_unconditional_404 = false;
@@ -3126,7 +3144,7 @@ pub(super) fn emit_fetch_function(
                 let sync_block = sync_guards.join(" ");
                 let async_block = async_guards.join(" ");
                 let async_ret = format!(
-                    "return (async () => {{ try {{ {async_block} return {global_404_resp_expr}; }} catch (err) {{ {async_catch} }} }})();"
+                    "return (async () => {{ try {{ {async_block} {global_404_ret_stmt} }} catch (err) {{ {async_catch} }} }})();"
                 );
                 let combined = if sync_block.is_empty() {
                     async_ret
@@ -3137,7 +3155,7 @@ pub(super) fn emit_fetch_function(
                     if sync_block.is_empty() {
                         out.push_str(&format!("    {combined}\n"));
                     } else {
-                        out.push_str(&format!("    {sync_block}\n    return (async () => {{ try {{ {async_block} return {global_404_resp_expr}; }} catch (err) {{ {async_catch} }} }})();\n"));
+                        out.push_str(&format!("    {sync_block}\n    return (async () => {{ try {{ {async_block} {global_404_ret_stmt} }} catch (err) {{ {async_catch} }} }})();\n"));
                     }
                     emitted_unconditional_404 = true;
                 } else if let Some(prefix) = mw_path.strip_suffix("/*") {
@@ -3219,18 +3237,8 @@ pub(super) fn emit_fetch_function(
                 cors: Some(cm),
                 ..Default::default()
             });
-            let nf_res = InlineResponse {
-                kind: InlineKind::Text,
-                body_expr: "\"404 Not Found\"".to_string(),
-                status: 404,
-                extra_headers: Vec::new(),
-                preamble: Vec::new(),
-                steps: Vec::new(),
-                has_user_call: false,
-                is_async: false,
-            };
             if let Some(cors_nf_stmt) =
-                build_inlined_return_stmt(&nf_res, &nf_mws, false, header_pool)
+                build_inlined_return_stmt(&base_nf_res, &nf_mws, false, header_pool)
             {
                 if cors_path == "*" || cors_path == "/*" {
                     out.push_str(&format!("    {cors_nf_stmt}\n"));
@@ -3251,24 +3259,32 @@ pub(super) fn emit_fetch_function(
         if !emitted_unconditional_404 {
             if let Some((rid_path, rid_stmt, rid_hdr)) = scoped_req_id {
                 if let Some(hdr_key) = rid_hdr {
-                    let mut headers = fuse_static_mws_headers(
-                        &global_hdr_mws_for_404,
-                        Some("text/plain; charset=UTF-8"),
-                    );
-                    headers.remove(&hdr_key);
-                    let base_hdr = header_pool.intern(404, headers);
-                    let body_blk = format!(
-                        "{{ {rid_stmt} const __r = new Response(\"404 Not Found\", {base_hdr}); __r.headers.set({hdr_key:?}, __pyris_req_id); return __r; }}"
-                    );
-                    if let Some(prefix) = rid_path.strip_suffix("/*") {
-                        let prefix_slash = format!("{prefix}/");
-                        out.push_str(&format!(
-                            "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {body_blk}\n"
-                        ));
-                    } else {
-                        out.push_str(&format!(
-                            "    if (pathname === {rid_path:?}) {body_blk}\n"
-                        ));
+                    let mut scoped_mws = global_hdr_mws_for_404;
+                    scoped_mws.push(StaticHeaderMw {
+                        request_ids: vec![RequestIdMw {
+                            limit_length: 0,
+                            header_name: Some(hdr_key),
+                        }],
+                        ..Default::default()
+                    });
+                    if let Some(ret) =
+                        build_inlined_return_stmt(&base_nf_res, &scoped_mws, false, header_pool)
+                    {
+                        let inner = ret
+                            .strip_prefix("{ ")
+                            .and_then(|s| s.strip_suffix(" }"))
+                            .unwrap_or(&ret);
+                        let body_blk = format!("{{ {rid_stmt} {inner} }}");
+                        if let Some(prefix) = rid_path.strip_suffix("/*") {
+                            let prefix_slash = format!("{prefix}/");
+                            out.push_str(&format!(
+                                "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {body_blk}\n"
+                            ));
+                        } else {
+                            out.push_str(&format!(
+                                "    if (pathname === {rid_path:?}) {body_blk}\n"
+                            ));
+                        }
                     }
                 }
             }
@@ -3283,64 +3299,77 @@ pub(super) fn emit_fetch_function(
             .iter()
             .filter(|(_, m)| !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty())
             .all(|(p, _)| *p == "*" || *p == "/*");
+        let make_bare_404_ret = |hp: &mut FusedHeaderPool| -> String {
+            if app.not_found.is_none() {
+                "return new Response(\"404 Not Found\", __NOT_FOUND_404);".to_string()
+            } else {
+                build_inlined_return_stmt(&base_nf_res, &[], false, hp).unwrap_or_else(|| {
+                    "return new Response(\"404 Not Found\", __NOT_FOUND_404);".to_string()
+                })
+            }
+        };
 
         if emitted_unconditional_404 {
             // Already emitted global CORS 404 response
         } else if let Some((_, rid_hdr)) = global_req_id {
-            let owned_hdr_mws: Vec<StaticHeaderMw> = parsed_entries
+            let mut owned_hdr_mws: Vec<StaticHeaderMw> = parsed_entries
                 .into_iter()
                 .filter(|(_, m)| !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty())
                 .map(|(_, m)| m)
                 .collect();
-            let mut headers = fuse_static_mws_headers(&owned_hdr_mws, Some("text/plain; charset=UTF-8"));
             if let Some(hdr_key) = rid_hdr {
-                headers.remove(&hdr_key);
-                let base_hdr = header_pool.intern(404, headers);
-                out.push_str(&format!(
-                    "    {{ const __r = new Response(\"404 Not Found\", {base_hdr}); __r.headers.set({hdr_key:?}, __pyris_req_id); return __r; }}\n"
-                ));
+                owned_hdr_mws.push(StaticHeaderMw {
+                    request_ids: vec![RequestIdMw {
+                        limit_length: 0,
+                        header_name: Some(hdr_key),
+                    }],
+                    ..Default::default()
+                });
+                if let Some(ret) =
+                    build_inlined_return_stmt(&base_nf_res, &owned_hdr_mws, false, header_pool)
+                {
+                    out.push_str(&format!("    {ret}\n"));
+                }
             } else if owned_hdr_mws.is_empty() {
-                out.push_str("    return new Response(\"404 Not Found\", __NOT_FOUND_404);\n");
-            } else {
-                let hdr = header_pool.intern(404, headers);
-                out.push_str(&format!(
-                    "    return new Response(\"404 Not Found\", {hdr});\n"
-                ));
+                let bare = make_bare_404_ret(header_pool);
+                out.push_str(&format!("    {bare}\n"));
+            } else if let Some(ret) =
+                build_inlined_return_stmt(&base_nf_res, &owned_hdr_mws, false, header_pool)
+            {
+                out.push_str(&format!("    {ret}\n"));
             }
         } else if header_only_mws.is_empty() {
-            out.push_str("    return new Response(\"404 Not Found\", __NOT_FOUND_404);\n");
+            let bare = make_bare_404_ret(header_pool);
+            out.push_str(&format!("    {bare}\n"));
         } else {
             let owned_hdr_mws: Vec<StaticHeaderMw> = parsed_entries
                 .into_iter()
                 .filter(|(_, m)| !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty())
                 .map(|(_, m)| m)
                 .collect();
-            let headers = fuse_static_mws_headers(&owned_hdr_mws, Some("text/plain; charset=UTF-8"));
-            let hdr = header_pool.intern(404, headers);
+            let ret = build_inlined_return_stmt(&base_nf_res, &owned_hdr_mws, false, header_pool)
+                .unwrap_or_else(|| make_bare_404_ret(header_pool));
             if all_hdr_global {
-                out.push_str(&format!(
-                    "    return new Response(\"404 Not Found\", {hdr});\n"
-                ));
+                out.push_str(&format!("    {ret}\n"));
             } else {
                 for mw in &sorted_mws {
                     if mw.path.raw == "*" || mw.path.raw == "/*" {
-                        out.push_str(&format!(
-                            "    return new Response(\"404 Not Found\", {hdr});\n"
-                        ));
+                        out.push_str(&format!("    {ret}\n"));
                         break;
                     } else if let Some(prefix) = mw.path.raw.strip_suffix("/*") {
                         let prefix_slash = format!("{prefix}/");
                         out.push_str(&format!(
-                            "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) return new Response(\"404 Not Found\", {hdr});\n"
+                            "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {ret}\n"
                         ));
                     } else {
                         out.push_str(&format!(
-                            "    if (pathname === {:?}) return new Response(\"404 Not Found\", {hdr});\n",
+                            "    if (pathname === {:?}) {ret}\n",
                             mw.path.raw
                         ));
                     }
                 }
-                out.push_str("    return new Response(\"404 Not Found\", __NOT_FOUND_404);\n");
+                let bare = make_bare_404_ret(header_pool);
+                out.push_str(&format!("    {bare}\n"));
             }
         }
     } else {

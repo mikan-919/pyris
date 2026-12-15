@@ -3648,4 +3648,78 @@ export default app;
             out_m.code
         );
     }
+
+    #[test]
+    fn round75_zero_context_custom_not_found_with_middlewares() {
+        // 1. Custom JSON app.notFound + secureHeaders + cors + scoped guard fuses 100% Zero-Context
+        //    and tree-shakes __PyrisContext / __pyris_not_found / __pyris_compose entirely.
+        let src_full = r#"
+import { Hono } from "hono";
+import { secureHeaders } from "hono/secure-headers";
+import { cors } from "hono/cors";
+const app = new Hono();
+app.use("*", secureHeaders());
+app.use("/api/*", cors({ origin: "https://example.com" }));
+app.use("/admin/*", async (c, next) => {
+  if (c.req.header("x-admin") !== "secret") return c.text("Forbidden", 403);
+  await next();
+});
+app.get("/api/ping", (c) => c.json({ ok: true }));
+app.notFound((c) => c.json({ error: "not_found", path: c.req.path }, 404));
+export default app;
+"#;
+        let out_f = compile_source(src_full, "r75_full.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out_f.code.contains("class __PyrisContext")
+                && !out_f.code.contains("__pyris_not_found")
+                && !out_f.code.contains("__pyris_compose")
+                && out_f.code.contains("\"{\\\"error\\\":\\\"not_found\\\",\\\"path\\\":\"")
+                && out_f.code.contains("access-control-allow-origin"),
+            "expected custom app.notFound + middlewares to fuse 100% Zero-Context:\n{}",
+            out_f.code
+        );
+
+        // 2. Custom JSON app.notFound + global requestId fuses 100% Zero-Context with dynamic header.
+        let src_rid = r#"
+import { Hono } from "hono";
+import { requestId } from "hono/request-id";
+const app = new Hono();
+app.use("*", requestId());
+app.get("/", (c) => c.text("ok"));
+app.notFound((c) => c.json({ error: "missing", path: c.req.path }, 404));
+export default app;
+"#;
+        let out_r = compile_source(src_rid, "r75_rid.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out_r.code.contains("class __PyrisContext")
+                && !out_r.code.contains("__pyris_not_found")
+                && out_r.code.contains("__r.headers.set(\"x-request-id\", __pyris_req_id)")
+                && out_r.code.contains("\"{\\\"error\\\":\\\"missing\\\",\\\"path\\\":\""),
+            "expected custom app.notFound + requestId to fuse 100% Zero-Context:\n{}",
+            out_r.code
+        );
+
+        // 3. When a non-inlined route still forces __PyrisContext, custom app.notFound fuses on 404
+        //    while retaining Context methods (e.g., json) needed by custom app.onError.
+        let src_mixed = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("*", async (c, next) => {
+  await next();
+  c.header("x-powered-by", "Pyris");
+});
+app.get("/boom", () => { throw new Error("kaboom"); });
+app.notFound((c) => c.json({ error: "not_found", path: c.req.path }, 404));
+app.onError((err, c) => c.json({ error: err.message }, 500));
+export default app;
+"#;
+        let out_m = compile_source(src_mixed, "r75_mixed.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out_m.code.contains("class __PyrisContext")
+                && out_m.code.contains("json(data, status, headers)")
+                && out_m.code.contains("\"{\\\"error\\\":\\\"not_found\\\",\\\"path\\\":\""),
+            "expected mixed app to fuse 404 and keep Context.json for onError:\n{}",
+            out_m.code
+        );
+    }
 }

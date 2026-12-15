@@ -29,7 +29,7 @@ use crate::path::PathSegment;
 use crate::trie::match_inline_char_class;
 
 use analysis::{
-    analyze_runtime_features, can_inline_not_found, can_inline_on_error, compute_jsx_prune_plan,
+    analyze_runtime_features, can_inline_on_error, compute_jsx_prune_plan,
     find_inlined_only_handlers,
 };
 use dispatch::emit_fetch_function;
@@ -273,7 +273,7 @@ pub fn generate_esm(app: &AppIR) -> String {
             || features.needs_compose
             || features.needs_compose2
             || features.ctx_not_found
-            || (app.not_found.is_some() && can_inline_not_found(app, &jsx_ctx).is_none());
+            || fetch_buf.contains("__pyris_not_found");
         if needs_nf_fn {
             if let Some(nf) = &app.not_found {
                 out.push_str(&format!(
