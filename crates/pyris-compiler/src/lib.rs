@@ -4240,4 +4240,55 @@ export default app;
             out_bail.code
         );
     }
+
+    #[test]
+    fn round84_zero_context_method_not_allowed_fusion() {
+        // 1. Static-only routes: prunes `hono/method-not-allowed`, eliminates `__PyrisContext`,
+        //    zero overhead on 200 OK routes, and emits O(1) switch + pre-built 405 Allow headers on 404.
+        let src = r#"
+import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+import { methodNotAllowed } from "hono/method-not-allowed";
+
+const app = new Hono();
+app.use("*", poweredBy());
+app.use("*", methodNotAllowed({ app }));
+app.get("/users", (c) => c.text("list"));
+app.post("/users", (c) => c.text("created", 201));
+app.delete("/items", (c) => c.text("deleted"));
+
+export default app;
+"#;
+        let out = compile_source(src, "r84.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("hono/method-not-allowed")
+                && !out.code.contains("hono/powered-by")
+                && !out.code.contains("__PyrisContext")
+                && out.code.contains("\"allow\": \"GET, HEAD, POST\"")
+                && out.code.contains("\"allow\": \"DELETE\"")
+                && out.code.contains("\"x-powered-by\": \"Hono\"")
+                && out.code.contains("status: 405")
+                && out.code.contains("return new Response(\"Method Not Allowed\", __HDR_"),
+            "expected Zero-Context hono/method-not-allowed fusion, prebuilt 405 Allow headers, and import pruning:\n{}",
+            out.code
+        );
+
+        // 2. Custom onMethodNotAllowed callback bails out safely to runtime middleware
+        let src_bail = r#"
+import { Hono } from "hono";
+import { methodNotAllowed } from "hono/method-not-allowed";
+
+const app = new Hono();
+app.use("*", methodNotAllowed({ app, onMethodNotAllowed: (c) => c.text("nope", 405) }));
+app.get("/a", (c) => c.text("ok"));
+
+export default app;
+"#;
+        let out_bail = compile_source(src_bail, "r84_bail.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out_bail.code.contains("hono/method-not-allowed"),
+            "expected custom onMethodNotAllowed to bail out cleanly:\n{}",
+            out_bail.code
+        );
+    }
 }

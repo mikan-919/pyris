@@ -229,6 +229,74 @@ pub(super) fn is_simple_static_mw_path(p: &str) -> bool {
     !check.contains('*') && !check.contains(':') && !check.contains('?')
 }
 
+fn parsed_path_to_js_regex(path: &crate::path::ParsedPath) -> Option<String> {
+    use crate::path::PathSegment;
+    if path.segments.is_empty() {
+        return Some("^\\/$".to_string());
+    }
+    let mut re = String::from("^");
+    let total = path.segments.len();
+    for (idx, seg) in path.segments.iter().enumerate() {
+        match seg {
+            PathSegment::Static(s) => {
+                re.push_str("\\/");
+                for ch in s.chars() {
+                    if matches!(
+                        ch,
+                        '\\' | '^' | '$' | '.' | '|' | '?' | '*' | '+' | '(' | ')' | '[' | ']' | '{' | '}' | '/'
+                    ) {
+                        re.push('\\');
+                    }
+                    re.push(ch);
+                }
+            }
+            PathSegment::Param {
+                regex: Some(custom_re),
+                optional: false,
+                ..
+            } => {
+                if custom_re.contains('/') || custom_re.contains('\n') || custom_re.contains('\r') {
+                    return None;
+                }
+                re.push_str("\\/(?:");
+                re.push_str(custom_re);
+                re.push(')');
+            }
+            PathSegment::Param {
+                regex: None,
+                optional: false,
+                ..
+            } => {
+                re.push_str("\\/[^\\/]+");
+            }
+            PathSegment::Wildcard if idx + 1 == total => {
+                re.push_str("(?:\\/.*)?");
+            }
+            _ => return None,
+        }
+    }
+    if path.has_trailing_slash {
+        re.push_str("\\/");
+    }
+    re.push('$');
+    Some(re)
+}
+
+pub(super) fn can_aot_method_not_allowed(app: &AppIR) -> bool {
+    if !app.dynamic_stmts.is_empty()
+        || app.not_found.is_some()
+        || app.on_error.is_some()
+        || !app.pending_route_imports.is_empty()
+    {
+        return false;
+    }
+    app.routes.iter().all(|r| {
+        matches!(r.method, HttpMethod::All | HttpMethod::Head)
+            || r.path.is_static()
+            || parsed_path_to_js_regex(&r.path).is_some()
+    })
+}
+
 fn mw_path_covers(outer: &str, inner: &str) -> bool {
     if outer == "*" || outer == "/*" || outer == inner {
         return true;
@@ -271,6 +339,7 @@ fn is_pure_static_header_mw(m: &StaticHeaderMw) -> bool {
         && m.jwt_auths.is_empty()
         && m.pretty_jsons.is_empty()
         && m.language_detectors.is_empty()
+        && !m.has_method_not_allowed
         && m.custom_steps.is_empty()
 }
 
@@ -1300,6 +1369,10 @@ pub(super) fn try_inline_chain(
     if total_language_detectors > 1 {
         return None;
     }
+    let total_method_not_alloweds = static_mws.iter().filter(|m| m.has_method_not_allowed).count();
+    if total_method_not_alloweds > 1 {
+        return None;
+    }
     let mw_is_async = |m: &StaticHeaderMw| {
         !m.z_validators.is_empty()
             || m.custom_steps_is_async
@@ -1383,6 +1456,15 @@ pub(super) fn try_inline_chain(
         || inlined.steps.iter().any(|st| {
             matches!(st, InlinedStep::EarlyReturn(er) if er.res.status == 404)
         }))
+    {
+        return None;
+    }
+    if total_method_not_alloweds > 0
+        && (inlined.status == 404
+            || matches!(inlined.kind, InlineKind::Throw)
+            || inlined.steps.iter().any(|st| {
+                matches!(st, InlinedStep::EarlyReturn(er) if er.res.status == 404)
+            }))
     {
         return None;
     }
@@ -4488,6 +4570,171 @@ pub(super) fn emit_fetch_function(
                         } else {
                             out.push_str(&format!(
                                 "    if (pathname === {mw_path:?}) {{ {guard} }}\n"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !emitted_unconditional_404 && base_nf_res.status == 404 {
+            if let Some((mna_idx, mna_path)) = parsed_entries
+                .iter()
+                .enumerate()
+                .find(|(_, (_, m))| m.has_method_not_allowed)
+                .map(|(i, (p, _))| (i, *p))
+            {
+                let outer_mws: Vec<StaticHeaderMw> = parsed_entries[..mna_idx]
+                    .iter()
+                    .filter(|(op, om)| {
+                        mw_path_covers(op, mna_path)
+                            && (!om.pre.is_empty()
+                                || !om.post.is_empty()
+                                || !om.post_delete.is_empty()
+                                || om.cors.is_some()
+                                || !om.request_ids.is_empty())
+                    })
+                    .map(|(_, om)| StaticHeaderMw {
+                        pre: om.pre.clone(),
+                        post: om.post.clone(),
+                        post_delete: om.post_delete.clone(),
+                        cors: om.cors.clone(),
+                        request_ids: om
+                            .request_ids
+                            .iter()
+                            .map(|r| RequestIdMw {
+                                limit_length: r.limit_length,
+                                header_name: r.header_name.clone(),
+                            })
+                            .collect(),
+                        ..Default::default()
+                    })
+                    .collect();
+                let mut methods_by_path: Vec<(&str, &crate::path::ParsedPath, Vec<&str>)> =
+                    Vec::new();
+                for r in &app.routes {
+                    if matches!(r.method, HttpMethod::All | HttpMethod::Head) {
+                        continue;
+                    }
+                    let m_str = r.method.as_str();
+                    if let Some((_, _, list)) =
+                        methods_by_path.iter_mut().find(|(p, _, _)| *p == r.path.raw)
+                    {
+                        if !list.contains(&m_str) {
+                            list.push(m_str);
+                        }
+                        if r.method == HttpMethod::Get && !list.contains(&"HEAD") {
+                            list.push("HEAD");
+                        }
+                    } else {
+                        let mut list = vec![m_str];
+                        if r.method == HttpMethod::Get {
+                            list.push("HEAD");
+                        }
+                        methods_by_path.push((r.path.raw.as_str(), &r.path, list));
+                    }
+                }
+                if !methods_by_path.is_empty() {
+                    let mut mna_block = String::new();
+                    if methods_by_path.iter().all(|(_, pp, _)| pp.is_static()) {
+                        let mut cases = Vec::new();
+                        for (p_raw, _, list) in &methods_by_path {
+                            let allow = list.join(", ");
+                            let res_405 = InlineResponse {
+                                status: 405,
+                                body_expr: "\"Method Not Allowed\"".to_string(),
+                                kind: InlineKind::Text,
+                                extra_headers: vec![("Allow".to_string(), allow)],
+                                is_async: false,
+                                has_user_call: false,
+                                steps: Vec::new(),
+                                preamble: Vec::new(),
+                            };
+                            if let Some(stmt) = build_inlined_return_stmt(
+                                &res_405,
+                                &outer_mws,
+                                false,
+                                header_pool,
+                                None,
+                            ) {
+                                cases.push(format!("case {p_raw:?}: {stmt}"));
+                            }
+                        }
+                        if !cases.is_empty() {
+                            mna_block.push_str(&format!(
+                                "switch (pathname) {{ {} }}",
+                                cases.join(" ")
+                            ));
+                        }
+                    } else {
+                        let mut static_cases = Vec::new();
+                        let mut dyn_checks = Vec::new();
+                        for (p_raw, pp, list) in &methods_by_path {
+                            let adds = list
+                                .iter()
+                                .map(|m| format!("__mna.add({m:?});"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            if pp.is_static() {
+                                static_cases.push(format!("case {p_raw:?}: {adds} break;"));
+                            } else if let Some(re) = parsed_path_to_js_regex(pp) {
+                                dyn_checks.push(format!("if (/{re}/.test(pathname)) {{ {adds} }}"));
+                            }
+                        }
+                        let base_405 = InlineResponse {
+                            status: 405,
+                            body_expr: "\"Method Not Allowed\"".to_string(),
+                            kind: InlineKind::Text,
+                            extra_headers: Vec::new(),
+                            is_async: false,
+                            has_user_call: false,
+                            steps: Vec::new(),
+                            preamble: Vec::new(),
+                        };
+                        if let Some(base_stmt) = build_inlined_return_stmt(
+                            &base_405,
+                            &outer_mws,
+                            false,
+                            header_pool,
+                            None,
+                        ) {
+                            let set_allow_stmt = if let Some(head) =
+                                base_stmt.strip_suffix("return __r; }")
+                            {
+                                format!("{head}__r.headers.set(\"allow\", [...__mna].join(\", \")); return __r; }}")
+                            } else if let Some(inner) = base_stmt
+                                .strip_prefix("return ")
+                                .and_then(|s| s.strip_suffix(';'))
+                            {
+                                format!("{{ const __r = {inner}; __r.headers.set(\"allow\", [...__mna].join(\", \")); return __r; }}")
+                            } else {
+                                base_stmt
+                            };
+                            let mut parts = vec!["const __mna = new Set();".to_string()];
+                            if !static_cases.is_empty() {
+                                parts.push(format!(
+                                    "switch (pathname) {{ {} }}",
+                                    static_cases.join(" ")
+                                ));
+                            }
+                            parts.extend(dyn_checks);
+                            parts.push(format!(
+                                "if (__mna.size > 0 && !__mna.has(method)) {set_allow_stmt}"
+                            ));
+                            mna_block.push_str(&parts.join(" "));
+                        }
+                    }
+                    if !mna_block.is_empty() {
+                        if mna_path == "*" || mna_path == "/*" {
+                            out.push_str(&format!("    {mna_block}\n"));
+                        } else if let Some(prefix) = mna_path.strip_suffix("/*") {
+                            let prefix_slash = format!("{prefix}/");
+                            out.push_str(&format!(
+                                "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {{ {mna_block} }}\n"
+                            ));
+                        } else {
+                            out.push_str(&format!(
+                                "    if (pathname === {mna_path:?}) {{ {mna_block} }}\n"
                             ));
                         }
                     }

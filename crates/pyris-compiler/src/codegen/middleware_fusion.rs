@@ -232,6 +232,7 @@ pub(super) struct StaticHeaderMw {
     pub(super) jwt_auths: Vec<JwtAuthGuard>,
     pub(super) pretty_jsons: Vec<PrettyJsonMw>,
     pub(super) language_detectors: Vec<LanguageDetectorMw>,
+    pub(super) has_method_not_allowed: bool,
     pub(super) custom_steps: Vec<CustomMwStep>,
     pub(super) custom_steps_has_user_call: bool,
     pub(super) custom_steps_is_async: bool,
@@ -267,6 +268,8 @@ pub(super) struct OfficialMwBindings {
     jwt: HashSet<String>,
     pretty_json: HashSet<String>,
     language_detector: HashSet<String>,
+    method_not_allowed: HashSet<String>,
+    app_name: String,
     pub(super) cookie_get: HashSet<String>,
     pub(super) cookie_set: HashSet<String>,
     pub(super) cookie_delete: HashSet<String>,
@@ -357,6 +360,7 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/jwt"
             | "hono/pretty-json"
             | "hono/language"
+            | "hono/method-not-allowed"
             | "hono/validator"
             | "@hono/zod-validator"
     ) {
@@ -436,7 +440,10 @@ fn parse_static_csp_object(obj: &oxc_ast::ast::ObjectExpression<'_>) -> Option<S
 pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
     use oxc_ast::ast::{ImportDeclarationSpecifier, ModuleExportName, Statement};
 
-    let mut out = OfficialMwBindings::default();
+    let mut out = OfficialMwBindings {
+        app_name: app.app_name.clone(),
+        ..Default::default()
+    };
     for import_stmt in &app.passthrough_imports {
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, import_stmt, SourceType::mjs()).parse();
@@ -538,6 +545,14 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                     out.pretty_json.insert(local);
                 } else if src == "hono/language" && imported == "languageDetector" {
                     out.language_detector.insert(local);
+                } else if src == "hono/method-not-allowed"
+                    && imported == "methodNotAllowed"
+                    && app.dynamic_stmts.is_empty()
+                    && app.not_found.is_none()
+                    && app.on_error.is_none()
+                    && app.pending_route_imports.is_empty()
+                {
+                    out.method_not_allowed.insert(local);
                 } else if src == "hono/csrf"
                     && imported == "csrf"
                     && app.on_error.is_none()
@@ -617,6 +632,7 @@ pub(super) fn extract_static_header_middleware(
                         jwt_auths: Vec::new(),
                         pretty_jsons: Vec::new(),
                         language_detectors: Vec::new(),
+                        has_method_not_allowed: false,
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -679,6 +695,7 @@ pub(super) fn extract_static_header_middleware(
                         jwt_auths: Vec::new(),
                         pretty_jsons: Vec::new(),
                         language_detectors: Vec::new(),
+                        has_method_not_allowed: false,
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -845,6 +862,7 @@ pub(super) fn extract_static_header_middleware(
                         jwt_auths: Vec::new(),
                         pretty_jsons: Vec::new(),
                         language_detectors: Vec::new(),
+                        has_method_not_allowed: false,
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1087,6 +1105,7 @@ pub(super) fn extract_static_header_middleware(
                         jwt_auths: Vec::new(),
                         pretty_jsons: Vec::new(),
                         language_detectors: Vec::new(),
+                        has_method_not_allowed: false,
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1171,6 +1190,7 @@ pub(super) fn extract_static_header_middleware(
                         jwt_auths: Vec::new(),
                         pretty_jsons: Vec::new(),
                         language_detectors: Vec::new(),
+                        has_method_not_allowed: false,
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -2157,6 +2177,44 @@ pub(super) fn extract_static_header_middleware(
                         ignore_case,
                         cache_cookie,
                     }],
+                    ..Default::default()
+                });
+            }
+            if official.method_not_allowed.contains(name) {
+                if call.arguments.len() != 1 {
+                    return None;
+                }
+                let Expression::ObjectExpression(obj) = call.arguments[0].as_expression()? else {
+                    return None;
+                };
+                let mut seen_app = false;
+                for prop in &obj.properties {
+                    let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                        return None;
+                    };
+                    let key = match &p.key {
+                        PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                        PropertyKey::StringLiteral(s) => s.value.as_str()?,
+                        _ => return None,
+                    };
+                    match key {
+                        "app" => {
+                            let Expression::Identifier(id) = &p.value else {
+                                return None;
+                            };
+                            if id.name.as_str() != official.app_name {
+                                return None;
+                            }
+                            seen_app = true;
+                        }
+                        _ => return None,
+                    }
+                }
+                if !seen_app {
+                    return None;
+                }
+                return Some(StaticHeaderMw {
+                    has_method_not_allowed: true,
                     ..Default::default()
                 });
             }
