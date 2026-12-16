@@ -4176,4 +4176,68 @@ export default app;
             out_bail.code
         );
     }
+
+    #[test]
+    fn round83_zero_context_language_detector_fusion() {
+        // 1. languageDetector() with default cookie caching + caches: false + path order:
+        //    prunes `hono/language`, eliminates `__PyrisContext`, emits `__pyris_detect_lang`,
+        //    promotes `c.get("language")` / `c.var.language` to `__pyris_lang` (known string -> fast JSON),
+        //    and appends pre-serialized Set-Cookie only when detected.
+        let src = r#"
+import { Hono } from "hono";
+import { languageDetector } from "hono/language";
+
+const app = new Hono();
+app.use("/i18n/*", languageDetector({
+  supportedLanguages: ["en", "ja", "en-US"],
+  fallbackLanguage: "en",
+}));
+app.use("/nocache/*", languageDetector({
+  supportedLanguages: ["en", "fr"],
+  fallbackLanguage: "en",
+  order: ["path", "querystring", "header"],
+  lookupFromPathIndex: 1,
+  caches: false,
+}));
+app.get("/i18n/hello", (c) => c.json({ lang: c.get("language") }));
+app.get("/nocache/:lang/hi", (c) => c.json({ lang: c.var.language }));
+
+export default app;
+"#;
+        let out = compile_source(src, "r83.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("hono/language")
+                && !out.code.contains("__PyrisContext")
+                && out.code.contains("function __pyris_detect_lang(")
+                && out.code.contains("const __pyris_lang_d = __pyris_detect_lang(")
+                && out.code.contains("const __pyris_lang = __pyris_lang_d || \"en\";")
+                && out.code.contains("Max-Age=31536000; Path=/; HttpOnly; Secure; SameSite=Strict")
+                && out.code.contains("__r.headers.append(\"set-cookie\","),
+            "expected Zero-Context hono/language fusion, language promotion, Set-Cookie caching, and import pruning:\n{}",
+            out.code
+        );
+
+        // 2. Unsupported convertDetectedLanguage callback bails out safely to runtime hono/language
+        let src_bail = r#"
+import { Hono } from "hono";
+import { languageDetector } from "hono/language";
+
+const app = new Hono();
+app.use("/dyn/*", languageDetector({
+  supportedLanguages: ["en", "ja"],
+  fallbackLanguage: "en",
+  convertDetectedLanguage: (l) => l.slice(0, 2),
+}));
+app.get("/dyn/hi", (c) => c.json({ lang: c.get("language") }));
+
+export default app;
+"#;
+        let out_bail = compile_source(src_bail, "r83_bail.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out_bail.code.contains("hono/language")
+                && !out_bail.code.contains("function __pyris_detect_lang("),
+            "expected convertDetectedLanguage languageDetector() to bail out cleanly:\n{}",
+            out_bail.code
+        );
+    }
 }

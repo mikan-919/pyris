@@ -14,10 +14,10 @@ use super::analysis::{
 };
 use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_full};
 use super::middleware_fusion::{
-    CompressMw, CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, EtagMw, JwtAuthGuard, LoggerMw,
-    OfficialMwBindings, PrettyJsonMw, RequestIdMw, StaticHeaderMw, TimingMw, TrailingSlashKind,
-    TrailingSlashMw, collect_official_mw_bindings, extract_static_header_middleware,
-    fuse_static_mws_headers, sha1_hex,
+    CompressMw, CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, EtagMw, JwtAuthGuard,
+    LanguageDetectorMw, LoggerMw, OfficialMwBindings, PrettyJsonMw, RequestIdMw, StaticHeaderMw,
+    TimingMw, TrailingSlashKind, TrailingSlashMw, collect_official_mw_bindings,
+    extract_static_header_middleware, fuse_static_mws_headers, sha1_hex,
 };
 
 fn append_vary_header(headers: &mut BTreeMap<String, String>, token: &str) {
@@ -270,6 +270,7 @@ fn is_pure_static_header_mw(m: &StaticHeaderMw) -> bool {
         && m.compresses.is_empty()
         && m.jwt_auths.is_empty()
         && m.pretty_jsons.is_empty()
+        && m.language_detectors.is_empty()
         && m.custom_steps.is_empty()
 }
 
@@ -288,11 +289,13 @@ fn is_options_noop_mw(m: &StaticHeaderMw) -> bool {
         && m.timings.is_empty()
         && m.compresses.is_empty()
         && m.jwt_auths.is_empty()
+        && m.language_detectors.iter().all(|ld| ld.cache_cookie.is_none())
         && m.custom_steps.is_empty()
         && (!m.csrf_guards.is_empty()
             || !m.trailing_slashes.is_empty()
             || !m.etags.is_empty()
-            || !m.pretty_jsons.is_empty())
+            || !m.pretty_jsons.is_empty()
+            || !m.language_detectors.is_empty())
 }
 
 fn emit_options_preflight_fast_path(
@@ -688,7 +691,109 @@ fn emit_chain_return(
     }
 }
 
+fn emit_language_detect_call(ld: &LanguageDetectorMw) -> String {
+    let sup_js = format!(
+        "[{}]",
+        ld.supported
+            .iter()
+            .map(|s| format!("{s:?}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let comp_js = if ld.ignore_case
+        && ld
+            .supported
+            .iter()
+            .any(|s| s.bytes().any(|b| b.is_ascii_uppercase()))
+    {
+        format!(
+            "[{}]",
+            ld.supported
+                .iter()
+                .map(|s| format!("{:?}", s.to_lowercase()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    } else {
+        "null".to_string()
+    };
+    format!(
+        "__pyris_detect_lang(request, __url, __q, pathname, {:?}, {sup_js}, {comp_js}, {}, {:?}, {:?}, {:?}, {})",
+        ld.order,
+        ld.ignore_case,
+        ld.lookup_query,
+        ld.lookup_cookie,
+        ld.lookup_header,
+        ld.lookup_path_index,
+    )
+}
+
+fn emit_language_detect_stmt(ld: &LanguageDetectorMw) -> String {
+    let call = emit_language_detect_call(ld);
+    if ld.cache_cookie.is_some() {
+        format!(
+            "const __pyris_lang_d = {call}; const __pyris_lang = __pyris_lang_d || {:?};",
+            ld.fallback
+        )
+    } else {
+        format!("const __pyris_lang = {call} || {:?};", ld.fallback)
+    }
+}
+
+fn format_lang_cookie_expr(prefix: &str, suffix: &str, needs_encode: bool, var: &str) -> String {
+    if needs_encode {
+        format!("{prefix:?} + encodeURIComponent({var}) + {suffix:?}")
+    } else {
+        format!("{prefix:?} + {var} + {suffix:?}")
+    }
+}
+
+fn wrap_return_with_lang_cookie(
+    stmt: String,
+    cookie: Option<&(String, String, bool)>,
+) -> String {
+    let Some((prefix, suffix, needs_encode)) = cookie else {
+        return stmt;
+    };
+    let val_expr = format_lang_cookie_expr(prefix, suffix, *needs_encode, "__pyris_lang_d");
+    let append_stmt = format!("if (__pyris_lang_d) __r.headers.append(\"set-cookie\", {val_expr});");
+    if let Some(head) = stmt.strip_suffix("return __r; }") {
+        return format!("{head}{append_stmt} return __r; }}");
+    }
+    if let Some(inner) = stmt.strip_prefix("return ").and_then(|s| s.strip_suffix(';')) {
+        return format!("{{ const __r = {inner}; {append_stmt} return __r; }}");
+    }
+    if let Some(idx) = stmt.rfind("return ") {
+        if let Some(expr) = stmt[idx + "return ".len()..].strip_suffix("; }") {
+            let head = &stmt[..idx];
+            return format!("{head}const __r = {expr}; {append_stmt} return __r; }}");
+        }
+    }
+    stmt
+}
+
 fn build_inlined_return_stmt(
+    res: &InlineResponse,
+    mws: &[StaticHeaderMw],
+    head_aware: bool,
+    header_pool: &mut FusedHeaderPool,
+    inlined_on_error: Option<&InlineResponse>,
+) -> Option<String> {
+    let stmt =
+        build_inlined_return_stmt_inner(res, mws, head_aware, header_pool, inlined_on_error)?;
+    if matches!(res.kind, InlineKind::Throw) {
+        return Some(stmt);
+    }
+    let dyn_lang_cookie = mws.iter().rev().find_map(|m| {
+        m.language_detectors
+            .iter()
+            .rev()
+            .find_map(|ld| ld.cache_cookie.as_ref())
+    });
+    Some(wrap_return_with_lang_cookie(stmt, dyn_lang_cookie))
+}
+
+fn build_inlined_return_stmt_inner(
     res: &InlineResponse,
     mws: &[StaticHeaderMw],
     head_aware: bool,
@@ -1097,6 +1202,10 @@ pub(super) fn try_inline_chain(
             request_id_count += 1;
             promoted_vars.push(("requestId".to_string(), "__pyris_req_id".to_string()));
         }
+        for _ in &mw.language_detectors {
+            promoted_vars.push(("language".to_string(), "__pyris_lang".to_string()));
+            known_string_vars.push("__pyris_lang".to_string());
+        }
         for (ji, _) in mw.jwt_auths.iter().enumerate() {
             let var_name = if mw.jwt_auths.len() == 1 {
                 format!("__pyris_jwt_{mw_idx}")
@@ -1186,6 +1295,11 @@ pub(super) fn try_inline_chain(
     {
         return None;
     }
+    let total_language_detectors: usize =
+        static_mws.iter().map(|m| m.language_detectors.len()).sum();
+    if total_language_detectors > 1 {
+        return None;
+    }
     let mw_is_async = |m: &StaticHeaderMw| {
         !m.z_validators.is_empty()
             || m.custom_steps_is_async
@@ -1273,9 +1387,11 @@ pub(super) fn try_inline_chain(
         return None;
     }
     if super::inliner::contains_throw(&inlined) {
-        let has_dyn_hdr_mw = static_mws
-            .iter()
-            .any(|m| m.cors.is_some() || !m.request_ids.is_empty());
+        let has_dyn_hdr_mw = static_mws.iter().any(|m| {
+            m.cors.is_some()
+                || !m.request_ids.is_empty()
+                || m.language_detectors.iter().any(|ld| ld.cache_cookie.is_some())
+        });
         let has_static_hdr_mw = static_mws.iter().any(|m| {
             !m.pre.is_empty()
                 || !m.post.is_empty()
@@ -2144,6 +2260,14 @@ fn emit_inlined_response_with_mws(
             };
             target.push(emit_request_id_stmt(rid));
         }
+        for ld in &mw.language_detectors {
+            let target = if entered_async {
+                &mut async_guards
+            } else {
+                &mut auth_guards
+            };
+            target.push(emit_language_detect_stmt(ld));
+        }
         let mw_prefix = format!("__pyris_m{mw_idx}_");
         let outer_refs: Vec<&StaticHeaderMw> = mws[..mw_idx].iter().collect();
         let (folded_setvars, alias_setvars) = compute_const_folded_setvars(&mw.custom_steps);
@@ -2833,7 +2957,11 @@ fn emit_inlined_response_with_mws(
             && inlined.preamble.is_empty()
             && flattened_stmts.is_none()
             && auth_guards.len() == et_split
-            && mws.iter().all(|m| m.cors.is_none() && m.request_ids.is_empty())
+            && mws.iter().all(|m| {
+                m.cors.is_none()
+                    && m.request_ids.is_empty()
+                    && m.language_detectors.iter().all(|ld| ld.cache_cookie.is_none())
+            })
             && (head_aware || matches!(known_method, Some("GET" | "HEAD" | "QUERY")))
         {
             let mut seen_extra = HashSet::with_capacity(effective_inlined.extra_headers.len());
@@ -2957,6 +3085,7 @@ fn emit_inlined_response_with_mws(
         let has_unsafe_outer = mws[..et_idx].iter().any(|outer| {
             outer.cors.is_some()
                 || !outer.request_ids.is_empty()
+                || outer.language_detectors.iter().any(|ld| ld.cache_cookie.is_some())
                 || outer.post.iter().any(|(k, _)| {
                     let low = k.to_ascii_lowercase();
                     match &et.retained_headers {
@@ -4546,7 +4675,37 @@ pub(super) fn emit_fetch_function(
             }
         };
 
-        if emitted_unconditional_404 {
+        let lang_cookie_entries: Vec<(String, LanguageDetectorMw)> = parsed_entries
+            .iter()
+            .flat_map(|(p, m)| {
+                m.language_detectors
+                    .iter()
+                    .filter(|ld| ld.cache_cookie.is_some())
+                    .map(move |ld| ((*p).to_string(), ld.clone()))
+            })
+            .collect();
+
+        if !lang_cookie_entries.is_empty() && !emitted_unconditional_404 && global_req_id.is_none() && header_only_mws.is_empty() {
+            out.push_str("    const __lr = new Response(\"404 Not Found\", __NOT_FOUND_404);\n");
+            for (lp, ld) in &lang_cookie_entries {
+                if let Some((prefix, suffix, needs_encode)) = &ld.cache_cookie {
+                    let call = emit_language_detect_call(ld);
+                    let val_expr = format_lang_cookie_expr(prefix, suffix, *needs_encode, "__ld");
+                    let body = format!("{{ const __ld = {call}; if (__ld) __lr.headers.append(\"set-cookie\", {val_expr}); }}");
+                    if lp == "*" || lp == "/*" {
+                        out.push_str(&format!("    {body}\n"));
+                    } else if let Some(pfx) = lp.strip_suffix("/*") {
+                        let pfx_slash = format!("{pfx}/");
+                        out.push_str(&format!(
+                            "    if (pathname === {pfx:?} || pathname.startsWith({pfx_slash:?})) {body}\n"
+                        ));
+                    } else {
+                        out.push_str(&format!("    if (pathname === {lp:?}) {body}\n"));
+                    }
+                }
+            }
+            out.push_str("    return __lr;\n");
+        } else if emitted_unconditional_404 {
             // Already emitted global CORS 404 response
         } else if let Some((_, rid_hdr)) = global_req_id {
             let mut owned_hdr_mws: Vec<StaticHeaderMw> = parsed_entries

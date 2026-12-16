@@ -75,6 +75,7 @@ pub(super) struct RuntimeFeatures {
     pub(super) needs_compress_helper: bool,
     pub(super) needs_jwt_helper: bool,
     pub(super) needs_pretty_json_helper: bool,
+    pub(super) needs_language_helper: bool,
     pub(super) needs_compose: bool,
     pub(super) needs_compose2: bool,
     pub(super) needs_single: bool,
@@ -138,6 +139,7 @@ impl RuntimeFeatures {
             needs_compress_helper: false,
         needs_jwt_helper: false,
         needs_pretty_json_helper: false,
+        needs_language_helper: false,
             needs_compose: true,
             needs_compose2: true,
             needs_single: true,
@@ -179,6 +181,9 @@ pub(super) fn can_fuse_404_middlewares(
                             && m.jwt_auths.is_empty()
                             && (m.etags.is_empty() || app.not_found.is_none())
                             && (m.pretty_jsons.is_empty() || app.not_found.is_none())
+                            && (m.language_detectors.is_empty()
+                                || (app.not_found.is_none()
+                                    && m.language_detectors.iter().all(|ld| ld.cache_cookie.is_none())))
                             && !m.custom_steps_has_user_call
                             && !m.custom_steps.iter().any(|s| matches!(s, CustomMwStep::Guard { .. }))
                     }) || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
@@ -216,6 +221,8 @@ pub(super) fn can_fuse_404_middlewares(
     let mut has_global_logger = false;
     let mut has_global_timing = false;
     let mut has_global_compress = false;
+    let mut has_lang_cookie = false;
+    let mut has_any_hdr_mw = false;
     let mut has_async_404 = false;
     let mut cors_paths: Vec<&str> = Vec::new();
     let mut scoped_rid_paths: Vec<&str> = Vec::new();
@@ -238,8 +245,17 @@ pub(super) fn can_fuse_404_middlewares(
                     || !m.hono_validators.is_empty()
                     || (!m.etags.is_empty() && app.not_found.is_some())
                     || (!m.pretty_jsons.is_empty() && app.not_found.is_some())
+                    || (!m.language_detectors.is_empty() && app.not_found.is_some())
+                    || (m.language_detectors.iter().any(|ld| ld.cache_cookie.is_some())
+                        && !super::dispatch::is_simple_static_mw_path(&mw.path.raw))
                 {
                     return false;
+                }
+                if !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty() {
+                    has_any_hdr_mw = true;
+                }
+                if m.language_detectors.iter().any(|ld| ld.cache_cookie.is_some()) {
+                    has_lang_cookie = true;
                 }
                 if m.cors.is_some() {
                     total_cors += 1;
@@ -323,6 +339,7 @@ pub(super) fn can_fuse_404_middlewares(
                         || !m.compresses.is_empty()
                         || !m.jwt_auths.is_empty()
                         || !m.pretty_jsons.is_empty()
+                        || !m.language_detectors.is_empty()
                         || !m.custom_steps.is_empty());
                 if !is_global && !is_scoped_only {
                     return false;
@@ -370,6 +387,9 @@ pub(super) fn can_fuse_404_middlewares(
     // or when a scoped logger overlaps another non-global middleware, cors, or requestId,
     // or when a global logger is preceded by a guard that could early-return before it.
     if (total_loggers > 0 || total_timings > 0 || total_compresses > 0) && has_async_404 {
+        return false;
+    }
+    if has_lang_cookie && (total_cors > 0 || total_request_ids > 0 || has_any_hdr_mw) {
         return false;
     }
     if (has_global_logger || has_global_timing || has_global_compress)
@@ -1265,6 +1285,7 @@ pub(super) fn analyze_runtime_features(
             needs_compress_helper: false,
         needs_jwt_helper: false,
         needs_pretty_json_helper: false,
+        needs_language_helper: false,
             needs_compose: false,
             needs_compose2: false,
             needs_single: false,
@@ -1412,6 +1433,7 @@ pub(super) fn analyze_runtime_features(
         needs_compress_helper: false,
         needs_jwt_helper: false,
         needs_pretty_json_helper: false,
+        needs_language_helper: false,
         needs_compose,
         needs_compose2,
         needs_single,

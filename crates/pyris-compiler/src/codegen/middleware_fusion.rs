@@ -195,6 +195,21 @@ pub(super) struct CorsMw {
     pub(super) max_age: Option<i64>,
 }
 
+#[derive(Clone)]
+pub(super) struct LanguageDetectorMw {
+    pub(super) supported: Vec<String>,
+    pub(super) fallback: String,
+    /// Compact order string: each char in 'q' (querystring), 'c' (cookie), 'h' (header), 'p' (path).
+    pub(super) order: String,
+    pub(super) lookup_query: String,
+    pub(super) lookup_cookie: String,
+    pub(super) lookup_header: String,
+    pub(super) lookup_path_index: u32,
+    pub(super) ignore_case: bool,
+    /// If Some((prefix, suffix, needs_encode)), appends Set-Cookie when a language is detected.
+    pub(super) cache_cookie: Option<(String, String, bool)>,
+}
+
 #[derive(Default)]
 pub(super) struct StaticHeaderMw {
     pub(super) pre: Vec<(String, String)>,
@@ -216,6 +231,7 @@ pub(super) struct StaticHeaderMw {
     pub(super) compresses: Vec<CompressMw>,
     pub(super) jwt_auths: Vec<JwtAuthGuard>,
     pub(super) pretty_jsons: Vec<PrettyJsonMw>,
+    pub(super) language_detectors: Vec<LanguageDetectorMw>,
     pub(super) custom_steps: Vec<CustomMwStep>,
     pub(super) custom_steps_has_user_call: bool,
     pub(super) custom_steps_is_async: bool,
@@ -250,6 +266,7 @@ pub(super) struct OfficialMwBindings {
     compress: HashSet<String>,
     jwt: HashSet<String>,
     pretty_json: HashSet<String>,
+    language_detector: HashSet<String>,
     pub(super) cookie_get: HashSet<String>,
     pub(super) cookie_set: HashSet<String>,
     pub(super) cookie_delete: HashSet<String>,
@@ -339,6 +356,7 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/compress"
             | "hono/jwt"
             | "hono/pretty-json"
+            | "hono/language"
             | "hono/validator"
             | "@hono/zod-validator"
     ) {
@@ -518,6 +536,8 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                     out.jwt.insert(local);
                 } else if src == "hono/pretty-json" && imported == "prettyJSON" {
                     out.pretty_json.insert(local);
+                } else if src == "hono/language" && imported == "languageDetector" {
+                    out.language_detector.insert(local);
                 } else if src == "hono/csrf"
                     && imported == "csrf"
                     && app.on_error.is_none()
@@ -596,6 +616,7 @@ pub(super) fn extract_static_header_middleware(
                         compresses: Vec::new(),
                         jwt_auths: Vec::new(),
                         pretty_jsons: Vec::new(),
+                        language_detectors: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -657,6 +678,7 @@ pub(super) fn extract_static_header_middleware(
                         compresses: Vec::new(),
                         jwt_auths: Vec::new(),
                         pretty_jsons: Vec::new(),
+                        language_detectors: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -822,6 +844,7 @@ pub(super) fn extract_static_header_middleware(
                         compresses: Vec::new(),
                         jwt_auths: Vec::new(),
                         pretty_jsons: Vec::new(),
+                        language_detectors: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1063,6 +1086,7 @@ pub(super) fn extract_static_header_middleware(
                         compresses: Vec::new(),
                         jwt_auths: Vec::new(),
                         pretty_jsons: Vec::new(),
+                        language_detectors: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1146,6 +1170,7 @@ pub(super) fn extract_static_header_middleware(
                         compresses: Vec::new(),
                         jwt_auths: Vec::new(),
                         pretty_jsons: Vec::new(),
+                        language_detectors: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1802,6 +1827,335 @@ pub(super) fn extract_static_header_middleware(
                         space,
                         query,
                         force,
+                    }],
+                    ..Default::default()
+                });
+            }
+            if official.language_detector.contains(name) {
+                if call.arguments.len() > 1 {
+                    return None;
+                }
+                let mut supported = vec!["en".to_string()];
+                let mut fallback = "en".to_string();
+                let mut order = "qch".to_string();
+                let mut lookup_query = "lang".to_string();
+                let mut lookup_cookie = "language".to_string();
+                let mut lookup_header = "accept-language".to_string();
+                let mut lookup_path_index: u32 = 0;
+                let mut ignore_case = true;
+                let mut caches_cookie = true;
+                // Default cookieOptions from Hono v5 languageDetector + setCookie path: "/"
+                let mut c_max_age: Option<u64> = Some(31_536_000);
+                let mut c_domain: Option<String> = None;
+                let mut c_path: Option<String> = Some("/".to_string());
+                let mut c_http_only = true;
+                let mut c_secure = true;
+                let mut c_same_site: Option<String> = Some("Strict".to_string());
+                let mut c_priority: Option<String> = None;
+                let mut c_partitioned = false;
+                let mut c_prefix: Option<String> = None;
+
+                if let Some(arg) = call.arguments.first() {
+                    let Expression::ObjectExpression(obj) = arg.as_expression()? else {
+                        return None;
+                    };
+                    for prop in &obj.properties {
+                        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                            return None;
+                        };
+                        let key = match &p.key {
+                            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                            PropertyKey::StringLiteral(s) => s.value.as_str()?,
+                            _ => return None,
+                        };
+                        match key {
+                            "supportedLanguages" => {
+                                let Expression::ArrayExpression(arr) = &p.value else {
+                                    return None;
+                                };
+                                let mut list = Vec::with_capacity(arr.elements.len());
+                                for el in &arr.elements {
+                                    let Expression::StringLiteral(s) = el.as_expression()? else {
+                                        return None;
+                                    };
+                                    list.push(s.value.as_str()?.to_string());
+                                }
+                                supported = list;
+                            }
+                            "fallbackLanguage" => {
+                                let Expression::StringLiteral(s) = &p.value else {
+                                    return None;
+                                };
+                                fallback = s.value.as_str()?.to_string();
+                            }
+                            "order" => {
+                                let Expression::ArrayExpression(arr) = &p.value else {
+                                    return None;
+                                };
+                                let mut ord = String::with_capacity(arr.elements.len());
+                                for el in &arr.elements {
+                                    let Expression::StringLiteral(s) = el.as_expression()? else {
+                                        return None;
+                                    };
+                                    let ch = match s.value.as_str()? {
+                                        "querystring" => 'q',
+                                        "cookie" => 'c',
+                                        "header" => 'h',
+                                        "path" => 'p',
+                                        _ => return None,
+                                    };
+                                    ord.push(ch);
+                                }
+                                order = ord;
+                            }
+                            "lookupQueryString" => {
+                                let Expression::StringLiteral(s) = &p.value else {
+                                    return None;
+                                };
+                                lookup_query = s.value.as_str()?.to_string();
+                            }
+                            "lookupCookie" => {
+                                let Expression::StringLiteral(s) = &p.value else {
+                                    return None;
+                                };
+                                lookup_cookie = s.value.as_str()?.to_string();
+                            }
+                            "lookupFromHeaderKey" => {
+                                let Expression::StringLiteral(s) = &p.value else {
+                                    return None;
+                                };
+                                lookup_header = s.value.as_str()?.to_string();
+                            }
+                            "lookupFromPathIndex" => {
+                                let v = eval_const_u64_expr(&p.value)?;
+                                lookup_path_index = u32::try_from(v).ok()?;
+                            }
+                            "ignoreCase" => {
+                                let Expression::BooleanLiteral(b) = &p.value else {
+                                    return None;
+                                };
+                                ignore_case = b.value;
+                            }
+                            "debug" => {
+                                let Expression::BooleanLiteral(b) = &p.value else {
+                                    return None;
+                                };
+                                if b.value {
+                                    return None;
+                                }
+                            }
+                            "caches" => match &p.value {
+                                Expression::BooleanLiteral(b) if !b.value => {
+                                    caches_cookie = false;
+                                }
+                                Expression::ArrayExpression(arr) => {
+                                    let mut has_cookie = false;
+                                    for el in &arr.elements {
+                                        let Expression::StringLiteral(s) = el.as_expression()? else {
+                                            return None;
+                                        };
+                                        if s.value.as_str()? == "cookie" {
+                                            has_cookie = true;
+                                        } else {
+                                            return None;
+                                        }
+                                    }
+                                    caches_cookie = has_cookie;
+                                }
+                                _ => return None,
+                            },
+                            "cookieOptions" => {
+                                let Expression::ObjectExpression(cobj) = &p.value else {
+                                    return None;
+                                };
+                                for cprop in &cobj.properties {
+                                    let ObjectPropertyKind::ObjectProperty(cp) = cprop else {
+                                        return None;
+                                    };
+                                    let ckey = match &cp.key {
+                                        PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                                        PropertyKey::StringLiteral(s) => s.value.as_str()?,
+                                        _ => return None,
+                                    };
+                                    match ckey {
+                                        "maxAge" => {
+                                            c_max_age = Some(eval_const_u64_expr(&cp.value)?);
+                                        }
+                                        "domain" => {
+                                            let Expression::StringLiteral(s) = &cp.value else {
+                                                return None;
+                                            };
+                                            c_domain = Some(s.value.as_str()?.to_string());
+                                        }
+                                        "path" => {
+                                            let Expression::StringLiteral(s) = &cp.value else {
+                                                return None;
+                                            };
+                                            c_path = Some(s.value.as_str()?.to_string());
+                                        }
+                                        "httpOnly" => {
+                                            let Expression::BooleanLiteral(b) = &cp.value else {
+                                                return None;
+                                            };
+                                            c_http_only = b.value;
+                                        }
+                                        "secure" => {
+                                            let Expression::BooleanLiteral(b) = &cp.value else {
+                                                return None;
+                                            };
+                                            c_secure = b.value;
+                                        }
+                                        "sameSite" => {
+                                            let Expression::StringLiteral(s) = &cp.value else {
+                                                return None;
+                                            };
+                                            let sv = s.value.as_str()?;
+                                            let cap = match sv.to_ascii_lowercase().as_str() {
+                                                "strict" => "Strict",
+                                                "lax" => "Lax",
+                                                "none" => "None",
+                                                _ => return None,
+                                            };
+                                            c_same_site = Some(cap.to_string());
+                                        }
+                                        "priority" => {
+                                            let Expression::StringLiteral(s) = &cp.value else {
+                                                return None;
+                                            };
+                                            let pv = s.value.as_str()?;
+                                            let cap = match pv.to_ascii_lowercase().as_str() {
+                                                "low" => "Low",
+                                                "medium" => "Medium",
+                                                "high" => "High",
+                                                _ => return None,
+                                            };
+                                            c_priority = Some(cap.to_string());
+                                        }
+                                        "partitioned" => {
+                                            let Expression::BooleanLiteral(b) = &cp.value else {
+                                                return None;
+                                            };
+                                            c_partitioned = b.value;
+                                        }
+                                        "prefix" => {
+                                            let Expression::StringLiteral(s) = &cp.value else {
+                                                return None;
+                                            };
+                                            let pf = s.value.as_str()?;
+                                            if !matches!(pf, "secure" | "host") {
+                                                return None;
+                                            }
+                                            c_prefix = Some(pf.to_string());
+                                        }
+                                        _ => return None,
+                                    }
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                // Hono validateOptions: fallback must be included in supportedLanguages
+                if !supported.contains(&fallback) {
+                    return None;
+                }
+                let cache_cookie = if caches_cookie {
+                    let final_name = match c_prefix.as_deref() {
+                        Some("secure") => {
+                            c_secure = true;
+                            format!("__Secure-{lookup_cookie}")
+                        }
+                        Some("host") => {
+                            c_secure = true;
+                            c_path = Some("/".to_string());
+                            c_domain = None;
+                            format!("__Host-{lookup_cookie}")
+                        }
+                        _ => lookup_cookie.clone(),
+                    };
+                    if final_name.is_empty()
+                        || !final_name.bytes().all(|b| {
+                            b > 0x20
+                                && b < 0x7f
+                                && !b"()<>@,;:\\\"/[]?={}".contains(&b)
+                        })
+                    {
+                        return None;
+                    }
+                    let low_name = final_name.to_ascii_lowercase();
+                    if low_name.starts_with("__secure-") && !c_secure {
+                        return None;
+                    }
+                    if low_name.starts_with("__host-")
+                        && (!c_secure || c_path.as_deref() != Some("/") || c_domain.is_some())
+                    {
+                        return None;
+                    }
+                    if c_partitioned && !c_secure {
+                        return None;
+                    }
+                    if let Some(ma) = c_max_age {
+                        if ma > 34_560_000 {
+                            return None;
+                        }
+                    }
+                    for opt_s in [c_domain.as_deref(), c_path.as_deref()] {
+                        if let Some(s) = opt_s {
+                            if s.contains(';') || s.contains('\r') || s.contains('\n') {
+                                return None;
+                            }
+                        }
+                    }
+                    let mut suffix = String::new();
+                    if let Some(ma) = c_max_age {
+                        suffix.push_str(&format!("; Max-Age={ma}"));
+                    }
+                    if let Some(dom) = &c_domain {
+                        if !dom.is_empty() {
+                            suffix.push_str(&format!("; Domain={dom}"));
+                        }
+                    }
+                    if let Some(pth) = &c_path {
+                        if !pth.is_empty() {
+                            suffix.push_str(&format!("; Path={pth}"));
+                        }
+                    }
+                    if c_http_only {
+                        suffix.push_str("; HttpOnly");
+                    }
+                    if c_secure {
+                        suffix.push_str("; Secure");
+                    }
+                    if let Some(ss) = &c_same_site {
+                        suffix.push_str(&format!("; SameSite={ss}"));
+                    }
+                    if let Some(pr) = &c_priority {
+                        suffix.push_str(&format!("; Priority={pr}"));
+                    }
+                    if c_partitioned {
+                        suffix.push_str("; Partitioned");
+                    }
+                    let needs_encode = supported.iter().any(|s| {
+                        !s.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')')
+                        })
+                    });
+                    Some((format!("{final_name}="), suffix, needs_encode))
+                } else {
+                    None
+                };
+                return Some(StaticHeaderMw {
+                    language_detectors: vec![LanguageDetectorMw {
+                        supported,
+                        fallback,
+                        order,
+                        lookup_query,
+                        lookup_cookie,
+                        lookup_header,
+                        lookup_path_index,
+                        ignore_case,
+                        cache_cookie,
                     }],
                     ..Default::default()
                 });

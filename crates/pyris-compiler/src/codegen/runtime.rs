@@ -868,6 +868,79 @@ async function __pyris_pretty_json(res, space) {
 "#,
         );
     }
+    if f.needs_language_helper {
+        out.push_str(
+            r#"
+function __pyris_norm_lang(raw, sup, comp, ic) {
+  if (!raw) return;
+  const t = raw.trim();
+  if (!t) return;
+  const c = ic ? t.toLowerCase() : t;
+  const cs = comp || sup;
+  const ei = cs.indexOf(c);
+  if (ei !== -1) return sup[ei];
+  let bi = -1, bl = -1;
+  for (let i = 0; i < cs.length; i++) {
+    const cand = cs[i];
+    if (cand.length < c.length && cand.length > bl && c.startsWith(cand) && c.charCodeAt(cand.length) === 45) {
+      bi = i;
+      bl = cand.length;
+    }
+  }
+  return bi !== -1 ? sup[bi] : undefined;
+}
+function __pyris_accept_lang(hdr, sup, comp, ic) {
+  if (!hdr) return;
+  if (hdr.indexOf(",") === -1 && hdr.indexOf(";") === -1) return __pyris_norm_lang(hdr, sup, comp, ic);
+  const parts = hdr.split(",");
+  const items = [];
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    const sc = p.indexOf(";");
+    const tag = (sc === -1 ? p : p.slice(0, sc)).trim();
+    if (!tag) continue;
+    let q = 1;
+    if (sc !== -1) {
+      const m = /;\s*q\s*=\s*([0-9]*\.?[0-9]+)/i.exec(p.slice(sc));
+      if (m) {
+        const v = parseFloat(m[1]);
+        if (!Number.isNaN(v)) q = v;
+      }
+    }
+    if (q > 0) items.push([tag, q]);
+  }
+  items.sort((a, b) => b[1] - a[1]);
+  for (let i = 0; i < items.length; i++) {
+    const r = __pyris_norm_lang(items[i][0], sup, comp, ic);
+    if (r) return r;
+  }
+}
+function __pyris_path_seg(pathname, idx) {
+  let cur = 0, i = 0, len = pathname.length;
+  while (i < len) {
+    while (i < len && pathname.charCodeAt(i) === 47) i++;
+    if (i >= len) break;
+    let end = pathname.indexOf("/", i);
+    if (end === -1) end = len;
+    if (cur === idx) return pathname.slice(i, end);
+    cur++;
+    i = end + 1;
+  }
+}
+function __pyris_detect_lang(req, url, qs, pathname, ord, sup, comp, ic, qk, ck, hk, pi) {
+  for (let i = 0; i < ord.length; i++) {
+    const ch = ord.charCodeAt(i);
+    let r;
+    if (ch === 113) r = qs > 0 ? __pyris_norm_lang(__pyris_query(url, qs, qk), sup, comp, ic) : undefined;
+    else if (ch === 99) r = __pyris_norm_lang(__pyris_get_cookie(req, ck), sup, comp, ic);
+    else if (ch === 104) r = __pyris_accept_lang(req.headers.get(hk), sup, comp, ic);
+    else if (ch === 112) r = __pyris_norm_lang(__pyris_path_seg(pathname, pi), sup, comp, ic);
+    if (r) return r;
+  }
+}
+"#,
+        );
+    }
     if f.needs_cookie_obj_helper {
         out.push_str(r#"
 function __pyris_cookies_obj(req) {
