@@ -30,9 +30,33 @@ describe("Pyris v0.2: official middlewares, routePath, sourcemaps & AOT JSON pre
     expect(slow.status).toBe(504);
   });
 
-  test("hono/jwt rejects missing token and validates signed HS256 JWT", async () => {
+  test("hono/jwt fuses Zero-Context, prunes import, and validates HS256/401/exp parity", async () => {
+    const js = readFileSync(join(import.meta.dir, "dist", "hono-v2.js"), "utf8");
+    expect(js).not.toContain("hono/jwt");
+    expect(js).not.toContain("__PyrisContext");
+    expect(js).toContain("async function __pyris_jwt_verify(");
+
     const unauth = await app.request("/jwt/me");
     expect(unauth.status).toBe(401);
+    expect(unauth.headers.get("www-authenticate")).toContain('error="invalid_request"');
+
+    const badScheme = await app.request("/jwt/me", {
+      headers: { Authorization: "Basic abc" },
+    });
+    expect(badScheme.status).toBe(401);
+    expect(badScheme.headers.get("www-authenticate")).toContain("invalid credentials structure");
+
+    const badSig = await app.request("/jwt/me", {
+      headers: { Authorization: "Bearer a.b.c" },
+    });
+    expect(badSig.status).toBe(401);
+    expect(badSig.headers.get("www-authenticate")).toContain('error="invalid_token"');
+
+    const expired = await sign({ sub: "old", exp: 1 }, "pyris-super-secret", "HS256");
+    const expRes = await app.request("/jwt/me", {
+      headers: { Authorization: `Bearer ${expired}` },
+    });
+    expect(expRes.status).toBe(401);
 
     const token = await sign({ sub: "user-777" }, "pyris-super-secret", "HS256");
     const ok = await app.request("/jwt/me", {

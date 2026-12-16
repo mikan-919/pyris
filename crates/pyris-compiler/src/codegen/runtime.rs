@@ -779,6 +779,74 @@ function __pyris_compress(res, req, fixed, threshold) {
 "#,
         );
     }
+    if f.needs_jwt_helper {
+        out.push_str(
+            r#"
+const __PYRIS_JWT_TE = new TextEncoder();
+const __PYRIS_JWT_TD = new TextDecoder();
+const __PYRIS_JWT_KEYS = new Map();
+function __pyris_b64u_dec(s) {
+  const b = atob(s.replace(/-/g, "+").replace(/_/g, "/").padEnd(s.length + (4 - s.length % 4) % 4, "="));
+  const u = new Uint8Array(b.length);
+  for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i);
+  return u;
+}
+function __pyris_b64u_enc(u) {
+  let s = "";
+  for (let i = 0; i < u.length; i++) s += String.fromCharCode(u[i]);
+  return btoa(s).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+}
+function __pyris_jwt_401(req, realm, err, desc, base) {
+  const r = (realm ?? req.url).replace(/[\\"]/g, "\\$&");
+  const wa = `Bearer realm="${r}",error="${err}",error_description="${desc}"`;
+  if (base) {
+    const h = new Headers(base.headers);
+    h.set("WWW-Authenticate", wa);
+    return new Response("Unauthorized", { status: 401, statusText: err === "invalid_token" ? "Unauthorized" : undefined, headers: h });
+  }
+  return new Response("Unauthorized", { status: 401, statusText: err === "invalid_token" ? "Unauthorized" : undefined, headers: { "WWW-Authenticate": wa } });
+}
+async function __pyris_jwt_verify(token, secret, alg, opts) {
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  let header, payload, sig;
+  try {
+    header = JSON.parse(__PYRIS_JWT_TD.decode(__pyris_b64u_dec(parts[0])));
+    payload = JSON.parse(__PYRIS_JWT_TD.decode(__pyris_b64u_dec(parts[1])));
+    sig = __pyris_b64u_dec(parts[2]);
+  } catch { return null; }
+  if (typeof header !== "object" || header === null || header.alg !== alg || "crit" in header) return null;
+  const typ = opts ? opts.typ : undefined;
+  if (typ === undefined) {
+    if ("typ" in header && (typeof header.typ !== "string" || header.typ.toLowerCase().replace(/^application\//, "") !== "jwt")) return null;
+  } else {
+    if (typeof header.typ !== "string" || header.typ.toLowerCase().replace(/^application\//, "") !== typ) return null;
+  }
+  const now = Math.floor(Date.now() / 1e3);
+  if ((!opts || opts.nbf !== false) && payload.nbf !== undefined && (typeof payload.nbf !== "number" || !Number.isFinite(payload.nbf) || payload.nbf > now)) return null;
+  if ((!opts || opts.exp !== false) && payload.exp !== undefined && (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || payload.exp <= now)) return null;
+  if ((!opts || opts.iat !== false) && payload.iat !== undefined && (typeof payload.iat !== "number" || !Number.isFinite(payload.iat) || now < payload.iat)) return null;
+  if (opts && opts.iss !== undefined && payload.iss !== opts.iss) return null;
+  if (opts && opts.aud !== undefined) {
+    if (!payload.aud) return null;
+    const pa = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+    const expA = opts.aud;
+    if (!pa.some((v) => Array.isArray(expA) ? expA.includes(v) : v === expA)) return null;
+  }
+  if (__pyris_b64u_enc(sig) !== parts[2]) return null;
+  const hash = alg === "HS256" ? "SHA-256" : alg === "HS384" ? "SHA-384" : "SHA-512";
+  const ck = alg + "\0" + secret;
+  let keyP = __PYRIS_JWT_KEYS.get(ck);
+  if (!keyP) {
+    keyP = crypto.subtle.importKey("raw", __PYRIS_JWT_TE.encode(secret), { name: "HMAC", hash: { name: hash } }, false, ["verify"]);
+    __PYRIS_JWT_KEYS.set(ck, keyP);
+  }
+  const ok = await crypto.subtle.verify({ name: "HMAC", hash: { name: hash } }, await keyP, sig, __PYRIS_JWT_TE.encode(parts[0] + "." + parts[1]));
+  return ok ? payload : null;
+}
+"#,
+        );
+    }
     if f.needs_cookie_obj_helper {
         out.push_str(r#"
 function __pyris_cookies_obj(req) {

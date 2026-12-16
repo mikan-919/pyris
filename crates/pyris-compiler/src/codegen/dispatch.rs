@@ -14,8 +14,8 @@ use super::analysis::{
 };
 use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_full};
 use super::middleware_fusion::{
-    CompressMw, CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, EtagMw, LoggerMw, OfficialMwBindings,
-    RequestIdMw, StaticHeaderMw, TimingMw, TrailingSlashKind, TrailingSlashMw,
+    CompressMw, CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, EtagMw, JwtAuthGuard, LoggerMw,
+    OfficialMwBindings, RequestIdMw, StaticHeaderMw, TimingMw, TrailingSlashKind, TrailingSlashMw,
     collect_official_mw_bindings, extract_static_header_middleware, fuse_static_mws_headers,
     sha1_hex,
 };
@@ -268,6 +268,7 @@ fn is_pure_static_header_mw(m: &StaticHeaderMw) -> bool {
         && m.timings.is_empty()
         && m.etags.is_empty()
         && m.compresses.is_empty()
+        && m.jwt_auths.is_empty()
         && m.custom_steps.is_empty()
 }
 
@@ -285,6 +286,7 @@ fn is_options_noop_mw(m: &StaticHeaderMw) -> bool {
         && m.loggers.is_empty()
         && m.timings.is_empty()
         && m.compresses.is_empty()
+        && m.jwt_auths.is_empty()
         && m.custom_steps.is_empty()
         && (!m.csrf_guards.is_empty() || !m.trailing_slashes.is_empty() || !m.etags.is_empty())
 }
@@ -504,6 +506,81 @@ fn emit_body_limit_413_hdr(
         }
     }
     header_pool.intern(413, h)
+}
+
+/// Returns `(sync_extract_and_401_js, async_verify_and_401_js)` for a `JwtAuthGuard`.
+fn emit_jwt_guard_parts(
+    jg: &JwtAuthGuard,
+    suffix: &str,
+    outer_mws: &[&StaticHeaderMw],
+    header_pool: &mut FusedHeaderPool,
+) -> (String, String) {
+    let mut h = BTreeMap::new();
+    for outer in outer_mws {
+        for (k, v) in &outer.pre {
+            h.insert(k.to_ascii_lowercase(), v.clone());
+        }
+    }
+    for outer in outer_mws.iter().rev() {
+        for (k, v) in &outer.post {
+            h.insert(k.to_ascii_lowercase(), v.clone());
+        }
+        for k in &outer.post_delete {
+            h.remove(&k.to_ascii_lowercase());
+        }
+    }
+    let base_hdr = if h.is_empty() {
+        "null".to_string()
+    } else {
+        header_pool.intern(401, h)
+    };
+    let realm_expr = match &jg.realm {
+        Some(r) => format!("{r:?}"),
+        None => "null".to_string(),
+    };
+    let mut opt_fields: Vec<String> = Vec::new();
+    if !jg.nbf {
+        opt_fields.push("nbf: false".to_string());
+    }
+    if !jg.exp {
+        opt_fields.push("exp: false".to_string());
+    }
+    if !jg.iat {
+        opt_fields.push("iat: false".to_string());
+    }
+    if let Some(iss) = &jg.iss {
+        opt_fields.push(format!("iss: {iss:?}"));
+    }
+    if let Some(aud) = &jg.aud {
+        if aud.len() == 1 {
+            opt_fields.push(format!("aud: {:?}", aud[0]));
+        } else {
+            let items: Vec<String> = aud.iter().map(|a| format!("{a:?}")).collect();
+            opt_fields.push(format!("aud: [{}]", items.join(", ")));
+        }
+    }
+    if let Some(typ) = &jg.typ {
+        opt_fields.push(format!("typ: {typ:?}"));
+    }
+    let opts_expr = if opt_fields.is_empty() {
+        "null".to_string()
+    } else {
+        format!("{{ {} }}", opt_fields.join(", "))
+    };
+    let hdr_name = &jg.header_name;
+    let cookie_else = match &jg.cookie {
+        Some(ck) => format!(" else {{ __jt{suffix} = __pyris_get_cookie(request, {ck:?}); }}"),
+        None => String::new(),
+    };
+    let sync_js = format!(
+        "const __jc{suffix} = request.headers.get({hdr_name:?}); let __jt{suffix}; if (__jc{suffix}) {{ const __jp{suffix} = __jc{suffix}.split(/\\s+/); if (__jp{suffix}.length !== 2 || __jp{suffix}[0].toLowerCase() !== \"bearer\") return __pyris_jwt_401(request, {realm_expr}, \"invalid_request\", \"invalid credentials structure\", {base_hdr}); __jt{suffix} = __jp{suffix}[1]; }}{cookie_else} if (!__jt{suffix}) return __pyris_jwt_401(request, {realm_expr}, \"invalid_request\", \"no authorization included in request\", {base_hdr});"
+    );
+    let secret = &jg.secret;
+    let alg = &jg.alg;
+    let async_js = format!(
+        "const __pyris_jwt_{suffix} = await __pyris_jwt_verify(__jt{suffix}, {secret:?}, {alg:?}, {opts_expr}); if (!__pyris_jwt_{suffix}) return __pyris_jwt_401(request, {realm_expr}, \"invalid_token\", \"token verification failure\", {base_hdr});"
+    );
+    (sync_js, async_js)
 }
 
 fn emit_csrf_guard_js(cg: &CsrfGuard, hdr: &str, skip_method_check: bool) -> String {
@@ -1016,6 +1093,14 @@ pub(super) fn try_inline_chain(
             request_id_count += 1;
             promoted_vars.push(("requestId".to_string(), "__pyris_req_id".to_string()));
         }
+        for (ji, _) in mw.jwt_auths.iter().enumerate() {
+            let var_name = if mw.jwt_auths.len() == 1 {
+                format!("__pyris_jwt_{mw_idx}")
+            } else {
+                format!("__pyris_jwt_{mw_idx}_{ji}")
+            };
+            promoted_vars.push(("jwtPayload".to_string(), var_name));
+        }
         let mw_prefix = format!("__pyris_m{mw_idx}_");
         let mut mw_known_strings: HashSet<String> = HashSet::new();
         let mut mw_const_strings: HashMap<String, String> = HashMap::new();
@@ -1091,6 +1176,7 @@ pub(super) fn try_inline_chain(
         !m.z_validators.is_empty()
             || m.custom_steps_is_async
             || !m.body_limits.is_empty()
+            || !m.jwt_auths.is_empty()
             || m.hono_validators.iter().any(|hv| {
                 hv.is_async || matches!(hv.target.as_str(), "json" | "form")
             })
@@ -1185,6 +1271,7 @@ pub(super) fn try_inline_chain(
     }
     if static_mws.iter().any(|m| {
         !m.z_validators.is_empty()
+            || !m.jwt_auths.is_empty()
             || m.custom_steps_is_async
             || m.hono_validators
                 .iter()
@@ -2208,6 +2295,27 @@ fn emit_inlined_response_with_mws(
                 ));
             }
         }
+        // Round 81 (v0.6.6): hono/jwt Zero-Context guard (sync header/cookie extract + async WebCrypto HMAC verify)
+        if !mw.jwt_auths.is_empty() {
+            let outer_refs: Vec<&StaticHeaderMw> = mws[..mw_idx].iter().collect();
+            for (ji, jg) in mw.jwt_auths.iter().enumerate() {
+                let suffix = if mw.jwt_auths.len() == 1 {
+                    format!("{mw_idx}")
+                } else {
+                    format!("{mw_idx}_{ji}")
+                };
+                let (sync_js, async_js) =
+                    emit_jwt_guard_parts(jg, &suffix, &outer_refs, header_pool);
+                let target_sync = if entered_async {
+                    &mut async_guards
+                } else {
+                    &mut auth_guards
+                };
+                target_sync.push(sync_js);
+                entered_async = true;
+                async_guards.push(async_js);
+            }
+        }
         if !mw.z_validators.is_empty() {
             entered_async = true;
         }
@@ -2862,7 +2970,7 @@ fn emit_inlined_response_with_mws(
         .map(|(_, _, tm)| emit_timing_setup_and_finish(tm, uses_metrics, "__tr"))
         .unwrap_or((None, None));
 
-    if inlined.is_async {
+    if inlined.is_async || !async_guards.is_empty() {
         let mut pre_guards = auth_guards;
         let mut post_guards = Vec::new();
         if let Some(split_idx) = logger_info
@@ -3839,6 +3947,7 @@ pub(super) fn emit_fetch_function(
                 && mw_val.csrf_guards.is_empty()
                 && !mw_val.trailing_slashes.iter().any(|ts| ts.always_redirect)
                 && mw_val.body_limits.is_empty()
+                && mw_val.jwt_auths.is_empty()
                 && !has_custom_guard
             {
                 continue;
@@ -4041,6 +4150,19 @@ pub(super) fn emit_fetch_function(
                 let max_sz = bl.max_size;
                 guards.push(format!(
                     "if (request.body) {{ if (request.headers.has(\"content-length\") && !request.headers.has(\"transfer-encoding\")) {{ if (parseInt(request.headers.get(\"content-length\") || \"0\", 10) > {max_sz}) return new Response(\"Payload Too Large\", {hdr_413}); }} else {{ return (async () => {{ try {{ const __bl = await __pyris_body_limit(request, {max_sz}); if (__bl === null) return new Response(\"Payload Too Large\", {hdr_413}); {global_404_ret_stmt} }} catch (err) {{ {async_catch} }} }})(); }} }}"
+                ));
+            }
+            for (ji, jg) in mw_val.jwt_auths.iter().enumerate() {
+                let outer_global: Vec<&StaticHeaderMw> = parsed_entries[..i]
+                    .iter()
+                    .filter(|(op, _)| *op == "*" || *op == "/*")
+                    .map(|(_, outer)| outer)
+                    .collect();
+                let suffix = format!("nf{i}_{ji}");
+                let (sync_js, async_js) =
+                    emit_jwt_guard_parts(jg, &suffix, &outer_global, header_pool);
+                guards.push(format!(
+                    "{sync_js} return (async () => {{ try {{ {async_js} {global_404_ret_stmt} }} catch (err) {{ {async_catch} }} }})();"
                 ));
             }
             if mw_val.custom_steps_is_async {

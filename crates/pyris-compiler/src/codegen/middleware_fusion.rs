@@ -90,6 +90,21 @@ pub(super) struct CompressMw {
     pub(super) threshold: u64,
 }
 
+#[derive(Clone)]
+pub(super) struct JwtAuthGuard {
+    pub(super) secret: String,
+    pub(super) alg: String,
+    pub(super) header_name: String,
+    pub(super) cookie: Option<String>,
+    pub(super) realm: Option<String>,
+    pub(super) nbf: bool,
+    pub(super) exp: bool,
+    pub(super) iat: bool,
+    pub(super) iss: Option<String>,
+    pub(super) aud: Option<Vec<String>>,
+    pub(super) typ: Option<String>,
+}
+
 /// Pure-Rust FIPS 180-4 SHA-1 hex digest for compile-time static `hono/etag` folding.
 pub(super) fn sha1_hex(data: &[u8]) -> String {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
@@ -192,6 +207,7 @@ pub(super) struct StaticHeaderMw {
     pub(super) timings: Vec<TimingMw>,
     pub(super) etags: Vec<EtagMw>,
     pub(super) compresses: Vec<CompressMw>,
+    pub(super) jwt_auths: Vec<JwtAuthGuard>,
     pub(super) custom_steps: Vec<CustomMwStep>,
     pub(super) custom_steps_has_user_call: bool,
     pub(super) custom_steps_is_async: bool,
@@ -224,6 +240,7 @@ pub(super) struct OfficialMwBindings {
     pub(super) timing_wrap: HashSet<String>,
     etag: HashSet<String>,
     compress: HashSet<String>,
+    jwt: HashSet<String>,
     pub(super) cookie_get: HashSet<String>,
     pub(super) cookie_set: HashSet<String>,
     pub(super) cookie_delete: HashSet<String>,
@@ -311,6 +328,7 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/timing"
             | "hono/etag"
             | "hono/compress"
+            | "hono/jwt"
             | "hono/validator"
             | "@hono/zod-validator"
     ) {
@@ -483,6 +501,11 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                     out.etag.insert(local);
                 } else if src == "hono/compress" && imported == "compress" {
                     out.compress.insert(local);
+                } else if src == "hono/jwt"
+                    && imported == "jwt"
+                    && app.on_error.is_none()
+                {
+                    out.jwt.insert(local);
                 } else if src == "hono/csrf"
                     && imported == "csrf"
                     && app.on_error.is_none()
@@ -559,6 +582,7 @@ pub(super) fn extract_static_header_middleware(
                         timings: Vec::new(),
                         etags: Vec::new(),
                         compresses: Vec::new(),
+                        jwt_auths: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -618,6 +642,7 @@ pub(super) fn extract_static_header_middleware(
                         timings: Vec::new(),
                         etags: Vec::new(),
                         compresses: Vec::new(),
+                        jwt_auths: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -781,6 +806,7 @@ pub(super) fn extract_static_header_middleware(
                         timings: Vec::new(),
                         etags: Vec::new(),
                         compresses: Vec::new(),
+                        jwt_auths: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1020,6 +1046,7 @@ pub(super) fn extract_static_header_middleware(
                         timings: Vec::new(),
                         etags: Vec::new(),
                         compresses: Vec::new(),
+                        jwt_auths: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1101,6 +1128,7 @@ pub(super) fn extract_static_header_middleware(
                         timings: Vec::new(),
                         etags: Vec::new(),
                         compresses: Vec::new(),
+                        jwt_auths: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1547,6 +1575,170 @@ pub(super) fn extract_static_header_middleware(
                     }],
                     ..Default::default()
                 });
+            }
+            if official.jwt.contains(name) && call.arguments.len() == 1 {
+                let Expression::ObjectExpression(obj) = call.arguments[0].as_expression()? else {
+                    return None;
+                };
+                let mut secret: Option<String> = None;
+                let mut alg: Option<String> = None;
+                let mut header_name = "authorization".to_string();
+                let mut cookie: Option<String> = None;
+                let mut realm: Option<String> = None;
+                let mut nbf = true;
+                let mut exp = true;
+                let mut iat = true;
+                let mut iss: Option<String> = None;
+                let mut aud: Option<Vec<String>> = None;
+                let mut typ: Option<String> = None;
+                for prop in &obj.properties {
+                    let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                        return None;
+                    };
+                    let key = match &p.key {
+                        PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                        PropertyKey::StringLiteral(s) => s.value.as_str()?,
+                        _ => return None,
+                    };
+                    match key {
+                        "secret" => {
+                            let Expression::StringLiteral(s) = &p.value else {
+                                return None;
+                            };
+                            let v = s.value.as_str()?;
+                            if v.is_empty() {
+                                return None;
+                            }
+                            secret = Some(v.to_string());
+                        }
+                        "alg" => {
+                            let Expression::StringLiteral(s) = &p.value else {
+                                return None;
+                            };
+                            let v = s.value.as_str()?;
+                            if !matches!(v, "HS256" | "HS384" | "HS512") {
+                                return None;
+                            }
+                            alg = Some(v.to_string());
+                        }
+                        "headerName" => {
+                            let Expression::StringLiteral(s) = &p.value else {
+                                return None;
+                            };
+                            let v = s.value.as_str()?;
+                            if v.is_empty() {
+                                return None;
+                            }
+                            header_name = v.to_ascii_lowercase();
+                        }
+                        "cookie" => {
+                            let Expression::StringLiteral(s) = &p.value else {
+                                return None;
+                            };
+                            let v = s.value.as_str()?;
+                            if v.is_empty() {
+                                return None;
+                            }
+                            cookie = Some(v.to_string());
+                        }
+                        "realm" => {
+                            let Expression::StringLiteral(s) = &p.value else {
+                                return None;
+                            };
+                            realm = Some(s.value.as_str()?.to_string());
+                        }
+                        "verification" => {
+                            let Expression::ObjectExpression(vobj) = &p.value else {
+                                return None;
+                            };
+                            for vp in &vobj.properties {
+                                let ObjectPropertyKind::ObjectProperty(vp) = vp else {
+                                    return None;
+                                };
+                                let vkey = match &vp.key {
+                                    PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                                    PropertyKey::StringLiteral(s) => s.value.as_str()?,
+                                    _ => return None,
+                                };
+                                match vkey {
+                                    "nbf" => {
+                                        let Expression::BooleanLiteral(b) = &vp.value else {
+                                            return None;
+                                        };
+                                        nbf = b.value;
+                                    }
+                                    "exp" => {
+                                        let Expression::BooleanLiteral(b) = &vp.value else {
+                                            return None;
+                                        };
+                                        exp = b.value;
+                                    }
+                                    "iat" => {
+                                        let Expression::BooleanLiteral(b) = &vp.value else {
+                                            return None;
+                                        };
+                                        iat = b.value;
+                                    }
+                                    "iss" => {
+                                        let Expression::StringLiteral(s) = &vp.value else {
+                                            return None;
+                                        };
+                                        iss = Some(s.value.as_str()?.to_string());
+                                    }
+                                    "typ" => {
+                                        let Expression::StringLiteral(s) = &vp.value else {
+                                            return None;
+                                        };
+                                        let raw = s.value.as_str()?.to_ascii_lowercase();
+                                        let norm = raw
+                                            .strip_prefix("application/")
+                                            .unwrap_or(&raw)
+                                            .to_string();
+                                        typ = Some(norm);
+                                    }
+                                    "aud" => match &vp.value {
+                                        Expression::StringLiteral(s) => {
+                                            aud = Some(vec![s.value.as_str()?.to_string()]);
+                                        }
+                                        Expression::ArrayExpression(arr) => {
+                                            let mut list = Vec::with_capacity(arr.elements.len());
+                                            for el in &arr.elements {
+                                                let Expression::StringLiteral(s) =
+                                                    el.as_expression()?
+                                                else {
+                                                    return None;
+                                                };
+                                                list.push(s.value.as_str()?.to_string());
+                                            }
+                                            aud = Some(list);
+                                        }
+                                        _ => return None,
+                                    },
+                                    _ => return None,
+                                }
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                if let (Some(secret), Some(alg)) = (secret, alg) {
+                    return Some(StaticHeaderMw {
+                        jwt_auths: vec![JwtAuthGuard {
+                            secret,
+                            alg,
+                            header_name,
+                            cookie,
+                            realm,
+                            nbf,
+                            exp,
+                            iat,
+                            iss,
+                            aud,
+                            typ,
+                        }],
+                        ..Default::default()
+                    });
+                }
             }
         }
         return None;

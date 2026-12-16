@@ -1831,7 +1831,7 @@ import { Hono } from "hono";
 import { jwt } from "hono/jwt";
 import { compress } from "hono/compress";
 const app = new Hono();
-app.use("*", jwt({ secret: "s", alg: "HS256" }));
+app.use("*", jwt({ secret: "s", alg: "RS256" }));
 app.use("/etag/*", compress());
 app.get("/", (c) => c.text("ok"));
 export default app;
@@ -1864,7 +1864,7 @@ app.get(
   (c) => c.json({ p: c.req.valid("param") }),
 );
 
-app.use("/etag/*", jwt({ secret: "s", alg: "HS256" }));
+app.use("/etag/*", jwt({ secret: "s", alg: "RS256" }));
 app.get("/etag/hi", (c) => c.text("hi"));
 
 export default app;
@@ -2849,7 +2849,7 @@ import { Hono } from "hono";
 import { jwt } from "hono/jwt";
 
 const app = new Hono();
-app.use("/logged/*", jwt({ secret: "s", alg: "HS256" }));
+app.use("/logged/*", jwt({ secret: "s", alg: "RS256" }));
 app.onError((err, c) => c.json({ error: err.message }, 500));
 
 app.get("/logged/ping", (c) => c.text(c.req.routePath));
@@ -3253,7 +3253,7 @@ import { jwt } from "hono/jwt";
 
 const app = new Hono();
 app.use("/csrf/*", csrf({ origin: "https://trusted.example" }));
-app.use("/etag/*", jwt({ secret: "s", alg: "HS256" }));
+app.use("/etag/*", jwt({ secret: "s", alg: "RS256" }));
 app.post("/csrf/submit", (c) => c.json({ ok: true }));
 app.get("/etag/hello", (c) => c.text("hello"));
 
@@ -3290,7 +3290,7 @@ import { HTTPException } from "hono/http-exception";
 
 const app = new Hono();
 app.use("*", poweredBy({ serverName: "Pyris" }));
-app.use("/etag/*", jwt({ secret: "s", alg: "HS256" }));
+app.use("/etag/*", jwt({ secret: "s", alg: "RS256" }));
 app.use("/ctx/*", async (c, next) => {
   c.set("role", "member");
   await next();
@@ -3339,7 +3339,7 @@ import { HTTPException } from "hono/http-exception";
 
 const app = new Hono();
 app.use("*", poweredBy({ serverName: "Pyris" }));
-app.use("/etag/*", jwt({ secret: "s", alg: "HS256" }));
+app.use("/etag/*", jwt({ secret: "s", alg: "RS256" }));
 app.use("/ctx/*", async (c, next) => {
   c.set("role", "member");
   c.header("X-Ctx-Fused", "yes");
@@ -3396,7 +3396,7 @@ import { HTTPException } from "hono/http-exception";
 
 const app = new Hono();
 app.use("/logged/*", prettyJSON());
-app.use("/timed/*", jwt({ secret: "s", alg: "HS256" }));
+app.use("/timed/*", jwt({ secret: "s", alg: "RS256" }));
 app.use("/compressed/*", compress({ contentTypeFilter: () => true }));
 app.use("/pre-throw/*", async (c, next) => {
   c.header("X-Outer-Pre", "1");
@@ -3595,7 +3595,7 @@ import { jwt } from "hono/jwt";
 import { timeout } from "hono/timeout";
 const app = new Hono();
 app.use("/etag", etag());
-app.use("/jwt", jwt({ secret: "s", alg: "HS256" }));
+app.use("/jwt", jwt({ secret: "s", alg: "RS256" }));
 app.use("/slow", timeout(100));
 app.get("/etag", (c) => c.text("cached"));
 app.get("/jwt", (c) => c.json({ ok: true }));
@@ -3925,7 +3925,7 @@ import { jwt } from "hono/jwt";
 const app = new Hono();
 app.use("/logged/*", logger());
 app.use("/timed/*", timing({ crossOrigin: true }));
-app.use("/compressed/*", jwt({ secret: "s", alg: "HS256" }));
+app.use("/compressed/*", jwt({ secret: "s", alg: "RS256" }));
 
 app.get("/logged/a", (c) => c.text("a"));
 app.get("/timed/simple", (c) => c.text("fast"));
@@ -4059,6 +4059,68 @@ export default app;
             out_bail.code.contains("hono/compress")
                 && !out_bail.code.contains("function __pyris_compress("),
             "expected compress({{ contentTypeFilter }}) to bail out cleanly to runtime middleware:\n{}",
+            out_bail.code
+        );
+    }
+
+    #[test]
+    fn round81_zero_context_jwt_fusion() {
+        // 1. HMAC HS256 + cookie + verification options + c.get("jwtPayload") promotion + 404 fusion:
+        //    prunes `hono/jwt` import, eliminates `__PyrisContext`, emits `__pyris_jwt_verify` & `__pyris_jwt_401`.
+        let src = r#"
+import { Hono } from "hono";
+import { jwt } from "hono/jwt";
+
+const app = new Hono();
+app.use("/jwt/*", jwt({ secret: "pyris-super-secret", alg: "HS256" }));
+app.use("/cookie/*", jwt({
+  secret: "cookie-secret",
+  alg: "HS384",
+  cookie: "auth_tok",
+  realm: "api",
+  verification: { iss: "pyris", aud: ["web", "ios"], exp: true, nbf: false },
+}));
+app.get("/jwt/me", (c) => {
+  const payload = c.get("jwtPayload");
+  return c.json({ sub: payload.sub });
+});
+app.get("/cookie/me", (c) => c.json({ sub: c.var.jwtPayload.sub }));
+
+export default app;
+"#;
+        let out = compile_source(src, "r81.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("hono/jwt")
+                && !out.code.contains("__PyrisContext")
+                && out.code.contains("async function __pyris_jwt_verify(")
+                && out.code.contains("function __pyris_jwt_401(")
+                && out.code.contains("const __PYRIS_JWT_KEYS = new Map();")
+                && out.code.contains("await __pyris_jwt_verify(__jt0, \"pyris-super-secret\", \"HS256\", null)")
+                && out.code.contains("__pyris_get_cookie(request, \"auth_tok\")")
+                && out.code.contains("iss: \"pyris\"")
+                && out.code.contains("aud: [\"web\", \"ios\"]")
+                && out.code.contains("nbf: false")
+                && out.code.contains("__pyris_jwt_0"),
+            "expected Zero-Context hono/jwt fusion, jwtPayload promotion, cookie fallback, and import pruning:\n{}",
+            out.code
+        );
+
+        // 2. Asymmetric RS256 bails out safely to runtime hono/jwt
+        let src_bail = r#"
+import { Hono } from "hono";
+import { jwt } from "hono/jwt";
+
+const app = new Hono();
+app.use("/rsa/*", jwt({ secret: "pub-pem", alg: "RS256" }));
+app.get("/rsa/me", (c) => c.text("ok"));
+
+export default app;
+"#;
+        let out_bail = compile_source(src_bail, "r81_bail.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out_bail.code.contains("hono/jwt")
+                && !out_bail.code.contains("async function __pyris_jwt_verify("),
+            "expected RS256 jwt() to bail out cleanly to runtime middleware:\n{}",
             out_bail.code
         );
     }

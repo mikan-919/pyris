@@ -73,6 +73,7 @@ pub(super) struct RuntimeFeatures {
     pub(super) needs_etag_match_helper: bool,
     pub(super) needs_etag_helper: bool,
     pub(super) needs_compress_helper: bool,
+    pub(super) needs_jwt_helper: bool,
     pub(super) needs_compose: bool,
     pub(super) needs_compose2: bool,
     pub(super) needs_single: bool,
@@ -134,6 +135,7 @@ impl RuntimeFeatures {
             needs_etag_match_helper: false,
             needs_etag_helper: false,
             needs_compress_helper: false,
+        needs_jwt_helper: false,
             needs_compose: true,
             needs_compose2: true,
             needs_single: true,
@@ -172,6 +174,7 @@ pub(super) fn can_fuse_404_middlewares(
                             && m.loggers.is_empty()
                             && m.timings.is_empty()
                             && m.compresses.is_empty()
+                            && m.jwt_auths.is_empty()
                             && (m.etags.is_empty() || app.not_found.is_none())
                             && !m.custom_steps_has_user_call
                             && !m.custom_steps.iter().any(|s| matches!(s, CustomMwStep::Guard { .. }))
@@ -250,12 +253,12 @@ pub(super) fn can_fuse_404_middlewares(
                         scoped_rid_paths.push(mw.path.raw.as_str());
                     }
                 }
-                if m.custom_steps_is_async || !m.body_limits.is_empty() {
+                if m.custom_steps_is_async || !m.body_limits.is_empty() || !m.jwt_auths.is_empty() {
                     if !super::dispatch::is_simple_static_mw_path(&mw.path.raw) {
                         return false;
                     }
                     has_async_404 = true;
-                    if m.custom_steps_is_async {
+                    if m.custom_steps_is_async || !m.jwt_auths.is_empty() {
                         async_mw_indices.push((idx, mw.path.raw.as_str()));
                     }
                 }
@@ -314,6 +317,7 @@ pub(super) fn can_fuse_404_middlewares(
                         || !m.timings.is_empty()
                         || !m.etags.is_empty()
                         || !m.compresses.is_empty()
+                        || !m.jwt_auths.is_empty()
                         || !m.custom_steps.is_empty());
                 if !is_global && !is_scoped_only {
                     return false;
@@ -500,6 +504,7 @@ pub(super) fn find_disjoint_fusable_404_mws(
                                 && m.loggers.is_empty()
                                 && m.timings.is_empty()
                                 && m.compresses.is_empty()
+                                && m.jwt_auths.is_empty()
                                 && m.request_ids.is_empty()
                                 && m.custom_steps.is_empty()
                         }) || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
@@ -549,6 +554,7 @@ pub(super) fn find_disjoint_fusable_404_mws(
                 || !m.loggers.is_empty()
                 || !m.timings.is_empty()
                 || !m.compresses.is_empty()
+                || !m.jwt_auths.is_empty()
                 || m.custom_steps_is_async
                 || m.custom_steps_has_user_call
             {
@@ -1252,6 +1258,7 @@ pub(super) fn analyze_runtime_features(
             needs_etag_match_helper: false,
             needs_etag_helper: false,
             needs_compress_helper: false,
+        needs_jwt_helper: false,
             needs_compose: false,
             needs_compose2: false,
             needs_single: false,
@@ -1397,6 +1404,7 @@ pub(super) fn analyze_runtime_features(
         needs_etag_match_helper: false,
         needs_etag_helper: false,
         needs_compress_helper: false,
+        needs_jwt_helper: false,
         needs_compose,
         needs_compose2,
         needs_single,
