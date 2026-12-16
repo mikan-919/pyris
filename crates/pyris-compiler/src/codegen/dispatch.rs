@@ -14,8 +14,8 @@ use super::analysis::{
 };
 use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_full};
 use super::middleware_fusion::{
-    CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, OfficialMwBindings, RequestIdMw, StaticHeaderMw,
-    TrailingSlashKind, TrailingSlashMw, collect_official_mw_bindings,
+    CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, LoggerMw, OfficialMwBindings, RequestIdMw,
+    StaticHeaderMw, TrailingSlashKind, TrailingSlashMw, collect_official_mw_bindings,
     extract_static_header_middleware, fuse_static_mws_headers,
 };
 
@@ -263,6 +263,7 @@ fn is_pure_static_header_mw(m: &StaticHeaderMw) -> bool {
         && m.request_ids.is_empty()
         && m.trailing_slashes.is_empty()
         && m.body_limits.is_empty()
+        && m.loggers.is_empty()
         && m.custom_steps.is_empty()
 }
 
@@ -277,6 +278,7 @@ fn is_options_noop_mw(m: &StaticHeaderMw) -> bool {
         && m.hono_validators.is_empty()
         && m.request_ids.is_empty()
         && m.body_limits.is_empty()
+        && m.loggers.is_empty()
         && m.custom_steps.is_empty()
         && (!m.csrf_guards.is_empty() || !m.trailing_slashes.is_empty())
 }
@@ -1061,6 +1063,22 @@ pub(super) fn try_inline_chain(
     if request_id_count > 1 {
         return None;
     }
+    let total_loggers: usize = static_mws.iter().map(|m| m.loggers.len()).sum();
+    if total_loggers > 1 {
+        return None;
+    }
+    if let Some(lg_idx) = static_mws.iter().position(|m| !m.loggers.is_empty()) {
+        if static_mws[..lg_idx].iter().any(|m| {
+            !m.z_validators.is_empty()
+                || m.custom_steps_is_async
+                || !m.body_limits.is_empty()
+                || m.hono_validators.iter().any(|hv| {
+                    hv.is_async || matches!(hv.target.as_str(), "json" | "form")
+                })
+        }) {
+            return None;
+        }
+    }
 
     let mut inlined = try_inline_dynamic_parts_full(
         last_code,
@@ -1091,9 +1109,12 @@ pub(super) fn try_inline_chain(
         let has_dyn_hdr_mw = static_mws
             .iter()
             .any(|m| m.cors.is_some() || !m.request_ids.is_empty());
-        let has_static_hdr_mw = static_mws
-            .iter()
-            .any(|m| !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty());
+        let has_static_hdr_mw = static_mws.iter().any(|m| {
+            !m.pre.is_empty()
+                || !m.post.is_empty()
+                || !m.post_delete.is_empty()
+                || !m.loggers.is_empty()
+        });
         if has_dyn_hdr_mw || (has_static_hdr_mw && inlined_on_error.is_none()) {
             return None;
         }
@@ -1780,6 +1801,46 @@ pub(super) fn try_rewrite_validator_static_access(
     Some((prelude_stmts, out))
 }
 
+fn emit_timeout_504_hdr(
+    outer_mws: &[&StaticHeaderMw],
+    header_pool: &mut FusedHeaderPool,
+) -> String {
+    let mut h = BTreeMap::new();
+    for outer in outer_mws {
+        for (k, v) in &outer.pre {
+            h.insert(k.to_ascii_lowercase(), v.clone());
+        }
+    }
+    h.entry("content-type".to_string())
+        .or_insert_with(|| "text/plain; charset=UTF-8".to_string());
+    for outer in outer_mws.iter().rev() {
+        for (k, v) in &outer.post {
+            h.insert(k.to_ascii_lowercase(), v.clone());
+        }
+        for k in &outer.post_delete {
+            h.remove(&k.to_ascii_lowercase());
+        }
+    }
+    header_pool.intern(504, h)
+}
+
+fn emit_logger_pre_stmt(lg: &LoggerMw) -> (String, String) {
+    if lg.fn_expr == "console.log" {
+        (
+            "const __lp = __url.slice(__url.indexOf(\"/\", 8)); console.log(`<-- ${method} ${__lp}`); const __lt = Date.now();".to_string(),
+            "console.log".to_string(),
+        )
+    } else {
+        (
+            format!(
+                "const __lp = __url.slice(__url.indexOf(\"/\", 8)); const __lf = {}; __lf(`<-- ${{method}} ${{__lp}}`); const __lt = Date.now();",
+                lg.fn_expr
+            ),
+            "__lf".to_string(),
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_inlined_response_with_mws(
     out: &mut String,
@@ -1797,7 +1858,17 @@ fn emit_inlined_response_with_mws(
     let mut async_guards = Vec::new();
     let mut entered_async = false;
     let mut var_idx = 0usize;
+    let mut logger_info: Option<(usize, usize, &LoggerMw)> = None;
+    let mut min_timeout: Option<(usize, u64)> = None;
     for (mw_idx, mw) in mws.iter().enumerate() {
+        if let Some(lg) = mw.loggers.first() {
+            logger_info = Some((mw_idx, auth_guards.len(), lg));
+        }
+        for to in &mw.timeouts {
+            if min_timeout.is_none_or(|(_, cur)| to.duration_ms < cur) {
+                min_timeout = Some((mw_idx, to.duration_ms));
+            }
+        }
         for rid in &mw.request_ids {
             let target = if entered_async {
                 &mut async_guards
@@ -2443,7 +2514,13 @@ fn emit_inlined_response_with_mws(
     };
 
     if inlined.is_async {
+        let mut pre_guards = auth_guards;
+        let mut post_guards = Vec::new();
+        if let Some((_, split_idx, _)) = logger_info {
+            post_guards = pre_guards.split_off(split_idx);
+        }
         let mut inner = Vec::new();
+        inner.extend(post_guards);
         inner.extend(async_guards);
         inner.extend(step_stmts);
         inner.extend(inlined.preamble.iter().cloned());
@@ -2451,17 +2528,94 @@ fn emit_inlined_response_with_mws(
             inner.push(fs);
         }
         inner.push(ret_stmt);
-        let async_ret = format!(
-            "return (async () => {{ try {{ {} }} catch (err) {{ {async_catch} }} }})();",
+        let mut promise_expr = format!(
+            "(async () => {{ try {{ {} }} catch (err) {{ {async_catch} }} }})()",
             inner.join(" ")
         );
-        if auth_guards.is_empty() {
+        let timeout_spec = min_timeout.map(|(to_idx, to_ms)| {
+            let outer_refs: Vec<&StaticHeaderMw> = mws[..to_idx].iter().collect();
+            let hdr_504 = emit_timeout_504_hdr(&outer_refs, header_pool);
+            (to_idx, to_ms, hdr_504)
+        });
+        let mut logger_pre: Option<String> = None;
+        match (logger_info, timeout_spec) {
+            (Some((lg_idx, _, lg)), Some((to_idx, to_ms, hdr_504))) => {
+                let (pre_stmt, lf_ref) = emit_logger_pre_stmt(lg);
+                logger_pre = Some(pre_stmt);
+                if lg_idx < to_idx {
+                    promise_expr = format!(
+                        "__pyris_timeout({promise_expr}, {to_ms}, {hdr_504}).then((__lr) => (__pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env), __lr))"
+                    );
+                } else {
+                    promise_expr = format!(
+                        "__pyris_timeout({promise_expr}.then((__lr) => (__pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env), __lr)), {to_ms}, {hdr_504})"
+                    );
+                }
+            }
+            (None, Some((_, to_ms, hdr_504))) => {
+                promise_expr = format!("__pyris_timeout({promise_expr}, {to_ms}, {hdr_504})");
+            }
+            (Some((_, _, lg)), None) => {
+                let (pre_stmt, lf_ref) = emit_logger_pre_stmt(lg);
+                logger_pre = Some(pre_stmt);
+                promise_expr = format!(
+                    "{promise_expr}.then((__lr) => (__pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env), __lr))"
+                );
+            }
+            (None, None) => {}
+        }
+        let async_ret = format!("return {promise_expr};");
+        if pre_guards.is_empty() && logger_pre.is_none() {
             out.push_str(&format!("{indent}{async_ret}\n"));
         } else {
-            let mut parts = auth_guards;
+            let mut parts = pre_guards;
+            if let Some(lp) = logger_pre {
+                parts.push(lp);
+            }
             parts.push(async_ret);
             out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
         }
+    } else if let Some((_, split_idx, lg)) = logger_info {
+        let mut pre_guards = auth_guards;
+        let post_guards = pre_guards.split_off(split_idx);
+        let (pre_stmt, lf_ref) = emit_logger_pre_stmt(lg);
+        let mut parts = pre_guards;
+        parts.push(pre_stmt);
+        let has_early_ret = !post_guards.is_empty()
+            || inlined
+                .steps
+                .iter()
+                .any(|s| matches!(s, InlinedStep::EarlyReturn(_)));
+        if !has_early_ret {
+            parts.extend(step_stmts);
+            parts.extend(inlined.preamble.iter().cloned());
+            if let Some(fs) = flattened_stmts {
+                parts.push(fs);
+            }
+            if let Some(expr) = ret_stmt
+                .strip_prefix("return ")
+                .and_then(|s| s.strip_suffix(';'))
+            {
+                parts.push(format!("const __lr = {expr};"));
+            } else {
+                parts.push(format!("const __lr = (() => {{ {ret_stmt} }})();"));
+            }
+        } else {
+            let mut inner = Vec::new();
+            inner.extend(post_guards);
+            inner.extend(step_stmts);
+            inner.extend(inlined.preamble.iter().cloned());
+            if let Some(fs) = flattened_stmts {
+                inner.push(fs);
+            }
+            inner.push(ret_stmt);
+            parts.push(format!("const __lr = (() => {{ {} }})();", inner.join(" ")));
+        }
+        parts.push(format!(
+            "__pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);"
+        ));
+        parts.push("return __lr;".to_string());
+        out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
     } else if auth_guards.is_empty()
         && step_stmts.is_empty()
         && inlined.preamble.is_empty()
@@ -3042,6 +3196,18 @@ pub(super) fn emit_fetch_function(
             }
         }
 
+        let global_logger: Option<(String, String)> = parsed_entries
+            .iter()
+            .filter(|(p, _)| *p == "*" || *p == "/*")
+            .find_map(|(_, m)| m.loggers.first().map(emit_logger_pre_stmt));
+        let scoped_logger: Option<(&str, LoggerMw)> = parsed_entries
+            .iter()
+            .filter(|(p, _)| *p != "*" && *p != "/*")
+            .find_map(|(p, m)| m.loggers.first().map(|lg| (*p, lg.clone())));
+        if let Some((pre_stmt, _)) = &global_logger {
+            out.push_str(&format!("    {pre_stmt}\n    const __lr = (() => {{\n"));
+        }
+
         let global_req_id: Option<(String, Option<String>)> = parsed_entries
             .iter()
             .filter(|(p, _)| *p == "*" || *p == "/*")
@@ -3471,6 +3637,30 @@ pub(super) fn emit_fetch_function(
         }
 
         if !emitted_unconditional_404 {
+            if let Some((lg_path, lg)) = scoped_logger {
+                let (pre_stmt, lf_ref) = emit_logger_pre_stmt(&lg);
+                let inner_ret = if let Some(expr) = global_404_ret_stmt
+                    .strip_prefix("return ")
+                    .and_then(|s| s.strip_suffix(';'))
+                {
+                    format!("const __lr = {expr};")
+                } else {
+                    format!("const __lr = (() => {{ {global_404_ret_stmt} }})();")
+                };
+                let body_blk = format!(
+                    "{{ {pre_stmt} {inner_ret} __pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env); return __lr; }}"
+                );
+                if let Some(prefix) = lg_path.strip_suffix("/*") {
+                    let prefix_slash = format!("{prefix}/");
+                    out.push_str(&format!(
+                        "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {body_blk}\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "    if (pathname === {lg_path:?}) {body_blk}\n"
+                    ));
+                }
+            }
             if let Some((rid_path, rid_stmt, rid_hdr)) = scoped_req_id {
                 if let Some(hdr_key) = rid_hdr {
                     let mut scoped_mws = global_hdr_mws_for_404;
@@ -3585,6 +3775,11 @@ pub(super) fn emit_fetch_function(
                 let bare = make_bare_404_ret(header_pool);
                 out.push_str(&format!("    {bare}\n"));
             }
+        }
+        if let Some((_, lf_ref)) = global_logger {
+            out.push_str(&format!(
+                "    }})();\n    __pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);\n    return __lr;\n"
+            ));
         }
     } else {
         // Round 27: Dedicated Zero-Context OPTIONS CORS preflight fast path even when unrelated middlewares block full 404 fusion

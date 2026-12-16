@@ -66,6 +66,8 @@ pub(super) struct RuntimeFeatures {
     pub(super) needs_cookie_helper: bool,
     pub(super) needs_cookie_obj_helper: bool,
     pub(super) needs_body_limit_helper: bool,
+    pub(super) needs_logger_helper: bool,
+    pub(super) needs_timeout_helper: bool,
     pub(super) needs_compose: bool,
     pub(super) needs_compose2: bool,
     pub(super) needs_single: bool,
@@ -120,6 +122,8 @@ impl RuntimeFeatures {
             needs_cookie_helper: false,
             needs_cookie_obj_helper: false,
             needs_body_limit_helper: false,
+            needs_logger_helper: false,
+            needs_timeout_helper: false,
             needs_compose: true,
             needs_compose2: true,
             needs_single: true,
@@ -155,6 +159,7 @@ pub(super) fn can_fuse_404_middlewares(
                             && m.request_ids.is_empty()
                             && m.trailing_slashes.is_empty()
                             && m.body_limits.is_empty()
+                            && m.loggers.is_empty()
                             && !m.custom_steps_has_user_call
                             && !m.custom_steps.iter().any(|s| matches!(s, CustomMwStep::Guard { .. }))
                     }) || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
@@ -186,8 +191,12 @@ pub(super) fn can_fuse_404_middlewares(
 
     let mut total_request_ids = 0usize;
     let mut total_cors = 0usize;
+    let mut total_loggers = 0usize;
+    let mut has_global_logger = false;
+    let mut has_async_404 = false;
     let mut cors_paths: Vec<&str> = Vec::new();
     let mut scoped_rid_paths: Vec<&str> = Vec::new();
+    let mut scoped_logger_paths: Vec<(usize, &str)> = Vec::new();
     let mut async_mw_indices: Vec<(usize, &str)> = Vec::new();
 
     for (idx, mw) in sorted_mws.iter().enumerate() {
@@ -223,8 +232,20 @@ pub(super) fn can_fuse_404_middlewares(
                     if !super::dispatch::is_simple_static_mw_path(&mw.path.raw) {
                         return false;
                     }
+                    has_async_404 = true;
                     if m.custom_steps_is_async {
                         async_mw_indices.push((idx, mw.path.raw.as_str()));
+                    }
+                }
+                if !m.loggers.is_empty() {
+                    total_loggers += m.loggers.len();
+                    if total_loggers > 1 || !super::dispatch::is_simple_static_mw_path(&mw.path.raw) {
+                        return false;
+                    }
+                    if is_global {
+                        has_global_logger = true;
+                    } else {
+                        scoped_logger_paths.push((idx, mw.path.raw.as_str()));
                     }
                 }
                 if !m.trailing_slashes.is_empty()
@@ -242,6 +263,8 @@ pub(super) fn can_fuse_404_middlewares(
                         || !m.request_ids.is_empty()
                         || !m.trailing_slashes.is_empty()
                         || !m.body_limits.is_empty()
+                        || !m.loggers.is_empty()
+                        || !m.timeouts.is_empty()
                         || !m.custom_steps.is_empty());
                 if !is_global && !is_scoped_only {
                     return false;
@@ -281,6 +304,32 @@ pub(super) fn can_fuse_404_middlewares(
     // Ensure scoped requestId does not overlap cors
     for rp in &scoped_rid_paths {
         if cors_paths.iter().any(|cp| super::dispatch::mw_paths_can_overlap(rp, cp)) {
+            return false;
+        }
+    }
+
+    // Round 77 (v0.6.2): Logger on 404 — bail out when combined with async 404 guards,
+    // or when a scoped logger overlaps another non-global middleware, cors, or requestId,
+    // or when a global logger is preceded by a guard that could early-return before it.
+    if total_loggers > 0 && has_async_404 {
+        return false;
+    }
+    if has_global_logger && sorted_mws.first().is_some_and(|m| m.path.raw != "*" && m.path.raw != "/*") {
+        return false;
+    }
+    for &(lg_idx, lp) in &scoped_logger_paths {
+        for (other_idx, other) in sorted_mws.iter().enumerate() {
+            if other_idx != lg_idx
+                && other.path.raw != "*"
+                && other.path.raw != "/*"
+                && super::dispatch::mw_paths_can_overlap(lp, &other.path.raw)
+            {
+                return false;
+            }
+        }
+        if cors_paths.iter().any(|cp| super::dispatch::mw_paths_can_overlap(lp, cp))
+            || scoped_rid_paths.iter().any(|rp| super::dispatch::mw_paths_can_overlap(lp, rp))
+        {
             return false;
         }
     }
@@ -360,6 +409,7 @@ pub(super) fn find_disjoint_fusable_404_mws(
                                 && m.csrf_guards.is_empty()
                                 && m.trailing_slashes.is_empty()
                                 && m.body_limits.is_empty()
+                                && m.loggers.is_empty()
                                 && m.request_ids.is_empty()
                                 && m.custom_steps.is_empty()
                         }) || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
@@ -398,7 +448,7 @@ pub(super) fn find_disjoint_fusable_404_mws(
             let Some(m) = extract_static_header_middleware(mc, official_mw) else {
                 return false;
             };
-            if !m.z_validators.is_empty() || !m.hono_validators.is_empty() {
+            if !m.z_validators.is_empty() || !m.hono_validators.is_empty() || !m.loggers.is_empty() {
                 return false;
             }
             if m.cors.is_some()
@@ -748,7 +798,7 @@ pub(super) fn analyze_runtime_features(
             }
             let mut all_expr = format!("{} {}", inlined.preamble.join(" "), inlined.body_expr);
             for (mw_idx, mw) in static_mws.iter().enumerate() {
-                if mw.custom_steps_has_user_call && !inlined.is_async {
+                if (mw.custom_steps_has_user_call || !mw.loggers.is_empty()) && !inlined.is_async {
                     has_user_call = true;
                 }
                 for step in &mw.custom_steps {
@@ -1070,6 +1120,8 @@ pub(super) fn analyze_runtime_features(
             needs_cookie_helper,
             needs_cookie_obj_helper,
             needs_body_limit_helper: false,
+            needs_logger_helper: false,
+            needs_timeout_helper: false,
             needs_compose: false,
             needs_compose2: false,
             needs_single: false,
@@ -1208,6 +1260,8 @@ pub(super) fn analyze_runtime_features(
         needs_cookie_helper,
         needs_cookie_obj_helper,
         needs_body_limit_helper: false,
+        needs_logger_helper: false,
+        needs_timeout_helper: false,
         needs_compose,
         needs_compose2,
         needs_single,

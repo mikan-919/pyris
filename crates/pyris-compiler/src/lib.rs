@@ -2846,10 +2846,10 @@ export default app;
     fn round57_ctx_ctor_inline_custom_err_hoist_and_header_parens() {
         let src = r#"
 import { Hono } from "hono";
-import { logger } from "hono/logger";
+import { timing } from "hono/timing";
 
 const app = new Hono();
-app.use("/logged/*", logger());
+app.use("/logged/*", timing());
 app.onError((err, c) => c.json({ error: err.message }, 500));
 
 app.get("/logged/ping", (c) => c.text(c.req.routePath));
@@ -3433,11 +3433,11 @@ export default app;
             "expected pairwise-disjoint unfused 404 fast path without __nfMws / __pyris_compose_head:\n{}",
             out.code
         );
-        // 2. Outer pre header (x-outer-pre) is preserved on both HTTPException (403, sharing __HDR_1.headers)
+        // 2. Outer pre header (x-outer-pre) is preserved on both HTTPException (403, sharing __HDR_2.headers)
         //    and bearerAuth (401) to match Hono v5 parity.
         assert!(
-            out.code.contains("const __HDR_1 = { status: 200, headers: new Headers({ \"content-type\": \"text/plain; charset=UTF-8\", \"x-outer-post\": \"2\", \"x-outer-pre\": \"1\" }) };")
-                && out.code.contains("const __HDR_2 = { status: 403, headers: __HDR_1.headers };"),
+            out.code.contains("const __HDR_2 = { status: 200, headers: new Headers({ \"content-type\": \"text/plain; charset=UTF-8\", \"x-outer-post\": \"2\", \"x-outer-pre\": \"1\" }) };")
+                && out.code.contains("const __HDR_3 = { status: 403, headers: __HDR_2.headers };"),
             "expected x-outer-pre preserved on 403 HTTPException:\n{}",
             out.code
         );
@@ -3875,6 +3875,42 @@ export default app;
             out_jsx.code.contains("if (n < 48)") && out_jsx.code.contains("c <= 62"),
             "expected length-gated <48 fast HTML escape scan:\n{}",
             out_jsx.code
+        );
+    }
+
+    #[test]
+    fn round77_zero_context_logger_and_timeout_fusion() {
+        let src = r#"
+import { Hono } from "hono";
+import { logger } from "hono/logger";
+import { timeout } from "hono/timeout";
+
+const logs: string[] = [];
+const app = new Hono();
+app.use("/logged/*", logger((msg) => { logs.push(msg); }));
+app.use("/slow/*", timeout(25));
+
+app.get("/logged/ping", (c) => c.text("pong"));
+app.get("/slow/fast", (c) => c.text("quick"));
+app.get("/slow/hang", async (c) => {
+  await new Promise((r) => setTimeout(r, 80));
+  return c.text("late");
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r77.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("class __PyrisContext")
+                && !out.code.contains("__pyris_compose")
+                && !out.code.contains("hono/logger")
+                && !out.code.contains("hono/timeout")
+                && out.code.contains("function __pyris_log_end(")
+                && out.code.contains("function __pyris_timeout(")
+                && out.code.contains("case \"/slow/fast\": return __isHead ? new Response(null, __HDR_0) : new Response(\"quick\", __HDR_0);")
+                && out.code.contains("__pyris_timeout((async () =>"),
+            "expected Zero-Context fusion & import pruning for hono/logger and hono/timeout:\n{}",
+            out.code
         );
     }
 }

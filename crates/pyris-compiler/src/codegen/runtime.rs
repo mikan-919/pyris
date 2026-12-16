@@ -505,6 +505,39 @@ async function __pyris_body_limit(req, max) {
 "#,
         );
     }
+    if f.needs_logger_helper {
+        out.push_str(
+            r#"
+function __pyris_log_end(fn, m, p, s, t, env) {
+  const d = Date.now() - t;
+  const e = d < 1e3 ? d + "ms" : (d < 1e6 ? Math.round(d / 1e3) + "s" : (Math.round(d / 1e3) + "s").replace(/(\d)(?=(\d\d\d)+(?!\d))/g, "$1,"));
+  let st = "" + s;
+  const g = globalThis;
+  if (!(env && "NO_COLOR" in env) && !(typeof g.Deno?.noColor === "boolean" ? g.Deno.noColor : "NO_COLOR" in (g.process?.env ?? {}))) {
+    const c = s / 100 | 0;
+    if (c === 5) st = `\x1b[31m${s}\x1b[0m`;
+    else if (c === 4) st = `\x1b[33m${s}\x1b[0m`;
+    else if (c === 3) st = `\x1b[36m${s}\x1b[0m`;
+    else if (c === 2) st = `\x1b[32m${s}\x1b[0m`;
+  }
+  fn(`--> ${m} ${p} ${st} ${e}`);
+}
+"#,
+        );
+    }
+    if f.needs_timeout_helper {
+        out.push_str(
+            r#"
+function __pyris_timeout(p, ms, hdr) {
+  let t;
+  return Promise.race([
+    p,
+    new Promise((res) => { t = setTimeout(() => res(new Response("Gateway Timeout", hdr)), ms); }),
+  ]).finally(() => clearTimeout(t));
+}
+"#,
+        );
+    }
     if f.needs_cookie_obj_helper {
         out.push_str(r#"
 function __pyris_cookies_obj(req) {

@@ -59,6 +59,16 @@ pub(super) struct BodyLimitGuard {
     pub(super) max_size: u64,
 }
 
+#[derive(Clone)]
+pub(super) struct LoggerMw {
+    pub(super) fn_expr: String,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TimeoutMw {
+    pub(super) duration_ms: u64,
+}
+
 pub(super) enum CustomMwStep {
     /// `const __PYRIS_MW_<name> = <expr>;` (alpha-renamed per middleware at emit time)
     LocalConst { ident: String, expr: String },
@@ -105,6 +115,8 @@ pub(super) struct StaticHeaderMw {
     pub(super) request_ids: Vec<RequestIdMw>,
     pub(super) trailing_slashes: Vec<TrailingSlashMw>,
     pub(super) body_limits: Vec<BodyLimitGuard>,
+    pub(super) loggers: Vec<LoggerMw>,
+    pub(super) timeouts: Vec<TimeoutMw>,
     pub(super) custom_steps: Vec<CustomMwStep>,
     pub(super) custom_steps_has_user_call: bool,
     pub(super) custom_steps_is_async: bool,
@@ -128,6 +140,8 @@ pub(super) struct OfficialMwBindings {
     trim_trailing_slash: HashSet<String>,
     append_trailing_slash: HashSet<String>,
     body_limit: HashSet<String>,
+    logger: HashSet<String>,
+    timeout: HashSet<String>,
     pub(super) cookie_get: HashSet<String>,
     pub(super) cookie_set: HashSet<String>,
     pub(super) cookie_delete: HashSet<String>,
@@ -210,6 +224,8 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/request-id"
             | "hono/trailing-slash"
             | "hono/body-limit"
+            | "hono/logger"
+            | "hono/timeout"
             | "hono/validator"
             | "@hono/zod-validator"
     ) {
@@ -352,6 +368,13 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                     && app.on_error.is_none()
                 {
                     out.body_limit.insert(local);
+                } else if src == "hono/logger" && imported == "logger" {
+                    out.logger.insert(local);
+                } else if src == "hono/timeout"
+                    && imported == "timeout"
+                    && app.on_error.is_none()
+                {
+                    out.timeout.insert(local);
                 } else if src == "hono/csrf"
                     && imported == "csrf"
                     && app.on_error.is_none()
@@ -423,6 +446,8 @@ pub(super) fn extract_static_header_middleware(
                         request_ids: Vec::new(),
                         trailing_slashes: Vec::new(),
                         body_limits: Vec::new(),
+                        loggers: Vec::new(),
+                        timeouts: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -477,6 +502,8 @@ pub(super) fn extract_static_header_middleware(
                         request_ids: Vec::new(),
                         trailing_slashes: Vec::new(),
                         body_limits: Vec::new(),
+                        loggers: Vec::new(),
+                        timeouts: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -635,6 +662,8 @@ pub(super) fn extract_static_header_middleware(
                         request_ids: Vec::new(),
                         trailing_slashes: Vec::new(),
                         body_limits: Vec::new(),
+                        loggers: Vec::new(),
+                        timeouts: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -869,6 +898,8 @@ pub(super) fn extract_static_header_middleware(
                         request_ids: Vec::new(),
                         trailing_slashes: Vec::new(),
                         body_limits: Vec::new(),
+                        loggers: Vec::new(),
+                        timeouts: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -945,6 +976,8 @@ pub(super) fn extract_static_header_middleware(
                         request_ids: Vec::new(),
                         trailing_slashes: Vec::new(),
                         body_limits: Vec::new(),
+                        loggers: Vec::new(),
+                        timeouts: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1191,6 +1224,36 @@ pub(super) fn extract_static_header_middleware(
                 let max_size = max_size?;
                 return Some(StaticHeaderMw {
                     body_limits: vec![BodyLimitGuard { max_size }],
+                    ..Default::default()
+                });
+            }
+            if official.logger.contains(name) {
+                if call.arguments.len() > 1 {
+                    return None;
+                }
+                let fn_expr = if call.arguments.is_empty() {
+                    "console.log".to_string()
+                } else {
+                    let arg_expr = call.arguments[0].as_expression()?;
+                    let sp = arg_expr.span();
+                    wrapped[sp.start as usize..sp.end as usize].trim().to_string()
+                };
+                return Some(StaticHeaderMw {
+                    loggers: vec![LoggerMw { fn_expr }],
+                    ..Default::default()
+                });
+            }
+            if official.timeout.contains(name) {
+                if call.arguments.len() != 1 {
+                    return None;
+                }
+                let arg_expr = call.arguments[0].as_expression()?;
+                let duration_ms = eval_const_u64_expr(arg_expr)?;
+                if duration_ms == 0 {
+                    return None;
+                }
+                return Some(StaticHeaderMw {
+                    timeouts: vec![TimeoutMw { duration_ms }],
                     ..Default::default()
                 });
             }
