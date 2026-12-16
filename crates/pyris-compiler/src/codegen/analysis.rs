@@ -164,7 +164,8 @@ pub(super) fn can_fuse_404_middlewares(
         return false;
     }
     let all_pure_static = app.middlewares.iter().all(|mw| {
-        !mw.handlers.is_empty()
+        mw.except_paths.is_empty()
+            && !mw.handlers.is_empty()
             && mw.handlers.iter().all(|h| {
                 handler_code_map.get(&h.id).is_some_and(|mc| {
                     extract_static_header_middleware(mc, official_mw).is_some_and(|m| {
@@ -188,6 +189,7 @@ pub(super) fn can_fuse_404_middlewares(
                                     && m.language_detectors.iter().all(|ld| ld.cache_cookie.is_none())))
                             && !m.has_method_not_allowed
                             && m.ip_restrictions.is_empty()
+                            && m.some_guards.is_empty()
                             && !m.custom_steps_has_user_call
                             && !m.custom_steps.iter().any(|s| matches!(s, CustomMwStep::Guard { .. }))
                     }) || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
@@ -240,12 +242,38 @@ pub(super) fn can_fuse_404_middlewares(
         if mw.handlers.is_empty() {
             return false;
         }
-        let is_global = mw.path.raw == "*" || mw.path.raw == "/*";
+        let has_except = !mw.except_paths.is_empty();
+        let is_global = (mw.path.raw == "*" || mw.path.raw == "/*") && !has_except;
         for h in &mw.handlers {
             let Some(mc) = handler_code_map.get(&h.id) else {
                 return false;
             };
             if let Some(m) = extract_static_header_middleware(mc, official_mw) {
+                if has_except {
+                    if !super::dispatch::is_simple_static_mw_path(&mw.path.raw)
+                        || !m.pre.is_empty()
+                        || !m.post.is_empty()
+                        || !m.post_delete.is_empty()
+                        || m.cors.is_some()
+                        || !m.z_validators.is_empty()
+                        || !m.hono_validators.is_empty()
+                        || !m.request_ids.is_empty()
+                        || !m.trailing_slashes.is_empty()
+                        || !m.body_limits.is_empty()
+                        || !m.loggers.is_empty()
+                        || !m.timeouts.is_empty()
+                        || !m.timings.is_empty()
+                        || !m.etags.is_empty()
+                        || !m.compresses.is_empty()
+                        || !m.jwt_auths.is_empty()
+                        || !m.pretty_jsons.is_empty()
+                        || !m.language_detectors.is_empty()
+                        || m.has_method_not_allowed
+                        || !m.custom_steps.is_empty()
+                    {
+                        return false;
+                    }
+                }
                 if !m.z_validators.is_empty()
                     || !m.hono_validators.is_empty()
                     || (!m.etags.is_empty() && app.not_found.is_some())
@@ -357,6 +385,7 @@ pub(super) fn can_fuse_404_middlewares(
                         || !m.language_detectors.is_empty()
                         || m.has_method_not_allowed
                         || !m.ip_restrictions.is_empty()
+                        || !m.some_guards.is_empty()
                         || !m.custom_steps.is_empty());
                 if !is_global && !is_scoped_only {
                     return false;
@@ -532,7 +561,11 @@ pub(super) fn find_disjoint_fusable_404_mws(
     jsx_ctx: &JsxContext,
 ) -> Disjoint404Plan {
     let mut plan = Disjoint404Plan::default();
-    if app.not_found.is_some() || !app.dynamic_stmts.is_empty() || app.middlewares.is_empty() {
+    if app.not_found.is_some()
+        || !app.dynamic_stmts.is_empty()
+        || app.middlewares.is_empty()
+        || app.middlewares.iter().any(|mw| !mw.except_paths.is_empty())
+    {
         return plan;
     }
     let globals_pure_static = app

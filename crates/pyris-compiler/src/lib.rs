@@ -4346,4 +4346,43 @@ export default app;
             out_bail.code
         );
     }
+
+    #[test]
+    fn round86_zero_context_combine_fusion() {
+        // 1. every(...) + except(paths, ...) + some(...) fuse cleanly without __PyrisContext or hono/combine
+        let src = r#"
+import { Hono } from "hono";
+import { every, except, some } from "hono/combine";
+import { poweredBy } from "hono/powered-by";
+import { secureHeaders } from "hono/secure-headers";
+import { bearerAuth } from "hono/bearer-auth";
+
+const app = new Hono();
+app.use("*", every(poweredBy(), secureHeaders()));
+app.use("*", except(["/health", "/public/*"], bearerAuth({ token: "secret" })));
+app.use("/partner/*", some(
+  (c) => c.req.header("x-api-key") === "partner-key",
+  bearerAuth({ token: "partner-bearer" }),
+));
+app.get("/health", (c) => c.text("ok"));
+app.get("/public/info", (c) => c.text("pub"));
+app.get("/api/data", (c) => c.json({ ok: true }));
+app.get("/partner/items", (c) => c.json({ items: [] }));
+
+export default app;
+"#;
+        let out = compile_source(src, "r86.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("hono/combine")
+                && !out.code.contains("hono/bearer-auth")
+                && !out.code.contains("hono/powered-by")
+                && !out.code.contains("hono/secure-headers")
+                && !out.code.contains("__PyrisContext")
+                && out.code.contains("Bearer secret")
+                && out.code.contains("partner-key")
+                && out.code.contains("Bearer partner-bearer"),
+            "expected Zero-Context hono/combine (every/except/some) fusion and import pruning:\n{}",
+            out.code
+        );
+    }
 }

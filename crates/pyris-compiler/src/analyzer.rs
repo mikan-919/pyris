@@ -611,6 +611,7 @@ impl<'a> Analyzer<'a> {
                             app.middlewares.push(MiddlewareEntry {
                                 order,
                                 path: parsed,
+                                except_paths: Vec::new(),
                                 handlers,
                             });
                         }
@@ -653,6 +654,7 @@ impl<'a> Analyzer<'a> {
                             merged_mws.push(MiddlewareEntry {
                                 order: self.next_order(),
                                 path: parsed,
+                                except_paths: mw.except_paths,
                                 handlers: mw.handlers,
                             });
                         }

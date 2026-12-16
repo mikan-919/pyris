@@ -16,8 +16,9 @@ use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic
 use super::middleware_fusion::{
     CompressMw, CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, EtagMw, Ip4Rule, IpRestrictionGuard,
     JwtAuthGuard, LanguageDetectorMw, LoggerMw, OfficialMwBindings, PrettyJsonMw, RequestIdMw,
-    StaticHeaderMw, TimingMw, TrailingSlashKind, TrailingSlashMw, collect_official_mw_bindings,
-    extract_static_header_middleware, fuse_static_mws_headers, sha1_hex,
+    SomeBranch, StaticHeaderMw, TimingMw, TrailingSlashKind, TrailingSlashMw,
+    collect_official_mw_bindings, extract_static_header_middleware, fuse_static_mws_headers,
+    sha1_hex,
 };
 
 fn append_vary_header(headers: &mut BTreeMap<String, String>, token: &str) {
@@ -341,6 +342,7 @@ fn is_pure_static_header_mw(m: &StaticHeaderMw) -> bool {
         && m.language_detectors.is_empty()
         && !m.has_method_not_allowed
         && m.ip_restrictions.is_empty()
+        && m.some_guards.is_empty()
         && m.custom_steps.is_empty()
 }
 
@@ -705,7 +707,154 @@ fn emit_ip_restriction_guard_js(
     parts.join(" ")
 }
 
-fn emit_csrf_guard_js(cg: &CsrfGuard, hdr: &str, skip_method_check: bool) -> String {
+fn emit_some_guard_js(
+    branches: &[SomeBranch],
+    outer_refs: &[&StaticHeaderMw],
+    header_pool: &mut FusedHeaderPool,
+    uid: usize,
+) -> String {
+    let apply_outer_headers = |h: &mut BTreeMap<String, String>| {
+        for outer in outer_refs {
+            for (k, v) in &outer.pre {
+                h.insert(k.to_ascii_lowercase(), v.clone());
+            }
+        }
+        for outer in outer_refs.iter().rev() {
+            for (k, v) in &outer.post {
+                h.insert(k.to_ascii_lowercase(), v.clone());
+            }
+            for k in &outer.post_delete {
+                h.remove(&k.to_ascii_lowercase());
+            }
+        }
+    };
+
+    let lbl = format!("__pyris_some_{uid}");
+    let mut body = Vec::with_capacity(branches.len());
+    for (bi, b) in branches.iter().enumerate() {
+        let is_last = bi + 1 == branches.len();
+        match b {
+            SomeBranch::Bearer(tok) => {
+                let expected = format!("Bearer {tok}");
+                if is_last {
+                    let mut h = BTreeMap::new();
+                    h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
+                    h.insert("www-authenticate".to_string(), "Bearer realm=\"\"".to_string());
+                    apply_outer_headers(&mut h);
+                    let hdr = header_pool.intern(401, h);
+                    body.push(format!(
+                        "if (request.headers.get(\"authorization\") !== {expected:?}) return new Response(\"Unauthorized\", {hdr});"
+                    ));
+                } else {
+                    body.push(format!(
+                        "if (request.headers.get(\"authorization\") === {expected:?}) break {lbl};"
+                    ));
+                }
+            }
+            SomeBranch::Basic(ba) => {
+                let bvar = format!("__pyris_sba_{uid}_{bi}");
+                let expected_full = format!("Basic {}", ba.expected_b64);
+                let expected_b64 = &ba.expected_b64;
+                let fail_cond = format!(
+                    "{bvar} !== {expected_full:?} && (!{bvar} || !__BASIC_AUTH_RE.test({bvar}) || {bvar}.trim().slice(5).trim() !== {expected_b64:?})"
+                );
+                if is_last {
+                    let mut h = BTreeMap::new();
+                    h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
+                    let escaped_realm = ba.realm.replace('\\', "\\\\").replace('"', "\\\"");
+                    h.insert(
+                        "www-authenticate".to_string(),
+                        format!("Basic realm=\"{escaped_realm}\""),
+                    );
+                    apply_outer_headers(&mut h);
+                    let hdr = header_pool.intern(401, h);
+                    let msg = &ba.invalid_message;
+                    body.push(format!(
+                        "const {bvar} = request.headers.get(\"authorization\"); if ({fail_cond}) return new Response({msg:?}, {hdr});"
+                    ));
+                } else {
+                    body.push(format!(
+                        "const {bvar} = request.headers.get(\"authorization\"); if (!({fail_cond})) break {lbl};"
+                    ));
+                }
+            }
+            SomeBranch::Ip(ir) => {
+                let raw_var = format!("__pyris_sipr_{uid}_{bi}");
+                let ip4_var = format!("__pyris_sip4_{uid}_{bi}");
+                let mut fail_parts = vec![format!("{ip4_var} === -1")];
+                let mut always_fail = false;
+                if !ir.deny_rules.is_empty() {
+                    if ir.deny_rules.iter().any(|r| matches!(r, Ip4Rule::Wildcard)) {
+                        always_fail = true;
+                    } else {
+                        let cond = format_ip4_rule_list(&ir.deny_rules, &ip4_var);
+                        fail_parts.push(format!("({ip4_var} >= 0 && ({cond}))"));
+                    }
+                }
+                if !always_fail
+                    && ir.has_allow_list
+                    && !ir.allow_rules.iter().any(|r| matches!(r, Ip4Rule::Wildcard))
+                {
+                    let cond = format_ip4_rule_list(&ir.allow_rules, &ip4_var);
+                    fail_parts.push(format!("({ip4_var} < 0 || !({cond}))"));
+                }
+                let setup = format!(
+                    "const {raw_var} = {}; const {ip4_var} = __pyris_ip4(typeof {raw_var} === \"string\" ? {raw_var} : {raw_var}?.remote?.address);",
+                    ir.get_ip_expr
+                );
+                if is_last {
+                    let mut h = BTreeMap::new();
+                    apply_outer_headers(&mut h);
+                    h.entry("content-type".to_string())
+                        .or_insert_with(|| "text/plain; charset=UTF-8".to_string());
+                    let hdr = header_pool.intern(403, h);
+                    if always_fail {
+                        body.push(format!(
+                            "{setup} return new Response(\"Forbidden\", {hdr});"
+                        ));
+                    } else {
+                        let fail_cond = fail_parts.join(" || ");
+                        body.push(format!(
+                            "{setup} if ({fail_cond}) return new Response(\"Forbidden\", {hdr});"
+                        ));
+                    }
+                } else if !always_fail {
+                    let fail_cond = fail_parts.join(" || ");
+                    body.push(format!("{setup} if (!({fail_cond})) break {lbl};"));
+                }
+            }
+            SomeBranch::Csrf(cg) => {
+                let fail_cond = csrf_fail_cond(cg, false);
+                if is_last {
+                    let mut h = BTreeMap::new();
+                    apply_outer_headers(&mut h);
+                    let hdr = header_pool.intern(403, h);
+                    body.push(format!(
+                        "if ({fail_cond}) return new Response(\"Forbidden\", {hdr});"
+                    ));
+                } else {
+                    body.push(format!("if (!({fail_cond})) break {lbl};"));
+                }
+            }
+            SomeBranch::Pred(expr_js) => {
+                if is_last {
+                    body.push(format!(
+                        "if (({expr_js}) !== true) throw new Error(\"No successful middleware found\");"
+                    ));
+                } else {
+                    body.push(format!("if (({expr_js}) === true) break {lbl};"));
+                }
+            }
+        }
+    }
+    if branches.len() <= 1 {
+        body.join(" ")
+    } else {
+        format!("{lbl}: {{ {} }}", body.join(" "))
+    }
+}
+
+fn csrf_fail_cond(cg: &CsrfGuard, skip_method_check: bool) -> String {
     let method_cond = if skip_method_check {
         String::new()
     } else {
@@ -737,8 +886,13 @@ fn emit_csrf_guard_js(cg: &CsrfGuard, hdr: &str, skip_method_check: bool) -> Str
         },
     };
     format!(
-        "if ({method_cond}{sfs_not_allowed} && {origin_not_allowed} && __CSRF_CT_RE.test(request.headers.get(\"content-type\") || \"text/plain\")) return new Response(\"Forbidden\", {hdr});"
+        "{method_cond}{sfs_not_allowed} && {origin_not_allowed} && __CSRF_CT_RE.test(request.headers.get(\"content-type\") || \"text/plain\")"
     )
+}
+
+fn emit_csrf_guard_js(cg: &CsrfGuard, hdr: &str, skip_method_check: bool) -> String {
+    let cond = csrf_fail_cond(cg, skip_method_check);
+    format!("if ({cond}) return new Response(\"Forbidden\", {hdr});")
 }
 
 fn build_ctx_ctor(
@@ -1470,6 +1624,7 @@ pub(super) fn try_inline_chain(
                 || !m.basic_auths.is_empty()
                 || !m.csrf_guards.is_empty()
                 || !m.ip_restrictions.is_empty()
+                || !m.some_guards.is_empty()
                 || !m.trailing_slashes.is_empty()
                 || !m.custom_steps.is_empty()
                 || !m.hono_validators.is_empty()
@@ -1744,6 +1899,9 @@ fn emit_sync_404_guards(
         }
         let hdr = header_pool.intern(403, h);
         guards.push(emit_ip_restriction_guard_js(ir, &hdr, ii));
+    }
+    for (si, branches) in mw_val.some_guards.iter().enumerate() {
+        guards.push(emit_some_guard_js(branches, outer_refs, header_pool, si));
     }
 }
 
@@ -2599,6 +2757,11 @@ fn emit_inlined_response_with_mws(
             let hdr = header_pool.intern(403, h);
             let uid = mw_idx * 16 + ii;
             target_guards.push(emit_ip_restriction_guard_js(ir, &hdr, uid));
+        }
+        for (si, branches) in mw.some_guards.iter().enumerate() {
+            let outer_refs: Vec<&StaticHeaderMw> = mws[..mw_idx].iter().collect();
+            let uid = mw_idx * 16 + si;
+            target_guards.push(emit_some_guard_js(branches, &outer_refs, header_pool, uid));
         }
         // Round 76 (v0.6.0): hono/trailing-slash alwaysRedirect pre-guard (GET/HEAD only)
         let is_get_or_head = head_aware || matches!(known_method, Some("GET" | "HEAD"));
@@ -4218,6 +4381,7 @@ pub(super) fn emit_fetch_function(
         sorted_mws.sort_by_key(|m| m.order);
 
         let mut parsed_entries: Vec<(&str, StaticHeaderMw)> = Vec::new();
+        let mut parsed_excepts: Vec<&[crate::path::ParsedPath]> = Vec::new();
         for mw in &sorted_mws {
             for h in &mw.handlers {
                 if let Some(m) = handler_code_map
@@ -4225,6 +4389,7 @@ pub(super) fn emit_fetch_function(
                     .and_then(|mc| extract_static_header_middleware(mc, &official_mw))
                 {
                     parsed_entries.push((mw.path.raw.as_str(), m));
+                    parsed_excepts.push(mw.except_paths.as_slice());
                 }
             }
         }
@@ -4354,6 +4519,7 @@ pub(super) fn emit_fetch_function(
                 && mw_val.basic_auths.is_empty()
                 && mw_val.csrf_guards.is_empty()
                 && mw_val.ip_restrictions.is_empty()
+                && mw_val.some_guards.is_empty()
                 && !mw_val.trailing_slashes.iter().any(|ts| ts.always_redirect)
                 && mw_val.body_limits.is_empty()
                 && mw_val.jwt_auths.is_empty()
@@ -4563,6 +4729,19 @@ pub(super) fn emit_fetch_function(
                 let hdr = header_pool.intern(403, h);
                 guards.push(emit_ip_restriction_guard_js(ir, &hdr, i * 16 + ii));
             }
+            for (si, branches) in mw_val.some_guards.iter().enumerate() {
+                let outer_global: Vec<&StaticHeaderMw> = parsed_entries[..i]
+                    .iter()
+                    .filter(|(op, _)| *op == "*" || *op == "/*")
+                    .map(|(_, outer)| outer)
+                    .collect();
+                guards.push(emit_some_guard_js(
+                    branches,
+                    &outer_global,
+                    header_pool,
+                    i * 16 + si,
+                ));
+            }
             for ts in &mw_val.trailing_slashes {
                 if ts.always_redirect {
                     let outer_global: Vec<&StaticHeaderMw> = parsed_entries[..i]
@@ -4628,14 +4807,45 @@ pub(super) fn emit_fetch_function(
                 }
             } else {
                 let guard_block = sync_guards.join(" ");
-                if *mw_path == "*" || *mw_path == "/*" {
+                let except_list = parsed_excepts[i];
+                let except_cond = if except_list.is_empty() {
+                    None
+                } else {
+                    let parts: Vec<String> = except_list
+                        .iter()
+                        .map(|ep| {
+                            if ep.raw == "*" || ep.raw == "/*" {
+                                "true".to_string()
+                            } else if let Some(prefix) = ep.raw.strip_suffix("/*") {
+                                let prefix_slash = format!("{prefix}/");
+                                format!("pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})")
+                            } else {
+                                format!("pathname === {:?}", ep.raw)
+                            }
+                        })
+                        .collect();
+                    if parts.len() == 1 {
+                        Some(format!("!({})", parts[0]))
+                    } else {
+                        Some(format!("!({})", parts.join(" || ")))
+                    }
+                };
+                if (*mw_path == "*" || *mw_path == "/*") && except_cond.is_none() {
                     out.push_str(&format!("    {guard_block}\n"));
                 } else {
-                    let path_cond = if let Some(prefix) = mw_path.strip_suffix("/*") {
+                    let base_cond = if *mw_path == "*" || *mw_path == "/*" {
+                        None
+                    } else if let Some(prefix) = mw_path.strip_suffix("/*") {
                         let prefix_slash = format!("{prefix}/");
-                        format!("(pathname === {prefix:?} || pathname.startsWith({prefix_slash:?}))")
+                        Some(format!("(pathname === {prefix:?} || pathname.startsWith({prefix_slash:?}))"))
                     } else {
-                        format!("pathname === {mw_path:?}")
+                        Some(format!("pathname === {mw_path:?}"))
+                    };
+                    let path_cond = match (base_cond, except_cond) {
+                        (Some(b), Some(e)) => format!("{b} && {e}"),
+                        (Some(b), None) => b,
+                        (None, Some(e)) => e,
+                        (None, None) => unreachable!(),
                     };
                     if sync_guards.len() == 1 {
                         if let Some(after_opt) = guard_block.strip_prefix("if (method === \"OPTIONS\") ") {

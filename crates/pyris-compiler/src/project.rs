@@ -172,6 +172,7 @@ impl ProjectResolver {
                                 MiddlewareEntry {
                                     order: 0,
                                     path: parsed,
+                                    except_paths: mw.except_paths,
                                     handlers: mw.handlers,
                                 },
                             ));

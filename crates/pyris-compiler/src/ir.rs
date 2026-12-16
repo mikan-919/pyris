@@ -108,6 +108,7 @@ pub struct MiddlewareEntry {
     /// Global registration order index (preserves Hono onion-model ordering).
     pub order: usize,
     pub path: ParsedPath,
+    pub except_paths: Vec<ParsedPath>,
     pub handlers: Vec<HandlerExpr>,
 }
 
