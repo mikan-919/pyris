@@ -273,6 +273,13 @@ fn parse_ip4_rule(s: &str) -> Option<Ip4Rule> {
     Some(Ip4Rule::Static(parse_strict_ipv4(s)?))
 }
 
+#[derive(Clone)]
+pub(super) enum MethodOverrideMode {
+    Form { field_name: String },
+    Header { header_name: String },
+    Query { query_name: String },
+}
+
 pub(super) enum SomeBranch {
     Bearer(String),
     Basic(BasicAuthGuard),
@@ -306,6 +313,7 @@ pub(super) struct StaticHeaderMw {
     pub(super) has_method_not_allowed: bool,
     pub(super) ip_restrictions: Vec<IpRestrictionGuard>,
     pub(super) some_guards: Vec<Vec<SomeBranch>>,
+    pub(super) method_overrides: Vec<MethodOverrideMode>,
     pub(super) custom_steps: Vec<CustomMwStep>,
     pub(super) custom_steps_has_user_call: bool,
     pub(super) custom_steps_is_async: bool,
@@ -346,6 +354,7 @@ pub(super) struct OfficialMwBindings {
     combine_every: HashSet<String>,
     combine_except: HashSet<String>,
     combine_some: HashSet<String>,
+    method_override: HashSet<String>,
     app_name: String,
     pub(super) cookie_get: HashSet<String>,
     pub(super) cookie_set: HashSet<String>,
@@ -440,6 +449,7 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/method-not-allowed"
             | "hono/ip-restriction"
             | "hono/combine"
+            | "hono/method-override"
             | "hono/validator"
             | "@hono/zod-validator"
     ) {
@@ -645,6 +655,13 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                     } else if imported == "some" && app.on_error.is_none() {
                         out.combine_some.insert(local);
                     }
+                } else if src == "hono/method-override"
+                    && imported == "methodOverride"
+                    && app.dynamic_stmts.is_empty()
+                    && app.on_error.is_none()
+                    && !app.app_name.is_empty()
+                {
+                    out.method_override.insert(local);
                 } else if src == "hono/csrf"
                     && imported == "csrf"
                     && app.on_error.is_none()
@@ -727,6 +744,7 @@ pub(super) fn extract_static_header_middleware(
                         has_method_not_allowed: false,
                         ip_restrictions: Vec::new(),
                         some_guards: Vec::new(),
+                        method_overrides: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -792,6 +810,7 @@ pub(super) fn extract_static_header_middleware(
                         has_method_not_allowed: false,
                         ip_restrictions: Vec::new(),
                         some_guards: Vec::new(),
+                        method_overrides: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -961,6 +980,7 @@ pub(super) fn extract_static_header_middleware(
                         has_method_not_allowed: false,
                         ip_restrictions: Vec::new(),
                         some_guards: Vec::new(),
+                        method_overrides: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1206,6 +1226,7 @@ pub(super) fn extract_static_header_middleware(
                         has_method_not_allowed: false,
                         ip_restrictions: Vec::new(),
                         some_guards: Vec::new(),
+                        method_overrides: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1293,6 +1314,7 @@ pub(super) fn extract_static_header_middleware(
                         has_method_not_allowed: false,
                         ip_restrictions: Vec::new(),
                         some_guards: Vec::new(),
+                        method_overrides: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -2445,6 +2467,77 @@ pub(super) fn extract_static_header_middleware(
                     ..Default::default()
                 });
             }
+            if official.method_override.contains(name) {
+                if call.arguments.len() != 1 {
+                    return None;
+                }
+                let Some(Expression::ObjectExpression(obj)) = call.arguments[0].as_expression()
+                else {
+                    return None;
+                };
+                let mut has_app = false;
+                let mut header: Option<String> = None;
+                let mut query: Option<String> = None;
+                let mut form: Option<String> = None;
+                for prop in &obj.properties {
+                    let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                        return None;
+                    };
+                    let key = match &p.key {
+                        PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                            s.value.as_str()?
+                        }
+                        _ => return None,
+                    };
+                    match key {
+                        "app" => {
+                            let Expression::Identifier(id) = &p.value else {
+                                return None;
+                            };
+                            if id.name.as_str() != official.app_name {
+                                return None;
+                            }
+                            has_app = true;
+                        }
+                        "header" => {
+                            let Expression::StringLiteral(s) = &p.value else {
+                                return None;
+                            };
+                            header = Some(s.value.as_str()?.to_string());
+                        }
+                        "query" => {
+                            let Expression::StringLiteral(s) = &p.value else {
+                                return None;
+                            };
+                            query = Some(s.value.as_str()?.to_string());
+                        }
+                        "form" => {
+                            let Expression::StringLiteral(s) = &p.value else {
+                                return None;
+                            };
+                            form = Some(s.value.as_str()?.to_string());
+                        }
+                        _ => return None,
+                    }
+                }
+                if !has_app {
+                    return None;
+                }
+                let mode = if let Some(header_name) = header {
+                    MethodOverrideMode::Header { header_name }
+                } else if let Some(query_name) = query {
+                    MethodOverrideMode::Query { query_name }
+                } else {
+                    MethodOverrideMode::Form {
+                        field_name: form.unwrap_or_else(|| "_method".to_string()),
+                    }
+                };
+                return Some(StaticHeaderMw {
+                    method_overrides: vec![mode],
+                    ..Default::default()
+                });
+            }
         }
         return None;
     }
@@ -2998,6 +3091,7 @@ fn extract_some_branch(
             && m.language_detectors.is_empty()
             && !m.has_method_not_allowed
             && m.some_guards.is_empty()
+            && m.method_overrides.is_empty()
             && m.custom_steps.is_empty();
         if is_pure_sync_guard_only {
             if m.bearer_tokens.len() == 1

@@ -15,8 +15,8 @@ use super::analysis::{
 use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_full};
 use super::middleware_fusion::{
     CompressMw, CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, EtagMw, Ip4Rule, IpRestrictionGuard,
-    JwtAuthGuard, LanguageDetectorMw, LoggerMw, OfficialMwBindings, PrettyJsonMw, RequestIdMw,
-    SomeBranch, StaticHeaderMw, TimingMw, TrailingSlashKind, TrailingSlashMw,
+    JwtAuthGuard, LanguageDetectorMw, LoggerMw, MethodOverrideMode, OfficialMwBindings, PrettyJsonMw,
+    RequestIdMw, SomeBranch, StaticHeaderMw, TimingMw, TrailingSlashKind, TrailingSlashMw,
     collect_official_mw_bindings, extract_static_header_middleware, fuse_static_mws_headers,
     sha1_hex,
 };
@@ -343,6 +343,7 @@ fn is_pure_static_header_mw(m: &StaticHeaderMw) -> bool {
         && !m.has_method_not_allowed
         && m.ip_restrictions.is_empty()
         && m.some_guards.is_empty()
+        && m.method_overrides.is_empty()
         && m.custom_steps.is_empty()
 }
 
@@ -851,6 +852,51 @@ fn emit_some_guard_js(
         body.join(" ")
     } else {
         format!("{lbl}: {{ {} }}", body.join(" "))
+    }
+}
+
+fn emit_method_override_guard_parts(
+    mo: &MethodOverrideMode,
+    uid: usize,
+    skip_get_check: bool,
+) -> (Option<String>, Option<String>) {
+    let not_get_prefix = if skip_get_check {
+        ""
+    } else {
+        "if (method !== \"GET\") { "
+    };
+    let not_get_suffix = if skip_get_check { "" } else { " }" };
+    match mo {
+        MethodOverrideMode::Header { header_name } => {
+            let v = format!("__pyris_mo_{uid}");
+            let h = format!("__pyris_mh_{uid}");
+            let js = format!(
+                "{not_get_prefix}const {v} = request.headers.get({header_name:?}); if ({v}) {{ const {h} = new Headers(request.headers); {h}.delete({header_name:?}); if (/^(?:GET|HEAD)$/i.test({v})) {{ {h}.delete(\"content-type\"); {h}.delete(\"content-length\"); return __pyris_fetch(new Request(__url, {{ headers: {h}, method: {v} }}), env, executionCtx); }} return __pyris_fetch(new Request(__url, {{ body: request.body, headers: {h}, method: {v}, duplex: request.body ? \"half\" : undefined }}), env, executionCtx); }}{not_get_suffix}"
+            );
+            (Some(js), None)
+        }
+        MethodOverrideMode::Query { query_name } => {
+            let qs = format!("__pyris_mqs_{uid}");
+            let v = format!("__pyris_mo_{uid}");
+            let u = format!("__pyris_mu_{uid}");
+            let h = format!("__pyris_mh_{uid}");
+            let js = format!(
+                "{not_get_prefix}const {qs} = __url.indexOf(\"?\", 8); const {v} = __pyris_query(__url, {qs}, {query_name:?}); if ({v}) {{ const {u} = new URL(__url); {u}.searchParams.delete({query_name:?}); if (/^(?:GET|HEAD)$/i.test({v})) {{ const {h} = new Headers(request.headers); {h}.delete(\"content-type\"); {h}.delete(\"content-length\"); return __pyris_fetch(new Request({u}.toString(), {{ headers: {h}, method: {v} }}), env, executionCtx); }} return __pyris_fetch(new Request({u}.toString(), {{ body: request.body, headers: request.headers, method: {v}, duplex: request.body ? \"half\" : undefined }}), env, executionCtx); }}{not_get_suffix}"
+            );
+            (Some(js), None)
+        }
+        MethodOverrideMode::Form { field_name } => {
+            let ct = format!("__pyris_mct_{uid}");
+            let cr = format!("__pyris_mcr_{uid}");
+            let fd = format!("__pyris_mfd_{uid}");
+            let usp = format!("__pyris_musp_{uid}");
+            let v = format!("__pyris_mo_{uid}");
+            let h = format!("__pyris_mh_{uid}");
+            let js = format!(
+                "{not_get_prefix}const {ct} = request.headers.get(\"content-type\"); if ({ct} && {ct}.startsWith(\"multipart/form-data\")) {{ const {cr} = request.clone(); const {fd} = await {cr}.formData(); const {v} = {fd}.get({field_name:?}); if ({v}) {{ const {h} = new Headers(request.headers); {h}.delete(\"content-type\"); {h}.delete(\"content-length\"); if (/^(?:GET|HEAD)$/i.test({v})) return __pyris_fetch(new Request(__url, {{ headers: {h}, method: {v} }}), env, executionCtx); {fd}.delete({field_name:?}); return __pyris_fetch(new Request(__url, {{ body: {fd}, headers: {h}, method: {v} }}), env, executionCtx); }} }} else if ({ct} && {ct}.startsWith(\"application/x-www-form-urlencoded\")) {{ const {cr} = request.clone(); const {usp} = new URLSearchParams(await {cr}.text()); const {v} = {usp}.get({field_name:?}); if ({v}) {{ {usp}.delete({field_name:?}); const {h} = new Headers(request.headers); {h}.delete(\"content-length\"); if (/^(?:GET|HEAD)$/i.test({v})) {{ {h}.delete(\"content-type\"); return __pyris_fetch(new Request(__url, {{ headers: {h}, method: {v} }}), env, executionCtx); }} return __pyris_fetch(new Request(__url, {{ body: {usp}, headers: {h}, method: {v} }}), env, executionCtx); }} }}{not_get_suffix}"
+            );
+            (None, Some(js))
+        }
     }
 }
 
@@ -1625,6 +1671,7 @@ pub(super) fn try_inline_chain(
                 || !m.csrf_guards.is_empty()
                 || !m.ip_restrictions.is_empty()
                 || !m.some_guards.is_empty()
+                || !m.method_overrides.is_empty()
                 || !m.trailing_slashes.is_empty()
                 || !m.custom_steps.is_empty()
                 || !m.hono_validators.is_empty()
@@ -2813,6 +2860,27 @@ fn emit_inlined_response_with_mws(
                 target_sync.push(sync_js);
                 entered_async = true;
                 async_guards.push(async_js);
+            }
+        }
+        // Round 87 (v0.7.2): hono/method-override Zero-Context guard
+        let is_guaranteed_get_mo = known_method == Some("GET") && !head_aware;
+        if !is_guaranteed_get_mo && !mw.method_overrides.is_empty() {
+            let skip_get_check = known_method.is_some() && known_method != Some("GET");
+            for (mi, mo) in mw.method_overrides.iter().enumerate() {
+                let uid = mw_idx * 16 + mi;
+                let (sync_js, async_js) = emit_method_override_guard_parts(mo, uid, skip_get_check);
+                if let Some(js) = sync_js {
+                    let target_sync = if entered_async {
+                        &mut async_guards
+                    } else {
+                        &mut auth_guards
+                    };
+                    target_sync.push(js);
+                }
+                if let Some(js) = async_js {
+                    entered_async = true;
+                    async_guards.push(js);
+                }
             }
         }
         if !mw.z_validators.is_empty() {
@@ -4520,6 +4588,7 @@ pub(super) fn emit_fetch_function(
                 && mw_val.csrf_guards.is_empty()
                 && mw_val.ip_restrictions.is_empty()
                 && mw_val.some_guards.is_empty()
+                && mw_val.method_overrides.is_empty()
                 && !mw_val.trailing_slashes.iter().any(|ts| ts.always_redirect)
                 && mw_val.body_limits.is_empty()
                 && mw_val.jwt_auths.is_empty()
@@ -4741,6 +4810,18 @@ pub(super) fn emit_fetch_function(
                     header_pool,
                     i * 16 + si,
                 ));
+            }
+            for (mi, mo) in mw_val.method_overrides.iter().enumerate() {
+                let (sync_js, async_js) =
+                    emit_method_override_guard_parts(mo, i * 16 + mi, false);
+                if let Some(js) = sync_js {
+                    guards.push(js);
+                }
+                if let Some(js) = async_js {
+                    guards.push(format!(
+                        "if (method !== \"GET\") {{ const __mct_nf{i}_{mi} = request.headers.get(\"content-type\"); if (__mct_nf{i}_{mi} && (__mct_nf{i}_{mi}.startsWith(\"multipart/form-data\") || __mct_nf{i}_{mi}.startsWith(\"application/x-www-form-urlencoded\"))) return (async () => {{ try {{ {js} {global_404_ret_stmt} }} catch (err) {{ {async_catch} }} }})(); }}"
+                    ));
+                }
             }
             for ts in &mw_val.trailing_slashes {
                 if ts.always_redirect {

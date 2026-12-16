@@ -4385,4 +4385,70 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round87_zero_context_method_override_fusion() {
+        // 1. Header mode methodOverride({ app, header }) fuses Zero-Context & prunes hono/method-override
+        let src_hdr = r#"
+import { Hono } from "hono";
+import { methodOverride } from "hono/method-override";
+
+const app = new Hono();
+app.use("*", methodOverride({ app, header: "X-HTTP-Method-Override" }));
+app.get("/items", (c) => c.json({ method: "GET" }));
+app.delete("/items", (c) => c.json({ method: "DELETE" }));
+app.post("/items", (c) => c.json({ method: "POST" }));
+
+export default app;
+"#;
+        let out_hdr = compile_source(src_hdr, "r87_hdr.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out_hdr.code.contains("hono/method-override")
+                && !out_hdr.code.contains("__PyrisContext")
+                && out_hdr.code.contains("X-HTTP-Method-Override")
+                && out_hdr.code.contains("__pyris_fetch("),
+            "expected Zero-Context header methodOverride fusion and import pruning:\n{}",
+            out_hdr.code
+        );
+
+        // 2. Form mode methodOverride({ app }) fuses Zero-Context & prunes hono/method-override
+        let src_form = r#"
+import { Hono } from "hono";
+import { methodOverride } from "hono/method-override";
+
+const app = new Hono();
+app.use("*", methodOverride({ app }));
+app.get("/form", (c) => c.text("ok"));
+app.delete("/form", (c) => c.text("deleted"));
+
+export default app;
+"#;
+        let out_form = compile_source(src_form, "r87_form.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out_form.code.contains("hono/method-override")
+                && !out_form.code.contains("__PyrisContext")
+                && out_form.code.contains("\"_method\""),
+            "expected Zero-Context form methodOverride fusion and import pruning:\n{}",
+            out_form.code
+        );
+
+        // 3. Unknown app identifier bails out safely to runtime hono/method-override
+        let src_bail = r#"
+import { Hono } from "hono";
+import { methodOverride } from "hono/method-override";
+
+const app = new Hono();
+const other = new Hono();
+app.use("*", methodOverride({ app: other }));
+app.get("/ok", (c) => c.text("ok"));
+
+export default app;
+"#;
+        let out_bail = compile_source(src_bail, "r87_bail.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out_bail.code.contains("hono/method-override"),
+            "expected unknown app in methodOverride() to bail out cleanly:\n{}",
+            out_bail.code
+        );
+    }
 }

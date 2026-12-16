@@ -190,6 +190,7 @@ pub(super) fn can_fuse_404_middlewares(
                             && !m.has_method_not_allowed
                             && m.ip_restrictions.is_empty()
                             && m.some_guards.is_empty()
+                            && m.method_overrides.is_empty()
                             && !m.custom_steps_has_user_call
                             && !m.custom_steps.iter().any(|s| matches!(s, CustomMwStep::Guard { .. }))
                     }) || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
@@ -269,6 +270,7 @@ pub(super) fn can_fuse_404_middlewares(
                         || !m.pretty_jsons.is_empty()
                         || !m.language_detectors.is_empty()
                         || m.has_method_not_allowed
+                        || !m.method_overrides.is_empty()
                         || !m.custom_steps.is_empty()
                     {
                         return false;
@@ -316,7 +318,13 @@ pub(super) fn can_fuse_404_middlewares(
                         scoped_rid_paths.push(mw.path.raw.as_str());
                     }
                 }
-                if m.custom_steps_is_async || !m.body_limits.is_empty() || !m.jwt_auths.is_empty() {
+                if m.custom_steps_is_async
+                    || !m.body_limits.is_empty()
+                    || !m.jwt_auths.is_empty()
+                    || m.method_overrides
+                        .iter()
+                        .any(|mo| matches!(mo, super::middleware_fusion::MethodOverrideMode::Form { .. }))
+                {
                     if !super::dispatch::is_simple_static_mw_path(&mw.path.raw) {
                         return false;
                     }
@@ -386,6 +394,7 @@ pub(super) fn can_fuse_404_middlewares(
                         || m.has_method_not_allowed
                         || !m.ip_restrictions.is_empty()
                         || !m.some_guards.is_empty()
+                        || !m.method_overrides.is_empty()
                         || !m.custom_steps.is_empty());
                 if !is_global && !is_scoped_only {
                     return false;
