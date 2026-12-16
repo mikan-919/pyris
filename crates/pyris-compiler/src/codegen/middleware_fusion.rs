@@ -69,6 +69,15 @@ pub(super) struct TimeoutMw {
     pub(super) duration_ms: u64,
 }
 
+#[derive(Clone)]
+pub(super) struct TimingMw {
+    pub(super) total: bool,
+    pub(super) total_description: String,
+    pub(super) auto_end: bool,
+    pub(super) enabled: bool,
+    pub(super) cross_origin: Option<String>,
+}
+
 pub(super) enum CustomMwStep {
     /// `const __PYRIS_MW_<name> = <expr>;` (alpha-renamed per middleware at emit time)
     LocalConst { ident: String, expr: String },
@@ -117,6 +126,7 @@ pub(super) struct StaticHeaderMw {
     pub(super) body_limits: Vec<BodyLimitGuard>,
     pub(super) loggers: Vec<LoggerMw>,
     pub(super) timeouts: Vec<TimeoutMw>,
+    pub(super) timings: Vec<TimingMw>,
     pub(super) custom_steps: Vec<CustomMwStep>,
     pub(super) custom_steps_has_user_call: bool,
     pub(super) custom_steps_is_async: bool,
@@ -142,6 +152,11 @@ pub(super) struct OfficialMwBindings {
     body_limit: HashSet<String>,
     logger: HashSet<String>,
     timeout: HashSet<String>,
+    timing: HashSet<String>,
+    pub(super) timing_start: HashSet<String>,
+    pub(super) timing_end: HashSet<String>,
+    pub(super) timing_set: HashSet<String>,
+    pub(super) timing_wrap: HashSet<String>,
     pub(super) cookie_get: HashSet<String>,
     pub(super) cookie_set: HashSet<String>,
     pub(super) cookie_delete: HashSet<String>,
@@ -226,6 +241,7 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/body-limit"
             | "hono/logger"
             | "hono/timeout"
+            | "hono/timing"
             | "hono/validator"
             | "@hono/zod-validator"
     ) {
@@ -375,6 +391,25 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                     && app.on_error.is_none()
                 {
                     out.timeout.insert(local);
+                } else if src == "hono/timing" {
+                    match imported {
+                        "timing" => {
+                            out.timing.insert(local);
+                        }
+                        "startTime" => {
+                            out.timing_start.insert(local);
+                        }
+                        "endTime" => {
+                            out.timing_end.insert(local);
+                        }
+                        "setMetric" => {
+                            out.timing_set.insert(local);
+                        }
+                        "wrapTime" => {
+                            out.timing_wrap.insert(local);
+                        }
+                        _ => {}
+                    }
                 } else if src == "hono/csrf"
                     && imported == "csrf"
                     && app.on_error.is_none()
@@ -448,6 +483,7 @@ pub(super) fn extract_static_header_middleware(
                         body_limits: Vec::new(),
                         loggers: Vec::new(),
                         timeouts: Vec::new(),
+                        timings: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -504,6 +540,7 @@ pub(super) fn extract_static_header_middleware(
                         body_limits: Vec::new(),
                         loggers: Vec::new(),
                         timeouts: Vec::new(),
+                        timings: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -664,6 +701,7 @@ pub(super) fn extract_static_header_middleware(
                         body_limits: Vec::new(),
                         loggers: Vec::new(),
                         timeouts: Vec::new(),
+                        timings: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -900,6 +938,7 @@ pub(super) fn extract_static_header_middleware(
                         body_limits: Vec::new(),
                         loggers: Vec::new(),
                         timeouts: Vec::new(),
+                        timings: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -978,6 +1017,7 @@ pub(super) fn extract_static_header_middleware(
                         body_limits: Vec::new(),
                         loggers: Vec::new(),
                         timeouts: Vec::new(),
+                        timings: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1254,6 +1294,78 @@ pub(super) fn extract_static_header_middleware(
                 }
                 return Some(StaticHeaderMw {
                     timeouts: vec![TimeoutMw { duration_ms }],
+                    ..Default::default()
+                });
+            }
+            if official.timing.contains(name) {
+                if call.arguments.len() > 1 {
+                    return None;
+                }
+                let mut total = true;
+                let mut total_description = "Total Response Time".to_string();
+                let mut auto_end = true;
+                let mut enabled = true;
+                let mut cross_origin: Option<String> = None;
+                if let Some(arg) = call.arguments.first() {
+                    let Expression::ObjectExpression(obj) = arg.as_expression()? else {
+                        return None;
+                    };
+                    for prop in &obj.properties {
+                        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                            return None;
+                        };
+                        let key = match &p.key {
+                            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                            PropertyKey::StringLiteral(s) => s.value.as_str()?,
+                            _ => return None,
+                        };
+                        match key {
+                            "total" => {
+                                let Expression::BooleanLiteral(b) = &p.value else {
+                                    return None;
+                                };
+                                total = b.value;
+                            }
+                            "totalDescription" => {
+                                let Expression::StringLiteral(s) = &p.value else {
+                                    return None;
+                                };
+                                total_description = s.value.as_str()?.to_string();
+                            }
+                            "autoEnd" => {
+                                let Expression::BooleanLiteral(b) = &p.value else {
+                                    return None;
+                                };
+                                auto_end = b.value;
+                            }
+                            "enabled" => {
+                                let Expression::BooleanLiteral(b) = &p.value else {
+                                    return None;
+                                };
+                                enabled = b.value;
+                            }
+                            "crossOrigin" => match &p.value {
+                                Expression::BooleanLiteral(b) => {
+                                    cross_origin = if b.value { Some("*".to_string()) } else { None };
+                                }
+                                Expression::StringLiteral(s) => {
+                                    let sv = s.value.as_str()?;
+                                    cross_origin = if sv.is_empty() { None } else { Some(sv.to_string()) };
+                                }
+                                _ => return None,
+                            },
+                            _ => return None,
+                        }
+                    }
+                }
+                return Some(StaticHeaderMw {
+                    timings: vec![TimingMw {
+                        total,
+                        total_description,
+                        auto_end,
+                        enabled,
+                        cross_origin,
+                    }],
                     ..Default::default()
                 });
             }

@@ -538,6 +538,67 @@ function __pyris_timeout(p, ms, hdr) {
 "#,
         );
     }
+    if f.needs_timing_simple_helper {
+        out.push_str(
+            r#"
+function __pyris_timing_end(res, t0, desc, tao) {
+  const v = t0 === null ? "" : (desc ? `total;dur=${(performance.now() - t0).toFixed(1)};desc="${desc}"` : `total;dur=${(performance.now() - t0).toFixed(1)}`);
+  try {
+    res.headers.append("Server-Timing", v);
+    if (tao) res.headers.append("Timing-Allow-Origin", tao);
+    return res;
+  } catch {
+    const h = new Headers(res.headers);
+    h.append("Server-Timing", v);
+    if (tao) h.append("Timing-Allow-Origin", tao);
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
+  }
+}
+"#,
+        );
+    }
+    if f.needs_timing_metrics_helper {
+        out.push_str(
+            r#"
+function __pyris_tm_set(m, name, valDesc, desc, prec) {
+  if (typeof valDesc === "number") {
+    const dur = valDesc.toFixed(prec ?? 1);
+    m.h.push(desc ? `${name};dur=${dur};desc="${desc.replace(/[\\"]/g, "\\$&")}"` : `${name};dur=${dur}`);
+  } else {
+    m.h.push(valDesc ? `${name};desc="${valDesc.replace(/[\\"]/g, "\\$&")}"` : `${name}`);
+  }
+}
+function __pyris_tm_start(m, name, desc) {
+  m.t.set(name, { d: desc, s: performance.now() });
+}
+function __pyris_tm_end(m, name, prec) {
+  const e = m.t.get(name);
+  if (!e) return;
+  __pyris_tm_set(m, name, performance.now() - e.s, e.d, prec);
+  m.t.delete(name);
+}
+async function __pyris_tm_wrap(m, name, callable, desc, prec) {
+  __pyris_tm_start(m, name, desc);
+  try { return await callable; } finally { __pyris_tm_end(m, name, prec); }
+}
+function __pyris_timing_finish(res, m, total, autoEnd, tao) {
+  if (total) __pyris_tm_end(m, "total");
+  if (autoEnd) m.t.forEach((_, k) => __pyris_tm_end(m, k));
+  const v = m.h.join(",");
+  try {
+    res.headers.append("Server-Timing", v);
+    if (tao) res.headers.append("Timing-Allow-Origin", tao);
+    return res;
+  } catch {
+    const h = new Headers(res.headers);
+    h.append("Server-Timing", v);
+    if (tao) h.append("Timing-Allow-Origin", tao);
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
+  }
+}
+"#,
+        );
+    }
     if f.needs_cookie_obj_helper {
         out.push_str(r#"
 function __pyris_cookies_obj(req) {

@@ -2846,10 +2846,10 @@ export default app;
     fn round57_ctx_ctor_inline_custom_err_hoist_and_header_parens() {
         let src = r#"
 import { Hono } from "hono";
-import { timing } from "hono/timing";
+import { etag } from "hono/etag";
 
 const app = new Hono();
-app.use("/logged/*", timing());
+app.use("/logged/*", etag());
 app.onError((err, c) => c.json({ error: err.message }, 500));
 
 app.get("/logged/ping", (c) => c.text(c.req.routePath));
@@ -3388,15 +3388,15 @@ export default app;
     fn round69_disjoint_unfused_404_fast_path_and_pre_header_throw_parity() {
         let src = r#"
 import { Hono } from "hono";
-import { logger } from "hono/logger";
-import { timing } from "hono/timing";
+import { etag } from "hono/etag";
+import { jwt } from "hono/jwt";
 import { compress } from "hono/compress";
 import { bearerAuth } from "hono/bearer-auth";
 import { HTTPException } from "hono/http-exception";
 
 const app = new Hono();
-app.use("/logged/*", logger());
-app.use("/timed/*", timing());
+app.use("/logged/*", etag());
+app.use("/timed/*", jwt({ secret: "s", alg: "HS256" }));
 app.use("/compressed/*", compress());
 app.use("/pre-throw/*", async (c, next) => {
   c.header("X-Outer-Pre", "1");
@@ -3433,11 +3433,11 @@ export default app;
             "expected pairwise-disjoint unfused 404 fast path without __nfMws / __pyris_compose_head:\n{}",
             out.code
         );
-        // 2. Outer pre header (x-outer-pre) is preserved on both HTTPException (403, sharing __HDR_2.headers)
+        // 2. Outer pre header (x-outer-pre) is preserved on both HTTPException (403, sharing __HDR_1.headers)
         //    and bearerAuth (401) to match Hono v5 parity.
         assert!(
-            out.code.contains("const __HDR_2 = { status: 200, headers: new Headers({ \"content-type\": \"text/plain; charset=UTF-8\", \"x-outer-post\": \"2\", \"x-outer-pre\": \"1\" }) };")
-                && out.code.contains("const __HDR_3 = { status: 403, headers: __HDR_2.headers };"),
+            out.code.contains("const __HDR_1 = { status: 200, headers: new Headers({ \"content-type\": \"text/plain; charset=UTF-8\", \"x-outer-post\": \"2\", \"x-outer-pre\": \"1\" }) };")
+                && out.code.contains("const __HDR_2 = { status: 403, headers: __HDR_1.headers };"),
             "expected x-outer-pre preserved on 403 HTTPException:\n{}",
             out.code
         );
@@ -3591,14 +3591,14 @@ export default app;
         let src_known = r#"
 import { Hono } from "hono";
 import { etag } from "hono/etag";
-import { timing } from "hono/timing";
+import { jwt } from "hono/jwt";
 import { timeout } from "hono/timeout";
 const app = new Hono();
 app.use("/etag", etag());
-app.use("/timed", timing());
+app.use("/jwt", jwt({ secret: "s", alg: "HS256" }));
 app.use("/slow", timeout(100));
 app.get("/etag", (c) => c.text("cached"));
-app.get("/timed", (c) => c.json({ ok: true }));
+app.get("/jwt", (c) => c.json({ ok: true }));
 app.get("/slow", (c) => c.text("ok"));
 export default app;
 "#;
@@ -3910,6 +3910,46 @@ export default app;
                 && out.code.contains("case \"/slow/fast\": return __isHead ? new Response(null, __HDR_0) : new Response(\"quick\", __HDR_0);")
                 && out.code.contains("__pyris_timeout((async () =>"),
             "expected Zero-Context fusion & import pruning for hono/logger and hono/timeout:\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn round78_zero_context_timing_and_disjoint_404_fusion() {
+        let src = r#"
+import { Hono } from "hono";
+import { timing, startTime, endTime, setMetric } from "hono/timing";
+import { logger } from "hono/logger";
+import { compress } from "hono/compress";
+
+const app = new Hono();
+app.use("/logged/*", logger());
+app.use("/timed/*", timing({ crossOrigin: true }));
+app.use("/compressed/*", compress());
+
+app.get("/logged/a", (c) => c.text("a"));
+app.get("/timed/simple", (c) => c.text("fast"));
+app.get("/timed/work", (c) => {
+  startTime(c, "db", "DB Query");
+  endTime(c, "db");
+  setMetric(c, "cache", 0.5, "Cache Hit");
+  return c.text("done");
+});
+app.get("/compressed/c", (c) => c.text("c"));
+
+export default app;
+"#;
+        let out = compile_source(src, "r78.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("hono/timing")
+                && !out.code.contains("hono/logger")
+                && out.code.contains("hono/compress")
+                && out.code.contains("function __pyris_timing_end(")
+                && out.code.contains("function __pyris_timing_finish(")
+                && out.code.contains("__pyris_tm_start(__tm, \"db\", \"DB Query\")")
+                && out.code.contains("__pyris_tm_end(__tm, \"db\")")
+                && out.code.contains("__pyris_tm_set(__tm, \"cache\", .5, \"Cache Hit\")"),
+            "expected Zero-Context hono/timing + disjoint 404 fusion & import pruning:\n{}",
             out.code
         );
     }

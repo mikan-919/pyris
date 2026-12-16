@@ -15,7 +15,7 @@ use super::analysis::{
 use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_full};
 use super::middleware_fusion::{
     CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, LoggerMw, OfficialMwBindings, RequestIdMw,
-    StaticHeaderMw, TrailingSlashKind, TrailingSlashMw, collect_official_mw_bindings,
+    StaticHeaderMw, TimingMw, TrailingSlashKind, TrailingSlashMw, collect_official_mw_bindings,
     extract_static_header_middleware, fuse_static_mws_headers,
 };
 
@@ -264,6 +264,7 @@ fn is_pure_static_header_mw(m: &StaticHeaderMw) -> bool {
         && m.trailing_slashes.is_empty()
         && m.body_limits.is_empty()
         && m.loggers.is_empty()
+        && m.timings.is_empty()
         && m.custom_steps.is_empty()
 }
 
@@ -279,6 +280,7 @@ fn is_options_noop_mw(m: &StaticHeaderMw) -> bool {
         && m.request_ids.is_empty()
         && m.body_limits.is_empty()
         && m.loggers.is_empty()
+        && m.timings.is_empty()
         && m.custom_steps.is_empty()
         && (!m.csrf_guards.is_empty() || !m.trailing_slashes.is_empty())
 }
@@ -1067,14 +1069,44 @@ pub(super) fn try_inline_chain(
     if total_loggers > 1 {
         return None;
     }
-    if let Some(lg_idx) = static_mws.iter().position(|m| !m.loggers.is_empty()) {
-        if static_mws[..lg_idx].iter().any(|m| {
-            !m.z_validators.is_empty()
-                || m.custom_steps_is_async
-                || !m.body_limits.is_empty()
-                || m.hono_validators.iter().any(|hv| {
-                    hv.is_async || matches!(hv.target.as_str(), "json" | "form")
-                })
+    let total_timings: usize = static_mws.iter().map(|m| m.timings.len()).sum();
+    if total_timings > 1 {
+        return None;
+    }
+    let mw_is_async = |m: &StaticHeaderMw| {
+        !m.z_validators.is_empty()
+            || m.custom_steps_is_async
+            || !m.body_limits.is_empty()
+            || m.hono_validators.iter().any(|hv| {
+                hv.is_async || matches!(hv.target.as_str(), "json" | "form")
+            })
+    };
+    let lg_pos = static_mws.iter().position(|m| !m.loggers.is_empty());
+    let tm_pos = static_mws.iter().position(|m| !m.timings.is_empty());
+    if let Some(lg_idx) = lg_pos {
+        if static_mws[..lg_idx].iter().any(mw_is_async) {
+            return None;
+        }
+    }
+    if let Some(tm_idx) = tm_pos {
+        if static_mws[..tm_idx].iter().any(mw_is_async) {
+            return None;
+        }
+    }
+    if let (Some(lg_idx), Some(tm_idx)) = (lg_pos, tm_pos) {
+        let (lo, hi) = if lg_idx < tm_idx {
+            (lg_idx, tm_idx)
+        } else {
+            (tm_idx, lg_idx)
+        };
+        if static_mws[lo + 1..hi].iter().any(|m| {
+            m.cors.is_some()
+                || !m.bearer_tokens.is_empty()
+                || !m.basic_auths.is_empty()
+                || !m.csrf_guards.is_empty()
+                || !m.trailing_slashes.is_empty()
+                || !m.custom_steps.is_empty()
+                || !m.hono_validators.is_empty()
         }) {
             return None;
         }
@@ -1096,6 +1128,9 @@ pub(super) fn try_inline_chain(
     {
         return None;
     }
+    if inlined_uses_timing_metrics(&inlined) && total_timings == 0 {
+        return None;
+    }
     if static_mws.iter().any(|m| {
         m.trailing_slashes.iter().any(|ts| !ts.always_redirect)
     }) && (inlined.status == 404
@@ -1114,6 +1149,7 @@ pub(super) fn try_inline_chain(
                 || !m.post.is_empty()
                 || !m.post_delete.is_empty()
                 || !m.loggers.is_empty()
+                || !m.timings.is_empty()
         });
         if has_dyn_hdr_mw || (has_static_hdr_mw && inlined_on_error.is_none()) {
             return None;
@@ -1841,6 +1877,68 @@ fn emit_logger_pre_stmt(lg: &LoggerMw) -> (String, String) {
     }
 }
 
+fn inlined_uses_timing_metrics(inlined: &InlineResponse) -> bool {
+    if inlined.body_expr.contains("__pyris_tm_") {
+        return true;
+    }
+    if inlined.preamble.iter().any(|p| p.contains("__pyris_tm_")) {
+        return true;
+    }
+    inlined.steps.iter().any(|s| match s {
+        InlinedStep::Stmt(st) => st.contains("__pyris_tm_"),
+        InlinedStep::EarlyReturn(er) => {
+            er.cond.contains("__pyris_tm_") || inlined_uses_timing_metrics(&er.res)
+        }
+    })
+}
+
+fn emit_timing_setup_and_finish(
+    tm: &TimingMw,
+    uses_metrics: bool,
+    res_var: &str,
+) -> (Option<String>, Option<String>) {
+    if !tm.enabled {
+        let setup = if uses_metrics {
+            Some("const __tm = { h: [], t: new Map() };".to_string())
+        } else {
+            None
+        };
+        return (setup, None);
+    }
+    let tao_js = match &tm.cross_origin {
+        Some(s) => format!("{s:?}"),
+        None => "null".to_string(),
+    };
+    if uses_metrics {
+        let setup = if tm.total {
+            format!(
+                "const __tm = {{ h: [], t: new Map() }}; __pyris_tm_start(__tm, \"total\", {:?});",
+                tm.total_description
+            )
+        } else {
+            "const __tm = { h: [], t: new Map() };".to_string()
+        };
+        let finish = format!(
+            "__pyris_timing_finish({res_var}, __tm, {}, {}, {tao_js})",
+            tm.total, tm.auto_end
+        );
+        (Some(setup), Some(finish))
+    } else {
+        let esc_desc = tm
+            .total_description
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let setup = if tm.total {
+            Some("const __tt = performance.now();".to_string())
+        } else {
+            None
+        };
+        let t0_arg = if tm.total { "__tt" } else { "null" };
+        let finish = format!("__pyris_timing_end({res_var}, {t0_arg}, {esc_desc:?}, {tao_js})");
+        (setup, Some(finish))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_inlined_response_with_mws(
     out: &mut String,
@@ -1859,10 +1957,14 @@ fn emit_inlined_response_with_mws(
     let mut entered_async = false;
     let mut var_idx = 0usize;
     let mut logger_info: Option<(usize, usize, &LoggerMw)> = None;
+    let mut timing_info: Option<(usize, usize, &TimingMw)> = None;
     let mut min_timeout: Option<(usize, u64)> = None;
     for (mw_idx, mw) in mws.iter().enumerate() {
         if let Some(lg) = mw.loggers.first() {
             logger_info = Some((mw_idx, auth_guards.len(), lg));
+        }
+        if let Some(tm) = mw.timings.first() {
+            timing_info = Some((mw_idx, auth_guards.len(), tm));
         }
         for to in &mw.timeouts {
             if min_timeout.is_none_or(|(_, cur)| to.duration_ms < cur) {
@@ -2513,10 +2615,18 @@ fn emit_inlined_response_with_mws(
         return false;
     };
 
+    let uses_metrics = timing_info.is_some() && inlined_uses_timing_metrics(inlined);
+    let (tm_setup, tm_finish) = timing_info
+        .map(|(_, _, tm)| emit_timing_setup_and_finish(tm, uses_metrics, "__tr"))
+        .unwrap_or((None, None));
+
     if inlined.is_async {
         let mut pre_guards = auth_guards;
         let mut post_guards = Vec::new();
-        if let Some((_, split_idx, _)) = logger_info {
+        if let Some(split_idx) = logger_info
+            .map(|(_, s, _)| s)
+            .or_else(|| timing_info.map(|(_, s, _)| s))
+        {
             post_guards = pre_guards.split_off(split_idx);
         }
         let mut inner = Vec::new();
@@ -2532,73 +2642,105 @@ fn emit_inlined_response_with_mws(
             "(async () => {{ try {{ {} }} catch (err) {{ {async_catch} }} }})()",
             inner.join(" ")
         );
-        let timeout_spec = min_timeout.map(|(to_idx, to_ms)| {
+
+        enum AsyncWrap {
+            Timeout(u64, String),
+            Timing(String),
+            Logger(String),
+        }
+        let mut wraps: Vec<(usize, AsyncWrap)> = Vec::new();
+        let mut pre_stmts: Vec<(usize, String)> = Vec::new();
+        if let Some((to_idx, to_ms)) = min_timeout {
             let outer_refs: Vec<&StaticHeaderMw> = mws[..to_idx].iter().collect();
             let hdr_504 = emit_timeout_504_hdr(&outer_refs, header_pool);
-            (to_idx, to_ms, hdr_504)
-        });
-        let mut logger_pre: Option<String> = None;
-        match (logger_info, timeout_spec) {
-            (Some((lg_idx, _, lg)), Some((to_idx, to_ms, hdr_504))) => {
-                let (pre_stmt, lf_ref) = emit_logger_pre_stmt(lg);
-                logger_pre = Some(pre_stmt);
-                if lg_idx < to_idx {
+            wraps.push((to_idx, AsyncWrap::Timeout(to_ms, hdr_504)));
+        }
+        if let Some((tm_idx, _, _)) = timing_info {
+            if let Some(setup) = tm_setup {
+                pre_stmts.push((tm_idx, setup));
+            }
+            if let Some(finish) = tm_finish {
+                wraps.push((tm_idx, AsyncWrap::Timing(finish)));
+            }
+        }
+        if let Some((lg_idx, _, lg)) = logger_info {
+            let (pre_stmt, lf_ref) = emit_logger_pre_stmt(lg);
+            pre_stmts.push((lg_idx, pre_stmt));
+            wraps.push((lg_idx, AsyncWrap::Logger(lf_ref)));
+        }
+        pre_stmts.sort_by_key(|(idx, _)| *idx);
+        wraps.sort_by(|(a, _), (b, _)| b.cmp(a));
+        for (_, w) in wraps {
+            match w {
+                AsyncWrap::Timeout(ms, hdr_504) => {
+                    promise_expr = format!("__pyris_timeout({promise_expr}, {ms}, {hdr_504})");
+                }
+                AsyncWrap::Timing(finish) => {
+                    promise_expr = format!("{promise_expr}.then((__tr) => {finish})");
+                }
+                AsyncWrap::Logger(lf_ref) => {
                     promise_expr = format!(
-                        "__pyris_timeout({promise_expr}, {to_ms}, {hdr_504}).then((__lr) => (__pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env), __lr))"
-                    );
-                } else {
-                    promise_expr = format!(
-                        "__pyris_timeout({promise_expr}.then((__lr) => (__pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env), __lr)), {to_ms}, {hdr_504})"
+                        "{promise_expr}.then((__lr) => (__pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env), __lr))"
                     );
                 }
             }
-            (None, Some((_, to_ms, hdr_504))) => {
-                promise_expr = format!("__pyris_timeout({promise_expr}, {to_ms}, {hdr_504})");
-            }
-            (Some((_, _, lg)), None) => {
-                let (pre_stmt, lf_ref) = emit_logger_pre_stmt(lg);
-                logger_pre = Some(pre_stmt);
-                promise_expr = format!(
-                    "{promise_expr}.then((__lr) => (__pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env), __lr))"
-                );
-            }
-            (None, None) => {}
         }
         let async_ret = format!("return {promise_expr};");
-        if pre_guards.is_empty() && logger_pre.is_none() {
+        if pre_guards.is_empty() && pre_stmts.is_empty() {
             out.push_str(&format!("{indent}{async_ret}\n"));
         } else {
             let mut parts = pre_guards;
-            if let Some(lp) = logger_pre {
-                parts.push(lp);
+            for (_, ps) in pre_stmts {
+                parts.push(ps);
             }
             parts.push(async_ret);
             out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
         }
-    } else if let Some((_, split_idx, lg)) = logger_info {
+    } else if logger_info.is_some() || (timing_info.is_some() && (tm_setup.is_some() || tm_finish.is_some())) {
+        let split_idx = logger_info
+            .map(|(_, s, _)| s)
+            .or_else(|| timing_info.map(|(_, s, _)| s))
+            .unwrap();
         let mut pre_guards = auth_guards;
         let post_guards = pre_guards.split_off(split_idx);
-        let (pre_stmt, lf_ref) = emit_logger_pre_stmt(lg);
+        let mut pre_stmts: Vec<(usize, String)> = Vec::new();
+        let mut lf_ref_opt: Option<String> = None;
+        if let Some((lg_idx, _, lg)) = logger_info {
+            let (pre_stmt, lf_ref) = emit_logger_pre_stmt(lg);
+            pre_stmts.push((lg_idx, pre_stmt));
+            lf_ref_opt = Some(lf_ref);
+        }
+        if let Some((tm_idx, _, _)) = timing_info {
+            if let Some(setup) = tm_setup {
+                pre_stmts.push((tm_idx, setup));
+            }
+        }
+        pre_stmts.sort_by_key(|(idx, _)| *idx);
         let mut parts = pre_guards;
-        parts.push(pre_stmt);
+        for (_, ps) in pre_stmts {
+            parts.push(ps);
+        }
         let has_early_ret = !post_guards.is_empty()
             || inlined
                 .steps
                 .iter()
                 .any(|s| matches!(s, InlinedStep::EarlyReturn(_)));
+        let res_var = if tm_finish.is_some() { "__tr" } else { "__lr" };
         if !has_early_ret {
             parts.extend(step_stmts);
             parts.extend(inlined.preamble.iter().cloned());
             if let Some(fs) = flattened_stmts {
                 parts.push(fs);
             }
-            if let Some(expr) = ret_stmt
+            if tm_finish.is_none() && lf_ref_opt.is_none() {
+                parts.push(ret_stmt);
+            } else if let Some(expr) = ret_stmt
                 .strip_prefix("return ")
                 .and_then(|s| s.strip_suffix(';'))
             {
-                parts.push(format!("const __lr = {expr};"));
+                parts.push(format!("const {res_var} = {expr};"));
             } else {
-                parts.push(format!("const __lr = (() => {{ {ret_stmt} }})();"));
+                parts.push(format!("const {res_var} = (() => {{ {ret_stmt} }})();"));
             }
         } else {
             let mut inner = Vec::new();
@@ -2609,12 +2751,31 @@ fn emit_inlined_response_with_mws(
                 inner.push(fs);
             }
             inner.push(ret_stmt);
-            parts.push(format!("const __lr = (() => {{ {} }})();", inner.join(" ")));
+            if tm_finish.is_none() && lf_ref_opt.is_none() {
+                parts.extend(inner);
+            } else {
+                parts.push(format!("const {res_var} = (() => {{ {} }})();", inner.join(" ")));
+            }
         }
-        parts.push(format!(
-            "__pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);"
-        ));
-        parts.push("return __lr;".to_string());
+        match (tm_finish, lf_ref_opt) {
+            (Some(finish), Some(lf_ref)) => {
+                parts.push(format!("const __lr = {finish};"));
+                parts.push(format!(
+                    "__pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);"
+                ));
+                parts.push("return __lr;".to_string());
+            }
+            (Some(finish), None) => {
+                parts.push(format!("return {finish};"));
+            }
+            (None, Some(lf_ref)) => {
+                parts.push(format!(
+                    "__pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);"
+                ));
+                parts.push("return __lr;".to_string());
+            }
+            (None, None) => {}
+        }
         out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
     } else if auth_guards.is_empty()
         && step_stmts.is_empty()
@@ -3204,8 +3365,28 @@ pub(super) fn emit_fetch_function(
             .iter()
             .filter(|(p, _)| *p != "*" && *p != "/*")
             .find_map(|(p, m)| m.loggers.first().map(|lg| (*p, lg.clone())));
+        let global_timing: Option<(Option<String>, Option<String>)> = parsed_entries
+            .iter()
+            .filter(|(p, _)| *p == "*" || *p == "/*")
+            .find_map(|(_, m)| {
+                m.timings
+                    .first()
+                    .map(|tm| emit_timing_setup_and_finish(tm, false, "__tr"))
+            })
+            .filter(|(_, fin)| fin.is_some());
+        let scoped_timing: Option<(&str, TimingMw)> = parsed_entries
+            .iter()
+            .filter(|(p, _)| *p != "*" && *p != "/*")
+            .find_map(|(p, m)| m.timings.first().filter(|t| t.enabled).map(|tm| (*p, tm.clone())));
         if let Some((pre_stmt, _)) = &global_logger {
-            out.push_str(&format!("    {pre_stmt}\n    const __lr = (() => {{\n"));
+            out.push_str(&format!("    {pre_stmt}\n"));
+        }
+        if let Some((Some(setup), _)) = &global_timing {
+            out.push_str(&format!("    {setup}\n"));
+        }
+        if global_logger.is_some() || global_timing.is_some() {
+            let rv = if global_timing.is_some() { "__tr" } else { "__lr" };
+            out.push_str(&format!("    const {rv} = (() => {{\n"));
         }
 
         let global_req_id: Option<(String, Option<String>)> = parsed_entries
@@ -3661,6 +3842,31 @@ pub(super) fn emit_fetch_function(
                     ));
                 }
             }
+            if let Some((tm_path, tm)) = scoped_timing {
+                let (setup_opt, finish_opt) = emit_timing_setup_and_finish(&tm, false, "__tr");
+                if let Some(finish) = finish_opt {
+                    let setup_part = setup_opt.map(|s| format!("{s} ")).unwrap_or_default();
+                    let inner_ret = if let Some(expr) = global_404_ret_stmt
+                        .strip_prefix("return ")
+                        .and_then(|s| s.strip_suffix(';'))
+                    {
+                        format!("const __tr = {expr};")
+                    } else {
+                        format!("const __tr = (() => {{ {global_404_ret_stmt} }})();")
+                    };
+                    let body_blk = format!("{{ {setup_part}{inner_ret} return {finish}; }}");
+                    if let Some(prefix) = tm_path.strip_suffix("/*") {
+                        let prefix_slash = format!("{prefix}/");
+                        out.push_str(&format!(
+                            "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {body_blk}\n"
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "    if (pathname === {tm_path:?}) {body_blk}\n"
+                        ));
+                    }
+                }
+            }
             if let Some((rid_path, rid_stmt, rid_hdr)) = scoped_req_id {
                 if let Some(hdr_key) = rid_hdr {
                     let mut scoped_mws = global_hdr_mws_for_404;
@@ -3776,10 +3982,21 @@ pub(super) fn emit_fetch_function(
                 out.push_str(&format!("    {bare}\n"));
             }
         }
-        if let Some((_, lf_ref)) = global_logger {
-            out.push_str(&format!(
-                "    }})();\n    __pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);\n    return __lr;\n"
-            ));
+        match (global_timing, global_logger) {
+            (Some((_, Some(finish))), Some((_, lf_ref))) => {
+                out.push_str(&format!(
+                    "    }})();\n    const __lr = {finish};\n    __pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);\n    return __lr;\n"
+                ));
+            }
+            (Some((_, Some(finish))), None) => {
+                out.push_str(&format!("    }})();\n    return {finish};\n"));
+            }
+            (None, Some((_, lf_ref))) => {
+                out.push_str(&format!(
+                    "    }})();\n    __pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);\n    return __lr;\n"
+                ));
+            }
+            _ => {}
         }
     } else {
         // Round 27: Dedicated Zero-Context OPTIONS CORS preflight fast path even when unrelated middlewares block full 404 fusion

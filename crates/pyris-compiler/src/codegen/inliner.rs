@@ -1561,6 +1561,37 @@ pub(super) fn try_inline_dynamic_parts_full(
                         let fn_name = fn_id.name.as_str();
                         let is_set = official_mw.is_some_and(|m| m.cookie_set.contains(fn_name));
                         let is_del = official_mw.is_some_and(|m| m.cookie_delete.contains(fn_name));
+                        let is_timing = official_mw.is_some_and(|m| {
+                            m.timing_start.contains(fn_name)
+                                || m.timing_end.contains(fn_name)
+                                || m.timing_set.contains(fn_name)
+                                || m.timing_wrap.contains(fn_name)
+                        });
+                        if is_timing {
+                            let mut reps = Vec::new();
+                            if !collect_ctx_replacements(
+                                &es.expression,
+                                make_ctx!(),
+                                &mut reps,
+                                &mut has_user_call,
+                            ) {
+                                return None;
+                            }
+                            let rewritten = apply_span_replacements(
+                                &wrapped,
+                                es.expression.span(),
+                                reps,
+                            )?;
+                            if steps.is_empty() {
+                                preamble_items.push(PreambleItem::Stmt(rewritten));
+                            } else {
+                                steps.push(InlinedStep::Stmt(format!(
+                                    "{};",
+                                    inline_fast_decode_calls(&rewritten)
+                                )));
+                            }
+                            continue;
+                        }
                         if is_set && (call.arguments.len() == 3 || call.arguments.len() == 4) {
                             if !matches!(call.arguments[0].as_expression(), Some(Expression::Identifier(id)) if id.name.as_str() == c_name) {
                                 return None;
@@ -2494,6 +2525,43 @@ fn collect_ctx_replacements(
                                 return true;
                             }
                         }
+                    }
+                    return false;
+                }
+                // Round 78 (v0.6.3): Zero-context `startTime`/`endTime`/`setMetric`/`wrapTime` from `hono/timing`
+                if let Some(helper) = ctx.official_mw.and_then(|m| {
+                    let n = fn_id.name.as_str();
+                    if m.timing_start.contains(n) {
+                        Some("__pyris_tm_start")
+                    } else if m.timing_end.contains(n) {
+                        Some("__pyris_tm_end")
+                    } else if m.timing_set.contains(n) {
+                        Some("__pyris_tm_set")
+                    } else if m.timing_wrap.contains(n) {
+                        Some("__pyris_tm_wrap")
+                    } else {
+                        None
+                    }
+                }) {
+                    if call.arguments.len() >= 2
+                        && matches!(call.arguments[0].as_expression(), Some(Expression::Identifier(id)) if id.name.as_str() == c_name)
+                    {
+                        let fn_sp = fn_id.span();
+                        out.push((fn_sp.start as usize, fn_sp.end as usize, helper.to_string()));
+                        let arg0_sp = call.arguments[0].span();
+                        out.push((arg0_sp.start as usize, arg0_sp.end as usize, "__tm".to_string()));
+                        if helper == "__pyris_tm_wrap" {
+                            *has_user_call = true;
+                        }
+                        for arg in &call.arguments[1..] {
+                            let Some(a_expr) = arg.as_expression() else {
+                                return false;
+                            };
+                            if !collect_ctx_replacements(a_expr, ctx, out, has_user_call) {
+                                return false;
+                            }
+                        }
+                        return true;
                     }
                     return false;
                 }
