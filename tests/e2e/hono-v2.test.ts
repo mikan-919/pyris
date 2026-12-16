@@ -93,11 +93,44 @@ describe("Pyris v0.2: official middlewares, routePath, sourcemaps & AOT JSON pre
     expect(await subRes.text()).toBe("legacy:POST:/v1/items?limit=10");
   });
 
-  test("hono/compress compresses responses when Accept-Encoding: gzip is sent", async () => {
+  test("hono/compress fuses Zero-Context, prunes import, and matches Hono v5 gzip/deflate/HEAD/Vary parity", async () => {
+    const js = readFileSync(join(import.meta.dir, "dist", "hono-v2.js"), "utf8");
+    expect(js).not.toContain("hono/compress");
+    expect(js).toContain("function __pyris_compress(");
+
     const res = await app.request("/compressed/big", {
       headers: { "Accept-Encoding": "gzip" },
     });
     expect(res.status).toBe(200);
     expect(res.headers.get("content-encoding")).toBe("gzip");
+    expect(res.headers.get("vary")).toBe("Accept-Encoding");
+    expect(res.headers.get("content-length")).toBeNull();
+    const gunzipped = await new Response(res.body!.pipeThrough(new DecompressionStream("gzip"))).json();
+    expect(gunzipped).toEqual({ payload: "hello-pyris-".repeat(200) });
+
+    const defRes = await app.request("/compressed/big", {
+      headers: { "Accept-Encoding": "deflate" },
+    });
+    expect(defRes.status).toBe(200);
+    expect(defRes.headers.get("content-encoding")).toBe("deflate");
+    expect(defRes.headers.get("vary")).toBe("Accept-Encoding");
+
+    const qRes = await app.request("/compressed/big", {
+      headers: { "Accept-Encoding": "deflate;q=0.4, gzip;q=0.9" },
+    });
+    expect(qRes.headers.get("content-encoding")).toBe("gzip");
+
+    const noAe = await app.request("/compressed/big");
+    expect(noAe.status).toBe(200);
+    expect(noAe.headers.get("content-encoding")).toBeNull();
+    expect(noAe.headers.get("vary")).toBe("Accept-Encoding");
+
+    const headRes = await app.request("/compressed/big", {
+      method: "HEAD",
+      headers: { "Accept-Encoding": "gzip" },
+    });
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get("content-encoding")).toBe("gzip");
+    expect(await headRes.text()).toBe("");
   });
 });

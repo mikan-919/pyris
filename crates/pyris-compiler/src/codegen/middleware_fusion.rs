@@ -84,6 +84,12 @@ pub(super) struct EtagMw {
     pub(super) retained_headers: Option<Vec<String>>,
 }
 
+#[derive(Clone)]
+pub(super) struct CompressMw {
+    pub(super) encoding: Option<String>,
+    pub(super) threshold: u64,
+}
+
 /// Pure-Rust FIPS 180-4 SHA-1 hex digest for compile-time static `hono/etag` folding.
 pub(super) fn sha1_hex(data: &[u8]) -> String {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
@@ -185,6 +191,7 @@ pub(super) struct StaticHeaderMw {
     pub(super) timeouts: Vec<TimeoutMw>,
     pub(super) timings: Vec<TimingMw>,
     pub(super) etags: Vec<EtagMw>,
+    pub(super) compresses: Vec<CompressMw>,
     pub(super) custom_steps: Vec<CustomMwStep>,
     pub(super) custom_steps_has_user_call: bool,
     pub(super) custom_steps_is_async: bool,
@@ -216,6 +223,7 @@ pub(super) struct OfficialMwBindings {
     pub(super) timing_set: HashSet<String>,
     pub(super) timing_wrap: HashSet<String>,
     etag: HashSet<String>,
+    compress: HashSet<String>,
     pub(super) cookie_get: HashSet<String>,
     pub(super) cookie_set: HashSet<String>,
     pub(super) cookie_delete: HashSet<String>,
@@ -302,6 +310,7 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/timeout"
             | "hono/timing"
             | "hono/etag"
+            | "hono/compress"
             | "hono/validator"
             | "@hono/zod-validator"
     ) {
@@ -472,6 +481,8 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                     }
                 } else if src == "hono/etag" && imported == "etag" {
                     out.etag.insert(local);
+                } else if src == "hono/compress" && imported == "compress" {
+                    out.compress.insert(local);
                 } else if src == "hono/csrf"
                     && imported == "csrf"
                     && app.on_error.is_none()
@@ -547,6 +558,7 @@ pub(super) fn extract_static_header_middleware(
                         timeouts: Vec::new(),
                         timings: Vec::new(),
                         etags: Vec::new(),
+                        compresses: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -605,6 +617,7 @@ pub(super) fn extract_static_header_middleware(
                         timeouts: Vec::new(),
                         timings: Vec::new(),
                         etags: Vec::new(),
+                        compresses: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -767,6 +780,7 @@ pub(super) fn extract_static_header_middleware(
                         timeouts: Vec::new(),
                         timings: Vec::new(),
                         etags: Vec::new(),
+                        compresses: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1005,6 +1019,7 @@ pub(super) fn extract_static_header_middleware(
                         timeouts: Vec::new(),
                         timings: Vec::new(),
                         etags: Vec::new(),
+                        compresses: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1085,6 +1100,7 @@ pub(super) fn extract_static_header_middleware(
                         timeouts: Vec::new(),
                         timings: Vec::new(),
                         etags: Vec::new(),
+                        compresses: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1483,6 +1499,51 @@ pub(super) fn extract_static_header_middleware(
                     etags: vec![EtagMw {
                         weak,
                         retained_headers,
+                    }],
+                    ..Default::default()
+                });
+            }
+            if official.compress.contains(name) {
+                if call.arguments.len() > 1 {
+                    return None;
+                }
+                let mut encoding: Option<String> = None;
+                let mut threshold: u64 = 1024;
+                if let Some(arg) = call.arguments.first() {
+                    let Expression::ObjectExpression(obj) = arg.as_expression()? else {
+                        return None;
+                    };
+                    for prop in &obj.properties {
+                        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                            return None;
+                        };
+                        let key = match &p.key {
+                            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                            PropertyKey::StringLiteral(s) => s.value.as_str()?,
+                            _ => return None,
+                        };
+                        match key {
+                            "encoding" => {
+                                let Expression::StringLiteral(s) = &p.value else {
+                                    return None;
+                                };
+                                let v = s.value.as_str()?;
+                                if v != "gzip" && v != "deflate" {
+                                    return None;
+                                }
+                                encoding = Some(v.to_string());
+                            }
+                            "threshold" => {
+                                threshold = eval_const_u64_expr(&p.value)?;
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                return Some(StaticHeaderMw {
+                    compresses: vec![CompressMw {
+                        encoding,
+                        threshold,
                     }],
                     ..Default::default()
                 });

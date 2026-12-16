@@ -255,6 +255,7 @@ pub fn generate_esm(app: &AppIR) -> String {
     features.needs_timing_metrics_helper = fetch_buf.contains("__pyris_timing_finish(");
     features.needs_etag_match_helper = fetch_buf.contains("__pyris_etag_match(");
     features.needs_etag_helper = fetch_buf.contains("__pyris_etag(");
+    features.needs_compress_helper = fetch_buf.contains("__pyris_compress(");
     features.needs_jstr_dec = fetch_buf.contains("__pyris_jstr_dec(");
     features.needs_jnum = fetch_buf.contains("__pyris_jnum(");
     features.needs_jkv =

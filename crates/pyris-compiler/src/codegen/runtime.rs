@@ -680,6 +680,105 @@ async function __pyris_etag(res, req, weak, retained) {
 "#,
         );
     }
+    if f.needs_compress_helper {
+        out.push_str(
+            r#"
+const __PYRIS_COMPRESS_CT_RE = /^\s*(?:text\/(?!event-stream(?:[;\s]|$))[^;\s]+|application\/(?:javascript|json|xml|xml-dtd|ecmascript|dart|msgpack|postscript|rtf|tar|toml|vnd\.dart|vnd\.ms-fontobject|vnd\.ms-opentype|vnd\.msgpack|wasm|x-httpd-php|x-javascript|x-msgpack|x-ns-proxy-autoconfig|x-sh|x-tar|x-virtualbox-hdd|x-virtualbox-ova|x-virtualbox-ovf|x-virtualbox-vbox|x-virtualbox-vdi|x-virtualbox-vhd|x-virtualbox-vmdk|x-www-form-urlencoded)|font\/(?:otf|ttf)|image\/(?:bmp|vnd\.adobe\.photoshop|vnd\.microsoft\.icon|vnd\.ms-dds|x-icon|x-ms-bmp)|message\/rfc822|model\/gltf-binary|x-shader\/x-fragment|x-shader\/x-vertex|[^;\s]+?\+(?:json|text|xml|yaml|msgpack))(?:[;\s]|$)/i;
+const __PYRIS_NO_TRANSFORM_RE = /(?:^|,)\s*?no-transform\s*?(?:,|$)/i;
+const __PYRIS_VARY_AE_RE = /(?:^|,)\s*accept-encoding\s*(?:,|$)/i;
+function __pyris_select_enc(hdr, fixed) {
+  if (!hdr) return null;
+  if (hdr.indexOf(";") === -1 && hdr.indexOf("*") === -1) {
+    const low = hdr.toLowerCase();
+    if (fixed) {
+      for (const p of low.split(",")) if (p.trim() === fixed) return fixed;
+      return null;
+    }
+    let hasDeflate = false;
+    for (const p of low.split(",")) {
+      const t = p.trim();
+      if (t === "gzip") return "gzip";
+      if (t === "deflate") hasDeflate = true;
+    }
+    return hasDeflate ? "deflate" : null;
+  }
+  const parts = hdr.split(",");
+  const qs = Object.create(null);
+  let wildQ;
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i].trim();
+    if (!seg) continue;
+    const semi = seg.indexOf(";");
+    const name = (semi === -1 ? seg : seg.slice(0, semi)).trim().toLowerCase();
+    let q = 1;
+    if (semi !== -1) {
+      const m = /;\s*q\s*=\s*([0-9.]+)/i.exec(seg.slice(semi));
+      if (m) q = Number(m[1]);
+    }
+    if (name === "*") wildQ = q;
+    else if (!(name in qs)) qs[name] = q;
+  }
+  const cands = fixed ? [fixed] : ["gzip", "deflate"];
+  let best = null, bestQ = 0;
+  for (let i = 0; i < cands.length; i++) {
+    const c = cands[i];
+    const q = c in qs ? qs[c] : (wildQ ?? 0);
+    if (q === 1) return c;
+    if (q > bestQ) { best = c; bestQ = q; }
+  }
+  return best;
+}
+function __pyris_compress(res, req, fixed, threshold) {
+  const isHead = req.method === "HEAD";
+  const cl = res.headers.get("content-length");
+  const ct = res.headers.get("content-type");
+  const cc = res.headers.get("cache-control");
+  if (
+    res.status === 206 ||
+    res.headers.has("content-encoding") ||
+    res.headers.has("transfer-encoding") ||
+    (cl && Number(cl) < threshold) ||
+    !ct ||
+    !__PYRIS_COMPRESS_CT_RE.test(ct) ||
+    (cc && __PYRIS_NO_TRANSFORM_RE.test(cc))
+  ) {
+    return isHead ? new Response(null, { status: res.status, statusText: res.statusText, headers: res.headers }) : res;
+  }
+  const curVary = res.headers.get("vary");
+  const needVary = curVary !== "*" && !(curVary && __PYRIS_VARY_AE_RE.test(curVary));
+  const enc = __pyris_select_enc(req.headers.get("accept-encoding"), fixed);
+  if (!enc || !res.body) {
+    if (!needVary) {
+      return isHead ? new Response(null, { status: res.status, statusText: res.statusText, headers: res.headers }) : res;
+    }
+    const nextVary = curVary ? `${curVary}, Accept-Encoding` : "Accept-Encoding";
+    if (isHead) {
+      const h = new Headers(res.headers);
+      h.set("vary", nextVary);
+      return new Response(null, { status: res.status, statusText: res.statusText, headers: h });
+    }
+    try {
+      res.headers.set("vary", nextVary);
+      return res;
+    } catch {
+      const h = new Headers(res.headers);
+      h.set("vary", nextVary);
+      return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
+    }
+  }
+  const h = new Headers(res.headers);
+  if (needVary) h.set("vary", curVary ? `${curVary}, Accept-Encoding` : "Accept-Encoding");
+  h.delete("content-length");
+  h.set("content-encoding", enc);
+  const etag = h.get("etag");
+  if (etag && !etag.startsWith("W/")) h.set("etag", `W/${etag}`);
+  return isHead
+    ? new Response(null, { status: res.status, statusText: res.statusText, headers: h })
+    : new Response(res.body.pipeThrough(new CompressionStream(enc)), { status: res.status, statusText: res.statusText, headers: h });
+}
+"#,
+        );
+    }
     if f.needs_cookie_obj_helper {
         out.push_str(r#"
 function __pyris_cookies_obj(req) {

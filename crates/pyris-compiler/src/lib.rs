@@ -1852,7 +1852,7 @@ export default app;
 import { Hono } from "hono";
 import { getCookie } from "hono/cookie";
 import { validator } from "hono/validator";
-import { compress } from "hono/compress";
+import { jwt } from "hono/jwt";
 
 const app = new Hono();
 
@@ -1864,7 +1864,7 @@ app.get(
   (c) => c.json({ p: c.req.valid("param") }),
 );
 
-app.use("/etag/*", compress());
+app.use("/etag/*", jwt({ secret: "s", alg: "HS256" }));
 app.get("/etag/hi", (c) => c.text("hi"));
 
 export default app;
@@ -2846,10 +2846,10 @@ export default app;
     fn round57_ctx_ctor_inline_custom_err_hoist_and_header_parens() {
         let src = r#"
 import { Hono } from "hono";
-import { compress } from "hono/compress";
+import { jwt } from "hono/jwt";
 
 const app = new Hono();
-app.use("/logged/*", compress());
+app.use("/logged/*", jwt({ secret: "s", alg: "HS256" }));
 app.onError((err, c) => c.json({ error: err.message }, 500));
 
 app.get("/logged/ping", (c) => c.text(c.req.routePath));
@@ -3249,11 +3249,11 @@ export default app;
         let src = r#"
 import { Hono } from "hono";
 import { csrf } from "hono/csrf";
-import { compress } from "hono/compress";
+import { jwt } from "hono/jwt";
 
 const app = new Hono();
 app.use("/csrf/*", csrf({ origin: "https://trusted.example" }));
-app.use("/etag/*", compress());
+app.use("/etag/*", jwt({ secret: "s", alg: "HS256" }));
 app.post("/csrf/submit", (c) => c.json({ ok: true }));
 app.get("/etag/hello", (c) => c.text("hello"));
 
@@ -3285,12 +3285,12 @@ export default app;
         let src = r#"
 import { Hono } from "hono";
 import { poweredBy } from "hono/powered-by";
-import { compress } from "hono/compress";
+import { jwt } from "hono/jwt";
 import { HTTPException } from "hono/http-exception";
 
 const app = new Hono();
 app.use("*", poweredBy({ serverName: "Pyris" }));
-app.use("/etag/*", compress());
+app.use("/etag/*", jwt({ secret: "s", alg: "HS256" }));
 app.use("/ctx/*", async (c, next) => {
   c.set("role", "member");
   await next();
@@ -3334,12 +3334,12 @@ export default app;
         let src = r#"
 import { Hono } from "hono";
 import { poweredBy } from "hono/powered-by";
-import { compress } from "hono/compress";
+import { jwt } from "hono/jwt";
 import { HTTPException } from "hono/http-exception";
 
 const app = new Hono();
 app.use("*", poweredBy({ serverName: "Pyris" }));
-app.use("/etag/*", compress());
+app.use("/etag/*", jwt({ secret: "s", alg: "HS256" }));
 app.use("/ctx/*", async (c, next) => {
   c.set("role", "member");
   c.header("X-Ctx-Fused", "yes");
@@ -3397,7 +3397,7 @@ import { HTTPException } from "hono/http-exception";
 const app = new Hono();
 app.use("/logged/*", prettyJSON());
 app.use("/timed/*", jwt({ secret: "s", alg: "HS256" }));
-app.use("/compressed/*", compress());
+app.use("/compressed/*", compress({ contentTypeFilter: () => true }));
 app.use("/pre-throw/*", async (c, next) => {
   c.header("X-Outer-Pre", "1");
   await next();
@@ -3920,12 +3920,12 @@ export default app;
 import { Hono } from "hono";
 import { timing, startTime, endTime, setMetric } from "hono/timing";
 import { logger } from "hono/logger";
-import { compress } from "hono/compress";
+import { jwt } from "hono/jwt";
 
 const app = new Hono();
 app.use("/logged/*", logger());
 app.use("/timed/*", timing({ crossOrigin: true }));
-app.use("/compressed/*", compress());
+app.use("/compressed/*", jwt({ secret: "s", alg: "HS256" }));
 
 app.get("/logged/a", (c) => c.text("a"));
 app.get("/timed/simple", (c) => c.text("fast"));
@@ -3943,7 +3943,7 @@ export default app;
         assert!(
             !out.code.contains("hono/timing")
                 && !out.code.contains("hono/logger")
-                && out.code.contains("hono/compress")
+                && out.code.contains("hono/jwt")
                 && out.code.contains("function __pyris_timing_end(")
                 && out.code.contains("function __pyris_timing_finish(")
                 && out.code.contains("__pyris_tm_start(__tm, \"db\", \"DB Query\")")
@@ -4008,6 +4008,58 @@ export default app;
                 && out_dyn.code.contains("[\"cache-control\", \"x-custom\"]"),
             "expected dynamic Zero-Context __pyris_etag with custom retainedHeaders:\n{}",
             out_dyn.code
+        );
+    }
+
+    #[test]
+    fn round80_zero_context_compress_fusion() {
+        // 1. Default compress() + custom encoding/threshold + 404 fusion:
+        //    prunes `hono/compress` import, eliminates `__PyrisContext`, emits `__pyris_compress`.
+        let src = r#"
+import { Hono } from "hono";
+import { compress } from "hono/compress";
+
+const app = new Hono();
+app.use("/compressed/*", compress());
+app.use("/gzip/*", compress({ encoding: "gzip", threshold: 512 }));
+app.get("/compressed/big", (c) => c.json({ payload: "hello".repeat(300) }));
+app.get("/gzip/item/:id", async (c) => {
+  const id = c.req.param("id");
+  return c.text(id.repeat(200));
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r80.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("hono/compress")
+                && !out.code.contains("__PyrisContext")
+                && out.code.contains("function __pyris_compress(")
+                && out.code.contains("new CompressionStream(")
+                && out.code.contains(", request, null, 1024)")
+                && out.code.contains(", request, \"gzip\", 512)")
+                && out.code.contains("if (pathname === \"/compressed\" || pathname.startsWith(\"/compressed/\"))"),
+            "expected Zero-Context hono/compress fusion, import pruning, and 404 fusion:\n{}",
+            out.code
+        );
+
+        // 2. Custom contentTypeFilter bails out safely to runtime hono/compress
+        let src_bail = r#"
+import { Hono } from "hono";
+import { compress } from "hono/compress";
+
+const app = new Hono();
+app.use("/custom/*", compress({ contentTypeFilter: () => true }));
+app.get("/custom/a", (c) => c.text("a"));
+
+export default app;
+"#;
+        let out_bail = compile_source(src_bail, "r80_bail.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out_bail.code.contains("hono/compress")
+                && !out_bail.code.contains("function __pyris_compress("),
+            "expected compress({{ contentTypeFilter }}) to bail out cleanly to runtime middleware:\n{}",
+            out_bail.code
         );
     }
 }

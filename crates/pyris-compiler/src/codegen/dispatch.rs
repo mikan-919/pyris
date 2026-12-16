@@ -14,9 +14,10 @@ use super::analysis::{
 };
 use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_full};
 use super::middleware_fusion::{
-    CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, EtagMw, LoggerMw, OfficialMwBindings, RequestIdMw,
-    StaticHeaderMw, TimingMw, TrailingSlashKind, TrailingSlashMw, collect_official_mw_bindings,
-    extract_static_header_middleware, fuse_static_mws_headers, sha1_hex,
+    CompressMw, CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, EtagMw, LoggerMw, OfficialMwBindings,
+    RequestIdMw, StaticHeaderMw, TimingMw, TrailingSlashKind, TrailingSlashMw,
+    collect_official_mw_bindings, extract_static_header_middleware, fuse_static_mws_headers,
+    sha1_hex,
 };
 
 fn append_vary_header(headers: &mut BTreeMap<String, String>, token: &str) {
@@ -266,6 +267,7 @@ fn is_pure_static_header_mw(m: &StaticHeaderMw) -> bool {
         && m.loggers.is_empty()
         && m.timings.is_empty()
         && m.etags.is_empty()
+        && m.compresses.is_empty()
         && m.custom_steps.is_empty()
 }
 
@@ -282,6 +284,7 @@ fn is_options_noop_mw(m: &StaticHeaderMw) -> bool {
         && m.body_limits.is_empty()
         && m.loggers.is_empty()
         && m.timings.is_empty()
+        && m.compresses.is_empty()
         && m.custom_steps.is_empty()
         && (!m.csrf_guards.is_empty() || !m.trailing_slashes.is_empty() || !m.etags.is_empty())
 }
@@ -1078,6 +1081,12 @@ pub(super) fn try_inline_chain(
     if total_etags > 1 || (total_etags > 0 && (total_loggers > 0 || total_timings > 0)) {
         return None;
     }
+    let total_compresses: usize = static_mws.iter().map(|m| m.compresses.len()).sum();
+    if total_compresses > 1
+        || (total_compresses > 0 && (total_loggers > 0 || total_timings > 0 || total_etags > 0))
+    {
+        return None;
+    }
     let mw_is_async = |m: &StaticHeaderMw| {
         !m.z_validators.is_empty()
             || m.custom_steps_is_async
@@ -1089,6 +1098,7 @@ pub(super) fn try_inline_chain(
     let lg_pos = static_mws.iter().position(|m| !m.loggers.is_empty());
     let tm_pos = static_mws.iter().position(|m| !m.timings.is_empty());
     let et_pos = static_mws.iter().position(|m| !m.etags.is_empty());
+    let cp_pos = static_mws.iter().position(|m| !m.compresses.is_empty());
     if let Some(lg_idx) = lg_pos {
         if static_mws[..lg_idx].iter().any(mw_is_async) {
             return None;
@@ -1101,6 +1111,11 @@ pub(super) fn try_inline_chain(
     }
     if let Some(et_idx) = et_pos {
         if static_mws[..et_idx].iter().any(mw_is_async) {
+            return None;
+        }
+    }
+    if let Some(cp_idx) = cp_pos {
+        if static_mws[..cp_idx].iter().any(mw_is_async) {
             return None;
         }
     }
@@ -1162,6 +1177,7 @@ pub(super) fn try_inline_chain(
                 || !m.loggers.is_empty()
                 || !m.timings.is_empty()
                 || !m.etags.is_empty()
+                || !m.compresses.is_empty()
         });
         if has_dyn_hdr_mw || (has_static_hdr_mw && inlined_on_error.is_none()) {
             return None;
@@ -1971,6 +1987,7 @@ fn emit_inlined_response_with_mws(
     let mut logger_info: Option<(usize, usize, &LoggerMw)> = None;
     let mut timing_info: Option<(usize, usize, &TimingMw)> = None;
     let mut etag_info: Option<(usize, usize, &EtagMw)> = None;
+    let mut compress_info: Option<(usize, usize, &CompressMw)> = None;
     let mut min_timeout: Option<(usize, u64)> = None;
     for (mw_idx, mw) in mws.iter().enumerate() {
         if let Some(lg) = mw.loggers.first() {
@@ -1981,6 +1998,9 @@ fn emit_inlined_response_with_mws(
         }
         if let Some(et) = mw.etags.first() {
             etag_info = Some((mw_idx, auth_guards.len(), et));
+        }
+        if let Some(cp) = mw.compresses.first() {
+            compress_info = Some((mw_idx, auth_guards.len(), cp));
         }
         for to in &mw.timeouts {
             if min_timeout.is_none_or(|(_, cur)| to.duration_ms < cur) {
@@ -2800,7 +2820,11 @@ fn emit_inlined_response_with_mws(
         }
     }
 
-    let eff_head_aware = if etag_info.is_some() { false } else { head_aware };
+    let eff_head_aware = if etag_info.is_some() || compress_info.is_some() {
+        false
+    } else {
+        head_aware
+    };
     let Some(ret_stmt) = build_inlined_return_stmt(
         effective_inlined,
         mws,
@@ -2825,6 +2849,13 @@ fn emit_inlined_response_with_mws(
         };
         (weak_s, ret_s)
     });
+    let compress_call_args = compress_info.map(|(_, _, cp)| {
+        let enc_s = match &cp.encoding {
+            Some(e) => format!("{e:?}"),
+            None => "null".to_string(),
+        };
+        (enc_s, cp.threshold)
+    });
 
     let uses_metrics = timing_info.is_some() && inlined_uses_timing_metrics(inlined);
     let (tm_setup, tm_finish) = timing_info
@@ -2838,6 +2869,7 @@ fn emit_inlined_response_with_mws(
             .map(|(_, s, _)| s)
             .or_else(|| timing_info.map(|(_, s, _)| s))
             .or_else(|| etag_info.map(|(_, s, _)| s))
+            .or_else(|| compress_info.map(|(_, s, _)| s))
         {
             post_guards = pre_guards.split_off(split_idx);
         }
@@ -2860,6 +2892,7 @@ fn emit_inlined_response_with_mws(
             Timing(String),
             Logger(String),
             Etag(&'static str, String),
+            Compress(String, u64),
         }
         let mut wraps: Vec<(usize, AsyncWrap)> = Vec::new();
         let mut pre_stmts: Vec<(usize, String)> = Vec::new();
@@ -2884,6 +2917,9 @@ fn emit_inlined_response_with_mws(
         if let (Some((et_idx, _, _)), Some((weak_s, ret_s))) = (etag_info, etag_call_args) {
             wraps.push((et_idx, AsyncWrap::Etag(weak_s, ret_s)));
         }
+        if let (Some((cp_idx, _, _)), Some((enc_s, thr))) = (compress_info, compress_call_args) {
+            wraps.push((cp_idx, AsyncWrap::Compress(enc_s, thr)));
+        }
         pre_stmts.sort_by_key(|(idx, _)| *idx);
         wraps.sort_by(|(a, _), (b, _)| b.cmp(a));
         for (_, w) in wraps {
@@ -2904,6 +2940,11 @@ fn emit_inlined_response_with_mws(
                         "{promise_expr}.then((__er) => __pyris_etag(__er, request, {weak_s}, {ret_s}))"
                     );
                 }
+                AsyncWrap::Compress(enc_s, thr) => {
+                    promise_expr = format!(
+                        "{promise_expr}.then((__cr) => __pyris_compress(__cr, request, {enc_s}, {thr}))"
+                    );
+                }
             }
         }
         let async_ret = format!("return {promise_expr};");
@@ -2915,6 +2956,54 @@ fn emit_inlined_response_with_mws(
                 parts.push(ps);
             }
             parts.push(async_ret);
+            out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
+        }
+    } else if let (Some((_, cp_split, _)), Some((enc_s, thr))) =
+        (compress_info, compress_call_args)
+    {
+        let mut pre_guards = auth_guards;
+        let post_guards = pre_guards.split_off(cp_split);
+        let has_early_ret = !post_guards.is_empty()
+            || inlined
+                .steps
+                .iter()
+                .any(|s| matches!(s, InlinedStep::EarlyReturn(_)));
+        let mut parts = pre_guards;
+        if !has_early_ret {
+            parts.extend(step_stmts);
+            parts.extend(inlined.preamble.iter().cloned());
+            if let Some(fs) = flattened_stmts {
+                parts.push(fs);
+            }
+            if let Some(expr) = ret_stmt
+                .strip_prefix("return ")
+                .and_then(|s| s.strip_suffix(';'))
+            {
+                parts.push(format!(
+                    "return __pyris_compress({expr}, request, {enc_s}, {thr});"
+                ));
+            } else {
+                parts.push(format!(
+                    "return __pyris_compress((() => {{ {ret_stmt} }})(), request, {enc_s}, {thr});"
+                ));
+            }
+        } else {
+            let mut inner = Vec::new();
+            inner.extend(post_guards);
+            inner.extend(step_stmts);
+            inner.extend(inlined.preamble.iter().cloned());
+            if let Some(fs) = flattened_stmts {
+                inner.push(fs);
+            }
+            inner.push(ret_stmt);
+            parts.push(format!(
+                "return __pyris_compress((() => {{ {} }})(), request, {enc_s}, {thr});",
+                inner.join(" ")
+            ));
+        }
+        if parts.len() == 1 {
+            out.push_str(&format!("{indent}{}\n", parts[0]));
+        } else {
             out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
         }
     } else if let (Some((_, et_split, _)), Some((weak_s, ret_s))) = (etag_info, etag_call_args) {
@@ -3645,14 +3734,28 @@ pub(super) fn emit_fetch_function(
             .iter()
             .filter(|(p, _)| *p != "*" && *p != "/*")
             .find_map(|(p, m)| m.timings.first().filter(|t| t.enabled).map(|tm| (*p, tm.clone())));
+        let global_compress: Option<CompressMw> = parsed_entries
+            .iter()
+            .filter(|(p, _)| *p == "*" || *p == "/*")
+            .find_map(|(_, m)| m.compresses.first().cloned());
+        let scoped_compress: Option<(&str, CompressMw)> = parsed_entries
+            .iter()
+            .filter(|(p, _)| *p != "*" && *p != "/*")
+            .find_map(|(p, m)| m.compresses.first().map(|cp| (*p, cp.clone())));
         if let Some((pre_stmt, _)) = &global_logger {
             out.push_str(&format!("    {pre_stmt}\n"));
         }
         if let Some((Some(setup), _)) = &global_timing {
             out.push_str(&format!("    {setup}\n"));
         }
-        if global_logger.is_some() || global_timing.is_some() {
-            let rv = if global_timing.is_some() { "__tr" } else { "__lr" };
+        if global_logger.is_some() || global_timing.is_some() || global_compress.is_some() {
+            let rv = if global_compress.is_some() {
+                "__cr"
+            } else if global_timing.is_some() {
+                "__tr"
+            } else {
+                "__lr"
+            };
             out.push_str(&format!("    const {rv} = (() => {{\n"));
         }
 
@@ -4134,6 +4237,32 @@ pub(super) fn emit_fetch_function(
                     }
                 }
             }
+            if let Some((cp_path, cp)) = scoped_compress {
+                let enc_s = match &cp.encoding {
+                    Some(e) => format!("{e:?}"),
+                    None => "null".to_string(),
+                };
+                let thr = cp.threshold;
+                let inner_expr = if let Some(expr) = global_404_ret_stmt
+                    .strip_prefix("return ")
+                    .and_then(|s| s.strip_suffix(';'))
+                {
+                    expr.to_string()
+                } else {
+                    format!("(() => {{ {global_404_ret_stmt} }})()")
+                };
+                let ret_call = format!("return __pyris_compress({inner_expr}, request, {enc_s}, {thr});");
+                if let Some(prefix) = cp_path.strip_suffix("/*") {
+                    let prefix_slash = format!("{prefix}/");
+                    out.push_str(&format!(
+                        "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {ret_call}\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "    if (pathname === {cp_path:?}) {ret_call}\n"
+                    ));
+                }
+            }
             if let Some((rid_path, rid_stmt, rid_hdr)) = scoped_req_id {
                 if let Some(hdr_key) = rid_hdr {
                     let mut scoped_mws = global_hdr_mws_for_404;
@@ -4249,21 +4378,32 @@ pub(super) fn emit_fetch_function(
                 out.push_str(&format!("    {bare}\n"));
             }
         }
-        match (global_timing, global_logger) {
-            (Some((_, Some(finish))), Some((_, lf_ref))) => {
-                out.push_str(&format!(
-                    "    }})();\n    const __lr = {finish};\n    __pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);\n    return __lr;\n"
-                ));
+        if let Some(cp) = global_compress {
+            let enc_s = match &cp.encoding {
+                Some(e) => format!("{e:?}"),
+                None => "null".to_string(),
+            };
+            out.push_str(&format!(
+                "    }})();\n    return __pyris_compress(__cr, request, {enc_s}, {});\n",
+                cp.threshold
+            ));
+        } else {
+            match (global_timing, global_logger) {
+                (Some((_, Some(finish))), Some((_, lf_ref))) => {
+                    out.push_str(&format!(
+                        "    }})();\n    const __lr = {finish};\n    __pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);\n    return __lr;\n"
+                    ));
+                }
+                (Some((_, Some(finish))), None) => {
+                    out.push_str(&format!("    }})();\n    return {finish};\n"));
+                }
+                (None, Some((_, lf_ref))) => {
+                    out.push_str(&format!(
+                        "    }})();\n    __pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);\n    return __lr;\n"
+                    ));
+                }
+                _ => {}
             }
-            (Some((_, Some(finish))), None) => {
-                out.push_str(&format!("    }})();\n    return {finish};\n"));
-            }
-            (None, Some((_, lf_ref))) => {
-                out.push_str(&format!(
-                    "    }})();\n    __pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);\n    return __lr;\n"
-                ));
-            }
-            _ => {}
         }
     } else {
         // Round 27: Dedicated Zero-Context OPTIONS CORS preflight fast path even when unrelated middlewares block full 404 fusion

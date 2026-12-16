@@ -72,6 +72,7 @@ pub(super) struct RuntimeFeatures {
     pub(super) needs_timing_metrics_helper: bool,
     pub(super) needs_etag_match_helper: bool,
     pub(super) needs_etag_helper: bool,
+    pub(super) needs_compress_helper: bool,
     pub(super) needs_compose: bool,
     pub(super) needs_compose2: bool,
     pub(super) needs_single: bool,
@@ -132,6 +133,7 @@ impl RuntimeFeatures {
             needs_timing_metrics_helper: false,
             needs_etag_match_helper: false,
             needs_etag_helper: false,
+            needs_compress_helper: false,
             needs_compose: true,
             needs_compose2: true,
             needs_single: true,
@@ -169,6 +171,7 @@ pub(super) fn can_fuse_404_middlewares(
                             && m.body_limits.is_empty()
                             && m.loggers.is_empty()
                             && m.timings.is_empty()
+                            && m.compresses.is_empty()
                             && (m.etags.is_empty() || app.not_found.is_none())
                             && !m.custom_steps_has_user_call
                             && !m.custom_steps.iter().any(|s| matches!(s, CustomMwStep::Guard { .. }))
@@ -203,13 +206,16 @@ pub(super) fn can_fuse_404_middlewares(
     let mut total_cors = 0usize;
     let mut total_loggers = 0usize;
     let mut total_timings = 0usize;
+    let mut total_compresses = 0usize;
     let mut has_global_logger = false;
     let mut has_global_timing = false;
+    let mut has_global_compress = false;
     let mut has_async_404 = false;
     let mut cors_paths: Vec<&str> = Vec::new();
     let mut scoped_rid_paths: Vec<&str> = Vec::new();
     let mut scoped_logger_paths: Vec<(usize, &str)> = Vec::new();
     let mut scoped_timing_paths: Vec<(usize, &str)> = Vec::new();
+    let mut scoped_compress_paths: Vec<(usize, &str)> = Vec::new();
     let mut async_mw_indices: Vec<(usize, &str)> = Vec::new();
 
     for (idx, mw) in sorted_mws.iter().enumerate() {
@@ -275,6 +281,19 @@ pub(super) fn can_fuse_404_middlewares(
                         scoped_timing_paths.push((idx, mw.path.raw.as_str()));
                     }
                 }
+                if !m.compresses.is_empty() {
+                    total_compresses += m.compresses.len();
+                    if total_compresses > 1
+                        || !super::dispatch::is_simple_static_mw_path(&mw.path.raw)
+                    {
+                        return false;
+                    }
+                    if is_global {
+                        has_global_compress = true;
+                    } else {
+                        scoped_compress_paths.push((idx, mw.path.raw.as_str()));
+                    }
+                }
                 if !m.trailing_slashes.is_empty()
                     && !super::dispatch::is_simple_static_mw_path(&mw.path.raw)
                 {
@@ -294,6 +313,7 @@ pub(super) fn can_fuse_404_middlewares(
                         || !m.timeouts.is_empty()
                         || !m.timings.is_empty()
                         || !m.etags.is_empty()
+                        || !m.compresses.is_empty()
                         || !m.custom_steps.is_empty());
                 if !is_global && !is_scoped_only {
                     return false;
@@ -340,14 +360,17 @@ pub(super) fn can_fuse_404_middlewares(
     // Round 77 (v0.6.2): Logger on 404 — bail out when combined with async 404 guards,
     // or when a scoped logger overlaps another non-global middleware, cors, or requestId,
     // or when a global logger is preceded by a guard that could early-return before it.
-    if (total_loggers > 0 || total_timings > 0) && has_async_404 {
+    if (total_loggers > 0 || total_timings > 0 || total_compresses > 0) && has_async_404 {
         return false;
     }
-    if (has_global_logger || has_global_timing)
+    if (has_global_logger || has_global_timing || has_global_compress)
         && sorted_mws
             .first()
             .is_some_and(|m| m.path.raw != "*" && m.path.raw != "/*")
     {
+        return false;
+    }
+    if total_compresses > 0 && (total_loggers > 0 || total_timings > 0) {
         return false;
     }
     for &(lg_idx, lp) in &scoped_logger_paths {
@@ -378,6 +401,22 @@ pub(super) fn can_fuse_404_middlewares(
         }
         if cors_paths.iter().any(|cp| super::dispatch::mw_paths_can_overlap(tp, cp))
             || scoped_rid_paths.iter().any(|rp| super::dispatch::mw_paths_can_overlap(tp, rp))
+        {
+            return false;
+        }
+    }
+    for &(cp_idx, cp_path) in &scoped_compress_paths {
+        for (other_idx, other) in sorted_mws.iter().enumerate() {
+            if other_idx != cp_idx
+                && other.path.raw != "*"
+                && other.path.raw != "/*"
+                && super::dispatch::mw_paths_can_overlap(cp_path, &other.path.raw)
+            {
+                return false;
+            }
+        }
+        if cors_paths.iter().any(|cp| super::dispatch::mw_paths_can_overlap(cp_path, cp))
+            || scoped_rid_paths.iter().any(|rp| super::dispatch::mw_paths_can_overlap(cp_path, rp))
         {
             return false;
         }
@@ -460,6 +499,7 @@ pub(super) fn find_disjoint_fusable_404_mws(
                                 && m.body_limits.is_empty()
                                 && m.loggers.is_empty()
                                 && m.timings.is_empty()
+                                && m.compresses.is_empty()
                                 && m.request_ids.is_empty()
                                 && m.custom_steps.is_empty()
                         }) || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
@@ -488,6 +528,7 @@ pub(super) fn find_disjoint_fusable_404_mws(
         let mut has_rid = false;
         let mut has_logger = false;
         let mut has_timing = false;
+        let mut has_compress = false;
         let mut is_pure_sync_guard_or_setvar = true;
         let mut is_sync_hdr_or_guard = true;
         let all_fusable = mw.handlers.iter().all(|h| {
@@ -507,6 +548,7 @@ pub(super) fn find_disjoint_fusable_404_mws(
                 || !m.request_ids.is_empty()
                 || !m.loggers.is_empty()
                 || !m.timings.is_empty()
+                || !m.compresses.is_empty()
                 || m.custom_steps_is_async
                 || m.custom_steps_has_user_call
             {
@@ -526,6 +568,12 @@ pub(super) fn find_disjoint_fusable_404_mws(
                     return false;
                 }
                 has_timing = true;
+            }
+            if !m.compresses.is_empty() {
+                if overlaps_other || has_compress || m.compresses.len() > 1 {
+                    return false;
+                }
+                has_compress = true;
             }
             if m.cors.is_some() {
                 if has_cors {
@@ -1203,6 +1251,7 @@ pub(super) fn analyze_runtime_features(
             needs_timing_metrics_helper: false,
             needs_etag_match_helper: false,
             needs_etag_helper: false,
+            needs_compress_helper: false,
             needs_compose: false,
             needs_compose2: false,
             needs_single: false,
@@ -1347,6 +1396,7 @@ pub(super) fn analyze_runtime_features(
         needs_timing_metrics_helper: false,
         needs_etag_match_helper: false,
         needs_etag_helper: false,
+        needs_compress_helper: false,
         needs_compose,
         needs_compose2,
         needs_single,
