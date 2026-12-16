@@ -210,6 +210,69 @@ pub(super) struct LanguageDetectorMw {
     pub(super) cache_cookie: Option<(String, String, bool)>,
 }
 
+#[derive(Clone)]
+pub(super) enum Ip4Rule {
+    Wildcard,
+    Static(u32),
+    Cidr { net: u32, mask: u32 },
+}
+
+#[derive(Clone)]
+pub(super) struct IpRestrictionGuard {
+    pub(super) get_ip_expr: String,
+    pub(super) deny_rules: Vec<Ip4Rule>,
+    pub(super) allow_rules: Vec<Ip4Rule>,
+    pub(super) has_allow_list: bool,
+}
+
+fn parse_strict_ipv4(s: &str) -> Option<u32> {
+    let mut parts = s.split('.');
+    let mut out: u32 = 0;
+    for i in 0..4 {
+        let p = parts.next()?;
+        if p.is_empty() || (p.len() > 1 && p.starts_with('0')) {
+            return None;
+        }
+        if !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let val: u32 = p.parse().ok()?;
+        if val > 255 {
+            return None;
+        }
+        out = (out << 8) | val;
+        if i == 3 && parts.next().is_some() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn parse_ip4_rule(s: &str) -> Option<Ip4Rule> {
+    if s == "*" {
+        return Some(Ip4Rule::Wildcard);
+    }
+    if let Some((addr_s, pfx_s)) = s.split_once('/') {
+        let addr = parse_strict_ipv4(addr_s)?;
+        if pfx_s.is_empty() || pfx_s.len() > 3 || !pfx_s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let pfx: u32 = pfx_s.parse().ok()?;
+        if pfx > 32 {
+            return None;
+        }
+        if pfx == 32 {
+            return Some(Ip4Rule::Static(addr));
+        }
+        let mask = if pfx == 0 { 0 } else { (!0u32) << (32 - pfx) };
+        return Some(Ip4Rule::Cidr {
+            net: addr & mask,
+            mask,
+        });
+    }
+    Some(Ip4Rule::Static(parse_strict_ipv4(s)?))
+}
+
 #[derive(Default)]
 pub(super) struct StaticHeaderMw {
     pub(super) pre: Vec<(String, String)>,
@@ -233,6 +296,7 @@ pub(super) struct StaticHeaderMw {
     pub(super) pretty_jsons: Vec<PrettyJsonMw>,
     pub(super) language_detectors: Vec<LanguageDetectorMw>,
     pub(super) has_method_not_allowed: bool,
+    pub(super) ip_restrictions: Vec<IpRestrictionGuard>,
     pub(super) custom_steps: Vec<CustomMwStep>,
     pub(super) custom_steps_has_user_call: bool,
     pub(super) custom_steps_is_async: bool,
@@ -269,6 +333,7 @@ pub(super) struct OfficialMwBindings {
     pretty_json: HashSet<String>,
     language_detector: HashSet<String>,
     method_not_allowed: HashSet<String>,
+    ip_restriction: HashSet<String>,
     app_name: String,
     pub(super) cookie_get: HashSet<String>,
     pub(super) cookie_set: HashSet<String>,
@@ -361,6 +426,7 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/pretty-json"
             | "hono/language"
             | "hono/method-not-allowed"
+            | "hono/ip-restriction"
             | "hono/validator"
             | "@hono/zod-validator"
     ) {
@@ -553,6 +619,11 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                     && app.pending_route_imports.is_empty()
                 {
                     out.method_not_allowed.insert(local);
+                } else if src == "hono/ip-restriction"
+                    && imported == "ipRestriction"
+                    && app.on_error.is_none()
+                {
+                    out.ip_restriction.insert(local);
                 } else if src == "hono/csrf"
                     && imported == "csrf"
                     && app.on_error.is_none()
@@ -633,6 +704,7 @@ pub(super) fn extract_static_header_middleware(
                         pretty_jsons: Vec::new(),
                         language_detectors: Vec::new(),
                         has_method_not_allowed: false,
+                        ip_restrictions: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -696,6 +768,7 @@ pub(super) fn extract_static_header_middleware(
                         pretty_jsons: Vec::new(),
                         language_detectors: Vec::new(),
                         has_method_not_allowed: false,
+                        ip_restrictions: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -863,6 +936,7 @@ pub(super) fn extract_static_header_middleware(
                         pretty_jsons: Vec::new(),
                         language_detectors: Vec::new(),
                         has_method_not_allowed: false,
+                        ip_restrictions: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1106,6 +1180,7 @@ pub(super) fn extract_static_header_middleware(
                         pretty_jsons: Vec::new(),
                         language_detectors: Vec::new(),
                         has_method_not_allowed: false,
+                        ip_restrictions: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1191,6 +1266,7 @@ pub(super) fn extract_static_header_middleware(
                         pretty_jsons: Vec::new(),
                         language_detectors: Vec::new(),
                         has_method_not_allowed: false,
+                        ip_restrictions: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -2215,6 +2291,117 @@ pub(super) fn extract_static_header_middleware(
                 }
                 return Some(StaticHeaderMw {
                     has_method_not_allowed: true,
+                    ..Default::default()
+                });
+            }
+            if official.ip_restriction.contains(name) {
+                if call.arguments.len() != 2 {
+                    return None;
+                }
+                let get_ip_arg = call.arguments[0].as_expression()?;
+                let (ip_c_name, ip_ret_expr) = match get_ip_arg {
+                    Expression::ArrowFunctionExpression(arrow) => {
+                        if arrow.r#async || arrow.params.items.len() != 1 {
+                            return None;
+                        }
+                        let BindingPattern::BindingIdentifier(id) = &arrow.params.items[0].pattern
+                        else {
+                            return None;
+                        };
+                        let expr = match &arrow.body {
+                            ArrowFunctionBody::FunctionBody(body) => {
+                                if body.statements.len() != 1 {
+                                    return None;
+                                }
+                                match &body.statements[0] {
+                                    Statement::ExpressionStatement(es) => &es.expression,
+                                    Statement::ReturnStatement(rs) => rs.argument.as_ref()?,
+                                    _ => return None,
+                                }
+                            }
+                            other => other.as_expression()?,
+                        };
+                        (id.name.as_str(), expr)
+                    }
+                    Expression::FunctionExpression(fn_ex) => {
+                        if fn_ex.r#async || fn_ex.params.items.len() != 1 {
+                            return None;
+                        }
+                        let BindingPattern::BindingIdentifier(id) = &fn_ex.params.items[0].pattern
+                        else {
+                            return None;
+                        };
+                        let body = fn_ex.body.as_ref()?;
+                        if body.statements.len() != 1 {
+                            return None;
+                        }
+                        let Statement::ReturnStatement(rs) = &body.statements[0] else {
+                            return None;
+                        };
+                        (id.name.as_str(), rs.argument.as_ref()?)
+                    }
+                    _ => return None,
+                };
+                let (get_ip_expr, used_call, used_await) = super::inliner::rewrite_safe_ctx_expr(
+                    ip_ret_expr,
+                    ip_c_name,
+                    &[],
+                    false,
+                    Some(official),
+                    &wrapped,
+                )?;
+                if used_call || used_await {
+                    return None;
+                }
+                let Expression::ObjectExpression(obj) = call.arguments[1].as_expression()? else {
+                    return None;
+                };
+                let mut deny_rules = Vec::new();
+                let mut allow_rules = Vec::new();
+                let mut has_allow_list = false;
+                for prop in &obj.properties {
+                    let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                        return None;
+                    };
+                    let key = match &p.key {
+                        PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                        PropertyKey::StringLiteral(s) => s.value.as_str()?,
+                        _ => return None,
+                    };
+                    match key {
+                        "denyList" => {
+                            let Expression::ArrayExpression(arr) = &p.value else {
+                                return None;
+                            };
+                            for el in &arr.elements {
+                                let Expression::StringLiteral(s) = el.as_expression()? else {
+                                    return None;
+                                };
+                                deny_rules.push(parse_ip4_rule(s.value.as_str()?)?);
+                            }
+                        }
+                        "allowList" => {
+                            let Expression::ArrayExpression(arr) = &p.value else {
+                                return None;
+                            };
+                            for el in &arr.elements {
+                                let Expression::StringLiteral(s) = el.as_expression()? else {
+                                    return None;
+                                };
+                                allow_rules.push(parse_ip4_rule(s.value.as_str()?)?);
+                            }
+                            has_allow_list = !allow_rules.is_empty();
+                        }
+                        _ => return None,
+                    }
+                }
+                return Some(StaticHeaderMw {
+                    ip_restrictions: vec![IpRestrictionGuard {
+                        get_ip_expr,
+                        deny_rules,
+                        allow_rules,
+                        has_allow_list,
+                    }],
                     ..Default::default()
                 });
             }

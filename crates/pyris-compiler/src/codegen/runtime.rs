@@ -868,6 +868,36 @@ async function __pyris_pretty_json(res, space) {
 "#,
         );
     }
+    if f.needs_ip4_helper {
+        out.push_str(
+            r#"
+function __pyris_ip4(s) {
+  if (!s) return -1;
+  if (s.length > 7 && (s.startsWith("::ffff:") || s.startsWith("::FFFF:"))) s = s.slice(7);
+  const len = s.length;
+  let res = 0, octs = 0, oct = 0, digs = 0, first = 0;
+  for (let i = 0; i <= len; i++) {
+    const c = i < len ? s.charCodeAt(i) : 46;
+    if (c >= 48 && c <= 57) {
+      if (digs === 0) first = c;
+      else if (first === 48) return -1;
+      oct = oct * 10 + c - 48;
+      if (oct > 255) return -1;
+      digs++;
+      continue;
+    }
+    if (c === 58) return /^[0-9a-fA-F:]+$/.test(s) ? -2 : -1;
+    if (c !== 46 || digs === 0 || octs === 4) return -1;
+    res = ((res << 8) | oct) >>> 0;
+    octs++;
+    oct = 0;
+    digs = 0;
+  }
+  return octs === 4 ? res : -1;
+}
+"#,
+        );
+    }
     if f.needs_language_helper {
         out.push_str(
             r#"

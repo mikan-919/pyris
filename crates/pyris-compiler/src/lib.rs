@@ -4291,4 +4291,59 @@ export default app;
             out_bail.code
         );
     }
+
+    #[test]
+    fn round85_zero_context_ip_restriction_fusion() {
+        // 1. IPv4 static + CIDR rules: prunes `hono/ip-restriction`, eliminates `__PyrisContext`,
+        //    emits sync `__pyris_ip4` 32-bit bitmask checks, and fuses into 404.
+        let src = r#"
+import { Hono } from "hono";
+import { ipRestriction } from "hono/ip-restriction";
+
+const app = new Hono();
+app.use("/admin/*", ipRestriction(
+  (c) => c.req.header("x-forwarded-for") || "",
+  {
+    denyList: ["10.0.0.5", "192.168.100.0/24"],
+    allowList: ["10.0.0.0/8", "127.0.0.1"],
+  }
+));
+app.get("/admin/stats", (c) => c.json({ ok: true }));
+
+export default app;
+"#;
+        let out = compile_source(src, "r85.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("hono/ip-restriction")
+                && !out.code.contains("__PyrisContext")
+                && out.code.contains("function __pyris_ip4(")
+                && out.code.contains("request.headers.get(\"x-forwarded-for\")")
+                && out.code.contains(">>> 0")
+                && out.code.contains("return new Response(\"Forbidden\""),
+            "expected Zero-Context hono/ip-restriction fusion, 32-bit CIDR check, and import pruning:\n{}",
+            out.code
+        );
+
+        // 2. IPv6 rule or onError callback bails out safely to runtime hono/ip-restriction
+        let src_bail = r#"
+import { Hono } from "hono";
+import { ipRestriction } from "hono/ip-restriction";
+
+const app = new Hono();
+app.use("/v6/*", ipRestriction(
+  (c) => c.req.header("x-real-ip") || "",
+  { allowList: ["::1"] }
+));
+app.get("/v6/ok", (c) => c.text("ok"));
+
+export default app;
+"#;
+        let out_bail = compile_source(src_bail, "r85_bail.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out_bail.code.contains("hono/ip-restriction")
+                && !out_bail.code.contains("function __pyris_ip4("),
+            "expected IPv6 rule in ipRestriction() to bail out cleanly:\n{}",
+            out_bail.code
+        );
+    }
 }

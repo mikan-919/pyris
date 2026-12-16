@@ -76,6 +76,7 @@ pub(super) struct RuntimeFeatures {
     pub(super) needs_jwt_helper: bool,
     pub(super) needs_pretty_json_helper: bool,
     pub(super) needs_language_helper: bool,
+    pub(super) needs_ip4_helper: bool,
     pub(super) needs_compose: bool,
     pub(super) needs_compose2: bool,
     pub(super) needs_single: bool,
@@ -140,6 +141,7 @@ impl RuntimeFeatures {
         needs_jwt_helper: false,
         needs_pretty_json_helper: false,
         needs_language_helper: false,
+        needs_ip4_helper: false,
             needs_compose: true,
             needs_compose2: true,
             needs_single: true,
@@ -185,6 +187,7 @@ pub(super) fn can_fuse_404_middlewares(
                                 || (app.not_found.is_none()
                                     && m.language_detectors.iter().all(|ld| ld.cache_cookie.is_none())))
                             && !m.has_method_not_allowed
+                            && m.ip_restrictions.is_empty()
                             && !m.custom_steps_has_user_call
                             && !m.custom_steps.iter().any(|s| matches!(s, CustomMwStep::Guard { .. }))
                     }) || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
@@ -353,6 +356,7 @@ pub(super) fn can_fuse_404_middlewares(
                         || !m.pretty_jsons.is_empty()
                         || !m.language_detectors.is_empty()
                         || m.has_method_not_allowed
+                        || !m.ip_restrictions.is_empty()
                         || !m.custom_steps.is_empty());
                 if !is_global && !is_scoped_only {
                     return false;
@@ -1308,6 +1312,7 @@ pub(super) fn analyze_runtime_features(
         needs_jwt_helper: false,
         needs_pretty_json_helper: false,
         needs_language_helper: false,
+        needs_ip4_helper: false,
             needs_compose: false,
             needs_compose2: false,
             needs_single: false,
@@ -1456,6 +1461,7 @@ pub(super) fn analyze_runtime_features(
         needs_jwt_helper: false,
         needs_pretty_json_helper: false,
         needs_language_helper: false,
+        needs_ip4_helper: false,
         needs_compose,
         needs_compose2,
         needs_single,

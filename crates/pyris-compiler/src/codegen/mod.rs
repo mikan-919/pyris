@@ -260,6 +260,7 @@ pub fn generate_esm(app: &AppIR) -> String {
         fetch_buf.contains("__pyris_jwt_verify(") || fetch_buf.contains("__pyris_jwt_401(");
     features.needs_pretty_json_helper = fetch_buf.contains("__pyris_pretty_json(");
     features.needs_language_helper = fetch_buf.contains("__pyris_detect_lang(");
+    features.needs_ip4_helper = fetch_buf.contains("__pyris_ip4(");
     if features.needs_language_helper {
         features.needs_query_helper = true;
         features.needs_cookie_helper = true;

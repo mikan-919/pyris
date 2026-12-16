@@ -14,9 +14,9 @@ use super::analysis::{
 };
 use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_full};
 use super::middleware_fusion::{
-    CompressMw, CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, EtagMw, JwtAuthGuard,
-    LanguageDetectorMw, LoggerMw, OfficialMwBindings, PrettyJsonMw, RequestIdMw, StaticHeaderMw,
-    TimingMw, TrailingSlashKind, TrailingSlashMw, collect_official_mw_bindings,
+    CompressMw, CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, EtagMw, Ip4Rule, IpRestrictionGuard,
+    JwtAuthGuard, LanguageDetectorMw, LoggerMw, OfficialMwBindings, PrettyJsonMw, RequestIdMw,
+    StaticHeaderMw, TimingMw, TrailingSlashKind, TrailingSlashMw, collect_official_mw_bindings,
     extract_static_header_middleware, fuse_static_mws_headers, sha1_hex,
 };
 
@@ -340,6 +340,7 @@ fn is_pure_static_header_mw(m: &StaticHeaderMw) -> bool {
         && m.pretty_jsons.is_empty()
         && m.language_detectors.is_empty()
         && !m.has_method_not_allowed
+        && m.ip_restrictions.is_empty()
         && m.custom_steps.is_empty()
 }
 
@@ -657,6 +658,51 @@ fn emit_jwt_guard_parts(
         "const __pyris_jwt_{suffix} = await __pyris_jwt_verify(__jt{suffix}, {secret:?}, {alg:?}, {opts_expr}); if (!__pyris_jwt_{suffix}) return __pyris_jwt_401(request, {realm_expr}, \"invalid_token\", \"token verification failure\", {base_hdr});"
     );
     (sync_js, async_js)
+}
+
+fn format_ip4_rule_list(rules: &[Ip4Rule], ip4_var: &str) -> String {
+    rules
+        .iter()
+        .map(|r| match r {
+            Ip4Rule::Wildcard => "true".to_string(),
+            Ip4Rule::Static(v) => format!("{ip4_var} === {v}"),
+            Ip4Rule::Cidr { net, mask } => format!("(({ip4_var} & {mask}) >>> 0) === {net}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" || ")
+}
+
+fn emit_ip_restriction_guard_js(
+    ir: &IpRestrictionGuard,
+    hdr: &str,
+    uid: usize,
+) -> String {
+    let raw_var = format!("__pyris_ipr_{uid}");
+    let ip4_var = format!("__pyris_ip4_{uid}");
+    let mut parts = vec![
+        format!("const {raw_var} = {};", ir.get_ip_expr),
+        format!(
+            "const {ip4_var} = __pyris_ip4(typeof {raw_var} === \"string\" ? {raw_var} : {raw_var}?.remote?.address);"
+        ),
+        format!("if ({ip4_var} === -1) return new Response(\"Forbidden\", {hdr});"),
+    ];
+    if !ir.deny_rules.is_empty() {
+        if ir.deny_rules.iter().any(|r| matches!(r, Ip4Rule::Wildcard)) {
+            parts.push(format!("return new Response(\"Forbidden\", {hdr});"));
+            return parts.join(" ");
+        }
+        let cond = format_ip4_rule_list(&ir.deny_rules, &ip4_var);
+        parts.push(format!(
+            "if ({ip4_var} >= 0 && ({cond})) return new Response(\"Forbidden\", {hdr});"
+        ));
+    }
+    if ir.has_allow_list && !ir.allow_rules.iter().any(|r| matches!(r, Ip4Rule::Wildcard)) {
+        let cond = format_ip4_rule_list(&ir.allow_rules, &ip4_var);
+        parts.push(format!(
+            "if ({ip4_var} < 0 || !({cond})) return new Response(\"Forbidden\", {hdr});"
+        ));
+    }
+    parts.join(" ")
 }
 
 fn emit_csrf_guard_js(cg: &CsrfGuard, hdr: &str, skip_method_check: bool) -> String {
@@ -1423,6 +1469,7 @@ pub(super) fn try_inline_chain(
                 || !m.bearer_tokens.is_empty()
                 || !m.basic_auths.is_empty()
                 || !m.csrf_guards.is_empty()
+                || !m.ip_restrictions.is_empty()
                 || !m.trailing_slashes.is_empty()
                 || !m.custom_steps.is_empty()
                 || !m.hono_validators.is_empty()
@@ -1677,6 +1724,26 @@ fn emit_sync_404_guards(
         }
         let hdr = header_pool.intern(403, h);
         guards.push(emit_csrf_guard_js(cg, &hdr, false));
+    }
+    for (ii, ir) in mw_val.ip_restrictions.iter().enumerate() {
+        let mut h = BTreeMap::new();
+        for outer in outer_refs {
+            for (k, v) in &outer.pre {
+                h.insert(k.to_ascii_lowercase(), v.clone());
+            }
+        }
+        h.entry("content-type".to_string())
+            .or_insert_with(|| "text/plain; charset=UTF-8".to_string());
+        for outer in outer_refs.iter().rev() {
+            for (k, v) in &outer.post {
+                h.insert(k.to_ascii_lowercase(), v.clone());
+            }
+            for k in &outer.post_delete {
+                h.remove(&k.to_ascii_lowercase());
+            }
+        }
+        let hdr = header_pool.intern(403, h);
+        guards.push(emit_ip_restriction_guard_js(ir, &hdr, ii));
     }
 }
 
@@ -2511,6 +2578,27 @@ fn emit_inlined_response_with_mws(
                 let hdr = header_pool.intern(403, h);
                 target_guards.push(emit_csrf_guard_js(cg, &hdr, skip_csrf_method_check));
             }
+        }
+        for (ii, ir) in mw.ip_restrictions.iter().enumerate() {
+            let mut h = BTreeMap::new();
+            for outer in &mws[..mw_idx] {
+                for (k, v) in &outer.pre {
+                    h.insert(k.to_ascii_lowercase(), v.clone());
+                }
+            }
+            h.entry("content-type".to_string())
+                .or_insert_with(|| "text/plain; charset=UTF-8".to_string());
+            for outer in mws[..mw_idx].iter().rev() {
+                for (k, v) in &outer.post {
+                    h.insert(k.to_ascii_lowercase(), v.clone());
+                }
+                for k in &outer.post_delete {
+                    h.remove(&k.to_ascii_lowercase());
+                }
+            }
+            let hdr = header_pool.intern(403, h);
+            let uid = mw_idx * 16 + ii;
+            target_guards.push(emit_ip_restriction_guard_js(ir, &hdr, uid));
         }
         // Round 76 (v0.6.0): hono/trailing-slash alwaysRedirect pre-guard (GET/HEAD only)
         let is_get_or_head = head_aware || matches!(known_method, Some("GET" | "HEAD"));
@@ -4265,6 +4353,7 @@ pub(super) fn emit_fetch_function(
                 && mw_val.bearer_tokens.is_empty()
                 && mw_val.basic_auths.is_empty()
                 && mw_val.csrf_guards.is_empty()
+                && mw_val.ip_restrictions.is_empty()
                 && !mw_val.trailing_slashes.iter().any(|ts| ts.always_redirect)
                 && mw_val.body_limits.is_empty()
                 && mw_val.jwt_auths.is_empty()
@@ -4449,6 +4538,30 @@ pub(super) fn emit_fetch_function(
                 }
                 let hdr = header_pool.intern(403, h);
                 guards.push(emit_csrf_guard_js(cg, &hdr, false));
+            }
+            for (ii, ir) in mw_val.ip_restrictions.iter().enumerate() {
+                let mut h = BTreeMap::new();
+                for (op, outer) in &parsed_entries[..i] {
+                    if *op == "*" || *op == "/*" {
+                        for (k, v) in &outer.pre {
+                            h.insert(k.to_ascii_lowercase(), v.clone());
+                        }
+                    }
+                }
+                h.entry("content-type".to_string())
+                    .or_insert_with(|| "text/plain; charset=UTF-8".to_string());
+                for (op, outer) in parsed_entries[..i].iter().rev() {
+                    if *op == "*" || *op == "/*" {
+                        for (k, v) in &outer.post {
+                            h.insert(k.to_ascii_lowercase(), v.clone());
+                        }
+                        for k in &outer.post_delete {
+                            h.remove(&k.to_ascii_lowercase());
+                        }
+                    }
+                }
+                let hdr = header_pool.intern(403, h);
+                guards.push(emit_ip_restriction_guard_js(ir, &hdr, i * 16 + ii));
             }
             for ts in &mw_val.trailing_slashes {
                 if ts.always_redirect {
