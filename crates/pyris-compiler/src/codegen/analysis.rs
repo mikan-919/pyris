@@ -74,6 +74,7 @@ pub(super) struct RuntimeFeatures {
     pub(super) needs_etag_helper: bool,
     pub(super) needs_compress_helper: bool,
     pub(super) needs_jwt_helper: bool,
+    pub(super) needs_pretty_json_helper: bool,
     pub(super) needs_compose: bool,
     pub(super) needs_compose2: bool,
     pub(super) needs_single: bool,
@@ -136,6 +137,7 @@ impl RuntimeFeatures {
             needs_etag_helper: false,
             needs_compress_helper: false,
         needs_jwt_helper: false,
+        needs_pretty_json_helper: false,
             needs_compose: true,
             needs_compose2: true,
             needs_single: true,
@@ -176,6 +178,7 @@ pub(super) fn can_fuse_404_middlewares(
                             && m.compresses.is_empty()
                             && m.jwt_auths.is_empty()
                             && (m.etags.is_empty() || app.not_found.is_none())
+                            && (m.pretty_jsons.is_empty() || app.not_found.is_none())
                             && !m.custom_steps_has_user_call
                             && !m.custom_steps.iter().any(|s| matches!(s, CustomMwStep::Guard { .. }))
                     }) || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
@@ -234,6 +237,7 @@ pub(super) fn can_fuse_404_middlewares(
                 if !m.z_validators.is_empty()
                     || !m.hono_validators.is_empty()
                     || (!m.etags.is_empty() && app.not_found.is_some())
+                    || (!m.pretty_jsons.is_empty() && app.not_found.is_some())
                 {
                     return false;
                 }
@@ -318,6 +322,7 @@ pub(super) fn can_fuse_404_middlewares(
                         || !m.etags.is_empty()
                         || !m.compresses.is_empty()
                         || !m.jwt_auths.is_empty()
+                        || !m.pretty_jsons.is_empty()
                         || !m.custom_steps.is_empty());
                 if !is_global && !is_scoped_only {
                     return false;
@@ -1259,6 +1264,7 @@ pub(super) fn analyze_runtime_features(
             needs_etag_helper: false,
             needs_compress_helper: false,
         needs_jwt_helper: false,
+        needs_pretty_json_helper: false,
             needs_compose: false,
             needs_compose2: false,
             needs_single: false,
@@ -1405,6 +1411,7 @@ pub(super) fn analyze_runtime_features(
         needs_etag_helper: false,
         needs_compress_helper: false,
         needs_jwt_helper: false,
+        needs_pretty_json_helper: false,
         needs_compose,
         needs_compose2,
         needs_single,

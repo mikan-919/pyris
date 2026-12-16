@@ -847,6 +847,27 @@ async function __pyris_jwt_verify(token, secret, alg, opts) {
 "#,
         );
     }
+    if f.needs_pretty_json_helper {
+        out.push_str(
+            r#"
+const __PYRIS_PRETTY_JSON_RE = /^application\/(?:[a-z0-9._-]+\+)?json(?=$|[;\s])/i;
+async function __pyris_pretty_json(res, space) {
+  const ct = res.headers.get("content-type");
+  if (!ct || !__PYRIS_PRETTY_JSON_RE.test(ct)) return res;
+  let obj;
+  try {
+    obj = await res.clone().json();
+  } catch {
+    return res;
+  }
+  await res.body?.cancel();
+  const h = new Headers(res.headers);
+  h.delete("content-length");
+  return new Response(JSON.stringify(obj, null, space), { status: res.status, statusText: res.statusText, headers: h });
+}
+"#,
+        );
+    }
     if f.needs_cookie_obj_helper {
         out.push_str(r#"
 function __pyris_cookies_obj(req) {

@@ -3395,7 +3395,7 @@ import { bearerAuth } from "hono/bearer-auth";
 import { HTTPException } from "hono/http-exception";
 
 const app = new Hono();
-app.use("/logged/*", prettyJSON());
+app.use("/logged/*", prettyJSON({ space: Number("2") }));
 app.use("/timed/*", jwt({ secret: "s", alg: "RS256" }));
 app.use("/compressed/*", compress({ contentTypeFilter: () => true }));
 app.use("/pre-throw/*", async (c, next) => {
@@ -4121,6 +4121,58 @@ export default app;
             out_bail.code.contains("hono/jwt")
                 && !out_bail.code.contains("async function __pyris_jwt_verify("),
             "expected RS256 jwt() to bail out cleanly to runtime middleware:\n{}",
+            out_bail.code
+        );
+    }
+
+    #[test]
+    fn round82_zero_context_pretty_json_fusion() {
+        // 1. Default prettyJSON() + custom { space: 4, query: "fmt", force: true } + non-JSON elimination:
+        //    prunes `hono/pretty-json`, eliminates `__PyrisContext`, emits `__pyris_pretty_json`,
+        //    uses O(1) sync fast-path when `?pretty` is absent, and eliminates no-op on `c.text(...)`.
+        let src = r#"
+import { Hono } from "hono";
+import { prettyJSON } from "hono/pretty-json";
+
+const app = new Hono();
+app.use("/api/*", prettyJSON());
+app.use("/forced/*", prettyJSON({ space: 4, query: "fmt", force: true }));
+app.get("/api/data", (c) => c.json({ ok: true, n: 1 }));
+app.get("/api/plain", (c) => c.text("plain"));
+app.get("/forced/data", (c) => c.json({ ok: true }));
+
+export default app;
+"#;
+        let out = compile_source(src, "r82.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("hono/pretty-json")
+                && !out.code.contains("__PyrisContext")
+                && out.code.contains("async function __pyris_pretty_json(")
+                && out.code.contains("__pyris_query(__url, __q, \"pretty\") !== undefined")
+                && out.code.contains("__pyris_pretty_json(__pr, 2)")
+                && out.code.contains("__pyris_pretty_json(")
+                && out.code.contains(", 4)")
+                && out.code.contains("case \"/api/plain\": return __isHead ? new Response(null, __HDR_0) : new Response(\"plain\", __HDR_0);"),
+            "expected Zero-Context hono/pretty-json fusion, sync fast-path, non-JSON elimination, and import pruning:\n{}",
+            out.code
+        );
+
+        // 2. Dynamic option bails out safely to runtime hono/pretty-json
+        let src_bail = r#"
+import { Hono } from "hono";
+import { prettyJSON } from "hono/pretty-json";
+
+const app = new Hono();
+app.use("/dyn/*", prettyJSON({ space: Number("2") }));
+app.get("/dyn/data", (c) => c.json({ ok: true }));
+
+export default app;
+"#;
+        let out_bail = compile_source(src_bail, "r82_bail.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out_bail.code.contains("hono/pretty-json")
+                && !out_bail.code.contains("async function __pyris_pretty_json("),
+            "expected dynamic prettyJSON() to bail out cleanly to runtime middleware:\n{}",
             out_bail.code
         );
     }

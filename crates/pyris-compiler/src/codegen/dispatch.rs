@@ -15,9 +15,9 @@ use super::analysis::{
 use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_full};
 use super::middleware_fusion::{
     CompressMw, CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, EtagMw, JwtAuthGuard, LoggerMw,
-    OfficialMwBindings, RequestIdMw, StaticHeaderMw, TimingMw, TrailingSlashKind, TrailingSlashMw,
-    collect_official_mw_bindings, extract_static_header_middleware, fuse_static_mws_headers,
-    sha1_hex,
+    OfficialMwBindings, PrettyJsonMw, RequestIdMw, StaticHeaderMw, TimingMw, TrailingSlashKind,
+    TrailingSlashMw, collect_official_mw_bindings, extract_static_header_middleware,
+    fuse_static_mws_headers, sha1_hex,
 };
 
 fn append_vary_header(headers: &mut BTreeMap<String, String>, token: &str) {
@@ -269,6 +269,7 @@ fn is_pure_static_header_mw(m: &StaticHeaderMw) -> bool {
         && m.etags.is_empty()
         && m.compresses.is_empty()
         && m.jwt_auths.is_empty()
+        && m.pretty_jsons.is_empty()
         && m.custom_steps.is_empty()
 }
 
@@ -288,7 +289,10 @@ fn is_options_noop_mw(m: &StaticHeaderMw) -> bool {
         && m.compresses.is_empty()
         && m.jwt_auths.is_empty()
         && m.custom_steps.is_empty()
-        && (!m.csrf_guards.is_empty() || !m.trailing_slashes.is_empty() || !m.etags.is_empty())
+        && (!m.csrf_guards.is_empty()
+            || !m.trailing_slashes.is_empty()
+            || !m.etags.is_empty()
+            || !m.pretty_jsons.is_empty())
 }
 
 fn emit_options_preflight_fast_path(
@@ -1172,6 +1176,16 @@ pub(super) fn try_inline_chain(
     {
         return None;
     }
+    let total_pretty_jsons: usize = static_mws.iter().map(|m| m.pretty_jsons.len()).sum();
+    if total_pretty_jsons > 1
+        || (total_pretty_jsons > 0
+            && (total_loggers > 0
+                || total_timings > 0
+                || total_etags > 0
+                || total_compresses > 0))
+    {
+        return None;
+    }
     let mw_is_async = |m: &StaticHeaderMw| {
         !m.z_validators.is_empty()
             || m.custom_steps_is_async
@@ -1185,6 +1199,7 @@ pub(super) fn try_inline_chain(
     let tm_pos = static_mws.iter().position(|m| !m.timings.is_empty());
     let et_pos = static_mws.iter().position(|m| !m.etags.is_empty());
     let cp_pos = static_mws.iter().position(|m| !m.compresses.is_empty());
+    let pj_pos = static_mws.iter().position(|m| !m.pretty_jsons.is_empty());
     if let Some(lg_idx) = lg_pos {
         if static_mws[..lg_idx].iter().any(mw_is_async) {
             return None;
@@ -1202,6 +1217,11 @@ pub(super) fn try_inline_chain(
     }
     if let Some(cp_idx) = cp_pos {
         if static_mws[..cp_idx].iter().any(mw_is_async) {
+            return None;
+        }
+    }
+    if let Some(pj_idx) = pj_pos {
+        if static_mws[..pj_idx].iter().any(mw_is_async) {
             return None;
         }
     }
@@ -2075,6 +2095,7 @@ fn emit_inlined_response_with_mws(
     let mut timing_info: Option<(usize, usize, &TimingMw)> = None;
     let mut etag_info: Option<(usize, usize, &EtagMw)> = None;
     let mut compress_info: Option<(usize, usize, &CompressMw)> = None;
+    let mut pretty_json_info: Option<(usize, usize, &PrettyJsonMw)> = None;
     let mut min_timeout: Option<(usize, u64)> = None;
     for (mw_idx, mw) in mws.iter().enumerate() {
         if let Some(lg) = mw.loggers.first() {
@@ -2088,6 +2109,27 @@ fn emit_inlined_response_with_mws(
         }
         if let Some(cp) = mw.compresses.first() {
             compress_info = Some((mw_idx, auth_guards.len(), cp));
+        }
+        if let Some(pj) = mw.pretty_jsons.first() {
+            let definitely_non_json = matches!(
+                inlined.kind,
+                InlineKind::Text
+                    | InlineKind::Html
+                    | InlineKind::RedirectStatic(_)
+                    | InlineKind::RedirectDynamic
+            ) && !inlined
+                .extra_headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.to_ascii_lowercase().contains("json"))
+                && !mws.iter().any(|m| {
+                    m.pre.iter().chain(m.post.iter()).any(|(k, v)| {
+                        k.eq_ignore_ascii_case("content-type")
+                            && v.to_ascii_lowercase().contains("json")
+                    })
+                });
+            if !definitely_non_json {
+                pretty_json_info = Some((mw_idx, auth_guards.len(), pj));
+            }
         }
         for to in &mw.timeouts {
             if min_timeout.is_none_or(|(_, cur)| to.duration_ms < cur) {
@@ -2978,6 +3020,7 @@ fn emit_inlined_response_with_mws(
             .or_else(|| timing_info.map(|(_, s, _)| s))
             .or_else(|| etag_info.map(|(_, s, _)| s))
             .or_else(|| compress_info.map(|(_, s, _)| s))
+            .or_else(|| pretty_json_info.map(|(_, s, _)| s))
         {
             post_guards = pre_guards.split_off(split_idx);
         }
@@ -3001,6 +3044,7 @@ fn emit_inlined_response_with_mws(
             Logger(String),
             Etag(&'static str, String),
             Compress(String, u64),
+            PrettyJson(u64, String, bool),
         }
         let mut wraps: Vec<(usize, AsyncWrap)> = Vec::new();
         let mut pre_stmts: Vec<(usize, String)> = Vec::new();
@@ -3028,6 +3072,9 @@ fn emit_inlined_response_with_mws(
         if let (Some((cp_idx, _, _)), Some((enc_s, thr))) = (compress_info, compress_call_args) {
             wraps.push((cp_idx, AsyncWrap::Compress(enc_s, thr)));
         }
+        if let Some((pj_idx, _, pj)) = pretty_json_info {
+            wraps.push((pj_idx, AsyncWrap::PrettyJson(pj.space, pj.query.clone(), pj.force)));
+        }
         pre_stmts.sort_by_key(|(idx, _)| *idx);
         wraps.sort_by(|(a, _), (b, _)| b.cmp(a));
         for (_, w) in wraps {
@@ -3052,6 +3099,17 @@ fn emit_inlined_response_with_mws(
                     promise_expr = format!(
                         "{promise_expr}.then((__cr) => __pyris_compress(__cr, request, {enc_s}, {thr}))"
                     );
+                }
+                AsyncWrap::PrettyJson(space, query, force) => {
+                    if force {
+                        promise_expr = format!(
+                            "{promise_expr}.then((__pr) => __pyris_pretty_json(__pr, {space}))"
+                        );
+                    } else {
+                        promise_expr = format!(
+                            "(__q > 0 && __pyris_query(__url, __q, {query:?}) !== undefined ? {promise_expr}.then((__pr) => __pyris_pretty_json(__pr, {space})) : {promise_expr})"
+                        );
+                    }
                 }
             }
         }
@@ -3110,6 +3168,57 @@ fn emit_inlined_response_with_mws(
             ));
         }
         if parts.len() == 1 {
+            out.push_str(&format!("{indent}{}\n", parts[0]));
+        } else {
+            out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
+        }
+    } else if let Some((_, pj_split, pj)) = pretty_json_info {
+        let mut pre_guards = auth_guards;
+        let post_guards = pre_guards.split_off(pj_split);
+        let has_early_ret = !post_guards.is_empty()
+            || inlined
+                .steps
+                .iter()
+                .any(|s| matches!(s, InlinedStep::EarlyReturn(_)));
+        let mut parts = pre_guards;
+        let space = pj.space;
+        let query = &pj.query;
+        let force = pj.force;
+        let wrap_res = |expr: String| -> String {
+            if force {
+                format!("return __pyris_pretty_json({expr}, {space});")
+            } else {
+                format!(
+                    "const __pr = {expr}; return (__q > 0 && __pyris_query(__url, __q, {query:?}) !== undefined) ? __pyris_pretty_json(__pr, {space}) : __pr;"
+                )
+            }
+        };
+        if !has_early_ret {
+            parts.extend(step_stmts);
+            parts.extend(inlined.preamble.iter().cloned());
+            if let Some(fs) = flattened_stmts {
+                parts.push(fs);
+            }
+            if let Some(expr) = ret_stmt
+                .strip_prefix("return ")
+                .and_then(|s| s.strip_suffix(';'))
+            {
+                parts.push(wrap_res(expr.to_string()));
+            } else {
+                parts.push(wrap_res(format!("(() => {{ {ret_stmt} }})()")));
+            }
+        } else {
+            let mut inner = Vec::new();
+            inner.extend(post_guards);
+            inner.extend(step_stmts);
+            inner.extend(inlined.preamble.iter().cloned());
+            if let Some(fs) = flattened_stmts {
+                inner.push(fs);
+            }
+            inner.push(ret_stmt);
+            parts.push(wrap_res(format!("(() => {{ {} }})()", inner.join(" "))));
+        }
+        if parts.len() == 1 && !parts[0].contains(';') {
             out.push_str(&format!("{indent}{}\n", parts[0]));
         } else {
             out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));

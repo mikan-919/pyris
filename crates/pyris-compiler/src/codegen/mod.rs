@@ -258,6 +258,7 @@ pub fn generate_esm(app: &AppIR) -> String {
     features.needs_compress_helper = fetch_buf.contains("__pyris_compress(");
     features.needs_jwt_helper =
         fetch_buf.contains("__pyris_jwt_verify(") || fetch_buf.contains("__pyris_jwt_401(");
+    features.needs_pretty_json_helper = fetch_buf.contains("__pyris_pretty_json(");
     features.needs_jstr_dec = fetch_buf.contains("__pyris_jstr_dec(");
     features.needs_jnum = fetch_buf.contains("__pyris_jnum(");
     features.needs_jkv =

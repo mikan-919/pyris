@@ -105,6 +105,13 @@ pub(super) struct JwtAuthGuard {
     pub(super) typ: Option<String>,
 }
 
+#[derive(Clone)]
+pub(super) struct PrettyJsonMw {
+    pub(super) space: u64,
+    pub(super) query: String,
+    pub(super) force: bool,
+}
+
 /// Pure-Rust FIPS 180-4 SHA-1 hex digest for compile-time static `hono/etag` folding.
 pub(super) fn sha1_hex(data: &[u8]) -> String {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
@@ -208,6 +215,7 @@ pub(super) struct StaticHeaderMw {
     pub(super) etags: Vec<EtagMw>,
     pub(super) compresses: Vec<CompressMw>,
     pub(super) jwt_auths: Vec<JwtAuthGuard>,
+    pub(super) pretty_jsons: Vec<PrettyJsonMw>,
     pub(super) custom_steps: Vec<CustomMwStep>,
     pub(super) custom_steps_has_user_call: bool,
     pub(super) custom_steps_is_async: bool,
@@ -241,6 +249,7 @@ pub(super) struct OfficialMwBindings {
     etag: HashSet<String>,
     compress: HashSet<String>,
     jwt: HashSet<String>,
+    pretty_json: HashSet<String>,
     pub(super) cookie_get: HashSet<String>,
     pub(super) cookie_set: HashSet<String>,
     pub(super) cookie_delete: HashSet<String>,
@@ -329,6 +338,7 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/etag"
             | "hono/compress"
             | "hono/jwt"
+            | "hono/pretty-json"
             | "hono/validator"
             | "@hono/zod-validator"
     ) {
@@ -506,6 +516,8 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                     && app.on_error.is_none()
                 {
                     out.jwt.insert(local);
+                } else if src == "hono/pretty-json" && imported == "prettyJSON" {
+                    out.pretty_json.insert(local);
                 } else if src == "hono/csrf"
                     && imported == "csrf"
                     && app.on_error.is_none()
@@ -583,6 +595,7 @@ pub(super) fn extract_static_header_middleware(
                         etags: Vec::new(),
                         compresses: Vec::new(),
                         jwt_auths: Vec::new(),
+                        pretty_jsons: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -643,6 +656,7 @@ pub(super) fn extract_static_header_middleware(
                         etags: Vec::new(),
                         compresses: Vec::new(),
                         jwt_auths: Vec::new(),
+                        pretty_jsons: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -807,6 +821,7 @@ pub(super) fn extract_static_header_middleware(
                         etags: Vec::new(),
                         compresses: Vec::new(),
                         jwt_auths: Vec::new(),
+                        pretty_jsons: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1047,6 +1062,7 @@ pub(super) fn extract_static_header_middleware(
                         etags: Vec::new(),
                         compresses: Vec::new(),
                         jwt_auths: Vec::new(),
+                        pretty_jsons: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1129,6 +1145,7 @@ pub(super) fn extract_static_header_middleware(
                         etags: Vec::new(),
                         compresses: Vec::new(),
                         jwt_auths: Vec::new(),
+                        pretty_jsons: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1739,6 +1756,55 @@ pub(super) fn extract_static_header_middleware(
                         ..Default::default()
                     });
                 }
+            }
+            if official.pretty_json.contains(name) {
+                if call.arguments.len() > 1 {
+                    return None;
+                }
+                let mut space: u64 = 2;
+                let mut query = "pretty".to_string();
+                let mut force = false;
+                if let Some(arg) = call.arguments.first() {
+                    let Expression::ObjectExpression(obj) = arg.as_expression()? else {
+                        return None;
+                    };
+                    for prop in &obj.properties {
+                        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                            return None;
+                        };
+                        let key = match &p.key {
+                            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                            PropertyKey::StringLiteral(s) => s.value.as_str()?,
+                            _ => return None,
+                        };
+                        match key {
+                            "space" => {
+                                space = eval_const_u64_expr(&p.value)?;
+                            }
+                            "query" => {
+                                let Expression::StringLiteral(s) = &p.value else {
+                                    return None;
+                                };
+                                query = s.value.as_str()?.to_string();
+                            }
+                            "force" => {
+                                let Expression::BooleanLiteral(b) = &p.value else {
+                                    return None;
+                                };
+                                force = b.value;
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                return Some(StaticHeaderMw {
+                    pretty_jsons: vec![PrettyJsonMw {
+                        space,
+                        query,
+                        force,
+                    }],
+                    ..Default::default()
+                });
             }
         }
         return None;
