@@ -49,16 +49,30 @@ describe("Pyris + Official Hono Built-in Middlewares", () => {
   });
 
   test("hono/etag generates ETag and returns 304 on If-None-Match", async () => {
+    const compiled = readFileSync(new URL("./dist/hono-middleware.js", import.meta.url), "utf8");
+    expect(compiled).not.toContain("import ");
+    expect(compiled).not.toContain("__PyrisContext");
+
     const first = await app.request("/etag/hello");
     expect(first.status).toBe(200);
     expect(await first.text()).toBe("etag-body");
     const tag = first.headers.get("etag");
     expect(tag).toBeTruthy();
+    expect(first.headers.get("x-powered-by")).toBe("Pyris");
 
-    const second = await app.request("/etag/hello", {
-      headers: { "if-none-match": tag! },
-    });
-    expect(second.status).toBe(304);
+    for (const inm of [tag!, "*", `W/${tag!}`, `"deadbeef", ${tag!}`]) {
+      const notMod = await app.request("/etag/hello", {
+        headers: { "if-none-match": inm },
+      });
+      expect(notMod.status).toBe(304);
+      expect(notMod.headers.get("etag")).toBe(tag);
+      expect(notMod.headers.get("x-powered-by")).toBe("Pyris");
+    }
+
+    const head = await app.request("/etag/hello", { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(await head.text()).toBe("");
+    expect(head.headers.get("etag")).toBe(tag);
   });
 
   test("hono/bearer-auth rejects unauthorized and allows valid token", async () => {

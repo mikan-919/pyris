@@ -70,6 +70,8 @@ pub(super) struct RuntimeFeatures {
     pub(super) needs_timeout_helper: bool,
     pub(super) needs_timing_simple_helper: bool,
     pub(super) needs_timing_metrics_helper: bool,
+    pub(super) needs_etag_match_helper: bool,
+    pub(super) needs_etag_helper: bool,
     pub(super) needs_compose: bool,
     pub(super) needs_compose2: bool,
     pub(super) needs_single: bool,
@@ -128,6 +130,8 @@ impl RuntimeFeatures {
             needs_timeout_helper: false,
             needs_timing_simple_helper: false,
             needs_timing_metrics_helper: false,
+            needs_etag_match_helper: false,
+            needs_etag_helper: false,
             needs_compose: true,
             needs_compose2: true,
             needs_single: true,
@@ -165,6 +169,7 @@ pub(super) fn can_fuse_404_middlewares(
                             && m.body_limits.is_empty()
                             && m.loggers.is_empty()
                             && m.timings.is_empty()
+                            && (m.etags.is_empty() || app.not_found.is_none())
                             && !m.custom_steps_has_user_call
                             && !m.custom_steps.iter().any(|s| matches!(s, CustomMwStep::Guard { .. }))
                     }) || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
@@ -217,7 +222,10 @@ pub(super) fn can_fuse_404_middlewares(
                 return false;
             };
             if let Some(m) = extract_static_header_middleware(mc, official_mw) {
-                if !m.z_validators.is_empty() || !m.hono_validators.is_empty() {
+                if !m.z_validators.is_empty()
+                    || !m.hono_validators.is_empty()
+                    || (!m.etags.is_empty() && app.not_found.is_some())
+                {
                     return false;
                 }
                 if m.cors.is_some() {
@@ -285,6 +293,7 @@ pub(super) fn can_fuse_404_middlewares(
                         || !m.loggers.is_empty()
                         || !m.timeouts.is_empty()
                         || !m.timings.is_empty()
+                        || !m.etags.is_empty()
                         || !m.custom_steps.is_empty());
                 if !is_global && !is_scoped_only {
                     return false;
@@ -728,7 +737,18 @@ pub(super) fn analyze_runtime_features(
     }
 
     let official_mw = collect_official_mw_bindings(app);
-    let fuse_404_mw = can_fuse_404_middlewares(app, handler_code_map, &official_mw, jsx_ctx);
+    let fuse_404_mw_raw = can_fuse_404_middlewares(app, handler_code_map, &official_mw, jsx_ctx);
+    let fuse_404_mw = if fuse_404_mw_raw {
+        true
+    } else {
+        let plan = find_disjoint_fusable_404_mws(app, handler_code_map, &official_mw, jsx_ctx);
+        !plan.is_empty()
+            && app
+                .middlewares
+                .iter()
+                .filter(|mw| mw.path.raw != "*" && mw.path.raw != "/*")
+                .all(|mw| plan.contains(mw.order))
+    };
 
     let mut all_non_inlined_code = String::new();
     for s in &app.passthrough_stmts {
@@ -1181,6 +1201,8 @@ pub(super) fn analyze_runtime_features(
             needs_timeout_helper: false,
             needs_timing_simple_helper: false,
             needs_timing_metrics_helper: false,
+            needs_etag_match_helper: false,
+            needs_etag_helper: false,
             needs_compose: false,
             needs_compose2: false,
             needs_single: false,
@@ -1323,6 +1345,8 @@ pub(super) fn analyze_runtime_features(
         needs_timeout_helper: false,
         needs_timing_simple_helper: false,
         needs_timing_metrics_helper: false,
+        needs_etag_match_helper: false,
+        needs_etag_helper: false,
         needs_compose,
         needs_compose2,
         needs_single,
@@ -1380,12 +1404,19 @@ pub(super) fn find_inlined_only_handlers(
     } else {
         find_disjoint_fusable_404_mws(app, handler_code_map, &official_mw, jsx_ctx)
     };
+    let all_404_fused = fuse_404_mw
+        || (!disjoint_404_orders.is_empty()
+            && app
+                .middlewares
+                .iter()
+                .filter(|mw| mw.path.raw != "*" && mw.path.raw != "/*")
+                .all(|mw| disjoint_404_orders.contains(mw.order)));
     let mut used_directly = HashSet::<String>::new();
     let mut inlined_ids = HashSet::<String>::new();
 
     for mw in &app.middlewares {
         for h in &mw.handlers {
-            if fuse_404_mw || disjoint_404_orders.contains(mw.order) {
+            if all_404_fused || disjoint_404_orders.contains(mw.order) {
                 inlined_ids.insert(h.id.clone());
             } else {
                 used_directly.insert(h.id.clone());
@@ -1426,7 +1457,7 @@ pub(super) fn find_inlined_only_handlers(
     if let Some(oe) = &app.on_error {
         if !has_non_inlined_route
             && app.dynamic_stmts.is_empty()
-            && (app.middlewares.is_empty() || fuse_404_mw)
+            && (app.middlewares.is_empty() || all_404_fused)
             && inlined_oe_opt.is_some()
         {
             inlined_ids.insert(oe.id.clone());
@@ -1438,7 +1469,7 @@ pub(super) fn find_inlined_only_handlers(
     if let Some(nf) = &app.not_found {
         if !has_non_inlined_route
             && app.dynamic_stmts.is_empty()
-            && (app.middlewares.is_empty() || fuse_404_mw)
+            && (app.middlewares.is_empty() || all_404_fused)
             && can_inline_not_found_body(app, jsx_ctx).is_some()
         {
             inlined_ids.insert(nf.id.clone());

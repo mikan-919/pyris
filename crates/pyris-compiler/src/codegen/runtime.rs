@@ -599,6 +599,87 @@ function __pyris_timing_finish(res, m, total, autoEnd, tao) {
 "#,
         );
     }
+    if f.needs_etag_match_helper {
+        out.push_str(
+            r#"
+function __pyris_etag_match(inm, expected) {
+  const m = inm.match(/"[^"]*"/g);
+  return m ? m.includes(expected) : false;
+}
+"#,
+        );
+    }
+    if f.needs_etag_helper {
+        out.push_str(
+            r#"
+const __PYRIS_ETAG_RETAIN = new Set(["cache-control", "content-location", "date", "etag", "expires", "vary"]);
+async function __pyris_etag(res, req, weak, retained) {
+  const m = req.method;
+  if ((m !== "GET" && m !== "HEAD" && m !== "QUERY") || !res.ok) {
+    return m === "HEAD" ? new Response(null, { status: res.status, statusText: res.statusText, headers: res.headers }) : res;
+  }
+  let tag = res.headers.get("etag");
+  if (!tag) {
+    if (!globalThis.crypto?.subtle || !res.body) {
+      return m === "HEAD" ? new Response(null, { status: res.status, statusText: res.statusText, headers: res.headers }) : res;
+    }
+    const ab = await res.clone().arrayBuffer();
+    if (ab.byteLength === 0) {
+      return m === "HEAD" ? new Response(null, { status: res.status, statusText: res.statusText, headers: res.headers }) : res;
+    }
+    let dig;
+    if (ab.byteLength <= 262144) {
+      dig = await crypto.subtle.digest("SHA-1", ab);
+    } else {
+      const u8 = new Uint8Array(ab);
+      let prev;
+      for (let o = 0; o < u8.byteLength; o += 262144) {
+        const part = u8.subarray(o, Math.min(o + 262144, u8.byteLength));
+        if (!prev) {
+          prev = await crypto.subtle.digest("SHA-1", part);
+        } else {
+          const merged = new Uint8Array(prev.byteLength + part.byteLength);
+          merged.set(new Uint8Array(prev), 0);
+          merged.set(part, prev.byteLength);
+          prev = await crypto.subtle.digest("SHA-1", merged);
+        }
+      }
+      dig = prev;
+    }
+    const hex = Array.prototype.map.call(new Uint8Array(dig), (x) => x.toString(16).padStart(2, "0")).join("");
+    tag = weak ? `W/"${hex}"` : `"${hex}"`;
+  }
+  const inm = req.headers.get("if-none-match");
+  if (inm !== null) {
+    const exp = tag.startsWith("W/") ? tag.slice(2) : tag;
+    const hit = inm === "*" || inm === exp || (inm.match(/"[^"]*"/g)?.includes(exp) ?? false);
+    if (hit) {
+      await res.body?.cancel();
+      const ret = retained ? new Set(retained) : __PYRIS_ETAG_RETAIN;
+      const h = new Headers();
+      res.headers.forEach((v, k) => { if (ret.has(k.toLowerCase())) h.set(k, v); });
+      h.set("etag", tag);
+      return new Response(null, { status: 304, statusText: "Not Modified", headers: h });
+    }
+  }
+  if (m === "HEAD") {
+    await res.body?.cancel();
+    const h = new Headers(res.headers);
+    h.set("etag", tag);
+    return new Response(null, { status: res.status, statusText: res.statusText, headers: h });
+  }
+  try {
+    res.headers.set("etag", tag);
+    return res;
+  } catch {
+    const h = new Headers(res.headers);
+    h.set("etag", tag);
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
+  }
+}
+"#,
+        );
+    }
     if f.needs_cookie_obj_helper {
         out.push_str(r#"
 function __pyris_cookies_obj(req) {

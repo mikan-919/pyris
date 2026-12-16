@@ -1828,11 +1828,11 @@ export default app;
 
         let src_nf = r#"
 import { Hono } from "hono";
-import { logger } from "hono/logger";
-import { etag } from "hono/etag";
+import { jwt } from "hono/jwt";
+import { compress } from "hono/compress";
 const app = new Hono();
-app.use("*", logger());
-app.use("/etag/*", etag());
+app.use("*", jwt({ secret: "s", alg: "HS256" }));
+app.use("/etag/*", compress());
 app.get("/", (c) => c.text("ok"));
 export default app;
 "#;
@@ -1852,7 +1852,7 @@ export default app;
 import { Hono } from "hono";
 import { getCookie } from "hono/cookie";
 import { validator } from "hono/validator";
-import { etag } from "hono/etag";
+import { compress } from "hono/compress";
 
 const app = new Hono();
 
@@ -1864,7 +1864,7 @@ app.get(
   (c) => c.json({ p: c.req.valid("param") }),
 );
 
-app.use("/etag/*", etag());
+app.use("/etag/*", compress());
 app.get("/etag/hi", (c) => c.text("hi"));
 
 export default app;
@@ -2846,10 +2846,10 @@ export default app;
     fn round57_ctx_ctor_inline_custom_err_hoist_and_header_parens() {
         let src = r#"
 import { Hono } from "hono";
-import { etag } from "hono/etag";
+import { compress } from "hono/compress";
 
 const app = new Hono();
-app.use("/logged/*", etag());
+app.use("/logged/*", compress());
 app.onError((err, c) => c.json({ error: err.message }, 500));
 
 app.get("/logged/ping", (c) => c.text(c.req.routePath));
@@ -3249,11 +3249,11 @@ export default app;
         let src = r#"
 import { Hono } from "hono";
 import { csrf } from "hono/csrf";
-import { etag } from "hono/etag";
+import { compress } from "hono/compress";
 
 const app = new Hono();
 app.use("/csrf/*", csrf({ origin: "https://trusted.example" }));
-app.use("/etag/*", etag());
+app.use("/etag/*", compress());
 app.post("/csrf/submit", (c) => c.json({ ok: true }));
 app.get("/etag/hello", (c) => c.text("hello"));
 
@@ -3285,12 +3285,12 @@ export default app;
         let src = r#"
 import { Hono } from "hono";
 import { poweredBy } from "hono/powered-by";
-import { etag } from "hono/etag";
+import { compress } from "hono/compress";
 import { HTTPException } from "hono/http-exception";
 
 const app = new Hono();
 app.use("*", poweredBy({ serverName: "Pyris" }));
-app.use("/etag/*", etag());
+app.use("/etag/*", compress());
 app.use("/ctx/*", async (c, next) => {
   c.set("role", "member");
   await next();
@@ -3334,12 +3334,12 @@ export default app;
         let src = r#"
 import { Hono } from "hono";
 import { poweredBy } from "hono/powered-by";
-import { etag } from "hono/etag";
+import { compress } from "hono/compress";
 import { HTTPException } from "hono/http-exception";
 
 const app = new Hono();
 app.use("*", poweredBy({ serverName: "Pyris" }));
-app.use("/etag/*", etag());
+app.use("/etag/*", compress());
 app.use("/ctx/*", async (c, next) => {
   c.set("role", "member");
   c.header("X-Ctx-Fused", "yes");
@@ -3388,14 +3388,14 @@ export default app;
     fn round69_disjoint_unfused_404_fast_path_and_pre_header_throw_parity() {
         let src = r#"
 import { Hono } from "hono";
-import { etag } from "hono/etag";
+import { prettyJSON } from "hono/pretty-json";
 import { jwt } from "hono/jwt";
 import { compress } from "hono/compress";
 import { bearerAuth } from "hono/bearer-auth";
 import { HTTPException } from "hono/http-exception";
 
 const app = new Hono();
-app.use("/logged/*", etag());
+app.use("/logged/*", prettyJSON());
 app.use("/timed/*", jwt({ secret: "s", alg: "HS256" }));
 app.use("/compressed/*", compress());
 app.use("/pre-throw/*", async (c, next) => {
@@ -3951,6 +3951,63 @@ export default app;
                 && out.code.contains("__pyris_tm_set(__tm, \"cache\", .5, \"Cache Hit\")"),
             "expected Zero-Context hono/timing + disjoint 404 fusion & import pruning:\n{}",
             out.code
+        );
+    }
+
+    #[test]
+    fn round79_zero_context_etag_static_sha1_and_dynamic() {
+        // 1. Static-only app: compile-time SHA-1 folding (FIPS 180-4 vector "abc"), weak ETag,
+        //    outer poweredBy preserved on 200 & 304, zero __pyris_etag helper, zero __PyrisContext.
+        let src_static = r#"
+import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+import { etag } from "hono/etag";
+
+const app = new Hono();
+app.use("*", poweredBy({ serverName: "Pyris" }));
+app.use("/etag/*", etag());
+app.use("/weak/*", etag({ weak: true }));
+app.get("/etag/abc", (c) => c.text("abc"));
+app.get("/weak/abc", (c) => c.text("abc"));
+app.post("/etag/submit", (c) => c.text("posted"));
+
+export default app;
+"#;
+        let out_static = compile_source(src_static, "r79_static.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out_static.code.contains("hono/etag")
+                && !out_static.code.contains("hono/powered-by")
+                && !out_static.code.contains("__PyrisContext")
+                && !out_static.code.contains("async function __pyris_etag(")
+                && out_static.code.contains("function __pyris_etag_match(")
+                && out_static.code.contains("a9993e364706816aba3e25717850c26c9cd0d89d")
+                && out_static.code.contains("W/\\\"a9993e364706816aba3e25717850c26c9cd0d89d\\\"")
+                && out_static.code.contains("status: 304"),
+            "expected static compile-time SHA-1 etag folding with zero __pyris_etag helper:\n{}",
+            out_static.code
+        );
+
+        // 2. Dynamic route: Zero-Context __pyris_etag helper with crypto.subtle.digest("SHA-1"),
+        //    pruning hono/etag import and __PyrisContext.
+        let src_dyn = r#"
+import { Hono } from "hono";
+import { etag } from "hono/etag";
+
+const app = new Hono();
+app.use("/dyn/*", etag({ retainedHeaders: ["cache-control", "x-custom"] }));
+app.get("/dyn/:name", (c) => c.text("hi " + c.req.param("name")));
+
+export default app;
+"#;
+        let out_dyn = compile_source(src_dyn, "r79_dyn.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out_dyn.code.contains("hono/etag")
+                && !out_dyn.code.contains("__PyrisContext")
+                && out_dyn.code.contains("async function __pyris_etag(")
+                && out_dyn.code.contains("__pyris_etag(new Response(")
+                && out_dyn.code.contains("[\"cache-control\", \"x-custom\"]"),
+            "expected dynamic Zero-Context __pyris_etag with custom retainedHeaders:\n{}",
+            out_dyn.code
         );
     }
 }

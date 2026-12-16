@@ -14,9 +14,9 @@ use super::analysis::{
 };
 use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_full};
 use super::middleware_fusion::{
-    CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, LoggerMw, OfficialMwBindings, RequestIdMw,
+    CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, EtagMw, LoggerMw, OfficialMwBindings, RequestIdMw,
     StaticHeaderMw, TimingMw, TrailingSlashKind, TrailingSlashMw, collect_official_mw_bindings,
-    extract_static_header_middleware, fuse_static_mws_headers,
+    extract_static_header_middleware, fuse_static_mws_headers, sha1_hex,
 };
 
 fn append_vary_header(headers: &mut BTreeMap<String, String>, token: &str) {
@@ -265,6 +265,7 @@ fn is_pure_static_header_mw(m: &StaticHeaderMw) -> bool {
         && m.body_limits.is_empty()
         && m.loggers.is_empty()
         && m.timings.is_empty()
+        && m.etags.is_empty()
         && m.custom_steps.is_empty()
 }
 
@@ -282,7 +283,7 @@ fn is_options_noop_mw(m: &StaticHeaderMw) -> bool {
         && m.loggers.is_empty()
         && m.timings.is_empty()
         && m.custom_steps.is_empty()
-        && (!m.csrf_guards.is_empty() || !m.trailing_slashes.is_empty())
+        && (!m.csrf_guards.is_empty() || !m.trailing_slashes.is_empty() || !m.etags.is_empty())
 }
 
 fn emit_options_preflight_fast_path(
@@ -1073,6 +1074,10 @@ pub(super) fn try_inline_chain(
     if total_timings > 1 {
         return None;
     }
+    let total_etags: usize = static_mws.iter().map(|m| m.etags.len()).sum();
+    if total_etags > 1 || (total_etags > 0 && (total_loggers > 0 || total_timings > 0)) {
+        return None;
+    }
     let mw_is_async = |m: &StaticHeaderMw| {
         !m.z_validators.is_empty()
             || m.custom_steps_is_async
@@ -1083,6 +1088,7 @@ pub(super) fn try_inline_chain(
     };
     let lg_pos = static_mws.iter().position(|m| !m.loggers.is_empty());
     let tm_pos = static_mws.iter().position(|m| !m.timings.is_empty());
+    let et_pos = static_mws.iter().position(|m| !m.etags.is_empty());
     if let Some(lg_idx) = lg_pos {
         if static_mws[..lg_idx].iter().any(mw_is_async) {
             return None;
@@ -1090,6 +1096,11 @@ pub(super) fn try_inline_chain(
     }
     if let Some(tm_idx) = tm_pos {
         if static_mws[..tm_idx].iter().any(mw_is_async) {
+            return None;
+        }
+    }
+    if let Some(et_idx) = et_pos {
+        if static_mws[..et_idx].iter().any(mw_is_async) {
             return None;
         }
     }
@@ -1150,6 +1161,7 @@ pub(super) fn try_inline_chain(
                 || !m.post_delete.is_empty()
                 || !m.loggers.is_empty()
                 || !m.timings.is_empty()
+                || !m.etags.is_empty()
         });
         if has_dyn_hdr_mw || (has_static_hdr_mw && inlined_on_error.is_none()) {
             return None;
@@ -1958,6 +1970,7 @@ fn emit_inlined_response_with_mws(
     let mut var_idx = 0usize;
     let mut logger_info: Option<(usize, usize, &LoggerMw)> = None;
     let mut timing_info: Option<(usize, usize, &TimingMw)> = None;
+    let mut etag_info: Option<(usize, usize, &EtagMw)> = None;
     let mut min_timeout: Option<(usize, u64)> = None;
     for (mw_idx, mw) in mws.iter().enumerate() {
         if let Some(lg) = mw.loggers.first() {
@@ -1965,6 +1978,9 @@ fn emit_inlined_response_with_mws(
         }
         if let Some(tm) = mw.timings.first() {
             timing_info = Some((mw_idx, auth_guards.len(), tm));
+        }
+        if let Some(et) = mw.etags.first() {
+            etag_info = Some((mw_idx, auth_guards.len(), et));
         }
         for to in &mw.timeouts {
             if min_timeout.is_none_or(|(_, cur)| to.duration_ms < cur) {
@@ -2605,15 +2621,210 @@ fn emit_inlined_response_with_mws(
         }
     }
     let effective_inlined = flattened_inlined.as_ref().unwrap_or(inlined);
+
+    // Round 79 (v0.6.4): `hono/etag` is a 0-overhead no-op on non-GET/HEAD/QUERY routes
+    // and on non-2xx responses (such as 404 Not Found or 301/302 redirects) with no 2xx early returns.
+    if let Some(km) = known_method {
+        if !matches!(km, "GET" | "HEAD" | "QUERY") {
+            etag_info = None;
+        }
+    }
+    if etag_info.is_some()
+        && !(200..=299).contains(&effective_inlined.status)
+        && !matches!(
+            effective_inlined.kind,
+            InlineKind::RawResponse | InlineKind::Throw
+        )
+        && !inlined.steps.iter().any(|s| {
+            matches!(s, InlinedStep::EarlyReturn(er) if (200..=299).contains(&er.res.status))
+        })
+    {
+        etag_info = None;
+    }
+
+    // Round 79 (v0.6.4): Compile-time static SHA-1 ETag fast path — eliminates runtime
+    // `crypto.subtle.digest`, `Response.clone()`, and async overhead on static GET/HEAD routes!
+    const DEFAULT_ETAG_RETAINED: &[&str] = &[
+        "cache-control",
+        "content-location",
+        "date",
+        "etag",
+        "expires",
+        "vary",
+    ];
+    if let Some((et_idx, et_split, et)) = etag_info {
+        if !inlined.is_async
+            && matches!(
+                effective_inlined.kind,
+                InlineKind::Text | InlineKind::Json | InlineKind::Html | InlineKind::Body
+            )
+            && (200..=299).contains(&effective_inlined.status)
+            && step_stmts.is_empty()
+            && inlined.preamble.is_empty()
+            && flattened_stmts.is_none()
+            && auth_guards.len() == et_split
+            && mws.iter().all(|m| m.cors.is_none() && m.request_ids.is_empty())
+            && (head_aware || matches!(known_method, Some("GET" | "HEAD" | "QUERY")))
+        {
+            let mut seen_extra = HashSet::with_capacity(effective_inlined.extra_headers.len());
+            let has_dup_extra = effective_inlined
+                .extra_headers
+                .iter()
+                .any(|(k, _)| !seen_extra.insert(k.to_ascii_lowercase()));
+            if !has_dup_extra {
+                if let Some(body_str) =
+                    super::json_aot::extract_js_string_literal(&effective_inlined.body_expr)
+                {
+                    if !body_str.is_empty() && body_str.len() < 262_144 {
+                        let mut inner_headers = BTreeMap::new();
+                        for mw in mws {
+                            for (k, v) in &mw.pre {
+                                inner_headers.insert(k.to_ascii_lowercase(), v.clone());
+                            }
+                        }
+                        match &effective_inlined.kind {
+                            InlineKind::Json => {
+                                inner_headers
+                                    .entry("content-type".to_string())
+                                    .or_insert_with(|| {
+                                        "application/json; charset=UTF-8".to_string()
+                                    });
+                            }
+                            InlineKind::Html => {
+                                inner_headers
+                                    .entry("content-type".to_string())
+                                    .or_insert_with(|| "text/html; charset=UTF-8".to_string());
+                            }
+                            InlineKind::Text => {
+                                inner_headers
+                                    .entry("content-type".to_string())
+                                    .or_insert_with(|| "text/plain; charset=UTF-8".to_string());
+                            }
+                            _ => {}
+                        }
+                        for (k, v) in &effective_inlined.extra_headers {
+                            inner_headers.insert(k.to_ascii_lowercase(), v.clone());
+                        }
+                        for mw in mws[et_idx + 1..].iter().rev() {
+                            for (k, v) in &mw.post {
+                                inner_headers.insert(k.to_ascii_lowercase(), v.clone());
+                            }
+                            for k in &mw.post_delete {
+                                inner_headers.remove(&k.to_ascii_lowercase());
+                            }
+                        }
+                        if !inner_headers.contains_key("etag") {
+                            let hex = sha1_hex(body_str.as_bytes());
+                            let strong_tag = format!("\"{hex}\"");
+                            let etag_val = if et.weak {
+                                format!("W/\"{hex}\"")
+                            } else {
+                                strong_tag.clone()
+                            };
+                            let mut h200 = inner_headers.clone();
+                            h200.insert("etag".to_string(), etag_val.clone());
+                            for mw in mws[..et_idx].iter().rev() {
+                                for (k, v) in &mw.post {
+                                    h200.insert(k.to_ascii_lowercase(), v.clone());
+                                }
+                                for k in &mw.post_delete {
+                                    h200.remove(&k.to_ascii_lowercase());
+                                }
+                            }
+                            let hdr_200 = header_pool.intern(effective_inlined.status, h200);
+
+                            let mut h304 = BTreeMap::new();
+                            for (k, v) in &inner_headers {
+                                let keep = match &et.retained_headers {
+                                    Some(list) => list.iter().any(|r| r == k),
+                                    None => DEFAULT_ETAG_RETAINED.contains(&k.as_str()),
+                                };
+                                if keep {
+                                    h304.insert(k.clone(), v.clone());
+                                }
+                            }
+                            h304.insert("etag".to_string(), etag_val.clone());
+                            for mw in mws[..et_idx].iter().rev() {
+                                for (k, v) in &mw.post {
+                                    h304.insert(k.to_ascii_lowercase(), v.clone());
+                                }
+                                for k in &mw.post_delete {
+                                    h304.remove(&k.to_ascii_lowercase());
+                                }
+                            }
+                            let hdr_304 = header_pool.intern(304, h304);
+
+                            let etag_val_js = format!("{etag_val:?}");
+                            let strong_tag_js = format!("{strong_tag:?}");
+                            let resp_200 = if head_aware {
+                                format!(
+                                    "method === \"HEAD\" ? new Response(null, {hdr_200}) : new Response({}, {hdr_200})",
+                                    effective_inlined.body_expr
+                                )
+                            } else {
+                                format!(
+                                    "new Response({}, {hdr_200})",
+                                    effective_inlined.body_expr
+                                )
+                            };
+                            let mut parts = auth_guards;
+                            parts.push(
+                                "const __inm = request.headers.get(\"if-none-match\");".to_string(),
+                            );
+                            parts.push(format!(
+                                "if (__inm !== null && (__inm === {etag_val_js} || __inm === \"*\" || __pyris_etag_match(__inm, {strong_tag_js}))) return new Response(null, {hdr_304});"
+                            ));
+                            parts.push(format!("return {resp_200};"));
+                            out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        // Dynamic/async `etag`: bail if outer middlewares have non-retained post headers, cors,
+        // or requestId that would otherwise be stripped on 304.
+        let has_unsafe_outer = mws[..et_idx].iter().any(|outer| {
+            outer.cors.is_some()
+                || !outer.request_ids.is_empty()
+                || outer.post.iter().any(|(k, _)| {
+                    let low = k.to_ascii_lowercase();
+                    match &et.retained_headers {
+                        Some(list) => !list.iter().any(|r| r == &low),
+                        None => !DEFAULT_ETAG_RETAINED.contains(&low.as_str()),
+                    }
+                })
+        });
+        if has_unsafe_outer {
+            return false;
+        }
+    }
+
+    let eff_head_aware = if etag_info.is_some() { false } else { head_aware };
     let Some(ret_stmt) = build_inlined_return_stmt(
         effective_inlined,
         mws,
-        head_aware,
+        eff_head_aware,
         header_pool,
         inlined_on_error,
     ) else {
         return false;
     };
+
+    let etag_call_args = etag_info.map(|(_, _, et)| {
+        let weak_s = if et.weak { "true" } else { "false" };
+        let ret_s = match &et.retained_headers {
+            Some(list) => format!(
+                "[{}]",
+                list.iter()
+                    .map(|s| format!("{s:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            None => "null".to_string(),
+        };
+        (weak_s, ret_s)
+    });
 
     let uses_metrics = timing_info.is_some() && inlined_uses_timing_metrics(inlined);
     let (tm_setup, tm_finish) = timing_info
@@ -2626,6 +2837,7 @@ fn emit_inlined_response_with_mws(
         if let Some(split_idx) = logger_info
             .map(|(_, s, _)| s)
             .or_else(|| timing_info.map(|(_, s, _)| s))
+            .or_else(|| etag_info.map(|(_, s, _)| s))
         {
             post_guards = pre_guards.split_off(split_idx);
         }
@@ -2647,6 +2859,7 @@ fn emit_inlined_response_with_mws(
             Timeout(u64, String),
             Timing(String),
             Logger(String),
+            Etag(&'static str, String),
         }
         let mut wraps: Vec<(usize, AsyncWrap)> = Vec::new();
         let mut pre_stmts: Vec<(usize, String)> = Vec::new();
@@ -2668,6 +2881,9 @@ fn emit_inlined_response_with_mws(
             pre_stmts.push((lg_idx, pre_stmt));
             wraps.push((lg_idx, AsyncWrap::Logger(lf_ref)));
         }
+        if let (Some((et_idx, _, _)), Some((weak_s, ret_s))) = (etag_info, etag_call_args) {
+            wraps.push((et_idx, AsyncWrap::Etag(weak_s, ret_s)));
+        }
         pre_stmts.sort_by_key(|(idx, _)| *idx);
         wraps.sort_by(|(a, _), (b, _)| b.cmp(a));
         for (_, w) in wraps {
@@ -2683,6 +2899,11 @@ fn emit_inlined_response_with_mws(
                         "{promise_expr}.then((__lr) => (__pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env), __lr))"
                     );
                 }
+                AsyncWrap::Etag(weak_s, ret_s) => {
+                    promise_expr = format!(
+                        "{promise_expr}.then((__er) => __pyris_etag(__er, request, {weak_s}, {ret_s}))"
+                    );
+                }
             }
         }
         let async_ret = format!("return {promise_expr};");
@@ -2694,6 +2915,52 @@ fn emit_inlined_response_with_mws(
                 parts.push(ps);
             }
             parts.push(async_ret);
+            out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
+        }
+    } else if let (Some((_, et_split, _)), Some((weak_s, ret_s))) = (etag_info, etag_call_args) {
+        let mut pre_guards = auth_guards;
+        let post_guards = pre_guards.split_off(et_split);
+        let has_early_ret = !post_guards.is_empty()
+            || inlined
+                .steps
+                .iter()
+                .any(|s| matches!(s, InlinedStep::EarlyReturn(_)));
+        let mut parts = pre_guards;
+        if !has_early_ret {
+            parts.extend(step_stmts);
+            parts.extend(inlined.preamble.iter().cloned());
+            if let Some(fs) = flattened_stmts {
+                parts.push(fs);
+            }
+            if let Some(expr) = ret_stmt
+                .strip_prefix("return ")
+                .and_then(|s| s.strip_suffix(';'))
+            {
+                parts.push(format!(
+                    "return __pyris_etag({expr}, request, {weak_s}, {ret_s});"
+                ));
+            } else {
+                parts.push(format!(
+                    "return __pyris_etag((() => {{ {ret_stmt} }})(), request, {weak_s}, {ret_s});"
+                ));
+            }
+        } else {
+            let mut inner = Vec::new();
+            inner.extend(post_guards);
+            inner.extend(step_stmts);
+            inner.extend(inlined.preamble.iter().cloned());
+            if let Some(fs) = flattened_stmts {
+                inner.push(fs);
+            }
+            inner.push(ret_stmt);
+            parts.push(format!(
+                "return __pyris_etag((() => {{ {} }})(), request, {weak_s}, {ret_s});",
+                inner.join(" ")
+            ));
+        }
+        if parts.len() == 1 {
+            out.push_str(&format!("{indent}{}\n", parts[0]));
+        } else {
             out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
         }
     } else if logger_info.is_some() || (timing_info.is_some() && (tm_setup.is_some() || tm_finish.is_some())) {
@@ -4263,8 +4530,10 @@ pub(super) fn emit_fetch_function(
                     }
                 }
             };
-            if all_rest_disjoint || all_rest_nested_chain {
-                if all_rest_disjoint {
+            if rest.is_empty() || all_rest_disjoint || all_rest_nested_chain {
+                if rest.is_empty() {
+                    // All non-global middlewares were fused via disjoint 404 plan.
+                } else if all_rest_disjoint {
                     for (raw_path, h_ids) in &coalesced_rest {
                         let mut chain_ids = leading_global_ids.clone();
                         chain_ids.extend(h_ids.iter().cloned());

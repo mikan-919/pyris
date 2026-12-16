@@ -78,6 +78,63 @@ pub(super) struct TimingMw {
     pub(super) cross_origin: Option<String>,
 }
 
+#[derive(Clone)]
+pub(super) struct EtagMw {
+    pub(super) weak: bool,
+    pub(super) retained_headers: Option<Vec<String>>,
+}
+
+/// Pure-Rust FIPS 180-4 SHA-1 hex digest for compile-time static `hono/etag` folding.
+pub(super) fn sha1_hex(data: &[u8]) -> String {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (data.len() as u64) * 8;
+    let mut buf = Vec::with_capacity((data.len() + 9 + 63) & !63);
+    buf.extend_from_slice(data);
+    buf.push(0x80);
+    while buf.len() % 64 != 56 {
+        buf.push(0);
+    }
+    buf.extend_from_slice(&bit_len.to_be_bytes());
+    let mut w = [0u32; 80];
+    for chunk in buf.chunks_exact(64) {
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    format!(
+        "{:08x}{:08x}{:08x}{:08x}{:08x}",
+        h[0], h[1], h[2], h[3], h[4]
+    )
+}
+
 pub(super) enum CustomMwStep {
     /// `const __PYRIS_MW_<name> = <expr>;` (alpha-renamed per middleware at emit time)
     LocalConst { ident: String, expr: String },
@@ -127,6 +184,7 @@ pub(super) struct StaticHeaderMw {
     pub(super) loggers: Vec<LoggerMw>,
     pub(super) timeouts: Vec<TimeoutMw>,
     pub(super) timings: Vec<TimingMw>,
+    pub(super) etags: Vec<EtagMw>,
     pub(super) custom_steps: Vec<CustomMwStep>,
     pub(super) custom_steps_has_user_call: bool,
     pub(super) custom_steps_is_async: bool,
@@ -157,6 +215,7 @@ pub(super) struct OfficialMwBindings {
     pub(super) timing_end: HashSet<String>,
     pub(super) timing_set: HashSet<String>,
     pub(super) timing_wrap: HashSet<String>,
+    etag: HashSet<String>,
     pub(super) cookie_get: HashSet<String>,
     pub(super) cookie_set: HashSet<String>,
     pub(super) cookie_delete: HashSet<String>,
@@ -242,6 +301,7 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/logger"
             | "hono/timeout"
             | "hono/timing"
+            | "hono/etag"
             | "hono/validator"
             | "@hono/zod-validator"
     ) {
@@ -410,6 +470,8 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                         }
                         _ => {}
                     }
+                } else if src == "hono/etag" && imported == "etag" {
+                    out.etag.insert(local);
                 } else if src == "hono/csrf"
                     && imported == "csrf"
                     && app.on_error.is_none()
@@ -484,6 +546,7 @@ pub(super) fn extract_static_header_middleware(
                         loggers: Vec::new(),
                         timeouts: Vec::new(),
                         timings: Vec::new(),
+                        etags: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -541,6 +604,7 @@ pub(super) fn extract_static_header_middleware(
                         loggers: Vec::new(),
                         timeouts: Vec::new(),
                         timings: Vec::new(),
+                        etags: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -702,6 +766,7 @@ pub(super) fn extract_static_header_middleware(
                         loggers: Vec::new(),
                         timeouts: Vec::new(),
                         timings: Vec::new(),
+                        etags: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -939,6 +1004,7 @@ pub(super) fn extract_static_header_middleware(
                         loggers: Vec::new(),
                         timeouts: Vec::new(),
                         timings: Vec::new(),
+                        etags: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1018,6 +1084,7 @@ pub(super) fn extract_static_header_middleware(
                         loggers: Vec::new(),
                         timeouts: Vec::new(),
                         timings: Vec::new(),
+                        etags: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1365,6 +1432,57 @@ pub(super) fn extract_static_header_middleware(
                         auto_end,
                         enabled,
                         cross_origin,
+                    }],
+                    ..Default::default()
+                });
+            }
+            if official.etag.contains(name) {
+                if call.arguments.len() > 1 {
+                    return None;
+                }
+                let mut weak = false;
+                let mut retained_headers: Option<Vec<String>> = None;
+                if let Some(arg) = call.arguments.first() {
+                    let Expression::ObjectExpression(obj) = arg.as_expression()? else {
+                        return None;
+                    };
+                    for prop in &obj.properties {
+                        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                            return None;
+                        };
+                        let key = match &p.key {
+                            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                            PropertyKey::StringLiteral(s) => s.value.as_str()?,
+                            _ => return None,
+                        };
+                        match key {
+                            "weak" => {
+                                let Expression::BooleanLiteral(b) = &p.value else {
+                                    return None;
+                                };
+                                weak = b.value;
+                            }
+                            "retainedHeaders" => {
+                                let Expression::ArrayExpression(arr) = &p.value else {
+                                    return None;
+                                };
+                                let mut list = Vec::with_capacity(arr.elements.len());
+                                for el in &arr.elements {
+                                    let Expression::StringLiteral(s) = el.as_expression()? else {
+                                        return None;
+                                    };
+                                    list.push(s.value.as_str()?.to_ascii_lowercase());
+                                }
+                                retained_headers = Some(list);
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                return Some(StaticHeaderMw {
+                    etags: vec![EtagMw {
+                        weak,
+                        retained_headers,
                     }],
                     ..Default::default()
                 });
