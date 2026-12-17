@@ -16,7 +16,7 @@ use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic
 use super::middleware_fusion::{
     CacheMw, CompressMw, CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, EtagMw, Ip4Rule,
     IpRestrictionGuard, JwtAuthGuard, JwtAuthKind, LanguageDetectorMw, LoggerMw, MethodOverrideMode,
-    OfficialMwBindings, PrettyJsonMw, RequestIdMw, SomeBranch, StaticHeaderMw, TimingMw,
+    MountMw, OfficialMwBindings, PrettyJsonMw, RequestIdMw, SomeBranch, StaticHeaderMw, TimingMw,
     TrailingSlashKind, TrailingSlashMw, collect_official_mw_bindings,
     extract_static_header_middleware, fuse_static_mws_headers, sha1_hex,
 };
@@ -378,6 +378,7 @@ fn is_pure_static_header_mw(m: &StaticHeaderMw) -> bool {
         && m.etags.is_empty()
         && m.compresses.is_empty()
         && m.caches.is_empty()
+        && m.mounts.is_empty()
         && m.jwt_auths.is_empty()
         && m.pretty_jsons.is_empty()
         && m.language_detectors.is_empty()
@@ -402,6 +403,7 @@ fn is_options_noop_mw(m: &StaticHeaderMw) -> bool {
         && m.loggers.is_empty()
         && m.timings.is_empty()
         && m.compresses.is_empty()
+        && m.mounts.is_empty()
         && m.jwt_auths.is_empty()
         && m.language_detectors.iter().all(|ld| ld.cache_cookie.is_none())
         && m.custom_steps.is_empty()
@@ -739,6 +741,27 @@ fn emit_jwt_guard_parts(
         }
     };
     (sync_js, async_js)
+}
+
+fn mount_strip_len(mw_path: &str) -> usize {
+    if mw_path == "*" || mw_path == "/*" {
+        0
+    } else {
+        mw_path.trim_end_matches('*').trim_end_matches('/').len()
+    }
+}
+
+fn emit_mount_guard_js(mt: &MountMw, strip_len: usize, uid: &str) -> String {
+    let h = &mt.handler_expr;
+    if mt.replace_request {
+        format!(
+            "const __mreq_{uid} = __pyris_mount_req(request, __url, __pathStart, __q, pathname, {strip_len}); if (__mreq_{uid} instanceof Response) return __mreq_{uid}; const __mr_{uid} = await ({h})(__mreq_{uid}, env, executionCtx); if (__mr_{uid}) return __mr_{uid};"
+        )
+    } else {
+        format!(
+            "const __mr_{uid} = await ({h})(request, env, executionCtx); if (__mr_{uid}) return __mr_{uid};"
+        )
+    }
 }
 
 fn format_ip4_rule_list(rules: &[Ip4Rule], ip4_var: &str) -> String {
@@ -1552,7 +1575,7 @@ pub(super) fn try_inline_chain(
     let mut cors_count = 0usize;
     for mw_id in &chain[..chain.len().saturating_sub(1)] {
         let mw_code = handler_code_map.get(mw_id)?;
-        if let Some(parsed_mw) = extract_static_header_middleware(mw_code, official_mw) {
+        if let Some(mut parsed_mw) = extract_static_header_middleware(mw_code, official_mw) {
             if parsed_mw.cors.is_some() {
                 if !allow_non_options_mw {
                     return None;
@@ -1560,6 +1583,21 @@ pub(super) fn try_inline_chain(
                 cors_count += 1;
                 if cors_count > 1 {
                     return None;
+                }
+            }
+            if !parsed_mw.mounts.is_empty() {
+                let p = official_mw
+                    .handler_mw_paths
+                    .get(mw_id)
+                    .map(|s| s.as_str())
+                    .or(route_path)?;
+                for mt in &mut parsed_mw.mounts {
+                    if mt.replace_request {
+                        if !is_simple_static_mw_path(p) {
+                            return None;
+                        }
+                        mt.strip_len = mount_strip_len(p);
+                    }
                 }
             }
             static_mws.push(parsed_mw);
@@ -1714,6 +1752,7 @@ pub(super) fn try_inline_chain(
             || m.custom_steps_is_async
             || !m.body_limits.is_empty()
             || !m.jwt_auths.is_empty()
+            || !m.mounts.is_empty()
             || m.hono_validators.iter().any(|hv| {
                 hv.is_async || matches!(hv.target.as_str(), "json" | "form")
             })
@@ -1836,6 +1875,7 @@ pub(super) fn try_inline_chain(
     if static_mws.iter().any(|m| {
         !m.z_validators.is_empty()
             || !m.jwt_auths.is_empty()
+            || !m.mounts.is_empty()
             || m.custom_steps_is_async
             || m.hono_validators
                 .iter()
@@ -2961,6 +3001,14 @@ fn emit_inlined_response_with_mws(
                 target_sync.push(sync_js);
                 entered_async = true;
                 async_guards.push(async_js);
+            }
+        }
+        // Round 90 (v0.7.5): hono/mount Zero-Context middleware
+        if !mw.mounts.is_empty() {
+            entered_async = true;
+            for (mi, mt) in mw.mounts.iter().enumerate() {
+                let uid = format!("{mw_idx}_{mi}");
+                async_guards.push(emit_mount_guard_js(mt, mt.strip_len, &uid));
             }
         }
         // Round 87 (v0.7.2): hono/method-override Zero-Context guard
@@ -4770,6 +4818,7 @@ pub(super) fn emit_fetch_function(
                 && !mw_val.trailing_slashes.iter().any(|ts| ts.always_redirect)
                 && mw_val.body_limits.is_empty()
                 && mw_val.jwt_auths.is_empty()
+                && mw_val.mounts.is_empty()
                 && !has_custom_guard
             {
                 continue;
@@ -5034,6 +5083,14 @@ pub(super) fn emit_fetch_function(
                     emit_jwt_guard_parts(jg, &suffix, &outer_global, header_pool);
                 guards.push(format!(
                     "{sync_js} return (async () => {{ try {{ {async_js} {global_404_ret_stmt} }} catch (err) {{ {async_catch} }} }})();"
+                ));
+            }
+            for (mi, mt) in mw_val.mounts.iter().enumerate() {
+                let uid = format!("nf{i}_{mi}");
+                let sl = mount_strip_len(mw_path);
+                let mount_js = emit_mount_guard_js(mt, sl, &uid);
+                guards.push(format!(
+                    "return (async () => {{ try {{ {mount_js} {global_404_ret_stmt} }} catch (err) {{ {async_catch} }} }})();"
                 ));
             }
             if mw_val.custom_steps_is_async {

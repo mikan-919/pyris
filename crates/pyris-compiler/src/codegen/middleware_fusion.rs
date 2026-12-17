@@ -302,6 +302,13 @@ pub(super) enum SomeBranch {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct MountMw {
+    pub(super) handler_expr: String,
+    pub(super) replace_request: bool,
+    pub(super) strip_len: usize,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct CacheMw {
     pub(super) cache_name: String,
     pub(super) wait: bool,
@@ -338,6 +345,7 @@ pub(super) struct StaticHeaderMw {
     pub(super) some_guards: Vec<Vec<SomeBranch>>,
     pub(super) method_overrides: Vec<MethodOverrideMode>,
     pub(super) caches: Vec<CacheMw>,
+    pub(super) mounts: Vec<MountMw>,
     pub(super) custom_steps: Vec<CustomMwStep>,
     pub(super) custom_steps_has_user_call: bool,
     pub(super) custom_steps_is_async: bool,
@@ -381,6 +389,8 @@ pub(super) struct OfficialMwBindings {
     combine_some: HashSet<String>,
     method_override: HashSet<String>,
     cache: HashSet<String>,
+    mount: HashSet<String>,
+    pub(super) handler_mw_paths: std::collections::HashMap<String, String>,
     app_name: String,
     pub(super) cookie_get: HashSet<String>,
     pub(super) cookie_set: HashSet<String>,
@@ -478,6 +488,7 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/combine"
             | "hono/method-override"
             | "hono/cache"
+            | "hono/mount"
             | "hono/validator"
             | "@hono/zod-validator"
     ) {
@@ -697,6 +708,11 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                     out.method_override.insert(local);
                 } else if src == "hono/cache" && imported == "cache" {
                     out.cache.insert(local);
+                } else if src == "hono/mount"
+                    && imported == "mount"
+                    && app.on_error.is_none()
+                {
+                    out.mount.insert(local);
                 } else if src == "hono/csrf"
                     && imported == "csrf"
                     && app.on_error.is_none()
@@ -717,6 +733,12 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                     }
                 }
             }
+        }
+    }
+    for mw in &app.middlewares {
+        for h in &mw.handlers {
+            out.handler_mw_paths
+                .insert(h.id.clone(), mw.path.raw.clone());
         }
     }
     out
@@ -781,6 +803,7 @@ pub(super) fn extract_static_header_middleware(
                         some_guards: Vec::new(),
                         method_overrides: Vec::new(),
                         caches: Vec::new(),
+                        mounts: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -848,6 +871,7 @@ pub(super) fn extract_static_header_middleware(
                         some_guards: Vec::new(),
                         method_overrides: Vec::new(),
                         caches: Vec::new(),
+                        mounts: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1019,6 +1043,7 @@ pub(super) fn extract_static_header_middleware(
                         some_guards: Vec::new(),
                         method_overrides: Vec::new(),
                         caches: Vec::new(),
+                        mounts: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1266,6 +1291,7 @@ pub(super) fn extract_static_header_middleware(
                         some_guards: Vec::new(),
                         method_overrides: Vec::new(),
                         caches: Vec::new(),
+                        mounts: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1355,6 +1381,7 @@ pub(super) fn extract_static_header_middleware(
                         some_guards: Vec::new(),
                         method_overrides: Vec::new(),
                         caches: Vec::new(),
+                        mounts: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1930,6 +1957,52 @@ pub(super) fn extract_static_header_middleware(
                         vary,
                         cacheable_status_codes,
                         log_not_available,
+                    }],
+                    ..Default::default()
+                });
+            }
+            if official.mount.contains(name) {
+                if call.arguments.is_empty() || call.arguments.len() > 2 {
+                    return None;
+                }
+                let handler_arg = call.arguments[0].as_expression()?;
+                let span = oxc_span::GetSpan::span(handler_arg);
+                let handler_expr = wrapped
+                    .get(span.start as usize..span.end as usize)?
+                    .to_string();
+                let mut replace_request = true;
+                if let Some(opt_arg) = call.arguments.get(1) {
+                    let Expression::ObjectExpression(obj) = opt_arg.as_expression()? else {
+                        return None;
+                    };
+                    for prop in &obj.properties {
+                        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                            return None;
+                        };
+                        let key = match &p.key {
+                            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                            PropertyKey::StringLiteral(s) => s.value.as_str()?,
+                            _ => return None,
+                        };
+                        match key {
+                            "replaceRequest" => match &p.value {
+                                Expression::BooleanLiteral(b) if !b.value => {
+                                    replace_request = false;
+                                }
+                                Expression::Identifier(id) if id.name == "undefined" => {
+                                    replace_request = true;
+                                }
+                                _ => return None,
+                            },
+                            _ => return None,
+                        }
+                    }
+                }
+                return Some(StaticHeaderMw {
+                    mounts: vec![MountMw {
+                        handler_expr,
+                        replace_request,
+                        strip_len: 0,
                     }],
                     ..Default::default()
                 });
@@ -3350,6 +3423,7 @@ fn extract_some_branch(
             && m.some_guards.is_empty()
             && m.method_overrides.is_empty()
             && m.caches.is_empty()
+            && m.mounts.is_empty()
             && m.custom_steps.is_empty();
         if is_pure_sync_guard_only {
             if m.bearer_tokens.len() == 1

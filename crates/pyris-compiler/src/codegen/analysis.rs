@@ -75,6 +75,7 @@ pub(super) struct RuntimeFeatures {
     pub(super) needs_compress_helper: bool,
     pub(super) needs_cache_helper: bool,
     pub(super) needs_cache_warn: bool,
+    pub(super) needs_mount_helper: bool,
     pub(super) needs_jwt_helper: bool,
     pub(super) needs_jwk_helper: bool,
     pub(super) needs_pretty_json_helper: bool,
@@ -143,6 +144,7 @@ impl RuntimeFeatures {
             needs_compress_helper: false,
         needs_cache_helper: false,
         needs_cache_warn: false,
+        needs_mount_helper: false,
         needs_jwt_helper: false,
         needs_jwk_helper: false,
         needs_pretty_json_helper: false,
@@ -188,6 +190,7 @@ pub(super) fn can_fuse_404_middlewares(
                             && m.timings.is_empty()
                             && m.compresses.is_empty()
                             && m.caches.is_empty()
+                            && m.mounts.is_empty()
                             && m.jwt_auths.is_empty()
                             && (m.etags.is_empty() || app.not_found.is_none())
                             && (m.pretty_jsons.is_empty() || app.not_found.is_none())
@@ -277,6 +280,7 @@ pub(super) fn can_fuse_404_middlewares(
                         || !m.etags.is_empty()
                         || !m.compresses.is_empty()
                         || !m.caches.is_empty()
+                        || !m.mounts.is_empty()
                         || !m.jwt_auths.is_empty()
                         || !m.pretty_jsons.is_empty()
                         || !m.language_detectors.is_empty()
@@ -332,6 +336,7 @@ pub(super) fn can_fuse_404_middlewares(
                 if m.custom_steps_is_async
                     || !m.body_limits.is_empty()
                     || !m.jwt_auths.is_empty()
+                    || !m.mounts.is_empty()
                     || m.method_overrides
                         .iter()
                         .any(|mo| matches!(mo, super::middleware_fusion::MethodOverrideMode::Form { .. }))
@@ -340,7 +345,7 @@ pub(super) fn can_fuse_404_middlewares(
                         return false;
                     }
                     has_async_404 = true;
-                    if m.custom_steps_is_async || !m.jwt_auths.is_empty() {
+                    if m.custom_steps_is_async || !m.jwt_auths.is_empty() || !m.mounts.is_empty() {
                         async_mw_indices.push((idx, mw.path.raw.as_str()));
                     }
                 }
@@ -413,6 +418,7 @@ pub(super) fn can_fuse_404_middlewares(
                         || !m.etags.is_empty()
                         || !m.compresses.is_empty()
                         || !m.caches.is_empty()
+                        || !m.mounts.is_empty()
                         || !m.jwt_auths.is_empty()
                         || !m.pretty_jsons.is_empty()
                         || !m.language_detectors.is_empty()
@@ -645,6 +651,7 @@ pub(super) fn find_disjoint_fusable_404_mws(
                                 && m.timings.is_empty()
                                 && m.compresses.is_empty()
                                 && m.caches.is_empty()
+                                && m.mounts.is_empty()
                                 && m.jwt_auths.is_empty()
                                 && m.request_ids.is_empty()
                                 && m.custom_steps.is_empty()
@@ -687,7 +694,7 @@ pub(super) fn find_disjoint_fusable_404_mws(
             let Some(m) = extract_static_header_middleware(mc, official_mw) else {
                 return false;
             };
-            if !m.z_validators.is_empty() || !m.hono_validators.is_empty() || !m.caches.is_empty() {
+            if !m.z_validators.is_empty() || !m.hono_validators.is_empty() || !m.caches.is_empty() || !m.mounts.is_empty() {
                 return false;
             }
             if m.cors.is_some()
@@ -1401,6 +1408,7 @@ pub(super) fn analyze_runtime_features(
             needs_compress_helper: false,
         needs_cache_helper: false,
         needs_cache_warn: false,
+        needs_mount_helper: false,
         needs_jwt_helper: false,
         needs_jwk_helper: false,
         needs_pretty_json_helper: false,
@@ -1553,6 +1561,7 @@ pub(super) fn analyze_runtime_features(
         needs_compress_helper: false,
         needs_cache_helper: false,
         needs_cache_warn: false,
+        needs_mount_helper: false,
         needs_jwt_helper: false,
         needs_jwk_helper: false,
         needs_pretty_json_helper: false,

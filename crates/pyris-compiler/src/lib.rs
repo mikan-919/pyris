@@ -4574,4 +4574,52 @@ export default app;
             out_bail.code
         );
     }
+
+    #[test]
+    fn round90_zero_context_mount_fusion() {
+        // 1. Default mount(handler) and mount(handler, { replaceRequest: false }) fuse Zero-Context
+        //    and prune `hono/mount` import (including 404 fallback path).
+        let src = r#"
+import { Hono } from "hono";
+import { mount } from "hono/mount";
+
+const sub = (req: Request) => new Response("sub:" + new URL(req.url).pathname);
+const raw = (req: Request) => new Response("raw:" + new URL(req.url).pathname);
+const app = new Hono();
+app.use("/api/*", mount(sub));
+app.use("/raw/*", mount(raw, { replaceRequest: false }));
+app.get("/health", (c) => c.text("ok"));
+
+export default app;
+"#;
+        let out = compile_source(src, "r90.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("\"hono/mount\"")
+                && !out.code.contains("__PyrisContext")
+                && out.code.contains("function __pyris_mount_req(")
+                && out.code.contains("await (sub)(")
+                && out.code.contains("await (raw)(request, env, executionCtx)"),
+            "expected Zero-Context hono/mount fusion and import pruning:\n{}",
+            out.code
+        );
+
+        // 2. Custom optionHandler bails out safely to runtime hono/mount
+        let src_bail = r#"
+import { Hono } from "hono";
+import { mount } from "hono/mount";
+
+const sub = (req: Request) => new Response("sub");
+const app = new Hono();
+app.use("/api/*", mount(sub, { optionHandler: (c) => [c.env] }));
+app.get("/health", (c) => c.text("ok"));
+
+export default app;
+"#;
+        let out_bail = compile_source(src_bail, "r90_bail.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out_bail.code.contains("\"hono/mount\""),
+            "expected custom optionHandler in mount() to bail out cleanly:\n{}",
+            out_bail.code
+        );
+    }
 }

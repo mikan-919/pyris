@@ -856,6 +856,51 @@ if (typeof globalThis.caches === "undefined") console.log("Cache Middleware is n
 "#,
         );
     }
+    if f.needs_mount_helper {
+        out.push_str(
+            r##"
+const __PYRIS_MOUNT_DOT_RE = /\/(?:\.|%2e){1,2}(?:\/|$)/i;
+const __PYRIS_MOUNT_AUTH_RE = /^[^/?#]*\/\/[^/?#\\]*[?#\\]/;
+const __PYRIS_MOUNT_ESC_RE = /[\\\t\n\r]/g;
+function __pyris_mount_req(request, rawUrl, pathStart, q, pathname, stripLen) {
+  const path = pathname.slice(stripLen) || "/";
+  if (stripLen > pathname.length || path.charCodeAt(0) !== 47 || __PYRIS_MOUNT_DOT_RE.test(path) || __PYRIS_MOUNT_AUTH_RE.test(rawUrl)) {
+    return new Response("Invalid mounted path", { status: 400 });
+  }
+  const rawPathEnd = q === -1 ? rawUrl.indexOf("#", pathStart) : q;
+  const rawPath = rawPathEnd === -1 ? rawUrl : rawUrl.slice(0, rawPathEnd);
+  let rts = rawPath.length;
+  while (rts > 0 && rawPath.charCodeAt(rts - 1) === 47) rts--;
+  const rawTrailing = rawPath.length - rts;
+  if (rawTrailing > 1) {
+    let pts = pathname.length;
+    while (pts > 0 && pathname.charCodeAt(pts - 1) === 47) pts--;
+    if (pathname.length - pts === rawTrailing - 1) {
+      return new Response("Invalid mounted path", { status: 400 });
+    }
+  }
+  if (!path.includes("%") && !__PYRIS_MOUNT_ESC_RE.test(path)) {
+    __PYRIS_MOUNT_ESC_RE.lastIndex = 0;
+    const nextUrl = rawUrl.slice(0, pathStart) + path + (q === -1 ? "" : rawUrl.slice(q));
+    return new Request(nextUrl, request);
+  }
+  __PYRIS_MOUNT_ESC_RE.lastIndex = 0;
+  const u = new URL(rawUrl);
+  u.pathname = path.replace(__PYRIS_MOUNT_ESC_RE, encodeURIComponent);
+  if (path.includes("%")) {
+    let decoded;
+    try { decoded = decodeURI(path); } catch {}
+    if (decoded === undefined) {
+      let td;
+      try { td = decodeURI(u.pathname.replace(/%25/g, "%2525")); } catch { td = u.pathname; }
+      if (td !== path) return new Response("Invalid mounted path", { status: 400 });
+    }
+  }
+  return new Request(u, request);
+}
+"##,
+        );
+    }
     if f.needs_jwt_helper {
         out.push_str(
             r#"
