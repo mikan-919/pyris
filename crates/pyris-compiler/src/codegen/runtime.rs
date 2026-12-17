@@ -547,6 +547,120 @@ async function __pyris_get_signed_cookies(req, secret) {
 }
 "##);
     }
+    if f.needs_stream_helper {
+        out.push_str(r##"
+const __PYRIS_STR_ENC = new TextEncoder();
+class __PyrisStream {
+  constructor(c) {
+    this._c = c;
+    this._ab = [];
+    this.aborted = false;
+    this.closed = false;
+  }
+  async write(input) {
+    if (this.closed || this.aborted) return this;
+    try {
+      this._c.enqueue(typeof input === "string" ? __PYRIS_STR_ENC.encode(input) : input);
+    } catch {}
+    return this;
+  }
+  async writeln(input) {
+    return this.write(input + "\n");
+  }
+  sleep(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+  async close() {
+    if (!this.closed) {
+      this.closed = true;
+      try { this._c.close(); } catch {}
+    }
+  }
+  async pipe(body) {
+    const r = body.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await r.read();
+        if (done) break;
+        if (!this.closed && !this.aborted) this._c.enqueue(value);
+      }
+    } finally {
+      r.releaseLock();
+    }
+  }
+  onAbort(fn) {
+    this._ab.push(fn);
+  }
+  abort() {
+    if (!this.aborted) {
+      this.aborted = true;
+      for (let i = 0; i < this._ab.length; i++) {
+        try { Promise.resolve(this._ab[i]()).catch(() => {}); } catch {}
+      }
+    }
+  }
+}
+function __pyris_stream(cb, onError) {
+  let s;
+  const rs = new ReadableStream({
+    start(c) { s = new __PyrisStream(c); },
+    cancel() { if (s && !s.closed) s.abort(); }
+  });
+  (async () => {
+    try {
+      await cb(s);
+    } catch (e) {
+      if (e === void 0) {} else if (e instanceof Error && onError) await onError(e, s);
+      else console.error(e);
+    } finally {
+      s.close();
+    }
+  })();
+  return rs;
+}
+"##);
+    }
+    if f.needs_sse_stream_helper {
+        out.push_str(r##"
+class __PyrisSSEStream extends __PyrisStream {
+  async writeSSE(message) {
+    const d = typeof message.data === "string" ? message.data : String(await message.data);
+    const dataLines = d.indexOf("\n") === -1 && d.indexOf("\r") === -1
+      ? "data: " + d
+      : d.split(/\r\n|\r|\n/).map((l) => "data: " + l).join("\n");
+    if (message.event && /[\r\n]/.test(String(message.event))) throw new Error("event must not contain \"\\r\" or \"\\n\"");
+    if (message.id && /[\r\n]/.test(String(message.id))) throw new Error("id must not contain \"\\r\" or \"\\n\"");
+    if (message.retry && /[\r\n]/.test(String(message.retry))) throw new Error("retry must not contain \"\\r\" or \"\\n\"");
+    let out = "";
+    if (message.event) out += "event: " + message.event + "\n";
+    out += dataLines;
+    if (message.id !== void 0) out += "\nid: " + message.id;
+    if (message.retry !== void 0) out += "\nretry: " + message.retry;
+    await this.write(out + "\n\n");
+  }
+}
+function __pyris_stream_sse(cb, onError) {
+  let s;
+  const rs = new ReadableStream({
+    start(c) { s = new __PyrisSSEStream(c); },
+    cancel() { if (s && !s.closed) s.abort(); }
+  });
+  (async () => {
+    try {
+      await cb(s);
+    } catch (e) {
+      if (e instanceof Error && onError) {
+        await onError(e, s);
+        await s.writeSSE({ event: "error", data: e.message });
+      } else console.error(e);
+    } finally {
+      s.close();
+    }
+  })();
+  return rs;
+}
+"##);
+    }
     if f.needs_accepts_helper {
         out.push_str(r##"
 function __pyris_accepts(req, opts) {

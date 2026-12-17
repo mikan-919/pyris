@@ -403,6 +403,9 @@ pub(super) struct OfficialMwBindings {
     pub(super) base_route_path_fn: HashSet<String>,
     pub(super) base_path_fn: HashSet<String>,
     pub(super) matched_routes_fn: HashSet<String>,
+    pub(super) stream_fn: HashSet<String>,
+    pub(super) stream_text_fn: HashSet<String>,
+    pub(super) stream_sse_fn: HashSet<String>,
     pub(super) http_exception: HashSet<String>,
 }
 
@@ -501,6 +504,7 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/handler"
             | "hono/accepts"
             | "hono/route"
+            | "hono/streaming"
             | "hono/validator"
             | "@hono/zod-validator"
     ) {
@@ -762,6 +766,19 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                         }
                         "matchedRoutes" => {
                             out.matched_routes_fn.insert(local);
+                        }
+                        _ => {}
+                    }
+                } else if src == "hono/streaming" {
+                    match imported {
+                        "stream" => {
+                            out.stream_fn.insert(local);
+                        }
+                        "streamText" => {
+                            out.stream_text_fn.insert(local);
+                        }
+                        "streamSSE" => {
+                            out.stream_sse_fn.insert(local);
                         }
                         _ => {}
                     }

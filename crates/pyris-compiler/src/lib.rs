@@ -2941,7 +2941,7 @@ import { streamText } from "hono/streaming";
 const items = [{ name: "a", active: true }];
 const app = new Hono();
 
-app.get("/stream", (c) => streamText(c, async (s) => { await s.write("hi"); }));
+app.get("/stream", (c) => streamText(c, async (s) => { await s.write(c.req.path); }));
 app.on("GET", ["/health", "/healthz", "/readyz"], (c) => c.text("ok"));
 app.get("/slug/:id", (c) => c.text(`slug-${c.req.param("id")}`));
 app.get("/panel/:role", (c) => {
@@ -4845,6 +4845,52 @@ export default app;
                 && out.code.contains("__r.headers.append(\"set-cookie\",")
                 && out.code.contains("\"__Secure-sec\""),
             "expected Zero-Context hono/cookie signed cookie & dynamic setCookie fusion and import pruning:\n{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn round95_zero_context_streaming_fusion() {
+        let src = r#"
+import { Hono } from "hono";
+import { stream, streamText, streamSSE } from "hono/streaming";
+
+const app = new Hono();
+
+app.get("/raw", (c) => {
+  return stream(c, async (s) => {
+    await s.write(new Uint8Array([104, 105]));
+  });
+});
+
+app.get("/text/:name", (c) => {
+  const name = c.req.param("name");
+  return streamText(c, async (s) => {
+    await s.writeln("hello " + name);
+  });
+});
+
+app.get("/sse", (c) => {
+  return streamSSE(c, async (s) => {
+    await s.writeSSE({ event: "tick", data: "1", id: "0" });
+  }, async (err, s) => {
+    await s.writeSSE({ event: "custom", data: err.message });
+  });
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r95.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("\"hono/streaming\"")
+                && !out.code.contains("__PyrisContext")
+                && out.code.contains("class __PyrisStream")
+                && out.code.contains("class __PyrisSSEStream extends __PyrisStream")
+                && out.code.contains("function __pyris_stream(")
+                && out.code.contains("function __pyris_stream_sse(")
+                && out.code.contains("text/event-stream")
+                && out.code.contains("text/plain; charset=UTF-8"),
+            "expected Zero-Context hono/streaming fusion and import pruning:\n{}",
             out.code
         );
     }

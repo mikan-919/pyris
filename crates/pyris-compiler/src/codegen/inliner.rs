@@ -1005,6 +1005,75 @@ fn parse_inline_return_expr<'a>(
     let Expression::CallExpression(call) = ret_expr else {
         return None;
     };
+
+    // Round 95 (v0.7.10): Zero-Context AOT fusion for `hono/streaming` (`stream`, `streamText`, `streamSSE`).
+    // Replaces Hono's double-buffered TransformStream + ReadableStream + per-request TextEncoder + WeakMap
+    // with a single direct ReadableStream + shared TextEncoder + prebuilt static headers!
+    if let (Expression::Identifier(callee_id), Some(omw)) = (&call.callee, ctx.official_mw) {
+        let name = callee_id.name.as_str();
+        let is_stream = omw.stream_fn.contains(name);
+        let is_stream_text = omw.stream_text_fn.contains(name);
+        let is_stream_sse = omw.stream_sse_fn.contains(name);
+        if (is_stream || is_stream_text || is_stream_sse)
+            && (2..=3).contains(&call.arguments.len())
+            && matches!(
+                call.arguments[0].as_expression(),
+                Some(Expression::Identifier(id)) if id.name.as_str() == c_name
+            )
+        {
+            let cb_expr = call.arguments[1].as_expression()?;
+            let cb_src = &wrapped[cb_expr.span().start as usize..cb_expr.span().end as usize];
+            if !js_has_free_ident(cb_src, c_name) {
+                let err_src = if call.arguments.len() == 3 {
+                    let err_expr = call.arguments[2].as_expression()?;
+                    let s = &wrapped[err_expr.span().start as usize..err_expr.span().end as usize];
+                    if js_has_free_ident(s, c_name) {
+                        return None;
+                    }
+                    Some(s)
+                } else {
+                    None
+                };
+                let set_hdr = |hdrs: &mut Vec<(String, String)>, k: &str, v: &str| {
+                    hdrs.retain(|(ek, _)| !ek.eq_ignore_ascii_case(k));
+                    hdrs.push((k.to_string(), v.to_string()));
+                };
+                if is_stream_text {
+                    set_hdr(&mut extra_headers, "Content-Type", "text/plain; charset=UTF-8");
+                    set_hdr(&mut extra_headers, "X-Content-Type-Options", "nosniff");
+                    set_hdr(&mut extra_headers, "Transfer-Encoding", "chunked");
+                } else if is_stream_sse {
+                    set_hdr(&mut extra_headers, "Transfer-Encoding", "chunked");
+                    set_hdr(&mut extra_headers, "Content-Type", "text/event-stream");
+                    set_hdr(&mut extra_headers, "Cache-Control", "no-cache");
+                    set_hdr(&mut extra_headers, "Connection", "keep-alive");
+                }
+                let helper = if is_stream_sse {
+                    "__pyris_stream_sse"
+                } else {
+                    "__pyris_stream"
+                };
+                let body_expr = match err_src {
+                    Some(es) => format!("{helper}({cb_src}, {es})"),
+                    None => format!("{helper}({cb_src})"),
+                };
+                let preamble = render_preamble_items(preamble_items);
+                *has_user_call = true;
+                return Some(InlineResponse {
+                    kind: InlineKind::Body,
+                    body_expr,
+                    status: pre_status.unwrap_or(200),
+                    extra_headers,
+                    dyn_headers: Vec::new(),
+                    preamble,
+                    steps: Vec::new(),
+                    has_user_call: true,
+                    is_async: false,
+                });
+            }
+        }
+    }
+
     let Expression::StaticMemberExpression(mem) = &call.callee else {
         return None;
     };
@@ -3199,4 +3268,69 @@ fn collect_ctx_replacements(
         // Any other complex expression (closures, assignments, etc.) bails out safely
         _ => false,
     }
+}
+
+/// Conservative scan checking whether `ident` appears as a free identifier in JS source `src`.
+/// Skips single/double-quoted string literals, line/block comments, and `.prop` accesses,
+/// while scanning inside template literals so `${ident}` is always detected.
+fn js_has_free_ident(src: &str, ident: &str) -> bool {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = 0;
+    let mut prev_non_ws: u8 = 0;
+    while i < n {
+        let ch = b[i];
+        if ch.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if ch == b'\'' || ch == b'"' {
+            let q = ch;
+            i += 1;
+            while i < n {
+                if b[i] == b'\\' {
+                    i += 2;
+                } else if b[i] == q {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            prev_non_ws = q;
+            continue;
+        }
+        if ch == b'/' && i + 1 < n {
+            if b[i + 1] == b'/' {
+                i += 2;
+                while i < n && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < n && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(n);
+                continue;
+            }
+        }
+        if ch.is_ascii_alphabetic() || ch == b'_' || ch == b'$' {
+            let start = i;
+            i += 1;
+            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
+                i += 1;
+            }
+            if prev_non_ws != b'.' && &src[start..i] == ident {
+                return true;
+            }
+            prev_non_ws = b'a';
+            continue;
+        }
+        prev_non_ws = ch;
+        i += 1;
+    }
+    false
 }
