@@ -4451,4 +4451,77 @@ export default app;
             out_bail.code
         );
     }
+
+    #[test]
+    fn round88_zero_context_cache_fusion() {
+        // 1. Global & route-level cache({ cacheName, cacheControl, vary, wait, onCacheNotAvailable: false }):
+        //    prunes `hono/cache`, eliminates `__PyrisContext`, skips POST routes with 0 overhead,
+        //    and uses `__pyris_cache` without startup warning.
+        let src = r#"
+import { Hono } from "hono";
+import { cache } from "hono/cache";
+
+const app = new Hono();
+app.use("*", cache({
+  cacheName: "my-app",
+  cacheControl: "max-age=60, public",
+  vary: ["Accept-Encoding", "Accept-Language"],
+  wait: true,
+  onCacheNotAvailable: false,
+}));
+app.get("/posts", (c) => c.json({ ok: true }));
+app.post("/posts", (c) => c.text("created", 201));
+
+export default app;
+"#;
+        let out = compile_source(src, "r88.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("\"hono/cache\"")
+                && !out.code.contains("__PyrisContext")
+                && out.code.contains("function __pyris_cache(")
+                && !out.code.contains("__pyris_cache_w")
+                && out.code.contains("\"my-app\"")
+                && out.code.contains("\"max-age\"")
+                && out.code.contains("\"accept-encoding\""),
+            "expected Zero-Context hono/cache fusion and import pruning:\n{}",
+            out.code
+        );
+
+        // 2. Default onCacheNotAvailable emits `__pyris_cache_w` with Hono-compatible startup log guard
+        let src_warn = r#"
+import { Hono } from "hono";
+import { cache } from "hono/cache";
+
+const app = new Hono();
+app.get("/items", cache({ cacheName: "items-cache", cacheableStatusCodes: [200, 404] }), (c) => c.text("items"));
+
+export default app;
+"#;
+        let out_warn = compile_source(src_warn, "r88_warn.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out_warn.code.contains("\"hono/cache\"")
+                && !out_warn.code.contains("__PyrisContext")
+                && out_warn.code.contains("__pyris_cache_w(")
+                && out_warn.code.contains("[200, 404]"),
+            "expected __pyris_cache_w with custom cacheableStatusCodes:\n{}",
+            out_warn.code
+        );
+
+        // 3. Dynamic keyGenerator or vary: "*" bails out cleanly to runtime hono/cache
+        let src_bail = r#"
+import { Hono } from "hono";
+import { cache } from "hono/cache";
+
+const app = new Hono();
+app.get("/dyn", cache({ cacheName: "dyn", keyGenerator: (c) => c.req.url }), (c) => c.text("dyn"));
+
+export default app;
+"#;
+        let out_bail = compile_source(src_bail, "r88_bail.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out_bail.code.contains("\"hono/cache\""),
+            "expected dynamic keyGenerator in cache() to bail out cleanly:\n{}",
+            out_bail.code
+        );
+    }
 }

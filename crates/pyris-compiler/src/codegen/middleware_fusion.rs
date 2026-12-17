@@ -288,6 +288,16 @@ pub(super) enum SomeBranch {
     Pred(String),
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct CacheMw {
+    pub(super) cache_name: String,
+    pub(super) wait: bool,
+    pub(super) cache_control: Vec<(String, Option<String>)>,
+    pub(super) vary: Vec<String>,
+    pub(super) cacheable_status_codes: Vec<u16>,
+    pub(super) log_not_available: bool,
+}
+
 #[derive(Default)]
 pub(super) struct StaticHeaderMw {
     pub(super) pre: Vec<(String, String)>,
@@ -314,6 +324,7 @@ pub(super) struct StaticHeaderMw {
     pub(super) ip_restrictions: Vec<IpRestrictionGuard>,
     pub(super) some_guards: Vec<Vec<SomeBranch>>,
     pub(super) method_overrides: Vec<MethodOverrideMode>,
+    pub(super) caches: Vec<CacheMw>,
     pub(super) custom_steps: Vec<CustomMwStep>,
     pub(super) custom_steps_has_user_call: bool,
     pub(super) custom_steps_is_async: bool,
@@ -355,6 +366,7 @@ pub(super) struct OfficialMwBindings {
     combine_except: HashSet<String>,
     combine_some: HashSet<String>,
     method_override: HashSet<String>,
+    cache: HashSet<String>,
     app_name: String,
     pub(super) cookie_get: HashSet<String>,
     pub(super) cookie_set: HashSet<String>,
@@ -450,6 +462,7 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/ip-restriction"
             | "hono/combine"
             | "hono/method-override"
+            | "hono/cache"
             | "hono/validator"
             | "@hono/zod-validator"
     ) {
@@ -662,6 +675,8 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                     && !app.app_name.is_empty()
                 {
                     out.method_override.insert(local);
+                } else if src == "hono/cache" && imported == "cache" {
+                    out.cache.insert(local);
                 } else if src == "hono/csrf"
                     && imported == "csrf"
                     && app.on_error.is_none()
@@ -745,6 +760,7 @@ pub(super) fn extract_static_header_middleware(
                         ip_restrictions: Vec::new(),
                         some_guards: Vec::new(),
                         method_overrides: Vec::new(),
+                        caches: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -811,6 +827,7 @@ pub(super) fn extract_static_header_middleware(
                         ip_restrictions: Vec::new(),
                         some_guards: Vec::new(),
                         method_overrides: Vec::new(),
+                        caches: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -981,6 +998,7 @@ pub(super) fn extract_static_header_middleware(
                         ip_restrictions: Vec::new(),
                         some_guards: Vec::new(),
                         method_overrides: Vec::new(),
+                        caches: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1227,6 +1245,7 @@ pub(super) fn extract_static_header_middleware(
                         ip_restrictions: Vec::new(),
                         some_guards: Vec::new(),
                         method_overrides: Vec::new(),
+                        caches: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1315,6 +1334,7 @@ pub(super) fn extract_static_header_middleware(
                         ip_restrictions: Vec::new(),
                         some_guards: Vec::new(),
                         method_overrides: Vec::new(),
+                        caches: Vec::new(),
                         custom_steps: Vec::new(),
                         custom_steps_has_user_call: false,
                         custom_steps_is_async: false,
@@ -1758,6 +1778,138 @@ pub(super) fn extract_static_header_middleware(
                     compresses: vec![CompressMw {
                         encoding,
                         threshold,
+                    }],
+                    ..Default::default()
+                });
+            }
+            if official.cache.contains(name) {
+                if call.arguments.len() != 1 {
+                    return None;
+                }
+                let Expression::ObjectExpression(obj) = call.arguments[0].as_expression()? else {
+                    return None;
+                };
+                let mut cache_name: Option<String> = None;
+                let mut wait = false;
+                let mut cache_control: Vec<(String, Option<String>)> = Vec::new();
+                let mut vary: Vec<String> = Vec::new();
+                let mut cacheable_status_codes: Vec<u16> = vec![200];
+                let mut log_not_available = true;
+                for prop in &obj.properties {
+                    let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                        return None;
+                    };
+                    let key = match &p.key {
+                        PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                        PropertyKey::StringLiteral(s) => s.value.as_str()?,
+                        _ => return None,
+                    };
+                    match key {
+                        "cacheName" => {
+                            let Expression::StringLiteral(s) = &p.value else {
+                                return None;
+                            };
+                            cache_name = Some(s.value.as_str()?.to_string());
+                        }
+                        "wait" => match &p.value {
+                            Expression::BooleanLiteral(b) => wait = b.value,
+                            Expression::Identifier(id) if id.name == "undefined" => wait = false,
+                            _ => return None,
+                        },
+                        "cacheControl" => match &p.value {
+                            Expression::StringLiteral(s) => {
+                                let raw = s.value.as_str()?;
+                                if !raw.is_empty() {
+                                    cache_control.clear();
+                                    for d in raw.split(',') {
+                                        let trimmed = d.trim();
+                                        let mut it = trimmed.splitn(2, '=');
+                                        let dn = it.next().unwrap_or("").to_ascii_lowercase();
+                                        let dv = it
+                                            .next()
+                                            .filter(|v| !v.is_empty())
+                                            .map(|v| v.to_ascii_lowercase());
+                                        cache_control.push((dn, dv));
+                                    }
+                                }
+                            }
+                            Expression::Identifier(id) if id.name == "undefined" => {}
+                            _ => return None,
+                        },
+                        "vary" => match &p.value {
+                            Expression::StringLiteral(s) => {
+                                vary.clear();
+                                for d in s.value.as_str()?.split(',') {
+                                    let norm = d.trim().to_ascii_lowercase();
+                                    if norm == "*" {
+                                        return None;
+                                    }
+                                    if !norm.is_empty() && !vary.contains(&norm) {
+                                        vary.push(norm);
+                                    }
+                                }
+                            }
+                            Expression::ArrayExpression(arr) => {
+                                vary.clear();
+                                for el in &arr.elements {
+                                    let Expression::StringLiteral(s) = el.as_expression()? else {
+                                        return None;
+                                    };
+                                    let norm = s.value.as_str()?.trim().to_ascii_lowercase();
+                                    if norm == "*" {
+                                        return None;
+                                    }
+                                    if !norm.is_empty() && !vary.contains(&norm) {
+                                        vary.push(norm);
+                                    }
+                                }
+                            }
+                            Expression::Identifier(id) if id.name == "undefined" => {}
+                            Expression::NullLiteral(_) => {}
+                            _ => return None,
+                        },
+                        "cacheableStatusCodes" => match &p.value {
+                            Expression::ArrayExpression(arr) => {
+                                let mut codes = Vec::with_capacity(arr.elements.len());
+                                for el in &arr.elements {
+                                    let v = eval_const_u64_expr(el.as_expression()?)?;
+                                    if v > 999 {
+                                        return None;
+                                    }
+                                    let c = v as u16;
+                                    if !codes.contains(&c) {
+                                        codes.push(c);
+                                    }
+                                }
+                                cacheable_status_codes = codes;
+                            }
+                            Expression::Identifier(id) if id.name == "undefined" => {}
+                            _ => return None,
+                        },
+                        "onCacheNotAvailable" => match &p.value {
+                            Expression::BooleanLiteral(b) if !b.value => {
+                                log_not_available = false;
+                            }
+                            Expression::Identifier(id) if id.name == "undefined" => {
+                                log_not_available = true;
+                            }
+                            _ => return None,
+                        },
+                        "maxQueryBodySize" => {
+                            let _ = eval_const_u64_expr(&p.value)?;
+                        }
+                        _ => return None,
+                    }
+                }
+                let cache_name = cache_name?;
+                return Some(StaticHeaderMw {
+                    caches: vec![CacheMw {
+                        cache_name,
+                        wait,
+                        cache_control,
+                        vary,
+                        cacheable_status_codes,
+                        log_not_available,
                     }],
                     ..Default::default()
                 });
@@ -3092,6 +3244,7 @@ fn extract_some_branch(
             && !m.has_method_not_allowed
             && m.some_guards.is_empty()
             && m.method_overrides.is_empty()
+            && m.caches.is_empty()
             && m.custom_steps.is_empty();
         if is_pure_sync_guard_only {
             if m.bearer_tokens.len() == 1

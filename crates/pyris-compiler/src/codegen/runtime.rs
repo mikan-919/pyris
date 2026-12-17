@@ -779,6 +779,83 @@ function __pyris_compress(res, req, fixed, threshold) {
 "#,
         );
     }
+    if f.needs_cache_helper {
+        out.push_str(
+            r#"
+const __PYRIS_CACHE_SKIP_CC = /(?:^|,\s*)(?:private|no-(?:store|cache))(?:\s*(?:=|,|$))/i;
+async function __pyris_cache_async(req, executionCtx, cacheName, wait, ccDirs, varyDirs, statusCodes, nextFn) {
+  const cu = new URL("/.hono/cache", req.url);
+  cu.searchParams.append("__hono_cache_key", req.url);
+  cu.searchParams.append("__hono_cache_method", "GET");
+  if (varyDirs) {
+    for (let i = 0; i < varyDirs.length; i++) {
+      const d = varyDirs[i];
+      cu.searchParams.append("__hono_cache_vary", JSON.stringify([d, req.headers.get(d) ?? ""]));
+    }
+  }
+  const ck = cu.href;
+  const cache = await globalThis.caches.open(cacheName);
+  const hit = await cache.match(ck);
+  if (hit) return new Response(hit.body, hit);
+  let res = await nextFn();
+  if (statusCodes ? !statusCodes.includes(res.status) : res.status !== 200) return res;
+  const rvRaw = res.headers.get("vary");
+  const rv = rvRaw ? rvRaw.split(",").map((d) => d.trim().toLowerCase()).filter(Boolean) : [];
+  if (ccDirs || varyDirs) {
+    let h = res.headers;
+    let cloned = false;
+    if (ccDirs) {
+      const ec = h.get("cache-control");
+      const ex = ec ? ec.split(",").map((d) => d.trim().split("=", 1)[0].toLowerCase()) : [];
+      for (let i = 0; i < ccDirs.length; i++) {
+        const pair = ccDirs[i];
+        if (!ex.includes(pair[0])) {
+          if (!cloned) { h = new Headers(res.headers); cloned = true; }
+          h.append("cache-control", pair[1] ? `${pair[0]}=${pair[1]}` : pair[0]);
+        }
+      }
+    }
+    if (varyDirs) {
+      if (!cloned) { h = new Headers(res.headers); cloned = true; }
+      if (rv.length === 0) {
+        h.set("vary", varyDirs.join(", "));
+      } else {
+        const m = new Set(varyDirs);
+        for (let i = 0; i < rv.length; i++) m.add(rv[i]);
+        h.set("vary", m.has("*") ? "*" : Array.from(m).join(", "));
+      }
+    }
+    if (cloned) res = new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
+  }
+  const ccVal = res.headers.get("cache-control");
+  if ((rv.length > 0 && (!varyDirs || rv.some((n) => !varyDirs.includes(n)))) || (!!ccVal && __PYRIS_CACHE_SKIP_CC.test(ccVal)) || res.headers.has("set-cookie")) {
+    return res;
+  }
+  const putRes = res.clone();
+  if (wait) {
+    await cache.put(ck, putRes);
+  } else {
+    if (!executionCtx) throw new Error("This context has no ExecutionContext");
+    executionCtx.waitUntil(cache.put(ck, putRes));
+  }
+  return res;
+}
+function __pyris_cache(req, executionCtx, cacheName, wait, ccDirs, varyDirs, statusCodes, nextFn) {
+  if (typeof globalThis.caches === "undefined" || req.method !== "GET" || req.headers.has("authorization")) {
+    return nextFn();
+  }
+  return __pyris_cache_async(req, executionCtx, cacheName, wait, ccDirs, varyDirs, statusCodes, nextFn);
+}
+"#,
+        );
+    }
+    if f.needs_cache_warn {
+        out.push_str(
+            r#"const __pyris_cache_w = __pyris_cache;
+if (typeof globalThis.caches === "undefined") console.log("Cache Middleware is not enabled because caches is not defined.");
+"#,
+        );
+    }
     if f.needs_jwt_helper {
         out.push_str(
             r#"

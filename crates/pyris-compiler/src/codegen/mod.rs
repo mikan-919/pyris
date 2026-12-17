@@ -259,6 +259,9 @@ pub fn generate_esm(app: &AppIR) -> String {
     features.needs_etag_match_helper = fetch_buf.contains("__pyris_etag_match(");
     features.needs_etag_helper = fetch_buf.contains("__pyris_etag(");
     features.needs_compress_helper = fetch_buf.contains("__pyris_compress(");
+    features.needs_cache_warn = fetch_buf.contains("__pyris_cache_w(");
+    features.needs_cache_helper =
+        features.needs_cache_warn || fetch_buf.contains("__pyris_cache(");
     features.needs_jwt_helper =
         fetch_buf.contains("__pyris_jwt_verify(") || fetch_buf.contains("__pyris_jwt_401(");
     features.needs_pretty_json_helper = fetch_buf.contains("__pyris_pretty_json(");

@@ -73,6 +73,8 @@ pub(super) struct RuntimeFeatures {
     pub(super) needs_etag_match_helper: bool,
     pub(super) needs_etag_helper: bool,
     pub(super) needs_compress_helper: bool,
+    pub(super) needs_cache_helper: bool,
+    pub(super) needs_cache_warn: bool,
     pub(super) needs_jwt_helper: bool,
     pub(super) needs_pretty_json_helper: bool,
     pub(super) needs_language_helper: bool,
@@ -138,6 +140,8 @@ impl RuntimeFeatures {
             needs_etag_match_helper: false,
             needs_etag_helper: false,
             needs_compress_helper: false,
+        needs_cache_helper: false,
+        needs_cache_warn: false,
         needs_jwt_helper: false,
         needs_pretty_json_helper: false,
         needs_language_helper: false,
@@ -181,6 +185,7 @@ pub(super) fn can_fuse_404_middlewares(
                             && m.loggers.is_empty()
                             && m.timings.is_empty()
                             && m.compresses.is_empty()
+                            && m.caches.is_empty()
                             && m.jwt_auths.is_empty()
                             && (m.etags.is_empty() || app.not_found.is_none())
                             && (m.pretty_jsons.is_empty() || app.not_found.is_none())
@@ -225,9 +230,11 @@ pub(super) fn can_fuse_404_middlewares(
     let mut total_loggers = 0usize;
     let mut total_timings = 0usize;
     let mut total_compresses = 0usize;
+    let mut total_caches = 0usize;
     let mut has_global_logger = false;
     let mut has_global_timing = false;
     let mut has_global_compress = false;
+    let mut has_global_cache = false;
     let mut has_lang_cookie = false;
     let mut has_any_hdr_mw = false;
     let mut total_method_not_alloweds = 0usize;
@@ -237,6 +244,7 @@ pub(super) fn can_fuse_404_middlewares(
     let mut scoped_logger_paths: Vec<(usize, &str)> = Vec::new();
     let mut scoped_timing_paths: Vec<(usize, &str)> = Vec::new();
     let mut scoped_compress_paths: Vec<(usize, &str)> = Vec::new();
+    let mut scoped_cache_paths: Vec<(usize, &str)> = Vec::new();
     let mut async_mw_indices: Vec<(usize, &str)> = Vec::new();
 
     for (idx, mw) in sorted_mws.iter().enumerate() {
@@ -266,6 +274,7 @@ pub(super) fn can_fuse_404_middlewares(
                         || !m.timings.is_empty()
                         || !m.etags.is_empty()
                         || !m.compresses.is_empty()
+                        || !m.caches.is_empty()
                         || !m.jwt_auths.is_empty()
                         || !m.pretty_jsons.is_empty()
                         || !m.language_detectors.is_empty()
@@ -368,6 +377,19 @@ pub(super) fn can_fuse_404_middlewares(
                         scoped_compress_paths.push((idx, mw.path.raw.as_str()));
                     }
                 }
+                if !m.caches.is_empty() {
+                    total_caches += m.caches.len();
+                    if total_caches > 1
+                        || !super::dispatch::is_simple_static_mw_path(&mw.path.raw)
+                    {
+                        return false;
+                    }
+                    if is_global {
+                        has_global_cache = true;
+                    } else {
+                        scoped_cache_paths.push((idx, mw.path.raw.as_str()));
+                    }
+                }
                 if !m.trailing_slashes.is_empty()
                     && !super::dispatch::is_simple_static_mw_path(&mw.path.raw)
                 {
@@ -388,6 +410,7 @@ pub(super) fn can_fuse_404_middlewares(
                         || !m.timings.is_empty()
                         || !m.etags.is_empty()
                         || !m.compresses.is_empty()
+                        || !m.caches.is_empty()
                         || !m.jwt_auths.is_empty()
                         || !m.pretty_jsons.is_empty()
                         || !m.language_detectors.is_empty()
@@ -441,7 +464,7 @@ pub(super) fn can_fuse_404_middlewares(
     // Round 77 (v0.6.2): Logger on 404 — bail out when combined with async 404 guards,
     // or when a scoped logger overlaps another non-global middleware, cors, or requestId,
     // or when a global logger is preceded by a guard that could early-return before it.
-    if (total_loggers > 0 || total_timings > 0 || total_compresses > 0) && has_async_404 {
+    if (total_loggers > 0 || total_timings > 0 || total_compresses > 0 || total_caches > 0) && has_async_404 {
         return false;
     }
     if has_lang_cookie && (total_cors > 0 || total_request_ids > 0 || has_any_hdr_mw) {
@@ -451,12 +474,13 @@ pub(super) fn can_fuse_404_middlewares(
         && (total_loggers > 0
             || total_timings > 0
             || total_compresses > 0
+            || total_caches > 0
             || has_async_404
             || has_lang_cookie)
     {
         return false;
     }
-    if (has_global_logger || has_global_timing || has_global_compress)
+    if (has_global_logger || has_global_timing || has_global_compress || has_global_cache)
         && sorted_mws
             .first()
             .is_some_and(|m| m.path.raw != "*" && m.path.raw != "/*")
@@ -464,6 +488,16 @@ pub(super) fn can_fuse_404_middlewares(
         return false;
     }
     if total_compresses > 0 && (total_loggers > 0 || total_timings > 0) {
+        return false;
+    }
+    if total_caches > 0
+        && (total_loggers > 0
+            || total_timings > 0
+            || total_compresses > 0
+            || total_cors > 0
+            || total_request_ids > 0
+            || has_any_hdr_mw)
+    {
         return false;
     }
     for &(lg_idx, lp) in &scoped_logger_paths {
@@ -512,6 +546,17 @@ pub(super) fn can_fuse_404_middlewares(
             || scoped_rid_paths.iter().any(|rp| super::dispatch::mw_paths_can_overlap(cp_path, rp))
         {
             return false;
+        }
+    }
+    for &(ca_idx, ca_path) in &scoped_cache_paths {
+        for (other_idx, other) in sorted_mws.iter().enumerate() {
+            if other_idx != ca_idx
+                && other.path.raw != "*"
+                && other.path.raw != "/*"
+                && super::dispatch::mw_paths_can_overlap(ca_path, &other.path.raw)
+            {
+                return false;
+            }
         }
     }
 
@@ -597,6 +642,7 @@ pub(super) fn find_disjoint_fusable_404_mws(
                                 && m.loggers.is_empty()
                                 && m.timings.is_empty()
                                 && m.compresses.is_empty()
+                                && m.caches.is_empty()
                                 && m.jwt_auths.is_empty()
                                 && m.request_ids.is_empty()
                                 && m.custom_steps.is_empty()
@@ -639,7 +685,7 @@ pub(super) fn find_disjoint_fusable_404_mws(
             let Some(m) = extract_static_header_middleware(mc, official_mw) else {
                 return false;
             };
-            if !m.z_validators.is_empty() || !m.hono_validators.is_empty() {
+            if !m.z_validators.is_empty() || !m.hono_validators.is_empty() || !m.caches.is_empty() {
                 return false;
             }
             if m.cors.is_some()
@@ -1351,6 +1397,8 @@ pub(super) fn analyze_runtime_features(
             needs_etag_match_helper: false,
             needs_etag_helper: false,
             needs_compress_helper: false,
+        needs_cache_helper: false,
+        needs_cache_warn: false,
         needs_jwt_helper: false,
         needs_pretty_json_helper: false,
         needs_language_helper: false,
@@ -1500,6 +1548,8 @@ pub(super) fn analyze_runtime_features(
         needs_etag_match_helper: false,
         needs_etag_helper: false,
         needs_compress_helper: false,
+        needs_cache_helper: false,
+        needs_cache_warn: false,
         needs_jwt_helper: false,
         needs_pretty_json_helper: false,
         needs_language_helper: false,

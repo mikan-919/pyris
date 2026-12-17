@@ -14,12 +14,52 @@ use super::analysis::{
 };
 use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_full};
 use super::middleware_fusion::{
-    CompressMw, CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, EtagMw, Ip4Rule, IpRestrictionGuard,
-    JwtAuthGuard, LanguageDetectorMw, LoggerMw, MethodOverrideMode, OfficialMwBindings, PrettyJsonMw,
-    RequestIdMw, SomeBranch, StaticHeaderMw, TimingMw, TrailingSlashKind, TrailingSlashMw,
-    collect_official_mw_bindings, extract_static_header_middleware, fuse_static_mws_headers,
-    sha1_hex,
+    CacheMw, CompressMw, CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, EtagMw, Ip4Rule,
+    IpRestrictionGuard, JwtAuthGuard, LanguageDetectorMw, LoggerMw, MethodOverrideMode,
+    OfficialMwBindings, PrettyJsonMw, RequestIdMw, SomeBranch, StaticHeaderMw, TimingMw,
+    TrailingSlashKind, TrailingSlashMw, collect_official_mw_bindings,
+    extract_static_header_middleware, fuse_static_mws_headers, sha1_hex,
 };
+
+fn format_cache_call_args(ca: &CacheMw) -> (&'static str, String) {
+    let fn_name = if ca.log_not_available {
+        "__pyris_cache_w"
+    } else {
+        "__pyris_cache"
+    };
+    let name_s = format!("{:?}", ca.cache_name);
+    let wait_s = if ca.wait { "true" } else { "false" };
+    let cc_s = if ca.cache_control.is_empty() {
+        "null".to_string()
+    } else {
+        let items: Vec<String> = ca
+            .cache_control
+            .iter()
+            .map(|(k, v)| match v {
+                Some(val) => format!("[{k:?}, {val:?}]"),
+                None => format!("[{k:?}]"),
+            })
+            .collect();
+        format!("[{}]", items.join(", "))
+    };
+    let vary_s = if ca.vary.is_empty() {
+        "null".to_string()
+    } else {
+        let items: Vec<String> = ca.vary.iter().map(|v| format!("{v:?}")).collect();
+        format!("[{}]", items.join(", "))
+    };
+    let codes_s = if ca.cacheable_status_codes == [200] {
+        "null".to_string()
+    } else {
+        let items: Vec<String> = ca
+            .cacheable_status_codes
+            .iter()
+            .map(|c| c.to_string())
+            .collect();
+        format!("[{}]", items.join(", "))
+    };
+    (fn_name, format!("{name_s}, {wait_s}, {cc_s}, {vary_s}, {codes_s}"))
+}
 
 fn append_vary_header(headers: &mut BTreeMap<String, String>, token: &str) {
     match headers.get_mut("vary") {
@@ -337,6 +377,7 @@ fn is_pure_static_header_mw(m: &StaticHeaderMw) -> bool {
         && m.timings.is_empty()
         && m.etags.is_empty()
         && m.compresses.is_empty()
+        && m.caches.is_empty()
         && m.jwt_auths.is_empty()
         && m.pretty_jsons.is_empty()
         && m.language_detectors.is_empty()
@@ -367,6 +408,7 @@ fn is_options_noop_mw(m: &StaticHeaderMw) -> bool {
         && (!m.csrf_guards.is_empty()
             || !m.trailing_slashes.is_empty()
             || !m.etags.is_empty()
+            || !m.caches.is_empty()
             || !m.pretty_jsons.is_empty()
             || !m.language_detectors.is_empty())
 }
@@ -1610,6 +1652,18 @@ pub(super) fn try_inline_chain(
     {
         return None;
     }
+    let total_caches: usize = static_mws.iter().map(|m| m.caches.len()).sum();
+    if total_caches > 1
+        || (total_caches > 0
+            && (total_loggers > 0
+                || total_timings > 0
+                || total_etags > 0
+                || total_compresses > 0
+                || total_pretty_jsons > 0
+                || static_mws.iter().any(|m| !m.timeouts.is_empty())))
+    {
+        return None;
+    }
     let total_language_detectors: usize =
         static_mws.iter().map(|m| m.language_detectors.len()).sum();
     if total_language_detectors > 1 {
@@ -1633,6 +1687,7 @@ pub(super) fn try_inline_chain(
     let et_pos = static_mws.iter().position(|m| !m.etags.is_empty());
     let cp_pos = static_mws.iter().position(|m| !m.compresses.is_empty());
     let pj_pos = static_mws.iter().position(|m| !m.pretty_jsons.is_empty());
+    let ca_pos = static_mws.iter().position(|m| !m.caches.is_empty());
     if let Some(lg_idx) = lg_pos {
         if static_mws[..lg_idx].iter().any(mw_is_async) {
             return None;
@@ -1655,6 +1710,11 @@ pub(super) fn try_inline_chain(
     }
     if let Some(pj_idx) = pj_pos {
         if static_mws[..pj_idx].iter().any(mw_is_async) {
+            return None;
+        }
+    }
+    if let Some(ca_idx) = ca_pos {
+        if static_mws[..ca_idx].iter().any(mw_is_async) {
             return None;
         }
     }
@@ -1731,6 +1791,7 @@ pub(super) fn try_inline_chain(
                 || !m.timings.is_empty()
                 || !m.etags.is_empty()
                 || !m.compresses.is_empty()
+                || !m.caches.is_empty()
         });
         if has_dyn_hdr_mw || (has_static_hdr_mw && inlined_on_error.is_none()) {
             return None;
@@ -2565,6 +2626,7 @@ fn emit_inlined_response_with_mws(
     let mut timing_info: Option<(usize, usize, &TimingMw)> = None;
     let mut etag_info: Option<(usize, usize, &EtagMw)> = None;
     let mut compress_info: Option<(usize, usize, &CompressMw)> = None;
+    let mut cache_info: Option<(usize, usize, &CacheMw)> = None;
     let mut pretty_json_info: Option<(usize, usize, &PrettyJsonMw)> = None;
     let mut min_timeout: Option<(usize, u64)> = None;
     for (mw_idx, mw) in mws.iter().enumerate() {
@@ -2579,6 +2641,9 @@ fn emit_inlined_response_with_mws(
         }
         if let Some(cp) = mw.compresses.first() {
             compress_info = Some((mw_idx, auth_guards.len(), cp));
+        }
+        if let Some(ca) = mw.caches.first() {
+            cache_info = Some((mw_idx, auth_guards.len(), ca));
         }
         if let Some(pj) = mw.pretty_jsons.first() {
             let definitely_non_json = matches!(
@@ -3323,6 +3388,26 @@ fn emit_inlined_response_with_mws(
         if !matches!(km, "GET" | "HEAD" | "QUERY") {
             etag_info = None;
         }
+        if matches!(km, "POST" | "PUT" | "DELETE" | "PATCH" | "OPTIONS" | "HEAD") {
+            cache_info = None;
+        } else if cache_info.is_some() && km != "GET" {
+            return false;
+        }
+    } else if cache_info.is_some() {
+        return false;
+    }
+    if let Some((ca_idx, _, _)) = cache_info {
+        let has_unsafe_outer = mws[..ca_idx].iter().any(|outer| {
+            !outer.pre.is_empty()
+                || !outer.post.is_empty()
+                || !outer.post_delete.is_empty()
+                || outer.cors.is_some()
+                || !outer.request_ids.is_empty()
+                || outer.language_detectors.iter().any(|ld| ld.cache_cookie.is_some())
+        });
+        if has_unsafe_outer {
+            return false;
+        }
     }
     if etag_info.is_some()
         && !(200..=299).contains(&effective_inlined.status)
@@ -3550,6 +3635,7 @@ fn emit_inlined_response_with_mws(
             .or_else(|| timing_info.map(|(_, s, _)| s))
             .or_else(|| etag_info.map(|(_, s, _)| s))
             .or_else(|| compress_info.map(|(_, s, _)| s))
+            .or_else(|| cache_info.map(|(_, s, _)| s))
             .or_else(|| pretty_json_info.map(|(_, s, _)| s))
         {
             post_guards = pre_guards.split_off(split_idx);
@@ -3574,6 +3660,7 @@ fn emit_inlined_response_with_mws(
             Logger(String),
             Etag(&'static str, String),
             Compress(String, u64),
+            Cache(&'static str, String),
             PrettyJson(u64, String, bool),
         }
         let mut wraps: Vec<(usize, AsyncWrap)> = Vec::new();
@@ -3601,6 +3688,10 @@ fn emit_inlined_response_with_mws(
         }
         if let (Some((cp_idx, _, _)), Some((enc_s, thr))) = (compress_info, compress_call_args) {
             wraps.push((cp_idx, AsyncWrap::Compress(enc_s, thr)));
+        }
+        if let Some((ca_idx, _, ca)) = cache_info {
+            let (fn_name, ca_args) = format_cache_call_args(ca);
+            wraps.push((ca_idx, AsyncWrap::Cache(fn_name, ca_args)));
         }
         if let Some((pj_idx, _, pj)) = pretty_json_info {
             wraps.push((pj_idx, AsyncWrap::PrettyJson(pj.space, pj.query.clone(), pj.force)));
@@ -3630,6 +3721,11 @@ fn emit_inlined_response_with_mws(
                         "{promise_expr}.then((__cr) => __pyris_compress(__cr, request, {enc_s}, {thr}))"
                     );
                 }
+                AsyncWrap::Cache(fn_name, ca_args) => {
+                    promise_expr = format!(
+                        "{fn_name}(request, executionCtx, {ca_args}, () => {promise_expr})"
+                    );
+                }
                 AsyncWrap::PrettyJson(space, query, force) => {
                     if force {
                         promise_expr = format!(
@@ -3652,6 +3748,39 @@ fn emit_inlined_response_with_mws(
                 parts.push(ps);
             }
             parts.push(async_ret);
+            out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
+        }
+    } else if let Some((_, ca_split, ca)) = cache_info {
+        let mut pre_guards = auth_guards;
+        let post_guards = pre_guards.split_off(ca_split);
+        let (fn_name, ca_args) = format_cache_call_args(ca);
+        let mut inner = Vec::new();
+        inner.extend(post_guards);
+        inner.extend(step_stmts);
+        inner.extend(inlined.preamble.iter().cloned());
+        if let Some(fs) = flattened_stmts {
+            inner.push(fs);
+        }
+        let next_fn = if inner.is_empty() {
+            if let Some(expr) = ret_stmt
+                .strip_prefix("return ")
+                .and_then(|s| s.strip_suffix(';'))
+            {
+                format!("() => {expr}")
+            } else {
+                format!("() => {{ {ret_stmt} }}")
+            }
+        } else {
+            inner.push(ret_stmt);
+            format!("() => {{ {} }}", inner.join(" "))
+        };
+        let mut parts = pre_guards;
+        parts.push(format!(
+            "return {fn_name}(request, executionCtx, {ca_args}, {next_fn});"
+        ));
+        if parts.len() == 1 {
+            out.push_str(&format!("{indent}{}\n", parts[0]));
+        } else {
             out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
         }
     } else if let (Some((_, cp_split, _)), Some((enc_s, thr))) =
@@ -4491,13 +4620,26 @@ pub(super) fn emit_fetch_function(
             .iter()
             .filter(|(p, _)| *p != "*" && *p != "/*")
             .find_map(|(p, m)| m.compresses.first().map(|cp| (*p, cp.clone())));
+        let global_cache: Option<CacheMw> = parsed_entries
+            .iter()
+            .filter(|(p, _)| *p == "*" || *p == "/*")
+            .find_map(|(_, m)| m.caches.first().cloned());
+        let scoped_cache: Option<(&str, CacheMw)> = parsed_entries
+            .iter()
+            .filter(|(p, _)| *p != "*" && *p != "/*")
+            .find_map(|(p, m)| m.caches.first().map(|ca| (*p, ca.clone())));
         if let Some((pre_stmt, _)) = &global_logger {
             out.push_str(&format!("    {pre_stmt}\n"));
         }
         if let Some((Some(setup), _)) = &global_timing {
             out.push_str(&format!("    {setup}\n"));
         }
-        if global_logger.is_some() || global_timing.is_some() || global_compress.is_some() {
+        if let Some(ca) = &global_cache {
+            let (fn_name, ca_args) = format_cache_call_args(ca);
+            out.push_str(&format!(
+                "    return {fn_name}(request, executionCtx, {ca_args}, () => {{\n"
+            ));
+        } else if global_logger.is_some() || global_timing.is_some() || global_compress.is_some() {
             let rv = if global_compress.is_some() {
                 "__cr"
             } else if global_timing.is_some() {
@@ -5274,6 +5416,29 @@ pub(super) fn emit_fetch_function(
                     ));
                 }
             }
+            if let Some((ca_path, ca)) = scoped_cache {
+                let (fn_name, ca_args) = format_cache_call_args(&ca);
+                let next_fn = if let Some(expr) = global_404_ret_stmt
+                    .strip_prefix("return ")
+                    .and_then(|s| s.strip_suffix(';'))
+                {
+                    format!("() => {expr}")
+                } else {
+                    format!("() => {{ {global_404_ret_stmt} }}")
+                };
+                let ret_call =
+                    format!("return {fn_name}(request, executionCtx, {ca_args}, {next_fn});");
+                if let Some(prefix) = ca_path.strip_suffix("/*") {
+                    let prefix_slash = format!("{prefix}/");
+                    out.push_str(&format!(
+                        "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {ret_call}\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "    if (pathname === {ca_path:?}) {ret_call}\n"
+                    ));
+                }
+            }
             if let Some((rid_path, rid_stmt, rid_hdr)) = scoped_req_id {
                 if let Some(hdr_key) = rid_hdr {
                     let mut scoped_mws = global_hdr_mws_for_404;
@@ -5419,7 +5584,9 @@ pub(super) fn emit_fetch_function(
                 out.push_str(&format!("    {bare}\n"));
             }
         }
-        if let Some(cp) = global_compress {
+        if global_cache.is_some() {
+            out.push_str("    });\n");
+        } else if let Some(cp) = global_compress {
             let enc_s = match &cp.encoding {
                 Some(e) => format!("{e:?}"),
                 None => "null".to_string(),
