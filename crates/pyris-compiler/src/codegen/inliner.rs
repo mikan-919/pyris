@@ -275,6 +275,7 @@ pub(super) fn parse_mw_guard_response<'a>(
                 ctx,
                 wrapped,
                 None,
+                None,
                 pre_headers,
                 Vec::new(),
                 &mut has_user_call,
@@ -1035,6 +1036,7 @@ fn parse_inline_return_expr<'a>(
     ctx: InlineCtx<'_>,
     wrapped: &str,
     pre_status: Option<u16>,
+    pre_status_expr: Option<String>,
     mut extra_headers: Vec<(String, String)>,
     mut preamble_items: Vec<PreambleItem>,
     has_user_call: &mut bool,
@@ -1322,6 +1324,7 @@ fn parse_inline_return_expr<'a>(
         if !is_fused_render {
             return None;
         }
+        status_expr = pre_status_expr;
         pre_status.unwrap_or(200)
     } else if call.arguments.len() >= 2 {
         if method_name != "redirect"
@@ -1364,6 +1367,7 @@ fn parse_inline_return_expr<'a>(
     } else if method_name == "redirect" {
         302
     } else {
+        status_expr = pre_status_expr;
         pre_status.unwrap_or(200)
     };
     // Optimization 22 + Round 105: Support 3rd-argument static & dynamic headers object
@@ -1795,9 +1799,11 @@ pub(super) fn try_inline_dynamic_parts_full(
     let mut has_user_call = false;
     let mut preamble_items: Vec<PreambleItem> = Vec::new();
     let mut pre_status: Option<u16> = None;
+    let mut pre_status_expr: Option<String> = None;
     let mut extra_headers: Vec<(String, String)> = Vec::new();
     let mut dyn_headers: Vec<(String, String, bool)> = Vec::new();
     let mut sc_counter: usize = 0;
+    let mut cond_var_counter: usize = 0;
     let mut steps: Vec<InlinedStep> = Vec::new();
 
     let mut final_throw_res: Option<InlineResponse> = None;
@@ -2124,7 +2130,24 @@ pub(super) fn try_inline_dynamic_parts_full(
                     {
                     match mem.property.name.as_str() {
                         "status" if call.arguments.len() == 1 => {
-                            pre_status = Some(parse_static_status_arg(&call.arguments[0])?);
+                            if let Some(st) = parse_static_status_arg(&call.arguments[0]) {
+                                pre_status = Some(st);
+                                pre_status_expr = None;
+                            } else {
+                                let st_arg = call.arguments[0].as_expression()?;
+                                let mut st_reps = Vec::new();
+                                if !collect_ctx_replacements(
+                                    st_arg,
+                                    make_ctx!(),
+                                    &mut st_reps,
+                                    &mut has_user_call,
+                                ) {
+                                    return None;
+                                }
+                                pre_status_expr = Some(inline_fast_decode_calls(
+                                    &apply_span_replacements(&wrapped, st_arg.span(), st_reps)?,
+                                ));
+                            }
                             handled_expr_stmt = true;
                         }
                         "header" if call.arguments.len() == 2 || call.arguments.len() == 3 => {
@@ -2267,7 +2290,21 @@ pub(super) fn try_inline_dynamic_parts_full(
                             make_ctx!(),
                             &wrapped,
                             &mut has_user_call,
-                        )?;
+                        )
+                        .or_else(|| {
+                            lift_conditional_ctx_if(
+                                if_stmt,
+                                make_ctx!(),
+                                &wrapped,
+                                c_name,
+                                official_mw,
+                                pre_status,
+                                &mut pre_status_expr,
+                                &mut dyn_headers,
+                                &mut cond_var_counter,
+                                &mut has_user_call,
+                            )
+                        })?;
                         if steps.is_empty() && !preamble_items.is_empty() {
                             for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
                                 steps.push(InlinedStep::Stmt(s));
@@ -2292,6 +2329,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                     )?);
                     let mut er_stmts: Vec<String> = Vec::with_capacity(er_prefix_stmts.len());
                     let mut er_status = pre_status;
+                    let mut er_status_expr = pre_status_expr.clone();
                     let mut er_extra_headers = extra_headers.clone();
                     let mut er_dyn_headers = dyn_headers.clone();
                     lift_branch_prefix_stmts(
@@ -2301,6 +2339,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                         c_name,
                         official_mw,
                         &mut er_status,
+                        &mut er_status_expr,
                         &mut er_extra_headers,
                         &mut er_dyn_headers,
                         &mut er_stmts,
@@ -2314,6 +2353,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 make_ctx!(),
                                 &wrapped,
                                 er_status,
+                                er_status_expr,
                                 er_extra_headers,
                                 Vec::new(),
                                 &mut has_user_call,
@@ -2489,6 +2529,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                         let mut catch_stmts: Vec<String> =
                             Vec::with_capacity(handler.body.body.len().saturating_sub(1));
                         let mut c_status = pre_status;
+                        let mut c_status_expr = pre_status_expr.clone();
                         let mut c_extra_headers = extra_headers.clone();
                         let mut c_dyn_headers = dyn_headers.clone();
                         lift_branch_prefix_stmts(
@@ -2498,6 +2539,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                             c_name,
                             official_mw,
                             &mut c_status,
+                            &mut c_status_expr,
                             &mut c_extra_headers,
                             &mut c_dyn_headers,
                             &mut catch_stmts,
@@ -2511,6 +2553,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                                     make_ctx!(),
                                     &wrapped,
                                     c_status,
+                                    c_status_expr,
                                     c_extra_headers,
                                     Vec::new(),
                                     &mut has_user_call,
@@ -2615,6 +2658,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                     )?);
                     let mut br_stmts: Vec<String> = Vec::with_capacity(br_prefix.len());
                     let mut br_status = pre_status;
+                    let mut br_status_expr = pre_status_expr.clone();
                     let mut br_extra_headers = extra_headers.clone();
                     let mut br_dyn_headers = dyn_headers.clone();
                     lift_branch_prefix_stmts(
@@ -2624,6 +2668,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                         c_name,
                         official_mw,
                         &mut br_status,
+                        &mut br_status_expr,
                         &mut br_extra_headers,
                         &mut br_dyn_headers,
                         &mut br_stmts,
@@ -2637,6 +2682,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 make_ctx!(),
                                 &wrapped,
                                 br_status,
+                                br_status_expr,
                                 br_extra_headers,
                                 Vec::new(),
                                 &mut has_user_call,
@@ -2702,6 +2748,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 c_name,
                                 official_mw,
                                 &mut pre_status,
+                                &mut pre_status_expr,
                                 &mut extra_headers,
                                 &mut dyn_headers,
                                 &mut alt_stmts,
@@ -2813,6 +2860,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                     }
                     let mut br_stmts: Vec<String> = Vec::with_capacity(case_prefix.len());
                     let mut br_status = pre_status;
+                    let mut br_status_expr = pre_status_expr.clone();
                     let mut br_extra_headers = extra_headers.clone();
                     let mut br_dyn_headers = dyn_headers.clone();
                     lift_branch_prefix_stmts(
@@ -2822,6 +2870,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                         c_name,
                         official_mw,
                         &mut br_status,
+                        &mut br_status_expr,
                         &mut br_extra_headers,
                         &mut br_dyn_headers,
                         &mut br_stmts,
@@ -2835,6 +2884,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 make_ctx!(),
                                 &wrapped,
                                 br_status,
+                                br_status_expr,
                                 br_extra_headers,
                                 Vec::new(),
                                 &mut has_user_call,
@@ -2893,6 +2943,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                     c_name,
                     official_mw,
                     &mut pre_status,
+                    &mut pre_status_expr,
                     &mut extra_headers,
                     &mut dyn_headers,
                     &mut def_stmts,
@@ -3002,6 +3053,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                     make_ctx!(),
                     &wrapped,
                     pre_status,
+                    pre_status_expr.clone(),
                     extra_headers.clone(),
                     Vec::new(),
                     &mut has_user_call,
@@ -3071,6 +3123,7 @@ pub(super) fn try_inline_dynamic_parts_full(
             make_ctx!(),
             &wrapped,
             pre_status,
+            pre_status_expr,
             extra_headers,
             preamble_items,
             &mut has_user_call,
@@ -3382,6 +3435,7 @@ fn lift_branch_prefix_stmts(
     c_name: &str,
     official_mw: Option<&OfficialMwBindings>,
     branch_status: &mut Option<u16>,
+    branch_status_expr: &mut Option<String>,
     branch_extra_headers: &mut Vec<(String, String)>,
     branch_dyn_headers: &mut Vec<(String, String, bool)>,
     branch_stmts: &mut Vec<String>,
@@ -3457,7 +3511,19 @@ fn lift_branch_prefix_stmts(
                     {
                         match mem.property.name.as_str() {
                             "status" if call.arguments.len() == 1 => {
-                                *branch_status = Some(parse_static_status_arg(&call.arguments[0])?);
+                                if let Some(st) = parse_static_status_arg(&call.arguments[0]) {
+                                    *branch_status = Some(st);
+                                    *branch_status_expr = None;
+                                } else {
+                                    let st_arg = call.arguments[0].as_expression()?;
+                                    let mut st_reps = Vec::new();
+                                    if !collect_ctx_replacements(st_arg, ctx, &mut st_reps, has_user_call) {
+                                        return None;
+                                    }
+                                    *branch_status_expr = Some(inline_fast_decode_calls(
+                                        &apply_span_replacements(wrapped, st_arg.span(), st_reps)?,
+                                    ));
+                                }
                                 continue;
                             }
                             "header" if call.arguments.len() == 2 || call.arguments.len() == 3 => {
@@ -3546,6 +3612,205 @@ fn lift_branch_prefix_stmts(
         branch_stmts.push(lift_simple_block_stmt(ps, ctx, wrapped, c_name, has_user_call)?);
     }
     Some(())
+}
+
+/// Round 106 (v0.8.6): Lift a non-returning `if (...) { ... } [else if ...] [else ...]`
+/// that mutates `c.status(...)`, `c.header(...)`, `setCookie(...)`, or `deleteCookie(...)`
+/// into Zero-Context JS using conditional mutable status/header variables (`__pyris_stN`, `__pyris_chdN`).
+#[allow(clippy::too_many_arguments)]
+fn lift_conditional_ctx_if(
+    if_stmt: &oxc_ast::ast::IfStatement<'_>,
+    ctx: InlineCtx<'_>,
+    wrapped: &str,
+    c_name: &str,
+    official_mw: Option<&OfficialMwBindings>,
+    pre_status: Option<u16>,
+    pre_status_expr: &mut Option<String>,
+    dyn_headers: &mut Vec<(String, String, bool)>,
+    cond_var_counter: &mut usize,
+    has_user_call: &mut bool,
+) -> Option<String> {
+    use oxc_ast::ast::Statement;
+    use oxc_span::GetSpan;
+
+    // 1. Flatten if / else if / else chain
+    let mut raw_branches: Vec<(Option<String>, &[Statement<'_>])> = Vec::new();
+    let mut cur: &oxc_ast::ast::IfStatement<'_> = if_stmt;
+    loop {
+        let mut cond_reps = Vec::new();
+        if !collect_ctx_replacements(&cur.test, ctx, &mut cond_reps, has_user_call) {
+            return None;
+        }
+        let cond_js = inline_fast_decode_calls(&apply_span_replacements(
+            wrapped,
+            cur.test.span(),
+            cond_reps,
+        )?);
+        let then_stmts: &[Statement<'_>] = match &cur.consequent {
+            Statement::BlockStatement(b) => &b.body,
+            s => std::slice::from_ref(s),
+        };
+        raw_branches.push((Some(cond_js), then_stmts));
+        match &cur.alternate {
+            None => break,
+            Some(Statement::IfStatement(next_if)) => {
+                cur = next_if;
+            }
+            Some(Statement::BlockStatement(b)) => {
+                raw_branches.push((None, &b.body));
+                break;
+            }
+            Some(s) => {
+                raw_branches.push((None, std::slice::from_ref(s)));
+                break;
+            }
+        }
+    }
+
+    // 2. Lift each branch with empty local status/header state
+    struct LiftedCondBranch {
+        cond: Option<String>,
+        stmts: Vec<String>,
+        status: Option<u16>,
+        status_expr: Option<String>,
+        extra_headers: Vec<(String, String)>,
+        dyn_headers: Vec<(String, String, bool)>,
+    }
+    let mut branches: Vec<LiftedCondBranch> = Vec::with_capacity(raw_branches.len());
+    for (cond, stmts) in raw_branches {
+        let mut br_status: Option<u16> = None;
+        let mut br_status_expr: Option<String> = None;
+        let mut br_extra: Vec<(String, String)> = Vec::new();
+        let mut br_dyn: Vec<(String, String, bool)> = Vec::new();
+        let mut br_stmts: Vec<String> = Vec::new();
+        lift_branch_prefix_stmts(
+            stmts,
+            ctx,
+            wrapped,
+            c_name,
+            official_mw,
+            &mut br_status,
+            &mut br_status_expr,
+            &mut br_extra,
+            &mut br_dyn,
+            &mut br_stmts,
+            has_user_call,
+        )?;
+        // Bail out if any branch explicitly passes `undefined`/`void 0` to delete a header
+        if br_dyn.iter().any(|(_, v, append)| {
+            !append && matches!(v.trim(), "undefined" | "void 0")
+        }) {
+            return None;
+        }
+        branches.push(LiftedCondBranch {
+            cond,
+            stmts: br_stmts,
+            status: br_status,
+            status_expr: br_status_expr,
+            extra_headers: br_extra,
+            dyn_headers: br_dyn,
+        });
+    }
+
+    let mut decls: Vec<String> = Vec::new();
+
+    // 3. Conditional status mutation -> `let __pyris_stN = <current>;`
+    let any_status = branches
+        .iter()
+        .any(|b| b.status.is_some() || b.status_expr.is_some());
+    if any_status {
+        let id = *cond_var_counter;
+        *cond_var_counter += 1;
+        let st_var = format!("__pyris_st{id}");
+        let init_st = pre_status_expr
+            .clone()
+            .unwrap_or_else(|| pre_status.unwrap_or(200).to_string());
+        decls.push(format!("let {st_var} = {init_st};"));
+        for b in &mut branches {
+            if let Some(se) = b.status_expr.take() {
+                b.stmts.push(format!("{st_var} = {se};"));
+            } else if let Some(s) = b.status.take() {
+                b.stmts.push(format!("{st_var} = {s};"));
+            }
+        }
+        *pre_status_expr = Some(st_var);
+    }
+
+    // 4. Conditional non-append header mutations -> shared `let __pyris_chdN;` per unique key
+    let mut set_key_vars: Vec<(String, String)> = Vec::new();
+    let get_or_alloc_set_var = |key: &str,
+                                set_key_vars: &mut Vec<(String, String)>,
+                                decls: &mut Vec<String>,
+                                counter: &mut usize|
+     -> String {
+        if let Some((_, v)) = set_key_vars.iter().find(|(k, _)| k == key) {
+            return v.clone();
+        }
+        let id = *counter;
+        *counter += 1;
+        let var = format!("__pyris_chd{id}");
+        decls.push(format!("let {var};"));
+        set_key_vars.push((key.to_string(), var.clone()));
+        var
+    };
+
+    let mut append_entries: Vec<(String, String)> = Vec::new();
+    for b in &mut branches {
+        let extra = std::mem::take(&mut b.extra_headers);
+        for (k, v) in extra {
+            let low = k.to_ascii_lowercase();
+            if low == "set-cookie" {
+                let id = *cond_var_counter;
+                *cond_var_counter += 1;
+                let var = format!("__pyris_chd{id}");
+                decls.push(format!("let {var};"));
+                b.stmts.push(format!("{var} = {v:?};"));
+                append_entries.push((low, var));
+            } else {
+                let var = get_or_alloc_set_var(&low, &mut set_key_vars, &mut decls, cond_var_counter);
+                b.stmts.push(format!("{var} = {v:?};"));
+            }
+        }
+        let dyn_h = std::mem::take(&mut b.dyn_headers);
+        for (k, v_js, append) in dyn_h {
+            let low = k.to_ascii_lowercase();
+            if append {
+                let id = *cond_var_counter;
+                *cond_var_counter += 1;
+                let var = format!("__pyris_chd{id}");
+                decls.push(format!("let {var};"));
+                b.stmts.push(format!("{var} = {v_js};"));
+                append_entries.push((low, var));
+            } else {
+                let var = get_or_alloc_set_var(&low, &mut set_key_vars, &mut decls, cond_var_counter);
+                b.stmts.push(format!("{var} = {v_js};"));
+            }
+        }
+    }
+
+    for (k, var) in set_key_vars {
+        dyn_headers.push((k, var, false));
+    }
+    for (k, var) in append_entries {
+        dyn_headers.push((k, var, true));
+    }
+
+    // 5. Render JS
+    let mut js = String::new();
+    for d in decls {
+        js.push_str(&d);
+        js.push(' ');
+    }
+    for (idx, b) in branches.iter().enumerate() {
+        let body_js = b.stmts.join(" ");
+        match (&b.cond, idx) {
+            (Some(c), 0) => js.push_str(&format!("if ({c}) {{ {body_js} }}")),
+            (Some(c), _) => js.push_str(&format!(" else if ({c}) {{ {body_js} }}")),
+            (None, _) => js.push_str(&format!(" else {{ {body_js} }}")),
+        }
+    }
+    *has_user_call = true;
+    Some(js)
 }
 
 /// Round 10: Inline top-level `__pyris_hmap(...)` calls into zero-closure `for` loops

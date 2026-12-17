@@ -1212,6 +1212,11 @@ fn wrap_return_with_dyn_headers(
         if definitely_string {
             let method = if *append { "append" } else { "set" };
             ops.push_str(&format!("__r.headers.{method}({k:?}, {v_expr}); "));
+        } else if trimmed.starts_with("__pyris_chd") {
+            let method = if *append { "append" } else { "set" };
+            ops.push_str(&format!(
+                "if ({trimmed} !== undefined) __r.headers.{method}({k:?}, {trimmed}); "
+            ));
         } else if *append {
             ops.push_str(&format!(
                 "const __hv{idx} = {v_expr}; if (__hv{idx} !== undefined) __r.headers.append({k:?}, __hv{idx}); "

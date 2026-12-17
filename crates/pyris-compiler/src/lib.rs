@@ -5423,4 +5423,52 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round106_zero_context_dyn_status_and_conditional_headers_cookies() {
+        let src = r#"
+import { Hono } from "hono";
+import { setCookie, deleteCookie } from "hono/cookie";
+
+const app = new Hono();
+
+app.get("/dyn-status", (c) => {
+  const code = c.req.query("err") === "1" ? 422 : 201;
+  c.status(code);
+  return c.json({ ok: code === 201 });
+});
+
+app.get("/items/:id", (c) => {
+  const id = c.req.param("id");
+  c.header("x-base", "keep");
+  if (c.req.query("nocache") === "1") {
+    c.status(202);
+    c.header("cache-control", "no-store");
+    setCookie(c, "seen", id, { path: "/" });
+  } else {
+    c.header("cache-control", "public, max-age=60");
+    deleteCookie(c, "seen", { path: "/" });
+  }
+  if (c.req.query("debug") === "1") {
+    c.header("x-debug", "on");
+  }
+  return c.json({ id });
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r106.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("__PyrisContext")
+                && !out.code.contains("hono/cookie")
+                && out.code.contains("status: code")
+                && out.code.contains("let __pyris_st0 = 200;")
+                && out.code.contains("if (__pyris_chd")
+                && out.code.contains("__r.headers.set(\"cache-control\", __pyris_chd")
+                && out.code.contains("__r.headers.append(\"set-cookie\", __pyris_chd")
+                && out.code.contains("__r.headers.set(\"x-debug\", __pyris_chd"),
+            "expected Zero-Context dynamic c.status() and conditional c.header/c.status/setCookie/deleteCookie:\n{}",
+            out.code
+        );
+    }
 }
