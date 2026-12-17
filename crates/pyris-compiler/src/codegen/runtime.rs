@@ -661,6 +661,100 @@ function __pyris_stream_sse(cb, onError) {
 }
 "##);
     }
+    if f.needs_runtime_key_helper {
+        out.push_str(r##"
+const __PYRIS_RUNTIME_KEY = (() => {
+  const g = globalThis;
+  if (typeof navigator !== "undefined" && typeof navigator.userAgent === "string") {
+    const ua = navigator.userAgent;
+    if (ua.startsWith("Deno")) return "deno";
+    if (ua.startsWith("Bun")) return "bun";
+    if (ua.startsWith("Ant")) return "ant";
+    if (ua.startsWith("Cloudflare-Workers")) return "workerd";
+    if (ua.startsWith("Node.js")) return "node";
+  }
+  if (typeof g?.EdgeRuntime === "string") return "edge-light";
+  if (g?.fastly !== void 0) return "fastly";
+  if (g?.process?.release?.name === "node") return "node";
+  return "other";
+})();
+"##);
+    }
+    if f.needs_env_helper {
+        out.push_str(r##"
+function __pyris_env(env, rt) {
+  const r = rt ?? __PYRIS_RUNTIME_KEY;
+  if (r === "workerd") return env;
+  if (r === "bun" || r === "node" || r === "ant" || r === "edge-light") return globalThis?.process?.env;
+  if (r === "deno") return Deno.env.toObject();
+  if (r === "fastly" || r === "other") return {};
+  throw new TypeError("Unknown runtime: " + r);
+}
+"##);
+    }
+    if f.needs_proxy_helper {
+        out.push_str(r##"
+const __PYRIS_HOP_HDRS = ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"];
+const __PYRIS_TOK_RE = /^[!#$%&'*+\-.0-9A-Z^_`a-z|~]+$/;
+async function __pyris_proxy(input, proxyInit) {
+  let raw, customFetch, strict = false, rest;
+  if (proxyInit instanceof Request) {
+    raw = proxyInit;
+  } else if (proxyInit) {
+    ({ raw, customFetch, strictConnectionProcessing: strict = false, ...rest } = proxyInit);
+  }
+  let init;
+  if (raw) {
+    const headers = new Headers(raw.headers);
+    if (strict) {
+      const cv = headers.get("connection");
+      if (cv) {
+        const names = cv.split(",").map((h) => h.trim());
+        const bad = names.filter((h) => !__PYRIS_TOK_RE.test(h));
+        if (bad.length > 0) {
+          const msg = "Invalid Connection header value: " + bad.join(", ");
+          throw Object.assign(new Error(msg), { status: 400, getResponse: () => new Response(msg, { status: 400 }) });
+        }
+        for (let i = 0; i < names.length; i++) headers.delete(names[i]);
+      }
+    }
+    for (let i = 0; i < __PYRIS_HOP_HDRS.length; i++) headers.delete(__PYRIS_HOP_HDRS[i]);
+    init = { method: raw.method, body: raw.body, duplex: raw.body ? "half" : void 0, headers, signal: raw.signal };
+  }
+  if (rest) {
+    if (rest.headers && !Array.isArray(rest.headers) && !(rest.headers instanceof Headers)) {
+      const h = new Headers();
+      for (const [k, v] of Object.entries(rest.headers)) {
+        if (v == null) h.delete(k);
+        else h.set(k, v);
+      }
+      rest.headers = h;
+    }
+    init = init ? { ...init, ...rest } : rest;
+  }
+  const req = new Request(input, init);
+  req.headers.delete("transfer-encoding");
+  req.headers.delete("keep-alive");
+  req.headers.delete("accept-encoding");
+  const res = await (customFetch || fetch)(req);
+  const resHeaders = new Headers(res.headers);
+  const cv = resHeaders.get("connection");
+  if (cv) {
+    const parts = cv.split(",");
+    for (let i = 0; i < parts.length; i++) {
+      const h = parts[i].trim();
+      if (__PYRIS_TOK_RE.test(h)) resHeaders.delete(h);
+    }
+  }
+  for (let i = 0; i < __PYRIS_HOP_HDRS.length; i++) resHeaders.delete(__PYRIS_HOP_HDRS[i]);
+  if (resHeaders.has("content-encoding")) {
+    resHeaders.delete("content-encoding");
+    resHeaders.delete("content-length");
+  }
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers: resHeaders });
+}
+"##);
+    }
     if f.needs_accepts_helper {
         out.push_str(r##"
 function __pyris_accepts(req, opts) {

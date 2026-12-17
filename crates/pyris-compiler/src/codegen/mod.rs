@@ -265,6 +265,10 @@ pub fn generate_esm(app: &AppIR) -> String {
     features.needs_sse_stream_helper = fetch_buf.contains("__pyris_stream_sse(");
     features.needs_stream_helper =
         fetch_buf.contains("__pyris_stream(") || features.needs_sse_stream_helper;
+    features.needs_env_helper = fetch_buf.contains("__pyris_env(");
+    features.needs_runtime_key_helper =
+        fetch_buf.contains("__PYRIS_RUNTIME_KEY") || features.needs_env_helper;
+    features.needs_proxy_helper = fetch_buf.contains("__pyris_proxy(");
     features.needs_accepts_helper = fetch_buf.contains("__pyris_accepts(");
     features.needs_body_limit_helper = fetch_buf.contains("__pyris_body_limit(");
     features.needs_logger_helper = fetch_buf.contains("__pyris_log_end(");

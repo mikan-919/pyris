@@ -4894,4 +4894,37 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round96_zero_context_adapter_and_proxy_fusion() {
+        let src = r#"
+import { Hono } from "hono";
+import { env, getRuntimeKey } from "hono/adapter";
+import { proxy } from "hono/proxy";
+
+const app = new Hono();
+
+app.get("/rt", (c) => c.json({ rt: getRuntimeKey(), key: env(c).API_KEY ?? "none" }));
+app.get("/rt-workerd", (c) => c.json({ key: env(c, "workerd").SECRET }));
+app.get("/p/:id", (c) => proxy("https://upstream.example/items/" + c.req.param("id"), c.req));
+app.post("/p-custom", async (c) => {
+  const res = await proxy("https://upstream.example/echo", { raw: c.req.raw, headers: { "x-fwd": "1" } });
+  return c.text(await res.text());
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r96.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("\"hono/adapter\"")
+                && !out.code.contains("\"hono/proxy\"")
+                && !out.code.contains("__PyrisContext")
+                && out.code.contains("const __PYRIS_RUNTIME_KEY =")
+                && out.code.contains("function __pyris_env(")
+                && out.code.contains("async function __pyris_proxy(")
+                && out.code.contains("__pyris_proxy(\"https://upstream.example/items/\""),
+            "expected Zero-Context hono/adapter & hono/proxy fusion and import pruning:\n{}",
+            out.code
+        );
+    }
 }

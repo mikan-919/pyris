@@ -406,6 +406,9 @@ pub(super) struct OfficialMwBindings {
     pub(super) stream_fn: HashSet<String>,
     pub(super) stream_text_fn: HashSet<String>,
     pub(super) stream_sse_fn: HashSet<String>,
+    pub(super) adapter_env_fn: HashSet<String>,
+    pub(super) adapter_runtime_key_fn: HashSet<String>,
+    pub(super) proxy_fn: HashSet<String>,
     pub(super) http_exception: HashSet<String>,
 }
 
@@ -505,6 +508,8 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/accepts"
             | "hono/route"
             | "hono/streaming"
+            | "hono/adapter"
+            | "hono/proxy"
             | "hono/validator"
             | "@hono/zod-validator"
     ) {
@@ -782,6 +787,14 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                         }
                         _ => {}
                     }
+                } else if src == "hono/adapter" {
+                    if imported == "env" {
+                        out.adapter_env_fn.insert(local);
+                    } else if imported == "getRuntimeKey" {
+                        out.adapter_runtime_key_fn.insert(local);
+                    }
+                } else if src == "hono/proxy" && imported == "proxy" {
+                    out.proxy_fn.insert(local);
                 }
             }
         }

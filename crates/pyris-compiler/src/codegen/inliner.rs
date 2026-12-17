@@ -1072,6 +1072,56 @@ fn parse_inline_return_expr<'a>(
                 });
             }
         }
+        // Round 96 (v0.7.11): Zero-Context AOT fusion for `return proxy(input, init?)` from `hono/proxy`
+        if omw.proxy_fn.contains(name)
+            && (1..=2).contains(&call.arguments.len())
+            && extra_headers.is_empty()
+            && pre_status.is_none()
+        {
+            let mut replacements = Vec::new();
+            let fn_sp = callee_id.span();
+            replacements.push((
+                fn_sp.start as usize,
+                fn_sp.end as usize,
+                "__pyris_proxy".to_string(),
+            ));
+            let arg0 = call.arguments[0].as_expression()?;
+            if !collect_ctx_replacements(arg0, ctx, &mut replacements, has_user_call) {
+                return None;
+            }
+            if call.arguments.len() == 2 {
+                let arg1 = call.arguments[1].as_expression()?;
+                if matches!(
+                    arg1,
+                    Expression::StaticMemberExpression(m)
+                        if matches!(&m.object, Expression::Identifier(id) if id.name.as_str() == c_name)
+                            && m.property.name.as_str() == "req"
+                ) {
+                    let sp = arg1.span();
+                    replacements.push((sp.start as usize, sp.end as usize, "request".to_string()));
+                } else if !collect_ctx_replacements(arg1, ctx, &mut replacements, has_user_call) {
+                    return None;
+                }
+            }
+            let body_expr = inline_fast_decode_calls(&apply_span_replacements(
+                wrapped,
+                call.span(),
+                replacements,
+            )?);
+            let preamble = render_preamble_items(preamble_items);
+            *has_user_call = true;
+            return Some(InlineResponse {
+                kind: InlineKind::RawResponse,
+                body_expr: format!("await {body_expr}"),
+                status: 200,
+                extra_headers: Vec::new(),
+                dyn_headers: Vec::new(),
+                preamble,
+                steps: Vec::new(),
+                has_user_call: true,
+                is_async: true,
+            });
+        }
     }
 
     let Expression::StaticMemberExpression(mem) = &call.callee else {
@@ -2842,6 +2892,90 @@ fn collect_ctx_replacements(
                     }
                     return false;
                 }
+                // Round 96 (v0.7.11): Zero-Context `getRuntimeKey()` and `env(c, runtime?)` from `hono/adapter`
+                if ctx
+                    .official_mw
+                    .is_some_and(|m| m.adapter_runtime_key_fn.contains(fn_id.name.as_str()))
+                {
+                    if call.arguments.is_empty() {
+                        let sp = call.span();
+                        out.push((
+                            sp.start as usize,
+                            sp.end as usize,
+                            "__PYRIS_RUNTIME_KEY".to_string(),
+                        ));
+                        return true;
+                    }
+                    return false;
+                }
+                if ctx
+                    .official_mw
+                    .is_some_and(|m| m.adapter_env_fn.contains(fn_id.name.as_str()))
+                {
+                    if (1..=2).contains(&call.arguments.len())
+                        && matches!(call.arguments[0].as_expression(), Some(Expression::Identifier(id)) if id.name.as_str() == c_name)
+                    {
+                        let fn_sp = fn_id.span();
+                        out.push((
+                            fn_sp.start as usize,
+                            fn_sp.end as usize,
+                            "__pyris_env".to_string(),
+                        ));
+                        let arg0_sp = call.arguments[0].span();
+                        out.push((
+                            arg0_sp.start as usize,
+                            arg0_sp.end as usize,
+                            "env".to_string(),
+                        ));
+                        if call.arguments.len() == 2 {
+                            let Some(rt_expr) = call.arguments[1].as_expression() else {
+                                return false;
+                            };
+                            return collect_ctx_replacements(rt_expr, ctx, out, has_user_call);
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+                // Round 96 (v0.7.11): Zero-Context `proxy(input, init?)` from `hono/proxy` inside expressions / await
+                if ctx
+                    .official_mw
+                    .is_some_and(|m| m.proxy_fn.contains(fn_id.name.as_str()))
+                {
+                    if (1..=2).contains(&call.arguments.len()) {
+                        let Some(arg0) = call.arguments[0].as_expression() else {
+                            return false;
+                        };
+                        let fn_sp = fn_id.span();
+                        out.push((
+                            fn_sp.start as usize,
+                            fn_sp.end as usize,
+                            "__pyris_proxy".to_string(),
+                        ));
+                        *has_user_call = true;
+                        if !collect_ctx_replacements(arg0, ctx, out, has_user_call) {
+                            return false;
+                        }
+                        if call.arguments.len() == 2 {
+                            let Some(arg1) = call.arguments[1].as_expression() else {
+                                return false;
+                            };
+                            if matches!(
+                                arg1,
+                                Expression::StaticMemberExpression(m)
+                                    if matches!(&m.object, Expression::Identifier(id) if id.name.as_str() == c_name)
+                                        && m.property.name.as_str() == "req"
+                            ) {
+                                let sp = arg1.span();
+                                out.push((sp.start as usize, sp.end as usize, "request".to_string()));
+                                return true;
+                            }
+                            return collect_ctx_replacements(arg1, ctx, out, has_user_call);
+                        }
+                        return true;
+                    }
+                    return false;
+                }
                 // Round 92 (v0.7.7): Zero-context `accepts(c, options)` from `hono/accepts`
                 if ctx
                     .official_mw
@@ -3264,6 +3398,27 @@ fn collect_ctx_replacements(
                     a.as_expression()
                         .is_some_and(|e| collect_ctx_replacements(e, ctx, out, has_user_call))
                 })
+        }
+        Expression::ChainExpression(ch) => {
+            use oxc_ast::ast::ChainElement;
+            match &ch.expression {
+                ChainElement::StaticMemberExpression(m) => {
+                    collect_ctx_replacements(&m.object, ctx, out, has_user_call)
+                }
+                ChainElement::ComputedMemberExpression(m) => {
+                    collect_ctx_replacements(&m.object, ctx, out, has_user_call)
+                        && collect_ctx_replacements(&m.expression, ctx, out, has_user_call)
+                }
+                ChainElement::CallExpression(call) => {
+                    *has_user_call = true;
+                    collect_ctx_replacements(&call.callee, ctx, out, has_user_call)
+                        && call.arguments.iter().all(|a| {
+                            a.as_expression()
+                                .is_some_and(|e| collect_ctx_replacements(e, ctx, out, has_user_call))
+                        })
+                }
+                _ => false,
+            }
         }
         // Any other complex expression (closures, assignments, etc.) bails out safely
         _ => false,
