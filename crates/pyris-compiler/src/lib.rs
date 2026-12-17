@@ -4622,4 +4622,93 @@ export default app;
             out_bail.code
         );
     }
+
+    #[test]
+    fn round91_zero_context_factory_and_handler_unwrapping() {
+        // 1. createFactory().createApp(), createMiddleware, defineMiddleware,
+        //    factory.createMiddleware, factory.createHandlers + ...spread all unwrap to
+        //    100% Zero-Context and prune `hono/factory` + `hono/handler` imports and dead bindings.
+        let src = r#"
+import { createFactory, createMiddleware } from "hono/factory";
+import { defineMiddleware } from "hono/handler";
+
+const factory = createFactory({ defaultAppOptions: { strict: false } });
+
+const authMw = createMiddleware(async (c, next) => {
+  const token = c.req.header("x-token");
+  if (!token) return c.text("unauthorized", 401);
+  c.set("user", token);
+  await next();
+});
+
+const tagMw = defineMiddleware(async (c, next) => {
+  await next();
+  c.header("X-Tagged", "1");
+});
+
+const traceMw = factory.createMiddleware(async (c, next) => {
+  await next();
+  c.header("X-Trace", "yes");
+});
+
+const meHandlers = factory.createHandlers(authMw, undefined, (c) => {
+  return c.json({ user: c.get("user") });
+});
+
+const app = factory.createApp();
+app.use("/api/*", tagMw);
+app.get("/api/me", ...meHandlers);
+app.get("/api/ping", traceMw, (c) => c.text("pong"));
+
+export default app;
+"#;
+        let out = compile_source(src, "r91.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("\"hono/factory\"")
+                && !out.code.contains("\"hono/handler\"")
+                && !out.code.contains("__PyrisContext")
+                && !out.code.contains("const factory")
+                && !out.code.contains("const authMw")
+                && !out.code.contains("const meHandlers")
+                && out.code.contains("x-tagged")
+                && out.code.contains("x-trace"),
+            "expected 100% Zero-Context unwrapping and import/binding pruning:\n{}",
+            out.code
+        );
+
+        // 2. Inline createFactory().createApp().get(...) chaining + inline ...factory.createHandlers(...)
+        let src_inline = r#"
+import { createFactory } from "hono/factory";
+
+const f = createFactory();
+const app = f.createApp().get("/hi", ...f.createHandlers((c) => c.text("hi")));
+export default app;
+"#;
+        let out_inline = compile_source(src_inline, "r91_inline.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out_inline.code.contains("\"hono/factory\"")
+                && !out_inline.code.contains("__PyrisContext")
+                && out_inline.code.contains("\"hi\""),
+            "expected chained factory.createApp().get(...f.createHandlers()) to fuse:\n{}",
+            out_inline.code
+        );
+
+        // 3. createFactory({ initApp }) must NOT be compiled as a plain new Hono() (bail out safely)
+        let src_init = r#"
+import { createFactory } from "hono/factory";
+
+const f = createFactory({
+  initApp(app) {
+    app.use("*", async (c, next) => { await next(); });
+  },
+});
+const app = f.createApp();
+export default app;
+"#;
+        let err_init = compile_source(src_init, "r91_init.ts", &CompileOptions::default());
+        assert!(
+            err_init.is_err(),
+            "expected createFactory({{ initApp }}) to bail out cleanly instead of silently dropping initApp"
+        );
+    }
 }

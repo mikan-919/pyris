@@ -489,6 +489,8 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/method-override"
             | "hono/cache"
             | "hono/mount"
+            | "hono/factory"
+            | "hono/handler"
             | "hono/validator"
             | "@hono/zod-validator"
     ) {

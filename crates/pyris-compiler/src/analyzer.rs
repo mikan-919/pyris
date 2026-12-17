@@ -7,6 +7,7 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, BindingPattern, CallExpression, Declaration, ExportDefaultDeclarationKind,
     Expression, ImportDeclarationSpecifier, ObjectPropertyKind, PropertyKey, Statement,
+    UnaryOperator, VariableDeclarationKind,
 };
 use oxc_codegen::Codegen;
 use oxc_parser::Parser;
@@ -105,6 +106,19 @@ struct Analyzer<'a> {
     source: &'a str,
     handler_prefix: String,
     hono_ctors: Vec<String>,
+    factory_ctors: Vec<String>,
+    factory_class_ctors: Vec<String>,
+    mw_identity_fns: Vec<String>,
+    /// Tracked `const f = createFactory(...)` / `new Factory(...)` without `initApp`.
+    /// Maps local variable name -> default `strict` option (`None` = Hono default `true`).
+    factories: HashMap<String, Option<bool>>,
+    /// Tracked `const mw = createMiddleware(fn)` / `defineMiddleware(fn)` / `f.createMiddleware(fn)`.
+    mw_bindings: HashMap<String, String>,
+    /// Tracked `const handlers = f.createHandlers(h1, h2, ...)`.
+    handler_list_bindings: HashMap<String, Vec<String>>,
+    /// Candidate top-level `const` declarations in `passthrough_stmts` that can be pruned in
+    /// `finish()` if their bound variable is never referenced elsewhere: `(var_name, stmt_idx)`.
+    prunable_var_stmts: Vec<(String, usize)>,
     apps: HashMap<String, AppState>,
     app_order: Vec<String>,
     order_counter: usize,
@@ -126,6 +140,13 @@ impl<'a> Analyzer<'a> {
             source,
             handler_prefix: handler_prefix.into(),
             hono_ctors: Vec::new(),
+            factory_ctors: Vec::new(),
+            factory_class_ctors: Vec::new(),
+            mw_identity_fns: Vec::new(),
+            factories: HashMap::new(),
+            mw_bindings: HashMap::new(),
+            handler_list_bindings: HashMap::new(),
+            prunable_var_stmts: Vec::new(),
             apps: HashMap::new(),
             app_order: Vec::new(),
             order_counter: 0,
@@ -151,15 +172,161 @@ impl<'a> Analyzer<'a> {
         cur
     }
 
-    fn alloc_handler(&mut self, expr: &Expression<'a>) -> HandlerExpr {
+    fn alloc_handler_js(&mut self, js_code: String) -> HandlerExpr {
         let id = format!("{}__h_{}", self.handler_prefix, self.handler_counter);
         self.handler_counter += 1;
-        let span = expr.span();
         HandlerExpr {
             id,
-            js_code: self.slice(span.start, span.end).trim().to_string(),
+            js_code,
             from_module_scope: false,
         }
+    }
+
+    fn alloc_handler(&mut self, expr: &'a Expression<'a>) -> HandlerExpr {
+        let js_code = self.resolve_handler_js(expr);
+        self.alloc_handler_js(js_code)
+    }
+
+    fn try_match_factory_init(&self, expr: &Expression<'a>) -> Option<Option<bool>> {
+        match strip_parens(expr) {
+            Expression::CallExpression(call) => {
+                let Expression::Identifier(callee_id) = strip_parens(&call.callee) else {
+                    return None;
+                };
+                if self.factory_ctors.iter().any(|c| c == callee_id.name.as_str()) {
+                    extract_factory_default_strict(&call.arguments)
+                } else {
+                    None
+                }
+            }
+            Expression::NewExpression(new_expr) => {
+                let Expression::Identifier(callee_id) = strip_parens(&new_expr.callee) else {
+                    return None;
+                };
+                if self
+                    .factory_class_ctors
+                    .iter()
+                    .any(|c| c == callee_id.name.as_str())
+                {
+                    extract_factory_default_strict(&new_expr.arguments)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn is_tracked_factory_expr(&self, expr: &Expression<'a>) -> bool {
+        match strip_parens(expr) {
+            Expression::Identifier(id) => self.factories.contains_key(id.name.as_str()),
+            other => self.try_match_factory_init(other).is_some(),
+        }
+    }
+
+    fn try_match_factory_create_app(&self, call: &CallExpression<'a>) -> Option<bool> {
+        let Expression::StaticMemberExpression(member) = strip_parens(&call.callee) else {
+            return None;
+        };
+        if member.property.name.as_str() != "createApp" {
+            return None;
+        }
+        let default_strict = match strip_parens(&member.object) {
+            Expression::Identifier(id) => *self.factories.get(id.name.as_str())?,
+            other => self.try_match_factory_init(other)?,
+        };
+        Some(
+            extract_strict_option(&call.arguments)
+                .or(default_strict)
+                .unwrap_or(true),
+        )
+    }
+
+    fn unwrap_mw_identity_expr(&self, expr: &'a Expression<'a>) -> &'a Expression<'a> {
+        let mut cur = strip_parens(expr);
+        for _ in 0..8 {
+            let Expression::CallExpression(call) = cur else {
+                break;
+            };
+            if call.arguments.len() != 1 {
+                break;
+            }
+            let Some(inner) = call.arguments[0].as_expression() else {
+                break;
+            };
+            let is_identity = match strip_parens(&call.callee) {
+                Expression::Identifier(id) => {
+                    self.mw_identity_fns.iter().any(|f| f == id.name.as_str())
+                }
+                Expression::StaticMemberExpression(member) => {
+                    matches!(
+                        member.property.name.as_str(),
+                        "createMiddleware" | "defineMiddleware"
+                    ) && self.is_tracked_factory_expr(&member.object)
+                }
+                _ => false,
+            };
+            if is_identity {
+                cur = strip_parens(inner);
+            } else {
+                break;
+            }
+        }
+        cur
+    }
+
+    fn resolve_handler_js(&self, expr: &'a Expression<'a>) -> String {
+        let unwrapped = self.unwrap_mw_identity_expr(expr);
+        if let Expression::Identifier(id) = unwrapped {
+            if let Some(bound_js) = self.mw_bindings.get(id.name.as_str()) {
+                return bound_js.clone();
+            }
+        }
+        let span = unwrapped.span();
+        self.slice(span.start, span.end).trim().to_string()
+    }
+
+    fn try_extract_factory_create_handlers(&self, expr: &'a Expression<'a>) -> Option<Vec<String>> {
+        let Expression::CallExpression(call) = strip_parens(expr) else {
+            return None;
+        };
+        let Expression::StaticMemberExpression(member) = strip_parens(&call.callee) else {
+            return None;
+        };
+        if member.property.name.as_str() != "createHandlers"
+            || !self.is_tracked_factory_expr(&member.object)
+        {
+            return None;
+        }
+        let mut out = Vec::new();
+        for arg in &call.arguments {
+            match arg {
+                Argument::SpreadElement(spread) => {
+                    if let Expression::Identifier(id) = strip_parens(&spread.argument) {
+                        if let Some(items) = self.handler_list_bindings.get(id.name.as_str()) {
+                            out.extend(items.iter().cloned());
+                            continue;
+                        }
+                    }
+                    if let Some(items) = self.try_extract_factory_create_handlers(&spread.argument)
+                    {
+                        out.extend(items);
+                        continue;
+                    }
+                    return None;
+                }
+                other => {
+                    let Some(arg_expr) = other.as_expression() else {
+                        return None;
+                    };
+                    if is_undefined_expr(arg_expr) {
+                        continue;
+                    }
+                    out.push(self.resolve_handler_js(arg_expr));
+                }
+            }
+        }
+        Some(out)
     }
 
     fn is_hono_source(pkg: &str) -> bool {
@@ -245,6 +412,25 @@ impl<'a> Analyzer<'a> {
                                 }
                                 ImportDeclarationSpecifier::ImportSpecifier(s) => {
                                     let local = s.local.name.to_string();
+                                    let imported_str = s.imported.name().as_str();
+                                    if pkg == "hono/factory" {
+                                        match imported_str {
+                                            "createFactory" => {
+                                                self.factory_ctors.push(local.clone());
+                                            }
+                                            "Factory" => {
+                                                self.factory_class_ctors.push(local.clone());
+                                            }
+                                            "createMiddleware" => {
+                                                self.mw_identity_fns.push(local.clone());
+                                            }
+                                            _ => {}
+                                        }
+                                    } else if pkg == "hono/handler"
+                                        && imported_str == "defineMiddleware"
+                                    {
+                                        self.mw_identity_fns.push(local.clone());
+                                    }
                                     let imported =
                                         ImportedName::Named(s.imported.name().to_string());
                                     self.imported_idents.insert(
@@ -362,6 +548,19 @@ impl<'a> Analyzer<'a> {
 
         let var_name = ident.name.to_string();
 
+        // Case 0: `const factory = createFactory()` / `const factory = new Factory()` (without `initApp`)
+        if !is_exported && var_decl.kind == VariableDeclarationKind::Const {
+            if let Some(default_strict) = self.try_match_factory_init(init) {
+                self.factories.insert(var_name.clone(), default_strict);
+                let sp = var_decl.span();
+                let idx = self.passthrough_stmts.len();
+                self.passthrough_stmts
+                    .push(self.slice(sp.start, sp.end).to_string());
+                self.prunable_var_stmts.push((var_name, idx));
+                return true;
+            }
+        }
+
         // Case 1: `const app = new Hono({ strict: false })`
         if let Expression::NewExpression(new_expr) = init {
             if let Expression::Identifier(callee_id) = &new_expr.callee {
@@ -382,8 +581,37 @@ impl<'a> Analyzer<'a> {
         }
 
         // Case 2: `const api = app.basePath('/api')`, `const routes = app.get(...)`,
+        // `const app = factory.createApp().get(...)`,
         // or `const app = new Hono().get(...).post(...)` (Hono RPC chaining idiom)
         if let Expression::CallExpression(call) = init {
+            if let Some((strict, steps)) = self.unwind_call_chain_from_factory_create_app(call) {
+                self.apps
+                    .insert(var_name.clone(), AppState::new(var_name.clone(), strict));
+                self.app_order.push(var_name.clone());
+                let mut prefix = String::new();
+                for step in steps {
+                    if step.method == "basePath" {
+                        if let Some(p) = extract_string_arg(step.call.arguments.first()) {
+                            prefix = join_paths(&prefix, &p);
+                        } else {
+                            self.diagnostics.push(Diagnostic::warning(
+                                "W001",
+                                "Dynamic argument in `basePath()` cannot be statically resolved",
+                                Some((step.call.span.start, step.call.span.end)),
+                            ));
+                        }
+                    } else {
+                        self.apply_app_method(&var_name, &prefix, step.method, step.call);
+                    }
+                }
+                if is_exported {
+                    self.exported_apps
+                        .insert(var_name.clone(), var_name.clone());
+                    self.exported_app = Some((var_name.clone(), ExportKind::Named(var_name)));
+                }
+                return true;
+            }
+
             if let Some((new_expr, steps)) = unwind_call_chain_from_new(call) {
                 if let Expression::Identifier(callee_id) = &new_expr.callee {
                     let ctor = callee_id.name.as_str();
@@ -456,6 +684,32 @@ impl<'a> Analyzer<'a> {
                         return true;
                     }
                 }
+            }
+        }
+
+        // Case 3: `const mw = createMiddleware(fn)` / `defineMiddleware(fn)` / `factory.createMiddleware(fn)`
+        // and `const handlers = factory.createHandlers(h1, h2, ...)`
+        if !is_exported && var_decl.kind == VariableDeclarationKind::Const {
+            let unwrapped = self.unwrap_mw_identity_expr(init);
+            if unwrapped.span() != strip_parens(init).span() {
+                let unwrapped_js = self.resolve_handler_js(init);
+                self.mw_bindings
+                    .insert(var_name.clone(), unwrapped_js.clone());
+                let idx = self.passthrough_stmts.len();
+                self.passthrough_stmts
+                    .push(format!("const {var_name} = {unwrapped_js};"));
+                self.prunable_var_stmts.push((var_name, idx));
+                return true;
+            }
+
+            if let Some(items) = self.try_extract_factory_create_handlers(init) {
+                self.handler_list_bindings
+                    .insert(var_name.clone(), items.clone());
+                let idx = self.passthrough_stmts.len();
+                self.passthrough_stmts
+                    .push(format!("const {var_name} = [{}];", items.join(", ")));
+                self.prunable_var_stmts.push((var_name, idx));
+                return true;
             }
         }
 
@@ -813,11 +1067,68 @@ impl<'a> Analyzer<'a> {
     fn extract_handlers(&mut self, args: &'a [Argument<'a>]) -> Vec<HandlerExpr> {
         let mut out = Vec::new();
         for arg in args {
-            if let Some(expr) = arg.as_expression() {
-                out.push(self.alloc_handler(expr));
+            match arg {
+                Argument::SpreadElement(spread) => {
+                    if let Expression::Identifier(id) = strip_parens(&spread.argument) {
+                        if let Some(items) = self.handler_list_bindings.get(id.name.as_str()).cloned()
+                        {
+                            for js_code in items {
+                                out.push(self.alloc_handler_js(js_code));
+                            }
+                            continue;
+                        }
+                    }
+                    if let Some(items) = self.try_extract_factory_create_handlers(&spread.argument) {
+                        for js_code in items {
+                            out.push(self.alloc_handler_js(js_code));
+                        }
+                        continue;
+                    }
+                    let sp = spread.span();
+                    self.diagnostics.push(Diagnostic::warning(
+                        "W001",
+                        "Dynamic spread argument in route/middleware handler list cannot be statically resolved",
+                        Some((sp.start, sp.end)),
+                    ));
+                }
+                other => {
+                    if let Some(expr) = other.as_expression() {
+                        out.push(self.alloc_handler(expr));
+                    }
+                }
             }
         }
         out
+    }
+
+    fn unwind_call_chain_from_factory_create_app(
+        &self,
+        call: &'a CallExpression<'a>,
+    ) -> Option<(bool, Vec<ChainStep<'a>>)> {
+        if let Some(strict) = self.try_match_factory_create_app(call) {
+            return Some((strict, Vec::new()));
+        }
+        let mut steps = Vec::new();
+        let mut current = call;
+        loop {
+            let Expression::StaticMemberExpression(member) = &current.callee else {
+                return None;
+            };
+            steps.push(ChainStep {
+                method: member.property.name.as_str(),
+                call: current,
+            });
+            match &member.object {
+                Expression::CallExpression(inner_call) => {
+                    if let Some(strict) = self.try_match_factory_create_app(inner_call) {
+                        steps.reverse();
+                        return Some((strict, steps));
+                    }
+                    current = inner_call;
+                }
+                _ => return None,
+            }
+        }
     }
 
     fn finish(mut self, target_export: Option<&ImportedName>) -> Result<AnalyzeResult, Vec<Diagnostic>> {
@@ -872,6 +1183,69 @@ impl<'a> Analyzer<'a> {
             .map(|(_, rec)| rec.raw_stmt)
             .collect();
 
+        // Prune dead `const factory = createFactory()`, `const mw = createMiddleware(...)`,
+        // and `const handlers = factory.createHandlers(...)` declarations that are no longer
+        // referenced after AOT unwrapping/expansion (fixed-point loop for chained dependencies).
+        let mut dropped_stmt_indices = HashSet::<usize>::new();
+        if !self.prunable_var_stmts.is_empty() {
+            let mut handler_and_dyn_code = String::new();
+            for s in &self.dynamic_stmts {
+                handler_and_dyn_code.push_str(s);
+                handler_and_dyn_code.push('\n');
+            }
+            for r in &state.routes {
+                for h in &r.handlers {
+                    handler_and_dyn_code.push_str(&h.js_code);
+                    handler_and_dyn_code.push('\n');
+                }
+            }
+            for mw in &state.middlewares {
+                for h in &mw.handlers {
+                    handler_and_dyn_code.push_str(&h.js_code);
+                    handler_and_dyn_code.push('\n');
+                }
+            }
+            if let Some(nf) = &state.not_found {
+                handler_and_dyn_code.push_str(&nf.js_code);
+                handler_and_dyn_code.push('\n');
+            }
+            if let Some(oe) = &state.on_error {
+                handler_and_dyn_code.push_str(&oe.js_code);
+                handler_and_dyn_code.push('\n');
+            }
+
+            loop {
+                let mut changed = false;
+                for (var_name, stmt_idx) in &self.prunable_var_stmts {
+                    if dropped_stmt_indices.contains(stmt_idx) {
+                        continue;
+                    }
+                    let used_in_handlers =
+                        crate::jsx_aot::contains_ident(&handler_and_dyn_code, var_name);
+                    let used_in_other_stmts =
+                        self.passthrough_stmts.iter().enumerate().any(|(i, s)| {
+                            i != *stmt_idx
+                                && !dropped_stmt_indices.contains(&i)
+                                && crate::jsx_aot::contains_ident(s, var_name)
+                        });
+                    if !used_in_handlers && !used_in_other_stmts {
+                        dropped_stmt_indices.insert(*stmt_idx);
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        let passthrough_stmts: Vec<String> = self
+            .passthrough_stmts
+            .into_iter()
+            .enumerate()
+            .filter(|(idx, _)| !dropped_stmt_indices.contains(idx))
+            .map(|(_, s)| s)
+            .collect();
+
         let mut app = AppIR::new(state.name);
         app.strict = state.strict;
         app.routes = state.routes;
@@ -880,7 +1254,7 @@ impl<'a> Analyzer<'a> {
         app.not_found = state.not_found;
         app.on_error = state.on_error;
         app.passthrough_imports = passthrough_imports;
-        app.passthrough_stmts = self.passthrough_stmts;
+        app.passthrough_stmts = passthrough_stmts;
         app.dynamic_stmts = self.dynamic_stmts;
         app.export_kind = export_kind;
 
@@ -1002,6 +1376,78 @@ fn extract_string_or_array(arg: &Argument<'_>) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+fn strip_parens<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
+    while let Expression::ParenthesizedExpression(p) = expr {
+        expr = &p.expression;
+    }
+    expr
+}
+
+fn is_undefined_expr(expr: &Expression<'_>) -> bool {
+    match strip_parens(expr) {
+        Expression::Identifier(id) => id.name.as_str() == "undefined",
+        Expression::UnaryExpression(u) => u.operator == UnaryOperator::Void,
+        _ => false,
+    }
+}
+
+fn extract_factory_default_strict(args: &[Argument<'_>]) -> Option<Option<bool>> {
+    if args.is_empty() {
+        return Some(None);
+    }
+    if args.len() > 1 {
+        return None;
+    }
+    let expr = args[0].as_expression()?;
+    if is_undefined_expr(expr) {
+        return Some(None);
+    }
+    let Expression::ObjectExpression(obj) = strip_parens(expr) else {
+        return None;
+    };
+    let mut default_strict = None;
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+            return None;
+        };
+        let key = match &p.key {
+            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                s.value.as_str()?
+            }
+            _ => return None,
+        };
+        if key != "defaultAppOptions" {
+            // `initApp` or any unknown factory option -> bail out safely.
+            return None;
+        }
+        let Expression::ObjectExpression(inner) = strip_parens(&p.value) else {
+            return None;
+        };
+        for inner_prop in &inner.properties {
+            let ObjectPropertyKind::ObjectProperty(ip) = inner_prop else {
+                return None;
+            };
+            let ikey = match &ip.key {
+                PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                    s.value.as_str()?
+                }
+                _ => return None,
+            };
+            if ikey != "strict" {
+                return None;
+            }
+            if let Expression::BooleanLiteral(b) = strip_parens(&ip.value) {
+                default_strict = Some(b.value);
+            } else {
+                return None;
+            }
+        }
+    }
+    Some(default_strict)
 }
 
 fn extract_strict_option(args: &[Argument<'_>]) -> Option<bool> {
