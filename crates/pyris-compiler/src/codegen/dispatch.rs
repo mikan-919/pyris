@@ -1897,7 +1897,7 @@ pub(super) fn try_inline_chain(
         m.trailing_slashes.iter().any(|ts| !ts.always_redirect)
     }) && (inlined.status == 404
         || inlined.steps.iter().any(|st| {
-            matches!(st, InlinedStep::EarlyReturn(er) if er.res.status == 404)
+            matches!(st, InlinedStep::EarlyReturn(er) if er.res.status == 404) || matches!(st, InlinedStep::TryReturn { res, .. } if res.status == 404)
         }))
     {
         return None;
@@ -1906,7 +1906,7 @@ pub(super) fn try_inline_chain(
         && (inlined.status == 404
             || matches!(inlined.kind, InlineKind::Throw)
             || inlined.steps.iter().any(|st| {
-                matches!(st, InlinedStep::EarlyReturn(er) if er.res.status == 404)
+                matches!(st, InlinedStep::EarlyReturn(er) if er.res.status == 404) || matches!(st, InlinedStep::TryReturn { res, .. } if res.status == 404)
             }))
     {
         return None;
@@ -2690,6 +2690,9 @@ fn inlined_uses_timing_metrics(inlined: &InlineResponse) -> bool {
         InlinedStep::Stmt(st) => st.contains("__pyris_tm_"),
         InlinedStep::EarlyReturn(er) => {
             er.cond.contains("__pyris_tm_") || inlined_uses_timing_metrics(&er.res)
+        }
+        InlinedStep::TryReturn { stmts, res, .. } => {
+            stmts.iter().any(|st| st.contains("__pyris_tm_")) || inlined_uses_timing_metrics(res)
         }
     })
 }
@@ -3476,6 +3479,33 @@ fn emit_inlined_response_with_mws(
                 };
                 step_stmts.push(format!("if ({}) {er_ret}", er.cond));
             }
+            InlinedStep::TryReturn {
+                stmts,
+                res,
+                catch_var,
+            } => {
+                let Some(try_ret) = build_inlined_return_stmt(
+                    res,
+                    mws,
+                    head_aware,
+                    header_pool,
+                    inlined_on_error,
+                ) else {
+                    return false;
+                };
+                let body = if stmts.is_empty() {
+                    try_ret
+                } else {
+                    format!("{} {try_ret}", stmts.join(" "))
+                };
+                if let Some(cv) = catch_var {
+                    step_stmts.push(format!(
+                        "let {cv}; try {{ {body} }} catch (__pyris_e) {{ {cv} = __pyris_e; }}"
+                    ));
+                } else {
+                    step_stmts.push(format!("try {{ {body} }} catch {{}}"));
+                }
+            }
         }
     }
 
@@ -3560,7 +3590,7 @@ fn emit_inlined_response_with_mws(
             InlineKind::RawResponse | InlineKind::Throw
         )
         && !inlined.steps.iter().any(|s| {
-            matches!(s, InlinedStep::EarlyReturn(er) if (200..=299).contains(&er.res.status))
+            matches!(s, InlinedStep::EarlyReturn(er) if (200..=299).contains(&er.res.status)) || matches!(s, InlinedStep::TryReturn { res, .. } if (200..=299).contains(&res.status))
         })
     {
         etag_info = None;
@@ -3937,7 +3967,7 @@ fn emit_inlined_response_with_mws(
             || inlined
                 .steps
                 .iter()
-                .any(|s| matches!(s, InlinedStep::EarlyReturn(_)));
+                .any(|s| matches!(s, InlinedStep::EarlyReturn(_) | InlinedStep::TryReturn { .. }));
         let mut parts = pre_guards;
         if !has_early_ret {
             parts.extend(step_stmts);
@@ -3983,7 +4013,7 @@ fn emit_inlined_response_with_mws(
             || inlined
                 .steps
                 .iter()
-                .any(|s| matches!(s, InlinedStep::EarlyReturn(_)));
+                .any(|s| matches!(s, InlinedStep::EarlyReturn(_) | InlinedStep::TryReturn { .. }));
         let mut parts = pre_guards;
         let space = pj.space;
         let query = &pj.query;
@@ -4034,7 +4064,7 @@ fn emit_inlined_response_with_mws(
             || inlined
                 .steps
                 .iter()
-                .any(|s| matches!(s, InlinedStep::EarlyReturn(_)));
+                .any(|s| matches!(s, InlinedStep::EarlyReturn(_) | InlinedStep::TryReturn { .. }));
         let mut parts = pre_guards;
         if !has_early_ret {
             parts.extend(step_stmts);
@@ -4101,7 +4131,7 @@ fn emit_inlined_response_with_mws(
             || inlined
                 .steps
                 .iter()
-                .any(|s| matches!(s, InlinedStep::EarlyReturn(_)));
+                .any(|s| matches!(s, InlinedStep::EarlyReturn(_) | InlinedStep::TryReturn { .. }));
         let res_var = if tm_finish.is_some() { "__tr" } else { "__lr" };
         if !has_early_ret {
             parts.extend(step_stmts);

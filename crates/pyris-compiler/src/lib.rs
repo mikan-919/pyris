@@ -3503,7 +3503,7 @@ app.get("/search", (c) => {
     return c.json({ q: c.req.query("q") ?? "" });
   } catch {
     return c.text("err", 500);
-  }
+  } finally {}
 });
 export default app;
 "#;
@@ -3531,7 +3531,7 @@ app.get("/tags", (c) => {
     return c.json({ tags: c.req.queries("tag") ?? [] });
   } catch {
     return c.text("err", 500);
-  }
+  } finally {}
 });
 export default app;
 "#;
@@ -5013,6 +5013,59 @@ export default app;
             out_custom.code.contains("c.notFound()"),
             "expected custom app.notFound() to keep c.notFound() delegation:\n{}",
             out_custom.code
+        );
+    }
+
+    #[test]
+    fn round99_zero_context_switch_and_try_catch() {
+        let src = r#"
+import { Hono } from "hono";
+
+const app = new Hono();
+
+app.get("/op/:kind", (c) => {
+  const kind = c.req.param("kind");
+  switch (kind) {
+    case "a":
+    case "b":
+      return c.json({ group: "ab", kind });
+    case "c":
+      return c.text("only-c", 201);
+    default:
+      return c.notFound();
+  }
+});
+
+app.post("/parse", async (c) => {
+  try {
+    const { name } = await c.req.json();
+    return c.json({ ok: true, name });
+  } catch (err) {
+    return c.json({ error: String(err) }, 400);
+  }
+});
+
+app.get("/json-q", (c) => {
+  const raw = c.req.query("v") ?? "";
+  try {
+    const parsed = JSON.parse(raw);
+    return c.json({ parsed });
+  } catch {
+    return c.text("bad json", 400);
+  }
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r99.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("__PyrisContext")
+                && out.code.contains("if (kind === (\"a\") || kind === (\"b\"))")
+                && out.code.contains("if (kind === (\"c\"))")
+                && out.code.contains("let err; try {")
+                && out.code.contains("try { const parsed = JSON.parse(raw);"),
+            "expected Zero-Context switch and try/catch handler inlining:\n{}",
+            out.code
         );
     }
 }

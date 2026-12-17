@@ -1170,6 +1170,24 @@ pub(super) fn analyze_runtime_features(
                         all_expr.push(' ');
                         all_expr.push_str(&er.res.body_expr);
                     }
+                    InlinedStep::TryReturn { stmts, res, .. } => {
+                        if static_mws.is_empty()
+                            && res.status == 200
+                            && res.extra_headers.is_empty()
+                        {
+                            match res.kind {
+                                InlineKind::Json => needs_json_const = true,
+                                InlineKind::Html => needs_html_const = true,
+                                _ => {}
+                            }
+                        }
+                        for s in stmts {
+                            all_expr.push(' ');
+                            all_expr.push_str(s);
+                        }
+                        all_expr.push(' ');
+                        all_expr.push_str(&res.body_expr);
+                    }
                 }
             }
             if all_expr.contains("__pyris_decode(") {
