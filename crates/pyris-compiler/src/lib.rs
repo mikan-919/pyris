@@ -5318,4 +5318,50 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round104_zero_context_dynamic_keys() {
+        let src = r#"
+import { Hono } from "hono";
+import { getCookie } from "hono/cookie";
+
+const app = new Hono();
+
+app.get("/search", (c) => {
+  const keys = ["q", "page"];
+  const picked: Record<string, string | null> = {};
+  for (const k of keys) {
+    picked[k] = c.req.query(k) ?? null;
+  }
+  const status = c.req.query("filter[status]") ?? "all";
+  const tagKey = "tag";
+  const tags = c.req.queries(tagKey) ?? [];
+  return c.json({ picked, status, tags });
+});
+
+app.get("/users/:org/:id", (c) => {
+  const field = c.req.query("pick");
+  const pickedParam = c.req.param(field);
+  const hdrName = c.req.query("hdr");
+  const hdrVal = c.req.header(hdrName);
+  const ckName = c.req.query("ck");
+  const ckVal = getCookie(c, ckName);
+  return c.json({ pickedParam, hdrVal, ckVal });
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r104.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("__PyrisContext")
+                && !out.code.contains("hono/cookie")
+                && out.code.contains("__pyris_q_dyn(")
+                && out.code.contains("__pyris_qs_dyn(")
+                && out.code.contains("__pyris_hdr(")
+                && out.code.contains("__pyris_cookie_dyn(")
+                && out.code.contains("\"filter[status]\""),
+            "expected Zero-Context dynamic keys for query/queries/header/param/getCookie and special-char literal query keys:\n{}",
+            out.code
+        );
+    }
 }

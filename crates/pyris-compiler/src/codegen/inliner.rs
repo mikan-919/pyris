@@ -4040,6 +4040,26 @@ fn collect_ctx_replacements(
                                 ));
                                 return true;
                             }
+                        } else if call.arguments.len() == 2 {
+                            // Round 104 (v0.8.4): Dynamic `getCookie(c, dynKey)`
+                            if let Some(arg_expr) = call.arguments[1].as_expression() {
+                                let call_sp = call.span();
+                                let arg_sp = arg_expr.span();
+                                out.push((
+                                    call_sp.start as usize,
+                                    arg_sp.start as usize,
+                                    "__pyris_cookie_dyn(request, ".to_string(),
+                                ));
+                                if !collect_ctx_replacements(arg_expr, ctx, out, has_user_call) {
+                                    return false;
+                                }
+                                out.push((
+                                    arg_sp.end as usize,
+                                    call_sp.end as usize,
+                                    ")".to_string(),
+                                ));
+                                return true;
+                            }
                         }
                     }
                     return false;
@@ -4474,6 +4494,46 @@ fn collect_ctx_replacements(
                                 out.push((sp.start as usize, sp.end as usize, rep));
                                 return true;
                             }
+                        } else if let Some(arg_expr) = call.arguments[0].as_expression() {
+                            // Round 104 (v0.8.4): Dynamic `c.req.param(dynKey)`
+                            let mut seen = HashSet::<&str>::new();
+                            let mut fields: Vec<String> = Vec::new();
+                            let mut checks: Vec<String> = Vec::new();
+                            for p in params.iter().rev() {
+                                if seen.insert(p.name.as_str()) {
+                                    let val = if p.safe_raw {
+                                        p.expr.clone()
+                                    } else {
+                                        format!("__pyris_decode({})", p.expr)
+                                    };
+                                    fields.push(format!("{:?}: {val}", p.name));
+                                    checks.push(format!("__k === {:?} ? {val}", p.name));
+                                }
+                            }
+                            fields.reverse();
+                            checks.reverse();
+                            let all_obj = format!("{{ {} }}", fields.join(", "));
+                            let lookup = if checks.is_empty() {
+                                "undefined".to_string()
+                            } else {
+                                format!("{} : undefined", checks.join(" : "))
+                            };
+                            let call_sp = call.span();
+                            let arg_sp = arg_expr.span();
+                            out.push((
+                                call_sp.start as usize,
+                                arg_sp.start as usize,
+                                format!("((__k) => __k === undefined ? ({all_obj}) : ({lookup}))("),
+                            ));
+                            if !collect_ctx_replacements(arg_expr, ctx, out, has_user_call) {
+                                return false;
+                            }
+                            out.push((
+                                arg_sp.end as usize,
+                                call_sp.end as usize,
+                                ")".to_string(),
+                            ));
+                            return true;
                         }
                         return false;
                     }
@@ -4577,6 +4637,31 @@ fn collect_ctx_replacements(
                                     return true;
                                 }
                             }
+                        }
+                        // Round 104 (v0.8.4): Dynamic `c.req.header(dynKey)`, `c.req.query(dynKey)`,
+                        // `c.req.queries(dynKey)`, and special-char literal keys like `filter[status]`.
+                        if let Some(arg_expr) = call.arguments[0].as_expression() {
+                            let prefix = match prop_name {
+                                "header" => "__pyris_hdr(request, ",
+                                "queries" => "__pyris_qs_dyn(__url, __queryStart, ",
+                                _ => "__pyris_q_dyn(__url, __queryStart, ",
+                            };
+                            let call_sp = call.span();
+                            let arg_sp = arg_expr.span();
+                            out.push((
+                                call_sp.start as usize,
+                                arg_sp.start as usize,
+                                prefix.to_string(),
+                            ));
+                            if !collect_ctx_replacements(arg_expr, ctx, out, has_user_call) {
+                                return false;
+                            }
+                            out.push((
+                                arg_sp.end as usize,
+                                call_sp.end as usize,
+                                ")".to_string(),
+                            ));
+                            return true;
                         }
                         return false;
                     }

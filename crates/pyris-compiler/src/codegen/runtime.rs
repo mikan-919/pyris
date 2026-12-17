@@ -269,6 +269,47 @@ function __pyris_queries(url, qs, key) {
 }
 "#);
     }
+    if f.needs_hdr_dyn_helper {
+        out.push_str(r#"
+function __pyris_hdr(req, key) {
+  return key === undefined ? Object.fromEntries(req.headers) : (req.headers.get(key) ?? undefined);
+}
+"#);
+    }
+    if f.needs_query_dyn_helper {
+        out.push_str(r#"
+function __pyris_q_dyn(url, qs, key) {
+  if (key === undefined) return __pyris_query_all(url, qs);
+  if (qs === -1) return undefined;
+  const k = String(key);
+  if (k.length > 0 && !/[&=%+ ]/.test(k)) {
+    const r = __pyris_query(url, qs, k);
+    if (r !== undefined || url.indexOf("%", qs + 1) === -1) return r;
+  }
+  const v = new URLSearchParams(url.slice(qs + 1)).get(k);
+  return v === null ? undefined : v;
+}
+"#);
+    }
+    if f.needs_queries_dyn_helper {
+        out.push_str(r#"
+function __pyris_qs_dyn(url, qs, key) {
+  if (key === undefined) return __pyris_queries_all(url, qs);
+  if (qs === -1) return undefined;
+  const k = String(key);
+  if (k.length > 0 && !/[&=%+ ]/.test(k) && url.indexOf("%", qs + 1) === -1) return __pyris_queries(url, qs, k);
+  const arr = new URLSearchParams(url.slice(qs + 1)).getAll(k);
+  return arr.length > 0 ? arr : undefined;
+}
+"#);
+    }
+    if f.needs_cookie_dyn_helper {
+        out.push_str(r#"
+function __pyris_cookie_dyn(req, key) {
+  return key === undefined ? __pyris_cookies_obj(req) : __pyris_get_cookie(req, String(key));
+}
+"#);
+    }
     if f.needs_query_val_helper {
         out.push_str(r#"
 function __pyris_query_val(url, qs, key) {

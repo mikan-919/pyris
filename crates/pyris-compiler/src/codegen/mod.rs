@@ -240,17 +240,27 @@ pub fn generate_esm(app: &AppIR) -> String {
     features.needs_query_obj_helper =
         has_dyn_fallback || fetch_buf.contains("__pyris_query_obj(");
     let req_emitted = features.needs_context && features.needs_request;
-    features.needs_query_helper =
-        fetch_buf.contains("__pyris_query(") || (req_emitted && features.req_query);
-    features.needs_queries_helper =
-        fetch_buf.contains("__pyris_queries(") || (req_emitted && features.req_queries);
-    features.needs_query_all_helper =
-        fetch_buf.contains("__pyris_query_all(") || (req_emitted && features.req_query);
-    features.needs_queries_all_helper =
-        fetch_buf.contains("__pyris_queries_all(") || (req_emitted && features.req_queries);
+    features.needs_hdr_dyn_helper = fetch_buf.contains("__pyris_hdr(");
+    features.needs_query_dyn_helper = fetch_buf.contains("__pyris_q_dyn(");
+    features.needs_queries_dyn_helper = fetch_buf.contains("__pyris_qs_dyn(");
+    features.needs_cookie_dyn_helper = fetch_buf.contains("__pyris_cookie_dyn(");
+    features.needs_query_helper = fetch_buf.contains("__pyris_query(")
+        || features.needs_query_dyn_helper
+        || (req_emitted && features.req_query);
+    features.needs_queries_helper = fetch_buf.contains("__pyris_queries(")
+        || features.needs_queries_dyn_helper
+        || (req_emitted && features.req_queries);
+    features.needs_query_all_helper = fetch_buf.contains("__pyris_query_all(")
+        || features.needs_query_dyn_helper
+        || (req_emitted && features.req_query);
+    features.needs_queries_all_helper = fetch_buf.contains("__pyris_queries_all(")
+        || features.needs_queries_dyn_helper
+        || (req_emitted && features.req_queries);
     features.needs_parse_body_helper = fetch_buf.contains("__pyris_parse_body(");
-    features.needs_cookie_helper = fetch_buf.contains("__pyris_get_cookie(");
-    features.needs_cookie_obj_helper = fetch_buf.contains("__pyris_cookies_obj(");
+    features.needs_cookie_helper =
+        fetch_buf.contains("__pyris_get_cookie(") || features.needs_cookie_dyn_helper;
+    features.needs_cookie_obj_helper =
+        fetch_buf.contains("__pyris_cookies_obj(") || features.needs_cookie_dyn_helper;
     features.needs_signed_cookie_helper = fetch_buf.contains("__pyris_sign_cookie(")
         || fetch_buf.contains("__pyris_get_signed_cookie(")
         || fetch_buf.contains("__pyris_get_signed_cookies(");
