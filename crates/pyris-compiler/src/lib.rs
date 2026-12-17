@@ -5267,4 +5267,55 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round103_zero_context_nested_ctx_rewriting_in_if_loops_and_try() {
+        let src = r#"
+import { Hono } from "hono";
+
+const app = new Hono();
+
+app.get("/inspect/:id", (c) => {
+  const meta: Record<string, unknown> = { id: c.req.param("id") };
+  if (c.req.query("debug") === "1") {
+    meta.debug = true;
+    meta.ua = c.req.header("user-agent") ?? "none";
+  } else {
+    meta.debug = false;
+  }
+  return c.json(meta);
+});
+
+app.get("/batch", async (c) => {
+  const keys = ["a", "b", "c"];
+  const vals = [];
+  for (const k of keys) {
+    vals.push(await c.env.KV.get(k));
+  }
+  return c.json({ vals });
+});
+
+app.post("/ingest/:id", async (c) => {
+  let payload;
+  try {
+    payload = await c.req.json();
+  } catch {
+    payload = { fallback: c.req.param("id") };
+  }
+  return c.json({ payload });
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r103.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("__PyrisContext")
+                && out.code.contains("if (__pyris_query(__url, __queryStart, \"debug\") === \"1\")")
+                && out.code.contains("request.headers.get(\"user-agent\")")
+                && out.code.contains("await env.KV.get(k)")
+                && out.code.contains("payload = await request.json();"),
+            "expected Zero-Context nested c.* rewriting in if/else, loops, and try/catch:\n{}",
+            out.code
+        );
+    }
 }

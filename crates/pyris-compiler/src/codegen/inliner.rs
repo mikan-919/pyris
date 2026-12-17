@@ -2149,26 +2149,17 @@ pub(super) fn try_inline_dynamic_parts_full(
                             (&[], None)
                         };
                     let Some(branch_stmt) = er_tail_stmt else {
-                        let span = if_stmt.span;
-                        let stmt_src = wrapped.get(span.start as usize..span.end as usize)?;
-                        if js_has_free_ident(stmt_src, c_name)
-                            || js_has_free_ident(stmt_src, "return")
-                            || js_has_free_ident(stmt_src, "throw")
-                        {
-                            return None;
-                        }
+                        let lifted = lift_rewritten_non_returning_stmt(
+                            stmt,
+                            make_ctx!(),
+                            &wrapped,
+                            &mut has_user_call,
+                        )?;
                         if steps.is_empty() && !preamble_items.is_empty() {
                             for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
                                 steps.push(InlinedStep::Stmt(s));
                             }
                         }
-                        let trimmed = stmt_src.trim();
-                        let lifted = if trimmed.ends_with('}') || trimmed.ends_with(';') {
-                            trimmed.to_string()
-                        } else {
-                            format!("{trimmed};")
-                        };
-                        has_user_call = true;
                         steps.push(InlinedStep::Stmt(lifted));
                         continue;
                     };
@@ -2323,34 +2314,25 @@ pub(super) fn try_inline_dynamic_parts_full(
                         res: er_res,
                     }));
                 }
-                // Round 100 & 101: Lift pure JS loops & non-returning `switch` statements
-                // that do not reference `c`, `return`, or `throw`.
+                // Round 100, 101 & 103: Lift loops & non-returning `switch` statements,
+                // rewriting safe nested `c.*` expressions (e.g. `c.req.*`, `c.env.*`, `c.var.*`) via AST spans.
                 Statement::ForStatement(_)
                 | Statement::ForOfStatement(_)
                 | Statement::ForInStatement(_)
                 | Statement::WhileStatement(_)
                 | Statement::DoWhileStatement(_)
                 | Statement::SwitchStatement(_) => {
-                    let span = stmt.span();
-                    let stmt_src = wrapped.get(span.start as usize..span.end as usize)?;
-                    if js_has_free_ident(stmt_src, c_name)
-                        || js_has_free_ident(stmt_src, "return")
-                        || js_has_free_ident(stmt_src, "throw")
-                    {
-                        return None;
-                    }
+                    let lifted = lift_rewritten_non_returning_stmt(
+                        stmt,
+                        make_ctx!(),
+                        &wrapped,
+                        &mut has_user_call,
+                    )?;
                     if steps.is_empty() && !preamble_items.is_empty() {
                         for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
                             steps.push(InlinedStep::Stmt(s));
                         }
                     }
-                    let trimmed = stmt_src.trim();
-                    let lifted = if trimmed.ends_with('}') || trimmed.ends_with(';') {
-                        trimmed.to_string()
-                    } else {
-                        format!("{trimmed};")
-                    };
-                    has_user_call = true;
                     steps.push(InlinedStep::Stmt(lifted));
                 }
                 // Round 101 (v0.8.1): Non-terminal `try { ... } catch [(e)] { ... }`
@@ -2461,26 +2443,17 @@ pub(super) fn try_inline_dynamic_parts_full(
                             res: Box::new(catch_res),
                         });
                     } else {
-                        let span = ts.span;
-                        let stmt_src = wrapped.get(span.start as usize..span.end as usize)?;
-                        if js_has_free_ident(stmt_src, c_name)
-                            || js_has_free_ident(stmt_src, "return")
-                            || js_has_free_ident(stmt_src, "throw")
-                        {
-                            return None;
-                        }
+                        let lifted = lift_rewritten_non_returning_stmt(
+                            stmt,
+                            make_ctx!(),
+                            &wrapped,
+                            &mut has_user_call,
+                        )?;
                         if steps.is_empty() && !preamble_items.is_empty() {
                             for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
                                 steps.push(InlinedStep::Stmt(s));
                             }
                         }
-                        let trimmed = stmt_src.trim();
-                        let lifted = if trimmed.ends_with('}') || trimmed.ends_with(';') {
-                            trimmed.to_string()
-                        } else {
-                            format!("{trimmed};")
-                        };
-                        has_user_call = true;
                         steps.push(InlinedStep::Stmt(lifted));
                     }
                 }
@@ -3084,24 +3057,190 @@ fn lift_simple_block_stmt(
         | Statement::ForInStatement(_)
         | Statement::WhileStatement(_)
         | Statement::DoWhileStatement(_)
-        | Statement::SwitchStatement(_) => {
-            let span = stmt.span();
-            let stmt_src = wrapped.get(span.start as usize..span.end as usize)?;
-            if js_has_free_ident(stmt_src, c_name)
-                || js_has_free_ident(stmt_src, "return")
-                || js_has_free_ident(stmt_src, "throw")
-            {
-                return None;
-            }
-            *has_user_call = true;
-            let trimmed = stmt_src.trim();
-            if trimmed.ends_with('}') || trimmed.ends_with(';') {
-                Some(trimmed.to_string())
-            } else {
-                Some(format!("{trimmed};"))
-            }
+        | Statement::SwitchStatement(_)
+        | Statement::TryStatement(_) => {
+            lift_rewritten_non_returning_stmt(stmt, ctx, wrapped, has_user_call)
         }
         _ => None,
+    }
+}
+
+/// Round 103 (v0.8.3): Recursively collect safe `c.*` span replacements inside a non-returning
+/// statement (`if/else`, `for`, `for..of`, `for..in`, `while`, `do..while`, `switch`, `try/catch`).
+/// Rejects `return`, `throw`, `c`-shadowing bindings, and unsupported `c.*` mutations.
+fn collect_stmt_ctx_replacements(
+    stmt: &oxc_ast::ast::Statement<'_>,
+    ctx: InlineCtx<'_>,
+    out: &mut Vec<(usize, usize, String)>,
+    has_user_call: &mut bool,
+) -> bool {
+    use oxc_ast::ast::{
+        AssignmentTarget, BindingPattern, Expression, ForStatementInit, ForStatementLeft,
+        Statement, VariableDeclarationKind,
+    };
+    let check_var_decl =
+        |vd: &oxc_ast::ast::VariableDeclaration<'_>,
+         out: &mut Vec<(usize, usize, String)>,
+         has_user_call: &mut bool|
+         -> bool {
+            if !matches!(
+                vd.kind,
+                VariableDeclarationKind::Const | VariableDeclarationKind::Let
+            ) {
+                return false;
+            }
+            for decl in &vd.declarations {
+                if !is_safe_binding_pattern(&decl.id, ctx.c_name) {
+                    return false;
+                }
+                if let Some(init) = &decl.init {
+                    if !collect_ctx_replacements(init, ctx, out, has_user_call) {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+    let check_for_left =
+        |left: &ForStatementLeft<'_>,
+         out: &mut Vec<(usize, usize, String)>,
+         has_user_call: &mut bool|
+         -> bool {
+            match left {
+                ForStatementLeft::VariableDeclaration(vd) => check_var_decl(vd, out, has_user_call),
+                other => match other.as_assignment_target() {
+                    Some(AssignmentTarget::AssignmentTargetIdentifier(id)) => {
+                        id.name.as_str() != ctx.c_name
+                    }
+                    Some(AssignmentTarget::StaticMemberExpression(m)) => {
+                        !matches!(&m.object, Expression::Identifier(id) if id.name.as_str() == ctx.c_name)
+                            && collect_ctx_replacements(&m.object, ctx, out, has_user_call)
+                    }
+                    Some(AssignmentTarget::ComputedMemberExpression(m)) => {
+                        !matches!(&m.object, Expression::Identifier(id) if id.name.as_str() == ctx.c_name)
+                            && collect_ctx_replacements(&m.object, ctx, out, has_user_call)
+                            && collect_ctx_replacements(&m.expression, ctx, out, has_user_call)
+                    }
+                    _ => false,
+                },
+            }
+        };
+    match stmt {
+        Statement::BlockStatement(blk) => blk
+            .body
+            .iter()
+            .all(|s| collect_stmt_ctx_replacements(s, ctx, out, has_user_call)),
+        Statement::EmptyStatement(_)
+        | Statement::BreakStatement(_)
+        | Statement::ContinueStatement(_) => true,
+        Statement::VariableDeclaration(vd) => check_var_decl(vd, out, has_user_call),
+        Statement::ExpressionStatement(es) => {
+            collect_ctx_replacements(&es.expression, ctx, out, has_user_call)
+        }
+        Statement::IfStatement(i) => {
+            collect_ctx_replacements(&i.test, ctx, out, has_user_call)
+                && collect_stmt_ctx_replacements(&i.consequent, ctx, out, has_user_call)
+                && i.alternate
+                    .as_ref()
+                    .is_none_or(|alt| collect_stmt_ctx_replacements(alt, ctx, out, has_user_call))
+        }
+        Statement::ForStatement(f) => {
+            let init_ok = match &f.init {
+                None => true,
+                Some(ForStatementInit::VariableDeclaration(vd)) => {
+                    check_var_decl(vd, out, has_user_call)
+                }
+                Some(other) => other
+                    .as_expression()
+                    .is_some_and(|e| collect_ctx_replacements(e, ctx, out, has_user_call)),
+            };
+            init_ok
+                && f.test
+                    .as_ref()
+                    .is_none_or(|e| collect_ctx_replacements(e, ctx, out, has_user_call))
+                && f.update
+                    .as_ref()
+                    .is_none_or(|e| collect_ctx_replacements(e, ctx, out, has_user_call))
+                && collect_stmt_ctx_replacements(&f.body, ctx, out, has_user_call)
+        }
+        Statement::ForOfStatement(f) => {
+            check_for_left(&f.left, out, has_user_call)
+                && collect_ctx_replacements(&f.right, ctx, out, has_user_call)
+                && collect_stmt_ctx_replacements(&f.body, ctx, out, has_user_call)
+        }
+        Statement::ForInStatement(f) => {
+            check_for_left(&f.left, out, has_user_call)
+                && collect_ctx_replacements(&f.right, ctx, out, has_user_call)
+                && collect_stmt_ctx_replacements(&f.body, ctx, out, has_user_call)
+        }
+        Statement::WhileStatement(w) => {
+            collect_ctx_replacements(&w.test, ctx, out, has_user_call)
+                && collect_stmt_ctx_replacements(&w.body, ctx, out, has_user_call)
+        }
+        Statement::DoWhileStatement(d) => {
+            collect_stmt_ctx_replacements(&d.body, ctx, out, has_user_call)
+                && collect_ctx_replacements(&d.test, ctx, out, has_user_call)
+        }
+        Statement::SwitchStatement(sw) => {
+            collect_ctx_replacements(&sw.discriminant, ctx, out, has_user_call)
+                && sw.cases.iter().all(|case| {
+                    case.test
+                        .as_ref()
+                        .is_none_or(|t| collect_ctx_replacements(t, ctx, out, has_user_call))
+                        && case
+                            .consequent
+                            .iter()
+                            .all(|s| collect_stmt_ctx_replacements(s, ctx, out, has_user_call))
+                })
+        }
+        Statement::TryStatement(ts) => {
+            ts.block
+                .body
+                .iter()
+                .all(|s| collect_stmt_ctx_replacements(s, ctx, out, has_user_call))
+                && ts.handler.as_ref().is_none_or(|h| {
+                    let param_ok = match &h.param {
+                        None => true,
+                        Some(cp) => matches!(
+                            &cp.pattern,
+                            BindingPattern::BindingIdentifier(id) if id.name.as_str() != ctx.c_name
+                        ),
+                    };
+                    param_ok
+                        && h.body
+                            .body
+                            .iter()
+                            .all(|s| collect_stmt_ctx_replacements(s, ctx, out, has_user_call))
+                })
+                && ts.finalizer.as_ref().is_none_or(|fin| {
+                    fin.body
+                        .iter()
+                        .all(|s| collect_stmt_ctx_replacements(s, ctx, out, has_user_call))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Round 103 (v0.8.3): Lift a non-returning statement into JS, rewriting nested `c.*` expressions.
+fn lift_rewritten_non_returning_stmt(
+    stmt: &oxc_ast::ast::Statement<'_>,
+    ctx: InlineCtx<'_>,
+    wrapped: &str,
+    has_user_call: &mut bool,
+) -> Option<String> {
+    use oxc_span::GetSpan;
+    let mut reps = Vec::new();
+    if !collect_stmt_ctx_replacements(stmt, ctx, &mut reps, has_user_call) {
+        return None;
+    }
+    let rewritten = inline_fast_decode_calls(&apply_span_replacements(wrapped, stmt.span(), reps)?);
+    *has_user_call = true;
+    let trimmed = rewritten.trim();
+    if trimmed.ends_with('}') || trimmed.ends_with(';') {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("{trimmed};"))
     }
 }
 
