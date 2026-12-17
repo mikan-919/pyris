@@ -5147,4 +5147,67 @@ export default app;
             out_fb.code
         );
     }
+
+    #[test]
+    fn round101_zero_context_try_guard_switch_and_multi_stmt_if() {
+        let src = r#"
+import { Hono } from "hono";
+
+const app = new Hono();
+
+app.post("/users", async (c) => {
+  let body;
+  try {
+    body = await c.req.json();
+  } catch (err) {
+    const reason = String(err);
+    return c.json({ error: "invalid json", reason }, 400);
+  }
+  if (!body || !body.name) {
+    const field = "name";
+    return c.json({ error: "missing " + field }, 422);
+  }
+  return c.json({ created: body.name }, 201);
+});
+
+app.get("/plan/:tier", (c) => {
+  const tier = c.req.param("tier");
+  let price = 0;
+  switch (tier) {
+    case "pro":
+      price = 20;
+      break;
+    case "team":
+      price = 50;
+      break;
+    default:
+      price = 5;
+  }
+  return c.json({ tier, price });
+});
+
+app.get("/safe-json", (c) => {
+  const raw = c.req.query("v") ?? "";
+  let parsed = null;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    parsed = { fallback: true };
+  }
+  return c.json({ parsed });
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r101.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("__PyrisContext")
+                && out.code.contains("try { body = await request.json(); } catch (err) { const reason = String(err);")
+                && out.code.contains("if (!body || !body.name) { const field = \"name\";")
+                && out.code.contains("switch (tier)")
+                && out.code.contains("parsed = JSON.parse(raw);"),
+            "expected Zero-Context guard try/catch, non-terminal switch, and multi-stmt early-return if:\n{}",
+            out.code
+        );
+    }
 }

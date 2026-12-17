@@ -543,7 +543,9 @@ pub(super) fn contains_throw(res: &InlineResponse) -> bool {
     matches!(res.kind, InlineKind::Throw)
         || res.steps.iter().any(|s| match s {
             InlinedStep::EarlyReturn(er) => contains_throw(&er.res),
-            InlinedStep::TryReturn { res, .. } => contains_throw(res),
+            InlinedStep::TryReturn { res, .. } | InlinedStep::TryCatchReturn { res, .. } => {
+                contains_throw(res)
+            }
             InlinedStep::Stmt(_) => false,
         })
 }
@@ -551,6 +553,7 @@ pub(super) fn contains_throw(res: &InlineResponse) -> bool {
 #[derive(Debug, Clone)]
 pub(super) struct EarlyReturn {
     pub(super) cond: String,
+    pub(super) stmts: Vec<String>,
     pub(super) res: InlineResponse,
 }
 
@@ -562,6 +565,12 @@ pub(super) enum InlinedStep {
         stmts: Vec<String>,
         res: Box<InlineResponse>,
         catch_var: Option<String>,
+    },
+    TryCatchReturn {
+        stmts: Vec<String>,
+        catch_var: Option<String>,
+        catch_stmts: Vec<String>,
+        res: Box<InlineResponse>,
     },
 }
 
@@ -2114,18 +2123,32 @@ pub(super) fn try_inline_dynamic_parts_full(
                         steps.push(InlinedStep::Stmt(format!("{expr_js};")));
                     }
                 }
-                // Optimization 43 + Round 20 + Round 100: Early-return `if (<safe_cond>) return/throw ...`
+                // Optimization 43 + Round 20 + Round 100 + Round 101:
+                // Early-return `if (<safe_cond>) { [stmts...] return/throw ... }`
                 // OR non-returning `if (...) { ... } [else ...]` without `c`/`return`/`throw`.
                 Statement::IfStatement(if_stmt) => {
-                    let is_early_return_shape = if_stmt.alternate.is_none()
-                        && matches!(
+                    let (er_prefix_stmts, er_tail_stmt): (&[Statement<'_>], Option<&Statement<'_>>) =
+                        if if_stmt.alternate.is_none() {
                             match &if_stmt.consequent {
-                                Statement::BlockStatement(blk) if blk.body.len() == 1 => &blk.body[0],
-                                other => other,
-                            },
-                            Statement::ReturnStatement(_) | Statement::ThrowStatement(_)
-                        );
-                    if !is_early_return_shape {
+                                Statement::BlockStatement(blk) if !blk.body.is_empty() => {
+                                    let last = blk.body.last().unwrap();
+                                    if matches!(
+                                        last,
+                                        Statement::ReturnStatement(_) | Statement::ThrowStatement(_)
+                                    ) {
+                                        (&blk.body[..blk.body.len() - 1], Some(last))
+                                    } else {
+                                        (&[], None)
+                                    }
+                                }
+                                s @ (Statement::ReturnStatement(_)
+                                | Statement::ThrowStatement(_)) => (&[], Some(s)),
+                                _ => (&[], None),
+                            }
+                        } else {
+                            (&[], None)
+                        };
+                    let Some(branch_stmt) = er_tail_stmt else {
                         let span = if_stmt.span;
                         let stmt_src = wrapped.get(span.start as usize..span.end as usize)?;
                         if js_has_free_ident(stmt_src, c_name)
@@ -2148,10 +2171,6 @@ pub(super) fn try_inline_dynamic_parts_full(
                         has_user_call = true;
                         steps.push(InlinedStep::Stmt(lifted));
                         continue;
-                    }
-                    let branch_stmt = match &if_stmt.consequent {
-                        Statement::BlockStatement(blk) if blk.body.len() == 1 => &blk.body[0],
-                        other => other,
                     };
                     let mut cond_reps = Vec::new();
                     if !collect_ctx_replacements(
@@ -2167,6 +2186,16 @@ pub(super) fn try_inline_dynamic_parts_full(
                         if_stmt.test.span(),
                         cond_reps,
                     )?);
+                    let mut er_stmts: Vec<String> = Vec::with_capacity(er_prefix_stmts.len());
+                    for ps in er_prefix_stmts {
+                        er_stmts.push(lift_simple_block_stmt(
+                            ps,
+                            make_ctx!(),
+                            &wrapped,
+                            c_name,
+                            &mut has_user_call,
+                        )?);
+                    }
                     let er_res = match branch_stmt {
                         Statement::ReturnStatement(rs) => {
                             let er_expr = rs.argument.as_ref()?;
@@ -2231,7 +2260,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                     // immediately followed by `if (!x) return/throw ...` or `if (x !== "lit") return/throw ...`
                     // and the early-return body does not reference `x`, `null` vs `undefined` is unobservable.
                     if let Some(g_ident) = guarded_header_ident {
-                        if !er_res.body_expr.contains(&g_ident) {
+                        if er_stmts.is_empty() && !er_res.body_expr.contains(&g_ident) {
                             let strip_hdr_undef = |expr: &str| -> Option<String> {
                                 let inner = expr
                                     .trim()
@@ -2275,16 +2304,18 @@ pub(super) fn try_inline_dynamic_parts_full(
                     }
                     steps.push(InlinedStep::EarlyReturn(EarlyReturn {
                         cond: cond_js,
+                        stmts: er_stmts,
                         res: er_res,
                     }));
                 }
-                // Round 100 (v0.8.0): Lift pure JS loops (`for`, `for..of`, `for..in`, `while`, `do..while`)
+                // Round 100 & 101: Lift pure JS loops & non-returning `switch` statements
                 // that do not reference `c`, `return`, or `throw`.
                 Statement::ForStatement(_)
                 | Statement::ForOfStatement(_)
                 | Statement::ForInStatement(_)
                 | Statement::WhileStatement(_)
-                | Statement::DoWhileStatement(_) => {
+                | Statement::DoWhileStatement(_)
+                | Statement::SwitchStatement(_) => {
                     let span = stmt.span();
                     let stmt_src = wrapped.get(span.start as usize..span.end as usize)?;
                     if js_has_free_ident(stmt_src, c_name)
@@ -2306,6 +2337,122 @@ pub(super) fn try_inline_dynamic_parts_full(
                     };
                     has_user_call = true;
                     steps.push(InlinedStep::Stmt(lifted));
+                }
+                // Round 101 (v0.8.1): Non-terminal `try { ... } catch [(e)] { ... }`
+                // Form B: Guard `try { ... } catch [(e)] { [stmts...] return/throw ...; }` (rewrites `c.req.*` in `try`)
+                // Form A: Pure non-returning `try { ... } catch { ... } [finally { ... }]` without `c`/`return`/`throw`
+                Statement::TryStatement(ts) => {
+                    let is_guard_catch = ts.finalizer.is_none()
+                        && ts.handler.as_ref().is_some_and(|h| {
+                            matches!(
+                                h.body.body.last(),
+                                Some(
+                                    Statement::ReturnStatement(_)
+                                        | Statement::ThrowStatement(_)
+                                )
+                            )
+                        });
+                    if is_guard_catch {
+                        let handler = ts.handler.as_ref()?;
+                        let catch_var: Option<String> = match &handler.param {
+                            None => None,
+                            Some(cp) => match &cp.pattern {
+                                BindingPattern::BindingIdentifier(id)
+                                    if id.name.as_str() != c_name =>
+                                {
+                                    Some(id.name.to_string())
+                                }
+                                _ => return None,
+                            },
+                        };
+                        let mut try_stmts: Vec<String> = Vec::with_capacity(ts.block.body.len());
+                        for tstmt in &ts.block.body {
+                            try_stmts.push(lift_simple_block_stmt(
+                                tstmt,
+                                make_ctx!(),
+                                &wrapped,
+                                c_name,
+                                &mut has_user_call,
+                            )?);
+                        }
+                        let mut catch_stmts: Vec<String> =
+                            Vec::with_capacity(handler.body.body.len().saturating_sub(1));
+                        for cstmt in &handler.body.body[..handler.body.body.len() - 1] {
+                            catch_stmts.push(lift_simple_block_stmt(
+                                cstmt,
+                                make_ctx!(),
+                                &wrapped,
+                                c_name,
+                                &mut has_user_call,
+                            )?);
+                        }
+                        let catch_res = match handler.body.body.last()? {
+                            Statement::ReturnStatement(rs) => {
+                                let er_expr = rs.argument.as_ref()?;
+                                let mut r = parse_inline_return_expr(
+                                    er_expr,
+                                    make_ctx!(),
+                                    &wrapped,
+                                    pre_status,
+                                    extra_headers.clone(),
+                                    Vec::new(),
+                                    &mut has_user_call,
+                                    jsx_ctx,
+                                    renderer_mw,
+                                    false,
+                                )?;
+                                if matches!(r.kind, InlineKind::RedirectDynamic) {
+                                    return None;
+                                }
+                                r.dyn_headers = dyn_headers.clone();
+                                r
+                            }
+                            Statement::ThrowStatement(ts_err) => parse_throw_stmt(
+                                &ts_err.argument,
+                                make_ctx!(),
+                                &wrapped,
+                                &mut has_user_call,
+                                extra_headers.is_empty()
+                                    && dyn_headers.is_empty()
+                                    && pre_status.is_none(),
+                            )?,
+                            _ => return None,
+                        };
+                        if steps.is_empty() && !preamble_items.is_empty() {
+                            for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
+                                steps.push(InlinedStep::Stmt(s));
+                            }
+                        }
+                        has_user_call = true;
+                        steps.push(InlinedStep::TryCatchReturn {
+                            stmts: try_stmts,
+                            catch_var,
+                            catch_stmts,
+                            res: Box::new(catch_res),
+                        });
+                    } else {
+                        let span = ts.span;
+                        let stmt_src = wrapped.get(span.start as usize..span.end as usize)?;
+                        if js_has_free_ident(stmt_src, c_name)
+                            || js_has_free_ident(stmt_src, "return")
+                            || js_has_free_ident(stmt_src, "throw")
+                        {
+                            return None;
+                        }
+                        if steps.is_empty() && !preamble_items.is_empty() {
+                            for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
+                                steps.push(InlinedStep::Stmt(s));
+                            }
+                        }
+                        let trimmed = stmt_src.trim();
+                        let lifted = if trimmed.ends_with('}') || trimmed.ends_with(';') {
+                            trimmed.to_string()
+                        } else {
+                            format!("{trimmed};")
+                        };
+                        has_user_call = true;
+                        steps.push(InlinedStep::Stmt(lifted));
+                    }
                 }
                 _ => return None,
             }
@@ -2392,6 +2539,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                     }
                     steps.push(InlinedStep::EarlyReturn(EarlyReturn {
                         cond: cond_js,
+                        stmts: Vec::new(),
                         res: er_res,
                     }));
                     let alt = cur_if.alternate.as_ref()?;
@@ -2546,6 +2694,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                     let cond_js = std::mem::take(&mut pending_tests).join(" || ");
                     steps.push(InlinedStep::EarlyReturn(EarlyReturn {
                         cond: cond_js,
+                        stmts: Vec::new(),
                         res: er_res,
                     }));
                 }
@@ -2727,12 +2876,16 @@ pub(super) fn try_inline_dynamic_parts_full(
     };
     let er_has_user = steps.iter().any(|s| match s {
         InlinedStep::EarlyReturn(e) => e.res.has_user_call,
-        InlinedStep::TryReturn { res, .. } => res.has_user_call,
+        InlinedStep::TryReturn { res, .. } | InlinedStep::TryCatchReturn { res, .. } => {
+            res.has_user_call
+        }
         InlinedStep::Stmt(_) => false,
     });
     let er_is_async = steps.iter().any(|s| match s {
         InlinedStep::EarlyReturn(e) => e.res.is_async,
-        InlinedStep::TryReturn { res, .. } => res.is_async,
+        InlinedStep::TryReturn { res, .. } | InlinedStep::TryCatchReturn { res, .. } => {
+            res.is_async
+        }
         InlinedStep::Stmt(_) => false,
     });
     res.steps = steps;
@@ -2752,6 +2905,90 @@ pub(super) fn try_inline_dynamic_parts_full(
         optimize_inlined_body(&mut res.body_expr, &mut res.preamble);
     }
     Some(res)
+}
+
+/// Round 101 (v0.8.1): Lift a single non-returning statement inside a guard `if` block
+/// or `try`/`catch` block, rewriting safe `c.*` expressions via `collect_ctx_replacements`.
+fn lift_simple_block_stmt(
+    stmt: &oxc_ast::ast::Statement<'_>,
+    ctx: InlineCtx<'_>,
+    wrapped: &str,
+    c_name: &str,
+    has_user_call: &mut bool,
+) -> Option<String> {
+    use oxc_ast::ast::{Statement, VariableDeclarationKind};
+    use oxc_span::GetSpan;
+    match stmt {
+        Statement::VariableDeclaration(vd) => {
+            let kw = match vd.kind {
+                VariableDeclarationKind::Const => "const",
+                VariableDeclarationKind::Let => "let",
+                _ => return None,
+            };
+            let mut parts = Vec::with_capacity(vd.declarations.len());
+            for decl in &vd.declarations {
+                if !is_safe_binding_pattern(&decl.id, c_name) {
+                    return None;
+                }
+                let lhs_span = decl.id.span();
+                let lhs_src = wrapped.get(lhs_span.start as usize..lhs_span.end as usize)?;
+                if let Some(init_expr) = decl.init.as_ref() {
+                    let mut reps = Vec::new();
+                    if !collect_ctx_replacements(init_expr, ctx, &mut reps, has_user_call) {
+                        return None;
+                    }
+                    let init_js = inline_fast_decode_calls(&apply_span_replacements(
+                        wrapped,
+                        init_expr.span(),
+                        reps,
+                    )?);
+                    parts.push(format!("{kw} {lhs_src} = {init_js};"));
+                } else if kw == "let" {
+                    parts.push(format!("let {lhs_src};"));
+                } else {
+                    return None;
+                }
+            }
+            Some(parts.join(" "))
+        }
+        Statement::ExpressionStatement(es) => {
+            let mut reps = Vec::new();
+            if !collect_ctx_replacements(&es.expression, ctx, &mut reps, has_user_call) {
+                return None;
+            }
+            let expr_js = inline_fast_decode_calls(&apply_span_replacements(
+                wrapped,
+                es.expression.span(),
+                reps,
+            )?);
+            *has_user_call = true;
+            Some(format!("{expr_js};"))
+        }
+        Statement::IfStatement(_)
+        | Statement::ForStatement(_)
+        | Statement::ForOfStatement(_)
+        | Statement::ForInStatement(_)
+        | Statement::WhileStatement(_)
+        | Statement::DoWhileStatement(_)
+        | Statement::SwitchStatement(_) => {
+            let span = stmt.span();
+            let stmt_src = wrapped.get(span.start as usize..span.end as usize)?;
+            if js_has_free_ident(stmt_src, c_name)
+                || js_has_free_ident(stmt_src, "return")
+                || js_has_free_ident(stmt_src, "throw")
+            {
+                return None;
+            }
+            *has_user_call = true;
+            let trimmed = stmt_src.trim();
+            if trimmed.ends_with('}') || trimmed.ends_with(';') {
+                Some(trimmed.to_string())
+            } else {
+                Some(format!("{trimmed};"))
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Round 10: Inline top-level `__pyris_hmap(...)` calls into zero-closure `for` loops
@@ -3999,7 +4236,42 @@ fn collect_ctx_replacements(
                 _ => false,
             }
         }
-        // Any other complex expression (closures, assignments, etc.) bails out safely
+        Expression::AssignmentExpression(ae) => {
+            use oxc_ast::ast::AssignmentTarget;
+            let lhs_ok = match &ae.left {
+                AssignmentTarget::AssignmentTargetIdentifier(id) => id.name.as_str() != ctx.c_name,
+                AssignmentTarget::StaticMemberExpression(m) => {
+                    !matches!(&m.object, Expression::Identifier(id) if id.name.as_str() == ctx.c_name)
+                        && collect_ctx_replacements(&m.object, ctx, out, has_user_call)
+                }
+                AssignmentTarget::ComputedMemberExpression(m) => {
+                    !matches!(&m.object, Expression::Identifier(id) if id.name.as_str() == ctx.c_name)
+                        && collect_ctx_replacements(&m.object, ctx, out, has_user_call)
+                        && collect_ctx_replacements(&m.expression, ctx, out, has_user_call)
+                }
+                _ => false,
+            };
+            lhs_ok && collect_ctx_replacements(&ae.right, ctx, out, has_user_call)
+        }
+        Expression::UpdateExpression(ue) => {
+            use oxc_ast::ast::SimpleAssignmentTarget;
+            match &ue.argument {
+                SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
+                    id.name.as_str() != ctx.c_name
+                }
+                SimpleAssignmentTarget::StaticMemberExpression(m) => {
+                    !matches!(&m.object, Expression::Identifier(id) if id.name.as_str() == ctx.c_name)
+                        && collect_ctx_replacements(&m.object, ctx, out, has_user_call)
+                }
+                SimpleAssignmentTarget::ComputedMemberExpression(m) => {
+                    !matches!(&m.object, Expression::Identifier(id) if id.name.as_str() == ctx.c_name)
+                        && collect_ctx_replacements(&m.object, ctx, out, has_user_call)
+                        && collect_ctx_replacements(&m.expression, ctx, out, has_user_call)
+                }
+                _ => false,
+            }
+        }
+        // Any other complex expression (closures, etc.) bails out safely
         _ => false,
     }
 }

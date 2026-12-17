@@ -1167,6 +1167,10 @@ pub(super) fn analyze_runtime_features(
                         }
                         all_expr.push(' ');
                         all_expr.push_str(&er.cond);
+                        for s in &er.stmts {
+                            all_expr.push(' ');
+                            all_expr.push_str(s);
+                        }
                         all_expr.push(' ');
                         all_expr.push_str(&er.res.body_expr);
                     }
@@ -1182,6 +1186,33 @@ pub(super) fn analyze_runtime_features(
                             }
                         }
                         for s in stmts {
+                            all_expr.push(' ');
+                            all_expr.push_str(s);
+                        }
+                        all_expr.push(' ');
+                        all_expr.push_str(&res.body_expr);
+                    }
+                    InlinedStep::TryCatchReturn {
+                        stmts,
+                        catch_stmts,
+                        res,
+                        ..
+                    } => {
+                        if static_mws.is_empty()
+                            && res.status == 200
+                            && res.extra_headers.is_empty()
+                        {
+                            match res.kind {
+                                InlineKind::Json => needs_json_const = true,
+                                InlineKind::Html => needs_html_const = true,
+                                _ => {}
+                            }
+                        }
+                        for s in stmts {
+                            all_expr.push(' ');
+                            all_expr.push_str(s);
+                        }
+                        for s in catch_stmts {
                             all_expr.push(' ');
                             all_expr.push_str(s);
                         }
