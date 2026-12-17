@@ -579,6 +579,7 @@ pub(super) struct InlineResponse {
     pub(super) kind: InlineKind,
     pub(super) body_expr: String,
     pub(super) status: u16,
+    pub(super) status_expr: Option<String>,
     pub(super) extra_headers: Vec<(String, String)>,
     pub(super) dyn_headers: Vec<(String, String, bool)>,
     pub(super) preamble: Vec<String>,
@@ -658,30 +659,101 @@ fn is_safe_binding_pattern(pat: &oxc_ast::ast::BindingPattern<'_>, c_name: &str)
     }
 }
 
-fn parse_static_headers_arg(arg: &oxc_ast::ast::Argument<'_>) -> Option<Vec<(String, String)>> {
+fn parse_headers_object_expr(
+    obj: &oxc_ast::ast::ObjectExpression<'_>,
+    ctx: InlineCtx<'_>,
+    wrapped: &str,
+    has_user_call: &mut bool,
+) -> Option<(Vec<(String, String)>, Vec<(String, String, bool)>)> {
     use oxc_ast::ast::{Expression, ObjectPropertyKind, PropertyKey};
-    let Expression::ObjectExpression(obj) = arg.as_expression()? else {
-        return None;
-    };
-    let mut out = Vec::with_capacity(obj.properties.len());
+    let mut static_hdrs = Vec::new();
+    let mut dyn_hdrs = Vec::new();
     for prop in &obj.properties {
         let ObjectPropertyKind::ObjectProperty(p) = prop else {
             return None;
         };
-        if p.shorthand {
-            return None;
-        }
         let key = match &p.key {
             PropertyKey::StaticIdentifier(id) => id.name.as_str(),
-            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => s.value.as_str()?,
+            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                s.value.as_str()?
+            }
             _ => return None,
         };
-        let Expression::StringLiteral(v) = &p.value else {
+        let low = key.to_ascii_lowercase();
+        if let Expression::StringLiteral(v) = &p.value {
+            static_hdrs.push((low, v.value.as_str()?.to_string()));
+        } else {
+            let mut reps = Vec::new();
+            if !collect_ctx_replacements(&p.value, ctx, &mut reps, has_user_call) {
+                return None;
+            }
+            let val_js = inline_fast_decode_calls(&apply_span_replacements(
+                wrapped,
+                p.value.span(),
+                reps,
+            )?);
+            dyn_hdrs.push((low, val_js, false));
+        }
+    }
+    Some((static_hdrs, dyn_hdrs))
+}
+
+fn parse_response_init_expr(
+    obj: &oxc_ast::ast::ObjectExpression<'_>,
+    ctx: InlineCtx<'_>,
+    wrapped: &str,
+    has_user_call: &mut bool,
+) -> Option<(u16, Option<String>, Vec<(String, String)>, Vec<(String, String, bool)>)> {
+    use oxc_ast::ast::{Expression, ObjectPropertyKind, PropertyKey};
+    let mut status = 200u16;
+    let mut status_expr: Option<String> = None;
+    let mut static_hdrs = Vec::new();
+    let mut dyn_hdrs = Vec::new();
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = prop else {
             return None;
         };
-        out.push((key.to_ascii_lowercase(), v.value.as_str()?.to_string()));
+        let key = match &p.key {
+            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                s.value.as_str()?
+            }
+            _ => return None,
+        };
+        match key {
+            "status" => {
+                if let Expression::NumericLiteral(n) = &p.value {
+                    let v = n.value;
+                    if v.fract() == 0.0 && (100.0..=599.0).contains(&v) {
+                        status = v as u16;
+                        status_expr = None;
+                    } else {
+                        return None;
+                    }
+                } else {
+                    let mut reps = Vec::new();
+                    if !collect_ctx_replacements(&p.value, ctx, &mut reps, has_user_call) {
+                        return None;
+                    }
+                    status_expr = Some(inline_fast_decode_calls(&apply_span_replacements(
+                        wrapped,
+                        p.value.span(),
+                        reps,
+                    )?));
+                }
+            }
+            "headers" => {
+                let Expression::ObjectExpression(hobj) = &p.value else {
+                    return None;
+                };
+                let (sh, dh) = parse_headers_object_expr(hobj, ctx, wrapped, has_user_call)?;
+                static_hdrs.extend(sh);
+                dyn_hdrs.extend(dh);
+            }
+            _ => return None,
+        }
     }
-    Some(out)
+    Some((status, status_expr, static_hdrs, dyn_hdrs))
 }
 
 /// Optimization 11: Inline `%` fast check around `__pyris_decode(__sN)` so non-encoded
@@ -910,6 +982,7 @@ fn parse_http_exception_throw<'a>(
         kind: InlineKind::Text,
         body_expr,
         status,
+        status_expr: None,
         extra_headers: Vec::new(),
         dyn_headers: Vec::new(),
         preamble: Vec::new(),
@@ -946,6 +1019,7 @@ fn parse_throw_stmt<'a>(
         kind: InlineKind::Throw,
         body_expr,
         status: 500,
+        status_expr: None,
         extra_headers: Vec::new(),
         dyn_headers: Vec::new(),
         preamble: Vec::new(),
@@ -1007,6 +1081,7 @@ fn parse_inline_return_expr<'a>(
                 kind: InlineKind::Body,
                 body_expr,
                 status,
+                status_expr: None,
                 extra_headers,
                 dyn_headers: Vec::new(),
                 preamble: Vec::new(),
@@ -1078,6 +1153,7 @@ fn parse_inline_return_expr<'a>(
                     kind: InlineKind::Body,
                     body_expr,
                     status: pre_status.unwrap_or(200),
+                    status_expr: None,
                     extra_headers,
                     dyn_headers: Vec::new(),
                     preamble,
@@ -1129,6 +1205,7 @@ fn parse_inline_return_expr<'a>(
                 kind: InlineKind::RawResponse,
                 body_expr: format!("await {body_expr}"),
                 status: 200,
+                status_expr: None,
                 extra_headers: Vec::new(),
                 dyn_headers: Vec::new(),
                 preamble,
@@ -1191,6 +1268,7 @@ fn parse_inline_return_expr<'a>(
             kind: InlineKind::Json,
             body_expr: body,
             status,
+            status_expr: None,
             extra_headers,
             dyn_headers: Vec::new(),
             preamble: Vec::new(),
@@ -1219,6 +1297,7 @@ fn parse_inline_return_expr<'a>(
             kind: InlineKind::Text,
             body_expr: "\"404 Not Found\"".to_string(),
             status: 404,
+            status_expr: None,
             extra_headers,
             dyn_headers: Vec::new(),
             preamble,
@@ -1237,6 +1316,8 @@ fn parse_inline_return_expr<'a>(
     }
     let is_fused_render =
         method_name == "render" && renderer_mw.is_some() && call.arguments.len() <= 2;
+    let mut status_expr: Option<String> = None;
+    let mut arg_dyn_headers: Vec<(String, String, bool)> = Vec::new();
     let status = if method_name == "render" {
         if !is_fused_render {
             return None;
@@ -1249,7 +1330,12 @@ fn parse_inline_return_expr<'a>(
                 Some(Expression::ObjectExpression(_))
             )
         {
-            let (st, hdrs) = parse_static_response_init(&call.arguments[1])?;
+            let Expression::ObjectExpression(init_obj) = call.arguments[1].as_expression()? else {
+                unreachable!()
+            };
+            let (st, st_expr, hdrs, dhdrs) =
+                parse_response_init_expr(init_obj, ctx, wrapped, has_user_call)?;
+            status_expr = st_expr;
             for (hk, hv) in hdrs {
                 let low = hk.to_ascii_lowercase();
                 if low != "set-cookie" {
@@ -1257,18 +1343,35 @@ fn parse_inline_return_expr<'a>(
                 }
                 extra_headers.push((low, hv));
             }
+            arg_dyn_headers.extend(dhdrs);
+            st
+        } else if let Some(st) = parse_static_status_arg(&call.arguments[1]) {
             st
         } else {
-            parse_static_status_arg(&call.arguments[1])?
+            // Round 105 (v0.8.5): Dynamic status expression in c.json/text/html/body/redirect
+            let st_arg = call.arguments[1].as_expression()?;
+            let mut st_reps = Vec::new();
+            if !collect_ctx_replacements(st_arg, ctx, &mut st_reps, has_user_call) {
+                return None;
+            }
+            status_expr = Some(inline_fast_decode_calls(&apply_span_replacements(
+                wrapped,
+                st_arg.span(),
+                st_reps,
+            )?));
+            200
         }
     } else if method_name == "redirect" {
         302
     } else {
         pre_status.unwrap_or(200)
     };
-    // Optimization 22: Support 3rd-argument static headers object `c.json(body, 202, { "x-k": "v" })`
+    // Optimization 22 + Round 105: Support 3rd-argument static & dynamic headers object
     if !is_fused_render && call.arguments.len() == 3 {
-        let arg_hdrs = parse_static_headers_arg(&call.arguments[2])?;
+        let Expression::ObjectExpression(hobj) = call.arguments[2].as_expression()? else {
+            return None;
+        };
+        let (arg_hdrs, arg_dhdrs) = parse_headers_object_expr(hobj, ctx, wrapped, has_user_call)?;
         for (hk, hv) in arg_hdrs {
             let low = hk.to_ascii_lowercase();
             if low != "set-cookie" {
@@ -1276,17 +1379,19 @@ fn parse_inline_return_expr<'a>(
             }
             extra_headers.push((low, hv));
         }
+        arg_dyn_headers.extend(arg_dhdrs);
     }
     let arg_expr = call.arguments[0].as_expression()?;
 
     if method_name == "redirect" {
-        if preamble_items.is_empty() {
+        if preamble_items.is_empty() && status_expr.is_none() {
             if let Expression::StringLiteral(s) = arg_expr {
                 let loc = s.value.as_str()?.to_string();
                 return Some(InlineResponse {
                     kind: InlineKind::RedirectStatic(loc),
                     body_expr: "null".to_string(),
                     status,
+                    status_expr: None,
                     extra_headers,
                     dyn_headers: Vec::new(),
                     preamble: Vec::new(),
@@ -1318,6 +1423,7 @@ fn parse_inline_return_expr<'a>(
             kind: InlineKind::RedirectDynamic,
             body_expr: rewritten,
             status,
+            status_expr,
             extra_headers: Vec::new(),
             dyn_headers: Vec::new(),
             preamble,
@@ -1369,8 +1475,9 @@ fn parse_inline_return_expr<'a>(
             kind,
             body_expr: inline_fast_decode_calls(&rewritten),
             status,
+            status_expr,
             extra_headers,
-            dyn_headers: Vec::new(),
+            dyn_headers: arg_dyn_headers,
             preamble,
             steps: Vec::new(),
             has_user_call: *has_user_call,
@@ -1400,8 +1507,9 @@ fn parse_inline_return_expr<'a>(
                 kind,
                 body_expr: body,
                 status,
+                status_expr,
                 extra_headers,
-                dyn_headers: Vec::new(),
+                dyn_headers: arg_dyn_headers,
                 preamble,
                 steps: Vec::new(),
                 has_user_call: *has_user_call,
@@ -1469,8 +1577,9 @@ fn parse_inline_return_expr<'a>(
                     kind,
                     body_expr: inline_fast_decode_calls(&fused.js_expr),
                     status,
+                    status_expr,
                     extra_headers,
-                    dyn_headers: Vec::new(),
+                    dyn_headers: arg_dyn_headers,
                     preamble,
                     steps: Vec::new(),
                     has_user_call: user_call,
@@ -1484,8 +1593,9 @@ fn parse_inline_return_expr<'a>(
                     kind,
                     body_expr: inline_fast_decode_calls(&compiled.js_expr),
                     status,
+                    status_expr,
                     extra_headers,
-                    dyn_headers: Vec::new(),
+                    dyn_headers: arg_dyn_headers,
                     preamble,
                     steps: Vec::new(),
                     has_user_call: user_call,
@@ -1504,8 +1614,9 @@ fn parse_inline_return_expr<'a>(
                     kind,
                     body_expr: inline_fast_decode_calls(&rewritten),
                     status,
+                    status_expr,
                     extra_headers,
-                    dyn_headers: Vec::new(),
+                    dyn_headers: arg_dyn_headers,
                     preamble,
                     steps: Vec::new(),
                     has_user_call: *has_user_call,
@@ -1575,6 +1686,7 @@ pub(super) fn try_inline_dynamic_parts_full(
             kind: InlineKind::RawResponse,
             body_expr: format!("({rest})(request, env, executionCtx)"),
             status: 200,
+            status_expr: None,
             extra_headers: Vec::new(),
             dyn_headers: Vec::new(),
             preamble: Vec::new(),
@@ -1594,6 +1706,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                             "({handler_src})(new Request(__url.slice(0, __pathStart) + (pathname.length === {strip_len} ? (__q === -1 ? \"/\" : \"/\" + __url.slice(__q)) : __url.slice(__pathStart + {strip_len})), request), env, executionCtx)"
                         ),
                         status: 200,
+                        status_expr: None,
                         extra_headers: Vec::new(),
                         dyn_headers: Vec::new(),
                         preamble: Vec::new(),
@@ -2220,6 +2333,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                                             .iter()
                                             .any(|(ek, _)| ek.eq_ignore_ascii_case(dk))
                                 })
+                                .chain(std::mem::take(&mut r.dyn_headers))
                                 .collect();
                             r
                         }
@@ -2416,6 +2530,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                                                 .iter()
                                                 .any(|(ek, _)| ek.eq_ignore_ascii_case(dk))
                                     })
+                                    .chain(std::mem::take(&mut r.dyn_headers))
                                     .collect();
                                 r
                             }
@@ -2541,6 +2656,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                                             .iter()
                                             .any(|(ek, _)| ek.eq_ignore_ascii_case(dk))
                                 })
+                                .chain(std::mem::take(&mut r.dyn_headers))
                                 .collect();
                             r
                         }
@@ -2738,6 +2854,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                                             .iter()
                                             .any(|(ek, _)| ek.eq_ignore_ascii_case(dk))
                                 })
+                                .chain(std::mem::take(&mut r.dyn_headers))
                                 .collect();
                             r
                         }
@@ -2908,6 +3025,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 .any(|(ek, _)| ek.eq_ignore_ascii_case(dk))
                     })
                     .cloned()
+                    .chain(std::mem::take(&mut try_res.dyn_headers))
                     .collect();
                 if steps.is_empty() && !preamble_items.is_empty() {
                     for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
@@ -2985,6 +3103,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                     .iter()
                     .any(|(ek, _)| ek.eq_ignore_ascii_case(dk))
         })
+        .chain(std::mem::take(&mut res.dyn_headers))
         .collect();
     res.has_user_call = res.has_user_call || er_has_user;
     res.is_async = is_async || res.is_async || er_is_async;
@@ -3073,6 +3192,7 @@ fn collect_stmt_ctx_replacements(
     ctx: InlineCtx<'_>,
     out: &mut Vec<(usize, usize, String)>,
     has_user_call: &mut bool,
+    allow_return_throw: bool,
 ) -> bool {
     use oxc_ast::ast::{
         AssignmentTarget, BindingPattern, Expression, ForStatementInit, ForStatementLeft,
@@ -3129,20 +3249,27 @@ fn collect_stmt_ctx_replacements(
         Statement::BlockStatement(blk) => blk
             .body
             .iter()
-            .all(|s| collect_stmt_ctx_replacements(s, ctx, out, has_user_call)),
+            .all(|s| collect_stmt_ctx_replacements(s, ctx, out, has_user_call, allow_return_throw)),
         Statement::EmptyStatement(_)
         | Statement::BreakStatement(_)
         | Statement::ContinueStatement(_) => true,
+        Statement::ReturnStatement(rs) if allow_return_throw => rs
+            .argument
+            .as_ref()
+            .is_none_or(|e| collect_ctx_replacements(e, ctx, out, has_user_call)),
+        Statement::ThrowStatement(ts) if allow_return_throw => {
+            collect_ctx_replacements(&ts.argument, ctx, out, has_user_call)
+        }
         Statement::VariableDeclaration(vd) => check_var_decl(vd, out, has_user_call),
         Statement::ExpressionStatement(es) => {
             collect_ctx_replacements(&es.expression, ctx, out, has_user_call)
         }
         Statement::IfStatement(i) => {
             collect_ctx_replacements(&i.test, ctx, out, has_user_call)
-                && collect_stmt_ctx_replacements(&i.consequent, ctx, out, has_user_call)
+                && collect_stmt_ctx_replacements(&i.consequent, ctx, out, has_user_call, allow_return_throw)
                 && i.alternate
                     .as_ref()
-                    .is_none_or(|alt| collect_stmt_ctx_replacements(alt, ctx, out, has_user_call))
+                    .is_none_or(|alt| collect_stmt_ctx_replacements(alt, ctx, out, has_user_call, allow_return_throw))
         }
         Statement::ForStatement(f) => {
             let init_ok = match &f.init {
@@ -3161,24 +3288,24 @@ fn collect_stmt_ctx_replacements(
                 && f.update
                     .as_ref()
                     .is_none_or(|e| collect_ctx_replacements(e, ctx, out, has_user_call))
-                && collect_stmt_ctx_replacements(&f.body, ctx, out, has_user_call)
+                && collect_stmt_ctx_replacements(&f.body, ctx, out, has_user_call, allow_return_throw)
         }
         Statement::ForOfStatement(f) => {
             check_for_left(&f.left, out, has_user_call)
                 && collect_ctx_replacements(&f.right, ctx, out, has_user_call)
-                && collect_stmt_ctx_replacements(&f.body, ctx, out, has_user_call)
+                && collect_stmt_ctx_replacements(&f.body, ctx, out, has_user_call, allow_return_throw)
         }
         Statement::ForInStatement(f) => {
             check_for_left(&f.left, out, has_user_call)
                 && collect_ctx_replacements(&f.right, ctx, out, has_user_call)
-                && collect_stmt_ctx_replacements(&f.body, ctx, out, has_user_call)
+                && collect_stmt_ctx_replacements(&f.body, ctx, out, has_user_call, allow_return_throw)
         }
         Statement::WhileStatement(w) => {
             collect_ctx_replacements(&w.test, ctx, out, has_user_call)
-                && collect_stmt_ctx_replacements(&w.body, ctx, out, has_user_call)
+                && collect_stmt_ctx_replacements(&w.body, ctx, out, has_user_call, allow_return_throw)
         }
         Statement::DoWhileStatement(d) => {
-            collect_stmt_ctx_replacements(&d.body, ctx, out, has_user_call)
+            collect_stmt_ctx_replacements(&d.body, ctx, out, has_user_call, allow_return_throw)
                 && collect_ctx_replacements(&d.test, ctx, out, has_user_call)
         }
         Statement::SwitchStatement(sw) => {
@@ -3190,14 +3317,14 @@ fn collect_stmt_ctx_replacements(
                         && case
                             .consequent
                             .iter()
-                            .all(|s| collect_stmt_ctx_replacements(s, ctx, out, has_user_call))
+                            .all(|s| collect_stmt_ctx_replacements(s, ctx, out, has_user_call, allow_return_throw))
                 })
         }
         Statement::TryStatement(ts) => {
             ts.block
                 .body
                 .iter()
-                .all(|s| collect_stmt_ctx_replacements(s, ctx, out, has_user_call))
+                .all(|s| collect_stmt_ctx_replacements(s, ctx, out, has_user_call, allow_return_throw))
                 && ts.handler.as_ref().is_none_or(|h| {
                     let param_ok = match &h.param {
                         None => true,
@@ -3210,12 +3337,12 @@ fn collect_stmt_ctx_replacements(
                         && h.body
                             .body
                             .iter()
-                            .all(|s| collect_stmt_ctx_replacements(s, ctx, out, has_user_call))
+                            .all(|s| collect_stmt_ctx_replacements(s, ctx, out, has_user_call, allow_return_throw))
                 })
                 && ts.finalizer.as_ref().is_none_or(|fin| {
                     fin.body
                         .iter()
-                        .all(|s| collect_stmt_ctx_replacements(s, ctx, out, has_user_call))
+                        .all(|s| collect_stmt_ctx_replacements(s, ctx, out, has_user_call, allow_return_throw))
                 })
         }
         _ => false,
@@ -3231,7 +3358,7 @@ fn lift_rewritten_non_returning_stmt(
 ) -> Option<String> {
     use oxc_span::GetSpan;
     let mut reps = Vec::new();
-    if !collect_stmt_ctx_replacements(stmt, ctx, &mut reps, has_user_call) {
+    if !collect_stmt_ctx_replacements(stmt, ctx, &mut reps, has_user_call, false) {
         return None;
     }
     let rewritten = inline_fast_decode_calls(&apply_span_replacements(wrapped, stmt.span(), reps)?);
@@ -4683,44 +4810,68 @@ fn collect_ctx_replacements(
                     .iter()
                     .all(|e| collect_ctx_replacements(e, ctx, out, has_user_call))
         }
-        Expression::ArrowFunctionExpression(arrow) if !arrow.r#async => {
-            use oxc_ast::ast::{ArrowFunctionBody, BindingPattern, Statement};
-            if arrow.params.rest.is_some() {
+        // Round 105 (v0.8.5): Full sync/async ArrowFunctionExpression & FunctionExpression callbacks
+        // (destructured/default/rest params, multi-statement bodies, nested c.* rewriting).
+        Expression::ArrowFunctionExpression(arrow) => {
+            use oxc_ast::ast::ArrowFunctionBody;
+            let params_ok = arrow
+                .params
+                .items
+                .iter()
+                .all(|item| is_safe_binding_pattern(&item.pattern, c_name))
+                && arrow
+                    .params
+                    .rest
+                    .as_ref()
+                    .is_none_or(|r| is_safe_binding_pattern(&r.rest.argument, c_name));
+            if !params_ok {
                 return false;
             }
-            for item in &arrow.params.items {
-                let BindingPattern::BindingIdentifier(id) = &item.pattern else {
-                    return false;
-                };
-                if id.name.as_str() == c_name {
-                    return false;
-                }
-            }
-            let body_expr = match &arrow.body {
-                ArrowFunctionBody::FunctionBody(fb) => {
-                    if fb.statements.len() != 1 {
-                        return false;
-                    }
-                    let Statement::ReturnStatement(ret) = &fb.statements[0] else {
-                        return false;
-                    };
-                    let Some(arg) = ret.argument.as_ref() else {
-                        return false;
-                    };
-                    arg
-                }
-                other => {
-                    let Some(e) = other.as_expression() else {
-                        return false;
-                    };
-                    e
-                }
-            };
             let nested_ctx = InlineCtx {
-                allow_await: false,
+                allow_await: arrow.r#async,
                 ..ctx
             };
-            collect_ctx_replacements(body_expr, nested_ctx, out, has_user_call)
+            match &arrow.body {
+                ArrowFunctionBody::FunctionBody(fb) => fb
+                    .statements
+                    .iter()
+                    .all(|s| collect_stmt_ctx_replacements(s, nested_ctx, out, has_user_call, true)),
+                other => other
+                    .as_expression()
+                    .is_some_and(|e| collect_ctx_replacements(e, nested_ctx, out, has_user_call)),
+            }
+        }
+        Expression::FunctionExpression(func) if !func.generator => {
+            if func
+                .id
+                .as_ref()
+                .is_some_and(|id| id.name.as_str() == c_name)
+            {
+                return false;
+            }
+            let params_ok = func
+                .params
+                .items
+                .iter()
+                .all(|item| is_safe_binding_pattern(&item.pattern, c_name))
+                && func
+                    .params
+                    .rest
+                    .as_ref()
+                    .is_none_or(|r| is_safe_binding_pattern(&r.rest.argument, c_name));
+            if !params_ok {
+                return false;
+            }
+            let Some(fb) = &func.body else {
+                return false;
+            };
+            let nested_ctx = InlineCtx {
+                allow_await: func.r#async,
+                ..ctx
+            };
+            fb.statements
+                .iter()
+                .all(|s| collect_stmt_ctx_replacements(s, nested_ctx, out, has_user_call, true))
         }
         Expression::NewExpression(ne) => {
             *has_user_call = true;

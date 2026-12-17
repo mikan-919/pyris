@@ -5364,4 +5364,63 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round105_zero_context_callbacks_dyn_status_and_headers() {
+        let src = r#"
+import { Hono } from "hono";
+
+const app = new Hono();
+
+app.get("/kv-batch", async (c) => {
+  const ids = (c.req.query("ids") ?? "a,b").split(",");
+  const results = await Promise.all(
+    ids.map(async (id) => {
+      const val = await c.env.KV.get(id);
+      return { id, val };
+    })
+  );
+  return c.json({ results });
+});
+
+app.post("/transform", async (c) => {
+  const body = await c.req.json();
+  const tag = c.req.header("x-tag") ?? "default";
+  const mapped = body.items.map(({ id, score }) => {
+    const bonus = score > 10 ? 2 : 1;
+    return { id, total: score * bonus, tag };
+  });
+  const ok = mapped.length > 0;
+  const traceId = c.req.header("x-trace") ?? "none";
+  return c.json({ mapped }, ok ? 200 : 400, { "x-trace": traceId, "cache-control": "no-store" });
+});
+
+app.get("/go", (c) => {
+  const to = c.req.query("to") ?? "/";
+  const perm = c.req.query("perm") === "1";
+  return c.redirect(to, perm ? 301 : 302);
+});
+
+app.get("/init/:id", (c) => {
+  const id = c.req.param("id");
+  const code = id === "0" ? 404 : 200;
+  return c.text(id, { status: code, headers: { "x-item-id": id } });
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r105.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("__PyrisContext")
+                && out.code.contains("await env.KV.get(id)")
+                && out.code.contains("status: ok ? 200 : 400")
+                && out.code.contains("\"cache-control\": \"no-store\"")
+                && out.code.contains("__r.headers.set(\"x-trace\", __hv0)")
+                && out.code.contains("status: perm ? 301 : 302")
+                && out.code.contains("status: code")
+                && out.code.contains("__r.headers.set(\"x-item-id\", __hv0)"),
+            "expected Zero-Context async/multi-stmt callbacks, dynamic status, and dynamic 3rd-arg headers:\n{}",
+            out.code
+        );
+    }
 }

@@ -1285,6 +1285,41 @@ fn build_inlined_return_stmt_inner(
     let body_expr = &res.body_expr;
 
     if mws.is_empty() && res.extra_headers.is_empty() && res.dyn_headers.is_empty() {
+        if let Some(st_expr) = &res.status_expr {
+            let (get_expr, head_expr) = match &res.kind {
+                InlineKind::Text | InlineKind::Body => (
+                    format!("new Response({body_expr}, {{ status: {st_expr} }})"),
+                    format!("new Response(null, {{ status: {st_expr} }})"),
+                ),
+                InlineKind::Json => (
+                    format!("new Response({body_expr}, {{ status: {st_expr}, headers: {{ \"content-type\": \"application/json; charset=UTF-8\" }} }})"),
+                    format!("new Response(null, {{ status: {st_expr}, headers: {{ \"content-type\": \"application/json; charset=UTF-8\" }} }})"),
+                ),
+                InlineKind::Html => (
+                    format!("new Response({body_expr}, {{ status: {st_expr}, headers: {{ \"content-type\": \"text/html; charset=UTF-8\" }} }})"),
+                    format!("new Response(null, {{ status: {st_expr}, headers: {{ \"content-type\": \"text/html; charset=UTF-8\" }} }})"),
+                ),
+                InlineKind::RedirectStatic(loc) => {
+                    let expr = format!(
+                        "new Response(null, {{ status: {st_expr}, headers: {{ location: {loc:?} }} }})"
+                    );
+                    (expr.clone(), expr)
+                }
+                InlineKind::RedirectDynamic => {
+                    let expr = format!(
+                        "new Response(null, {{ status: {st_expr}, headers: {{ location: {body_expr} }} }})"
+                    );
+                    (expr.clone(), expr)
+                }
+                InlineKind::RawResponse => (body_expr.clone(), body_expr.clone()),
+                InlineKind::Throw => unreachable!(),
+            };
+            return Some(if head_aware && get_expr != head_expr {
+                format!("return __isHead ? {head_expr} : {get_expr};")
+            } else {
+                format!("return {get_expr};")
+            });
+        }
         let (get_expr, head_expr) = match &res.kind {
             InlineKind::Text | InlineKind::Body => {
                 if status == 200 {
@@ -1430,7 +1465,7 @@ fn build_inlined_return_stmt_inner(
         .iter()
         .any(|(k, _)| !seen_extra_keys.insert(k.to_ascii_lowercase()));
     if has_dup_extra {
-        if dyn_cors_origin.is_some() || dyn_req_id_hdr.is_some() {
+        if dyn_cors_origin.is_some() || dyn_req_id_hdr.is_some() || res.status_expr.is_some() {
             return None;
         }
         let mut post_overwritten = HashSet::new();
@@ -1497,6 +1532,27 @@ fn build_inlined_return_stmt_inner(
         }
     }
     let is_null_body = matches!(res.kind, InlineKind::RedirectStatic(_)) || body_expr == "null";
+    if let Some(st_expr) = &res.status_expr {
+        if dyn_cors_origin.is_some() || dyn_req_id_hdr.is_some() {
+            return None;
+        }
+        let init_js = if headers.is_empty() {
+            format!("{{ status: {st_expr} }}")
+        } else {
+            let hdr_pairs: Vec<String> = headers
+                .iter()
+                .map(|(k, v)| format!("{k:?}: {v:?}"))
+                .collect();
+            format!("{{ status: {st_expr}, headers: {{ {} }} }}", hdr_pairs.join(", "))
+        };
+        return Some(if is_null_body {
+            format!("return new Response(null, {init_js});")
+        } else if head_aware {
+            format!("return __isHead ? new Response(null, {init_js}) : new Response({body_expr}, {init_js});")
+        } else {
+            format!("return new Response({body_expr}, {init_js});")
+        });
+    }
     if let Some(cors_origin) = dyn_cors_origin {
         match (cors_origin, &dyn_req_id_hdr) {
             (CorsOrigin::Single(s), None) => {
@@ -1959,6 +2015,7 @@ fn emit_custom_guard_return(
         kind: res.kind.clone(),
         body_expr: res.body_expr.replace("__PYRIS_MW_", mw_prefix),
         status: res.status,
+        status_expr: res.status_expr.as_ref().map(|s| s.replace("__PYRIS_MW_", mw_prefix)),
         extra_headers: res.extra_headers.clone(),
         dyn_headers: res.dyn_headers.clone(),
         preamble: Vec::new(),
@@ -3665,6 +3722,7 @@ fn emit_inlined_response_with_mws(
                 InlineKind::Text | InlineKind::Json | InlineKind::Html | InlineKind::Body
             )
             && (200..=299).contains(&effective_inlined.status)
+            && effective_inlined.status_expr.is_none()
             && step_stmts.is_empty()
             && inlined.preamble.is_empty()
             && effective_inlined.dyn_headers.is_empty()
@@ -4912,6 +4970,7 @@ pub(super) fn emit_fetch_function(
                 kind: InlineKind::Text,
                 body_expr: "\"404 Not Found\"".to_string(),
                 status: 404,
+                status_expr: None,
                 extra_headers: Vec::new(),
                 dyn_headers: Vec::new(),
                 preamble: Vec::new(),
@@ -5425,6 +5484,7 @@ pub(super) fn emit_fetch_function(
                             let allow = list.join(", ");
                             let res_405 = InlineResponse {
                                 status: 405,
+                                status_expr: None,
                                 body_expr: "\"Method Not Allowed\"".to_string(),
                                 kind: InlineKind::Text,
                                 extra_headers: vec![("Allow".to_string(), allow)],
@@ -5467,6 +5527,7 @@ pub(super) fn emit_fetch_function(
                         }
                         let base_405 = InlineResponse {
                             status: 405,
+                            status_expr: None,
                             body_expr: "\"Method Not Allowed\"".to_string(),
                             kind: InlineKind::Text,
                             extra_headers: Vec::new(),
@@ -5895,6 +5956,7 @@ pub(super) fn emit_fetch_function(
                     kind: InlineKind::Text,
                     body_expr: "\"404 Not Found\"".to_string(),
                     status: 404,
+                    status_expr: None,
                     extra_headers: Vec::new(),
                     dyn_headers: Vec::new(),
                     preamble: Vec::new(),
