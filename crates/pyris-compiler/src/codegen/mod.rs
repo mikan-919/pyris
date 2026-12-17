@@ -262,8 +262,10 @@ pub fn generate_esm(app: &AppIR) -> String {
     features.needs_cache_warn = fetch_buf.contains("__pyris_cache_w(");
     features.needs_cache_helper =
         features.needs_cache_warn || fetch_buf.contains("__pyris_cache(");
-    features.needs_jwt_helper =
-        fetch_buf.contains("__pyris_jwt_verify(") || fetch_buf.contains("__pyris_jwt_401(");
+    features.needs_jwk_helper = fetch_buf.contains("__pyris_jwk_verify(");
+    features.needs_jwt_helper = fetch_buf.contains("__pyris_jwt_verify(")
+        || fetch_buf.contains("__pyris_jwt_401(")
+        || features.needs_jwk_helper;
     features.needs_pretty_json_helper = fetch_buf.contains("__pyris_pretty_json(");
     features.needs_language_helper = fetch_buf.contains("__pyris_detect_lang(");
     features.needs_ip4_helper = fetch_buf.contains("__pyris_ip4(");

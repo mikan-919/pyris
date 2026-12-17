@@ -924,6 +924,88 @@ async function __pyris_jwt_verify(token, secret, alg, opts) {
 "#,
         );
     }
+    if f.needs_jwk_helper {
+        out.push_str(
+            r#"
+const __PYRIS_JWK_KEYS = new Map();
+function __pyris_jwk_alg(a) {
+  switch (a) {
+    case "RS256": return { name: "RSASSA-PKCS1-v1_5", hash: { name: "SHA-256" } };
+    case "RS384": return { name: "RSASSA-PKCS1-v1_5", hash: { name: "SHA-384" } };
+    case "RS512": return { name: "RSASSA-PKCS1-v1_5", hash: { name: "SHA-512" } };
+    case "PS256": return { name: "RSA-PSS", hash: { name: "SHA-256" }, saltLength: 32 };
+    case "PS384": return { name: "RSA-PSS", hash: { name: "SHA-384" }, saltLength: 48 };
+    case "PS512": return { name: "RSA-PSS", hash: { name: "SHA-512" }, saltLength: 64 };
+    case "ES256": return { name: "ECDSA", hash: { name: "SHA-256" }, namedCurve: "P-256" };
+    case "ES384": return { name: "ECDSA", hash: { name: "SHA-384" }, namedCurve: "P-384" };
+    case "ES512": return { name: "ECDSA", hash: { name: "SHA-512" }, namedCurve: "P-521" };
+    case "EdDSA": return { name: "Ed25519", namedCurve: "Ed25519" };
+    default: return null;
+  }
+}
+async function __pyris_jwk_verify(token, keys, jwksUri, allowedAlgs, opts) {
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  let header, payload, sig;
+  try {
+    header = JSON.parse(__PYRIS_JWT_TD.decode(__pyris_b64u_dec(parts[0])));
+    payload = JSON.parse(__PYRIS_JWT_TD.decode(__pyris_b64u_dec(parts[1])));
+    sig = __pyris_b64u_dec(parts[2]);
+  } catch { return null; }
+  if (typeof header !== "object" || header === null || typeof header.alg !== "string" || "crit" in header) return null;
+  const typ = opts ? opts.typ : undefined;
+  if (typ === undefined) {
+    if ("typ" in header && (typeof header.typ !== "string" || header.typ.toLowerCase().replace(/^application\//, "") !== "jwt")) return null;
+  } else {
+    if (typeof header.typ !== "string" || header.typ.toLowerCase().replace(/^application\//, "") !== typ) return null;
+  }
+  if (!header.kid) return null;
+  const alg = header.alg;
+  if (alg === "HS256" || alg === "HS384" || alg === "HS512" || !allowedAlgs.includes(alg)) return null;
+  const algo = __pyris_jwk_alg(alg);
+  if (!algo) return null;
+  let verifyKeys = keys ? [...keys] : undefined;
+  if (jwksUri) {
+    const res = await fetch(jwksUri);
+    if (!res.ok) throw new Error(`failed to fetch JWKS from ${jwksUri}`);
+    const data = await res.json();
+    if (!data.keys) throw new Error('invalid JWKS response. "keys" field is missing');
+    if (!Array.isArray(data.keys)) throw new Error('invalid JWKS response. "keys" field is not an array');
+    verifyKeys ??= [];
+    verifyKeys.push(...data.keys);
+  }
+  if (!verifyKeys) return null;
+  const mk = verifyKeys.find((k) => k && k.kid === header.kid);
+  if (!mk || (mk.alg && mk.alg !== alg)) return null;
+  const now = Math.floor(Date.now() / 1e3);
+  if ((!opts || opts.nbf !== false) && payload.nbf !== undefined && (typeof payload.nbf !== "number" || !Number.isFinite(payload.nbf) || payload.nbf > now)) return null;
+  if ((!opts || opts.exp !== false) && payload.exp !== undefined && (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || payload.exp <= now)) return null;
+  if ((!opts || opts.iat !== false) && payload.iat !== undefined && (typeof payload.iat !== "number" || !Number.isFinite(payload.iat) || now < payload.iat)) return null;
+  if (opts && opts.iss !== undefined && payload.iss !== opts.iss) return null;
+  if (opts && opts.aud !== undefined) {
+    if (!payload.aud) return null;
+    const pa = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+    const expA = opts.aud;
+    if (!pa.some((v) => Array.isArray(expA) ? expA.includes(v) : v === expA)) return null;
+  }
+  if (__pyris_b64u_enc(sig) !== parts[2]) return null;
+  const ck = alg + "\0" + (mk.kty ?? "") + "\0" + (mk.crv ?? "") + "\0" + (mk.n ?? "") + "\0" + (mk.e ?? "") + "\0" + (mk.x ?? "") + "\0" + (mk.y ?? "");
+  let keyP = __PYRIS_JWK_KEYS.get(ck);
+  if (!keyP) {
+    keyP = crypto.subtle.importKey("jwk", mk, algo, false, ["verify"]);
+    __PYRIS_JWK_KEYS.set(ck, keyP);
+  }
+  try {
+    const ok = await crypto.subtle.verify(algo, await keyP, sig, __PYRIS_JWT_TE.encode(parts[0] + "." + parts[1]));
+    return ok ? payload : null;
+  } catch {
+    __PYRIS_JWK_KEYS.delete(ck);
+    return null;
+  }
+}
+"#,
+        );
+    }
     if f.needs_pretty_json_helper {
         out.push_str(
             r#"

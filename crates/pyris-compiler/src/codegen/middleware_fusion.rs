@@ -91,9 +91,22 @@ pub(super) struct CompressMw {
 }
 
 #[derive(Clone)]
+pub(super) enum JwtAuthKind {
+    Hmac {
+        secret: String,
+        alg: String,
+    },
+    Jwk {
+        keys_expr: Option<String>,
+        jwks_uri: Option<String>,
+        algs: Vec<String>,
+        allow_anon: bool,
+    },
+}
+
+#[derive(Clone)]
 pub(super) struct JwtAuthGuard {
-    pub(super) secret: String,
-    pub(super) alg: String,
+    pub(super) kind: JwtAuthKind,
     pub(super) header_name: String,
     pub(super) cookie: Option<String>,
     pub(super) realm: Option<String>,
@@ -358,6 +371,7 @@ pub(super) struct OfficialMwBindings {
     etag: HashSet<String>,
     compress: HashSet<String>,
     jwt: HashSet<String>,
+    jwk: HashSet<String>,
     pretty_json: HashSet<String>,
     language_detector: HashSet<String>,
     method_not_allowed: HashSet<String>,
@@ -456,6 +470,7 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/etag"
             | "hono/compress"
             | "hono/jwt"
+            | "hono/jwk"
             | "hono/pretty-json"
             | "hono/language"
             | "hono/method-not-allowed"
@@ -643,6 +658,11 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                     && app.on_error.is_none()
                 {
                     out.jwt.insert(local);
+                } else if src == "hono/jwk"
+                    && imported == "jwk"
+                    && app.on_error.is_none()
+                {
+                    out.jwk.insert(local);
                 } else if src == "hono/pretty-json" && imported == "prettyJSON" {
                     out.pretty_json.insert(local);
                 } else if src == "hono/language" && imported == "languageDetector" {
@@ -1914,12 +1934,18 @@ pub(super) fn extract_static_header_middleware(
                     ..Default::default()
                 });
             }
-            if official.jwt.contains(name) && call.arguments.len() == 1 {
+            let is_jwt = official.jwt.contains(name);
+            let is_jwk = official.jwk.contains(name);
+            if (is_jwt || is_jwk) && call.arguments.len() == 1 {
                 let Expression::ObjectExpression(obj) = call.arguments[0].as_expression()? else {
                     return None;
                 };
                 let mut secret: Option<String> = None;
                 let mut alg: Option<String> = None;
+                let mut keys_expr: Option<String> = None;
+                let mut jwks_uri: Option<String> = None;
+                let mut jwk_algs: Option<Vec<String>> = None;
+                let mut allow_anon = false;
                 let mut header_name = "authorization".to_string();
                 let mut cookie: Option<String> = None;
                 let mut realm: Option<String> = None;
@@ -1939,7 +1965,7 @@ pub(super) fn extract_static_header_middleware(
                         _ => return None,
                     };
                     match key {
-                        "secret" => {
+                        "secret" if is_jwt => {
                             let Expression::StringLiteral(s) = &p.value else {
                                 return None;
                             };
@@ -1949,7 +1975,7 @@ pub(super) fn extract_static_header_middleware(
                             }
                             secret = Some(v.to_string());
                         }
-                        "alg" => {
+                        "alg" if is_jwt => {
                             let Expression::StringLiteral(s) = &p.value else {
                                 return None;
                             };
@@ -1959,6 +1985,61 @@ pub(super) fn extract_static_header_middleware(
                             }
                             alg = Some(v.to_string());
                         }
+                        "keys" if is_jwk => match &p.value {
+                            Expression::ArrayExpression(arr) => {
+                                let slice = wrapped.get(arr.span.start as usize..arr.span.end as usize)?;
+                                keys_expr = Some(slice.to_string());
+                            }
+                            Expression::Identifier(id) if id.name == "undefined" => {}
+                            _ => return None,
+                        },
+                        "jwks_uri" if is_jwk => match &p.value {
+                            Expression::StringLiteral(s) => {
+                                let v = s.value.as_str()?;
+                                if v.is_empty() {
+                                    return None;
+                                }
+                                jwks_uri = Some(v.to_string());
+                            }
+                            Expression::Identifier(id) if id.name == "undefined" => {}
+                            _ => return None,
+                        },
+                        "alg" if is_jwk => {
+                            let Expression::ArrayExpression(arr) = &p.value else {
+                                return None;
+                            };
+                            let mut list = Vec::with_capacity(arr.elements.len());
+                            for el in &arr.elements {
+                                let Expression::StringLiteral(s) = el.as_expression()? else {
+                                    return None;
+                                };
+                                let v = s.value.as_str()?;
+                                if !matches!(
+                                    v,
+                                    "RS256"
+                                        | "RS384"
+                                        | "RS512"
+                                        | "PS256"
+                                        | "PS384"
+                                        | "PS512"
+                                        | "ES256"
+                                        | "ES384"
+                                        | "ES512"
+                                        | "EdDSA"
+                                ) {
+                                    return None;
+                                }
+                                list.push(v.to_string());
+                            }
+                            jwk_algs = Some(list);
+                        }
+                        "allow_anon" if is_jwk => match &p.value {
+                            Expression::BooleanLiteral(b) => allow_anon = b.value,
+                            Expression::Identifier(id) if id.name == "undefined" => {
+                                allow_anon = false;
+                            }
+                            _ => return None,
+                        },
                         "headerName" => {
                             let Expression::StringLiteral(s) = &p.value else {
                                 return None;
@@ -2059,23 +2140,47 @@ pub(super) fn extract_static_header_middleware(
                         _ => return None,
                     }
                 }
-                if let (Some(secret), Some(alg)) = (secret, alg) {
-                    return Some(StaticHeaderMw {
-                        jwt_auths: vec![JwtAuthGuard {
-                            secret,
-                            alg,
-                            header_name,
-                            cookie,
-                            realm,
-                            nbf,
-                            exp,
-                            iat,
-                            iss,
-                            aud,
-                            typ,
-                        }],
-                        ..Default::default()
-                    });
+                if is_jwt {
+                    if let (Some(secret), Some(alg)) = (secret, alg) {
+                        return Some(StaticHeaderMw {
+                            jwt_auths: vec![JwtAuthGuard {
+                                kind: JwtAuthKind::Hmac { secret, alg },
+                                header_name,
+                                cookie,
+                                realm,
+                                nbf,
+                                exp,
+                                iat,
+                                iss,
+                                aud,
+                                typ,
+                            }],
+                            ..Default::default()
+                        });
+                    }
+                } else if is_jwk {
+                    if (keys_expr.is_some() || jwks_uri.is_some()) && jwk_algs.is_some() {
+                        return Some(StaticHeaderMw {
+                            jwt_auths: vec![JwtAuthGuard {
+                                kind: JwtAuthKind::Jwk {
+                                    keys_expr,
+                                    jwks_uri,
+                                    algs: jwk_algs.unwrap(),
+                                    allow_anon,
+                                },
+                                header_name,
+                                cookie,
+                                realm,
+                                nbf,
+                                exp,
+                                iat,
+                                iss,
+                                aud,
+                                typ,
+                            }],
+                            ..Default::default()
+                        });
+                    }
                 }
             }
             if official.pretty_json.contains(name) {

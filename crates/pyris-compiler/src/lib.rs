@@ -4524,4 +4524,54 @@ export default app;
             out_bail.code
         );
     }
+
+    #[test]
+    fn round89_zero_context_jwk_fusion() {
+        // 1. jwk({ keys, alg, allow_anon }) fuses Zero-Context, prunes `hono/jwk`,
+        //    emits `__pyris_jwk_verify`, and promotes `c.get("jwtPayload")`.
+        let src = r#"
+import { Hono } from "hono";
+import { jwk } from "hono/jwk";
+
+const pubKey = { kty: "EC", crv: "P-256", kid: "k1", x: "abc", y: "def" };
+const app = new Hono();
+app.use("/api/*", jwk({ keys: [pubKey], alg: ["ES256"] }));
+app.use("/opt/*", jwk({ keys: [pubKey], alg: ["ES256"], allow_anon: true }));
+app.get("/api/me", (c) => c.json({ sub: c.get("jwtPayload").sub }));
+app.get("/opt/info", (c) => {
+  const p = c.get("jwtPayload");
+  return c.json({ authed: !!p });
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r89.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("\"hono/jwk\"")
+                && !out.code.contains("__PyrisContext")
+                && out.code.contains("async function __pyris_jwk_verify(")
+                && out.code.contains("[\"ES256\"]")
+                && out.code.contains("[pubKey]"),
+            "expected Zero-Context hono/jwk fusion, jwtPayload promotion, and import pruning:\n{}",
+            out.code
+        );
+
+        // 2. Dynamic keys function bails out safely to runtime hono/jwk
+        let src_bail = r#"
+import { Hono } from "hono";
+import { jwk } from "hono/jwk";
+
+const app = new Hono();
+app.use("/dyn/*", jwk({ keys: async (c) => [], alg: ["RS256"] }));
+app.get("/dyn/ok", (c) => c.text("ok"));
+
+export default app;
+"#;
+        let out_bail = compile_source(src_bail, "r89_bail.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out_bail.code.contains("\"hono/jwk\""),
+            "expected dynamic keys callback in jwk() to bail out cleanly:\n{}",
+            out_bail.code
+        );
+    }
 }

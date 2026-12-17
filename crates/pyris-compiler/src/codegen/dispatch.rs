@@ -15,7 +15,7 @@ use super::analysis::{
 use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_full};
 use super::middleware_fusion::{
     CacheMw, CompressMw, CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, EtagMw, Ip4Rule,
-    IpRestrictionGuard, JwtAuthGuard, LanguageDetectorMw, LoggerMw, MethodOverrideMode,
+    IpRestrictionGuard, JwtAuthGuard, JwtAuthKind, LanguageDetectorMw, LoggerMw, MethodOverrideMode,
     OfficialMwBindings, PrettyJsonMw, RequestIdMw, SomeBranch, StaticHeaderMw, TimingMw,
     TrailingSlashKind, TrailingSlashMw, collect_official_mw_bindings,
     extract_static_header_middleware, fuse_static_mws_headers, sha1_hex,
@@ -694,14 +694,50 @@ fn emit_jwt_guard_parts(
         Some(ck) => format!(" else {{ __jt{suffix} = __pyris_get_cookie(request, {ck:?}); }}"),
         None => String::new(),
     };
+    let allow_anon = matches!(jg.kind, JwtAuthKind::Jwk { allow_anon: true, .. });
+    let missing_guard = if allow_anon {
+        String::new()
+    } else {
+        format!(
+            " if (!__jt{suffix}) return __pyris_jwt_401(request, {realm_expr}, \"invalid_request\", \"no authorization included in request\", {base_hdr});"
+        )
+    };
     let sync_js = format!(
-        "const __jc{suffix} = request.headers.get({hdr_name:?}); let __jt{suffix}; if (__jc{suffix}) {{ const __jp{suffix} = __jc{suffix}.split(/\\s+/); if (__jp{suffix}.length !== 2 || __jp{suffix}[0].toLowerCase() !== \"bearer\") return __pyris_jwt_401(request, {realm_expr}, \"invalid_request\", \"invalid credentials structure\", {base_hdr}); __jt{suffix} = __jp{suffix}[1]; }}{cookie_else} if (!__jt{suffix}) return __pyris_jwt_401(request, {realm_expr}, \"invalid_request\", \"no authorization included in request\", {base_hdr});"
+        "const __jc{suffix} = request.headers.get({hdr_name:?}); let __jt{suffix}; if (__jc{suffix}) {{ const __jp{suffix} = __jc{suffix}.split(/\\s+/); if (__jp{suffix}.length !== 2 || __jp{suffix}[0].toLowerCase() !== \"bearer\") return __pyris_jwt_401(request, {realm_expr}, \"invalid_request\", \"invalid credentials structure\", {base_hdr}); __jt{suffix} = __jp{suffix}[1]; }}{cookie_else}{missing_guard}"
     );
-    let secret = &jg.secret;
-    let alg = &jg.alg;
-    let async_js = format!(
-        "const __pyris_jwt_{suffix} = await __pyris_jwt_verify(__jt{suffix}, {secret:?}, {alg:?}, {opts_expr}); if (!__pyris_jwt_{suffix}) return __pyris_jwt_401(request, {realm_expr}, \"invalid_token\", \"token verification failure\", {base_hdr});"
-    );
+    let async_js = match &jg.kind {
+        JwtAuthKind::Hmac { secret, alg } => format!(
+            "const __pyris_jwt_{suffix} = await __pyris_jwt_verify(__jt{suffix}, {secret:?}, {alg:?}, {opts_expr}); if (!__pyris_jwt_{suffix}) return __pyris_jwt_401(request, {realm_expr}, \"invalid_token\", \"token verification failure\", {base_hdr});"
+        ),
+        JwtAuthKind::Jwk {
+            keys_expr,
+            jwks_uri,
+            algs,
+            allow_anon,
+        } => {
+            let keys_s = keys_expr.as_deref().unwrap_or("null");
+            let uri_s = match jwks_uri {
+                Some(u) => format!("{u:?}"),
+                None => "null".to_string(),
+            };
+            let algs_s = format!(
+                "[{}]",
+                algs.iter()
+                    .map(|a| format!("{a:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            if *allow_anon {
+                format!(
+                    "let __pyris_jwt_{suffix}; if (__jt{suffix}) {{ __pyris_jwt_{suffix} = await __pyris_jwk_verify(__jt{suffix}, {keys_s}, {uri_s}, {algs_s}, {opts_expr}); if (!__pyris_jwt_{suffix}) return __pyris_jwt_401(request, {realm_expr}, \"invalid_token\", \"token verification failure\", {base_hdr}); }}"
+                )
+            } else {
+                format!(
+                    "const __pyris_jwt_{suffix} = await __pyris_jwk_verify(__jt{suffix}, {keys_s}, {uri_s}, {algs_s}, {opts_expr}); if (!__pyris_jwt_{suffix}) return __pyris_jwt_401(request, {realm_expr}, \"invalid_token\", \"token verification failure\", {base_hdr});"
+                )
+            }
+        }
+    };
     (sync_js, async_js)
 }
 
