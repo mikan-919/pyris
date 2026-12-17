@@ -5068,4 +5068,83 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round100_zero_context_let_loops_and_stmt_lifting() {
+        let src = r#"
+import { Hono } from "hono";
+
+const app = new Hono();
+
+app.get("/sum/:n", (c) => {
+  const n = Number(c.req.param("n"));
+  let total = 0;
+  for (let i = 1; i <= n; i++) {
+    total += i;
+  }
+  return c.json({ n, total });
+});
+
+app.get("/items", (c) => {
+  let limit = Number(c.req.query("limit") ?? "10");
+  let label;
+  if (limit > 50) limit = 50
+  if (limit < 1) {
+    limit = 1;
+    label = "min";
+  } else {
+    label = "ok";
+  }
+  return c.json({ limit, label });
+});
+
+app.post("/filter", async (c) => {
+  const body = await c.req.json();
+  const out = [];
+  for (const x of body.items) {
+    if (x > 0) out.push(x * 2);
+  }
+  out.push(0);
+  let k = out.length;
+  while (k < 2) {
+    out.push(-1);
+    k++;
+  }
+  return c.json({ out });
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r100.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("__PyrisContext")
+                && out.code.contains("let total = 0;")
+                && out.code.contains("for (let i = 1; i <= n; i++)")
+                && out.code.contains("let label;")
+                && out.code.contains("if (limit > 50) limit = 50;")
+                && out.code.contains("for (const x of body.items)")
+                && out.code.contains("out.push(0);")
+                && out.code.contains("while (k < 2)"),
+            "expected Zero-Context let, loops, and statement lifting:\n{}",
+            out.code
+        );
+
+        let fallback_src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/hdrs", (c) => {
+  for (const k of ["a", "b"]) {
+    c.header("x-" + k, "1");
+  }
+  return c.text("ok");
+});
+export default app;
+"#;
+        let out_fb = compile_source(fallback_src, "r100_fb.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out_fb.code.contains("__PyrisContext"),
+            "expected loop referencing `c` to safely fall back to __PyrisContext:\n{}",
+            out_fb.code
+        );
+    }
 }

@@ -1693,7 +1693,8 @@ pub(super) fn try_inline_dynamic_parts_full(
         for stmt in &body.statements[..body.statements.len() - 1] {
             match stmt {
                 Statement::VariableDeclaration(vd) => {
-                    if vd.kind != VariableDeclarationKind::Const {
+                    let is_let = vd.kind == VariableDeclarationKind::Let;
+                    if vd.kind != VariableDeclarationKind::Const && !is_let {
                         return None;
                     }
                     for decl in &vd.declarations {
@@ -1702,6 +1703,33 @@ pub(super) fn try_inline_dynamic_parts_full(
                         }
                         let lhs_span = decl.id.span();
                         let lhs_src = wrapped.get(lhs_span.start as usize..lhs_span.end as usize)?;
+                        if is_let {
+                            if steps.is_empty() && !preamble_items.is_empty() {
+                                for s in render_preamble_items(std::mem::take(&mut preamble_items))
+                                {
+                                    steps.push(InlinedStep::Stmt(s));
+                                }
+                            }
+                            if let Some(init_expr) = decl.init.as_ref() {
+                                let mut reps = Vec::new();
+                                if !collect_ctx_replacements(
+                                    init_expr,
+                                    make_ctx!(),
+                                    &mut reps,
+                                    &mut has_user_call,
+                                ) {
+                                    return None;
+                                }
+                                let rewritten_init =
+                                    apply_span_replacements(&wrapped, init_expr.span(), reps)?;
+                                steps.push(InlinedStep::Stmt(inline_fast_decode_calls(&format!(
+                                    "let {lhs_src} = {rewritten_init};"
+                                ))));
+                            } else {
+                                steps.push(InlinedStep::Stmt(format!("let {lhs_src};")));
+                            }
+                            continue;
+                        }
                         let init_expr = decl.init.as_ref()?;
                         let mut reps = Vec::new();
                         if !collect_ctx_replacements(
@@ -1834,9 +1862,8 @@ pub(super) fn try_inline_dynamic_parts_full(
                             continue;
                         }
                     }
-                    let Expression::CallExpression(call) = &es.expression else {
-                        return None;
-                    };
+                    let mut handled_expr_stmt = false;
+                    if let Expression::CallExpression(call) = &es.expression {
                     // Round 16: Zero-context `setCookie(c, name, val, opt?)` & `deleteCookie(c, name, opt?)`
                     if let Expression::Identifier(fn_id) = &call.callee {
                         let fn_name = fn_id.name.as_str();
@@ -1932,11 +1959,10 @@ pub(super) fn try_inline_dynamic_parts_full(
                             extra_headers.push(("set-cookie".to_string(), cookie));
                             continue;
                         }
-                        return None;
-                    }
-                    let Expression::StaticMemberExpression(mem) = &call.callee else {
-                        return None;
-                    };
+                        if is_set || is_del {
+                            return None;
+                        }
+                    } else if let Expression::StaticMemberExpression(mem) = &call.callee {
                     // Round 18 & 20: Zero-context `c.executionCtx.waitUntil(...)` / `passThroughOnException()`
                     if matches!(
                         mem.property.name.as_str(),
@@ -1972,15 +1998,12 @@ pub(super) fn try_inline_dynamic_parts_full(
                             }
                         }
                     }
-                    let Expression::Identifier(obj) = &mem.object else {
-                        return None;
-                    };
-                    if obj.name.as_str() != c_name {
-                        return None;
-                    }
+                    if matches!(&mem.object, Expression::Identifier(obj) if obj.name.as_str() == c_name)
+                    {
                     match mem.property.name.as_str() {
                         "status" if call.arguments.len() == 1 => {
                             pre_status = Some(parse_static_status_arg(&call.arguments[0])?);
+                            handled_expr_stmt = true;
                         }
                         "header" if call.arguments.len() == 2 || call.arguments.len() == 3 => {
                             let Some(Expression::StringLiteral(k)) =
@@ -2059,13 +2082,73 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 }
                                 dyn_headers.push((low, val_js, append));
                             }
+                            handled_expr_stmt = true;
                         }
                         _ => return None,
                     }
+                    }
+                    }
+                    }
+                    // Round 100 (v0.8.0): Lift general expression/assignment statements (e.g. `x = ...`, `arr.push(...)`, `fn(...)`)
+                    if !handled_expr_stmt {
+                        let mut expr_reps = Vec::new();
+                        if !collect_ctx_replacements(
+                            &es.expression,
+                            make_ctx!(),
+                            &mut expr_reps,
+                            &mut has_user_call,
+                        ) {
+                            return None;
+                        }
+                        let expr_js = inline_fast_decode_calls(&apply_span_replacements(
+                            &wrapped,
+                            es.expression.span(),
+                            expr_reps,
+                        )?);
+                        if steps.is_empty() && !preamble_items.is_empty() {
+                            for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
+                                steps.push(InlinedStep::Stmt(s));
+                            }
+                        }
+                        has_user_call = true;
+                        steps.push(InlinedStep::Stmt(format!("{expr_js};")));
+                    }
                 }
-                // Optimization 43 + Round 20: Early-return `if (<safe_cond>) return c.xxx(...)`
-                // or `if (<safe_cond>) throw new HTTPException(...)`
-                Statement::IfStatement(if_stmt) if if_stmt.alternate.is_none() => {
+                // Optimization 43 + Round 20 + Round 100: Early-return `if (<safe_cond>) return/throw ...`
+                // OR non-returning `if (...) { ... } [else ...]` without `c`/`return`/`throw`.
+                Statement::IfStatement(if_stmt) => {
+                    let is_early_return_shape = if_stmt.alternate.is_none()
+                        && matches!(
+                            match &if_stmt.consequent {
+                                Statement::BlockStatement(blk) if blk.body.len() == 1 => &blk.body[0],
+                                other => other,
+                            },
+                            Statement::ReturnStatement(_) | Statement::ThrowStatement(_)
+                        );
+                    if !is_early_return_shape {
+                        let span = if_stmt.span;
+                        let stmt_src = wrapped.get(span.start as usize..span.end as usize)?;
+                        if js_has_free_ident(stmt_src, c_name)
+                            || js_has_free_ident(stmt_src, "return")
+                            || js_has_free_ident(stmt_src, "throw")
+                        {
+                            return None;
+                        }
+                        if steps.is_empty() && !preamble_items.is_empty() {
+                            for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
+                                steps.push(InlinedStep::Stmt(s));
+                            }
+                        }
+                        let trimmed = stmt_src.trim();
+                        let lifted = if trimmed.ends_with('}') || trimmed.ends_with(';') {
+                            trimmed.to_string()
+                        } else {
+                            format!("{trimmed};")
+                        };
+                        has_user_call = true;
+                        steps.push(InlinedStep::Stmt(lifted));
+                        continue;
+                    }
                     let branch_stmt = match &if_stmt.consequent {
                         Statement::BlockStatement(blk) if blk.body.len() == 1 => &blk.body[0],
                         other => other,
@@ -2194,6 +2277,35 @@ pub(super) fn try_inline_dynamic_parts_full(
                         cond: cond_js,
                         res: er_res,
                     }));
+                }
+                // Round 100 (v0.8.0): Lift pure JS loops (`for`, `for..of`, `for..in`, `while`, `do..while`)
+                // that do not reference `c`, `return`, or `throw`.
+                Statement::ForStatement(_)
+                | Statement::ForOfStatement(_)
+                | Statement::ForInStatement(_)
+                | Statement::WhileStatement(_)
+                | Statement::DoWhileStatement(_) => {
+                    let span = stmt.span();
+                    let stmt_src = wrapped.get(span.start as usize..span.end as usize)?;
+                    if js_has_free_ident(stmt_src, c_name)
+                        || js_has_free_ident(stmt_src, "return")
+                        || js_has_free_ident(stmt_src, "throw")
+                    {
+                        return None;
+                    }
+                    if steps.is_empty() && !preamble_items.is_empty() {
+                        for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
+                            steps.push(InlinedStep::Stmt(s));
+                        }
+                    }
+                    let trimmed = stmt_src.trim();
+                    let lifted = if trimmed.ends_with('}') || trimmed.ends_with(';') {
+                        trimmed.to_string()
+                    } else {
+                        format!("{trimmed};")
+                    };
+                    has_user_call = true;
+                    steps.push(InlinedStep::Stmt(lifted));
                 }
                 _ => return None,
             }
