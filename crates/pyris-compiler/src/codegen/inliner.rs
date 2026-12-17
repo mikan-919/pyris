@@ -1200,7 +1200,24 @@ fn parse_inline_return_expr<'a>(
         }
         pre_status.unwrap_or(200)
     } else if call.arguments.len() >= 2 {
-        parse_static_status_arg(&call.arguments[1])?
+        if method_name != "redirect"
+            && matches!(
+                call.arguments[1].as_expression(),
+                Some(Expression::ObjectExpression(_))
+            )
+        {
+            let (st, hdrs) = parse_static_response_init(&call.arguments[1])?;
+            for (hk, hv) in hdrs {
+                let low = hk.to_ascii_lowercase();
+                if low != "set-cookie" {
+                    extra_headers.retain(|(ek, _)| !ek.eq_ignore_ascii_case(&low));
+                }
+                extra_headers.push((low, hv));
+            }
+            st
+        } else {
+            parse_static_status_arg(&call.arguments[1])?
+        }
     } else if method_name == "redirect" {
         302
     } else {
@@ -1209,7 +1226,13 @@ fn parse_inline_return_expr<'a>(
     // Optimization 22: Support 3rd-argument static headers object `c.json(body, 202, { "x-k": "v" })`
     if !is_fused_render && call.arguments.len() == 3 {
         let arg_hdrs = parse_static_headers_arg(&call.arguments[2])?;
-        extra_headers.extend(arg_hdrs);
+        for (hk, hv) in arg_hdrs {
+            let low = hk.to_ascii_lowercase();
+            if low != "set-cookie" {
+                extra_headers.retain(|(ek, _)| !ek.eq_ignore_ascii_case(&low));
+            }
+            extra_headers.push((low, hv));
+        }
     }
     let arg_expr = call.arguments[0].as_expression()?;
 
@@ -1265,7 +1288,7 @@ fn parse_inline_return_expr<'a>(
         "text" => InlineKind::Text,
         "json" => InlineKind::Json,
         "html" => InlineKind::Html,
-        "body" => InlineKind::Body,
+        "body" | "newResponse" => InlineKind::Body,
         "render" if is_fused_render => InlineKind::Html,
         _ => return None,
     };
@@ -1931,13 +1954,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                             else {
                                 return None;
                             };
-                            let Some(Expression::StringLiteral(v)) =
-                                call.arguments[1].as_expression()
-                            else {
-                                return None;
-                            };
                             let low = k.value.as_str()?.to_ascii_lowercase();
-                            let val = v.value.as_str()?.to_string();
                             let append = if call.arguments.len() == 3 {
                                 let Some(Expression::ObjectExpression(obj)) =
                                     call.arguments[2].as_expression()
@@ -1968,16 +1985,46 @@ pub(super) fn try_inline_dynamic_parts_full(
                             } else {
                                 false
                             };
-                            if append {
-                                // Only inline `{ append: true }` for `set-cookie`, where `new Headers([[k, v], ...])`
-                                // preserves multiple distinct Set-Cookie headers with exact Hono/Fetch parity.
-                                if low != "set-cookie" {
-                                    return None;
+                            let val_expr = call.arguments[1].as_expression()?;
+                            if let Expression::StringLiteral(v) = val_expr {
+                                let val = v.value.as_str()?.to_string();
+                                if append {
+                                    if low == "set-cookie" {
+                                        extra_headers.push((low, val));
+                                    } else {
+                                        // Round 97 (v0.7.12): Support `{ append: true }` for any header via `dyn_headers`.
+                                        dyn_headers.push((low, format!("{val:?}"), true));
+                                    }
+                                } else {
+                                    extra_headers.retain(|(ek, _)| ek != &low);
+                                    dyn_headers.retain(|(dk, _, _)| dk != &low);
+                                    extra_headers.push((low, val));
                                 }
                             } else {
-                                extra_headers.retain(|(ek, _)| ek != &low);
+                                // Round 97 (v0.7.12): Dynamic `c.header(name, dynVal, { append? })` & `undefined` delete.
+                                if low == "content-type" && matches!(val_expr, Expression::Identifier(id) if id.name.as_str() == "undefined") {
+                                    return None;
+                                }
+                                let mut val_reps = Vec::new();
+                                if !collect_ctx_replacements(
+                                    val_expr,
+                                    make_ctx!(),
+                                    &mut val_reps,
+                                    &mut has_user_call,
+                                ) {
+                                    return None;
+                                }
+                                let val_js = inline_fast_decode_calls(&apply_span_replacements(
+                                    &wrapped,
+                                    val_expr.span(),
+                                    val_reps,
+                                )?);
+                                if !append {
+                                    extra_headers.retain(|(ek, _)| ek != &low);
+                                    dyn_headers.retain(|(dk, _, _)| dk != &low);
+                                }
+                                dyn_headers.push((low, val_js, append));
                             }
-                            extra_headers.push((low, val));
                         }
                         _ => return None,
                     }
@@ -2166,7 +2213,16 @@ pub(super) fn try_inline_dynamic_parts_full(
         InlinedStep::Stmt(_) => false,
     });
     res.steps = steps;
-    res.dyn_headers = dyn_headers;
+    res.dyn_headers = dyn_headers
+        .into_iter()
+        .filter(|(dk, _, append)| {
+            *append
+                || !res
+                    .extra_headers
+                    .iter()
+                    .any(|(ek, _)| ek.eq_ignore_ascii_case(dk))
+        })
+        .collect();
     res.has_user_call = res.has_user_call || er_has_user;
     res.is_async = is_async || res.is_async || er_is_async;
     if res.steps.is_empty() && matches!(res.kind, InlineKind::Html | InlineKind::Text | InlineKind::Json) {

@@ -1196,11 +1196,36 @@ fn wrap_return_with_dyn_headers(
         return stmt;
     }
     let mut ops = String::new();
-    for (k, v_expr, append) in dyn_headers {
-        let method = if *append { "append" } else { "set" };
-        ops.push_str(&format!("__r.headers.{method}({k:?}, {v_expr}); "));
+    for (idx, (k, v_expr, append)) in dyn_headers.iter().enumerate() {
+        let trimmed = v_expr.trim();
+        if trimmed == "undefined" || trimmed == "void 0" {
+            if !*append {
+                ops.push_str(&format!("__r.headers.delete({k:?}); "));
+            }
+            continue;
+        }
+        let definitely_string = trimmed.starts_with('"')
+            || trimmed.starts_with('\'')
+            || trimmed.starts_with('`')
+            || trimmed.starts_with("__pyris_sc_")
+            || trimmed.starts_with("encodeURIComponent(");
+        if definitely_string {
+            let method = if *append { "append" } else { "set" };
+            ops.push_str(&format!("__r.headers.{method}({k:?}, {v_expr}); "));
+        } else if *append {
+            ops.push_str(&format!(
+                "const __hv{idx} = {v_expr}; if (__hv{idx} !== undefined) __r.headers.append({k:?}, __hv{idx}); "
+            ));
+        } else {
+            ops.push_str(&format!(
+                "const __hv{idx} = {v_expr}; if (__hv{idx} !== undefined) __r.headers.set({k:?}, __hv{idx}); else __r.headers.delete({k:?}); "
+            ));
+        }
     }
     let ops = ops.trim_end();
+    if ops.is_empty() {
+        return stmt;
+    }
     if let Some(head) = stmt.strip_suffix("return __r; }") {
         return format!("{head}{ops} return __r; }}");
     }
@@ -1259,7 +1284,7 @@ fn build_inlined_return_stmt_inner(
     let status = res.status;
     let body_expr = &res.body_expr;
 
-    if mws.is_empty() && res.extra_headers.is_empty() {
+    if mws.is_empty() && res.extra_headers.is_empty() && res.dyn_headers.is_empty() {
         let (get_expr, head_expr) = match &res.kind {
             InlineKind::Text | InlineKind::Body => {
                 if status == 200 {

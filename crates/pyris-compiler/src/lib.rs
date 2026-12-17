@@ -4927,4 +4927,44 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round97_zero_context_dyn_header_and_new_response() {
+        let src = r#"
+import { Hono } from "hono";
+
+const app = new Hono();
+
+app.get("/dyn/:id", (c) => {
+  const id = c.req.param("id");
+  c.header("X-User-Id", id);
+  c.header("Vary", "Accept-Encoding", { append: true });
+  c.header("Vary", "Origin", { append: true });
+  c.header("X-Drop", "temp");
+  c.header("X-Drop", undefined);
+  return c.json({ id });
+});
+
+app.get("/nr/:val", (c) => {
+  const val = c.req.param("val");
+  return c.newResponse(val, { status: 201, headers: { "x-mode": "nr" } });
+});
+
+app.get("/init-obj", (c) => c.text("created", { status: 201, headers: { "x-tag": "ok" } }));
+
+export default app;
+"#;
+        let out = compile_source(src, "r97.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("__PyrisContext")
+                && out.code.contains("__r.headers.set(\"x-user-id\"")
+                && out.code.contains("__r.headers.append(\"vary\", \"Accept-Encoding\")")
+                && out.code.contains("__r.headers.append(\"vary\", \"Origin\")")
+                && out.code.contains("__r.headers.delete(\"x-drop\")")
+                && out.code.contains("\"x-mode\": \"nr\"")
+                && out.code.contains("\"x-tag\": \"ok\""),
+            "expected Zero-Context dynamic c.header, append, delete, c.newResponse, and ResponseInit 2nd-arg:\n{}",
+            out.code
+        );
+    }
 }
