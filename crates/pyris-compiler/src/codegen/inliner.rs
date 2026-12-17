@@ -2528,6 +2528,56 @@ fn collect_ctx_replacements(
                     }
                     return false;
                 }
+                // Round 92 (v0.7.7): Zero-context `accepts(c, options)` from `hono/accepts`
+                if ctx
+                    .official_mw
+                    .is_some_and(|m| m.accepts.contains(fn_id.name.as_str()))
+                {
+                    if call.arguments.len() == 2
+                        && matches!(call.arguments[0].as_expression(), Some(Expression::Identifier(id)) if id.name.as_str() == c_name)
+                    {
+                        let Some(opt_expr) = call.arguments[1].as_expression() else {
+                            return false;
+                        };
+                        let fn_sp = fn_id.span();
+                        out.push((
+                            fn_sp.start as usize,
+                            fn_sp.end as usize,
+                            "__pyris_accepts".to_string(),
+                        ));
+                        let arg0_sp = call.arguments[0].span();
+                        out.push((
+                            arg0_sp.start as usize,
+                            arg0_sp.end as usize,
+                            "request".to_string(),
+                        ));
+                        // Custom `match` callback or non-literal options may execute user code.
+                        let might_call_user = match opt_expr {
+                            Expression::ObjectExpression(obj) => obj.properties.iter().any(|p| {
+                                match p {
+                                    ObjectPropertyKind::SpreadProperty(_)
+                                    | ObjectPropertyKind::MethodProperty(_) => true,
+                                    ObjectPropertyKind::ObjectProperty(op) => matches!(
+                                        &op.key,
+                                        oxc_ast::ast::PropertyKey::StaticIdentifier(id) if id.name.as_str() == "match"
+                                    ) || matches!(
+                                        &op.key,
+                                        oxc_ast::ast::PropertyKey::StaticStringLiteral(s) | oxc_ast::ast::PropertyKey::StringLiteral(s) if s.value.as_str() == Some("match")
+                                    ),
+                                }
+                            }),
+                            _ => true,
+                        };
+                        if might_call_user {
+                            *has_user_call = true;
+                        }
+                        if !collect_ctx_replacements(opt_expr, ctx, out, has_user_call) {
+                            return false;
+                        }
+                        return true;
+                    }
+                    return false;
+                }
                 // Round 78 (v0.6.3): Zero-context `startTime`/`endTime`/`setMetric`/`wrapTime` from `hono/timing`
                 if let Some(helper) = ctx.official_mw.and_then(|m| {
                     let n = fn_id.name.as_str();

@@ -4711,4 +4711,46 @@ export default app;
             "expected createFactory({{ initApp }}) to bail out cleanly instead of silently dropping initApp"
         );
     }
+
+    #[test]
+    fn round92_zero_context_accepts_fusion() {
+        let src = r#"
+import { Hono } from "hono";
+import { accepts, accepts as negotiate } from "hono/accepts";
+
+const app = new Hono();
+
+app.use("/i18n/*", async (c, next) => {
+  const lang = negotiate(c, {
+    header: "Accept-Language",
+    supports: ["en", "ja", "fr"],
+    default: "en",
+  });
+  c.set("lang", lang);
+  await next();
+});
+
+app.get("/i18n/hello", (c) => c.json({ lang: c.get("lang") }));
+
+app.get("/feed", (c) => {
+  const fmt = accepts(c, {
+    header: "Accept",
+    supports: ["application/json", "text/html", "text/plain"],
+    default: "text/html",
+  });
+  return c.text(fmt);
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r92.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("\"hono/accepts\"")
+                && !out.code.contains("__PyrisContext")
+                && out.code.contains("function __pyris_accepts(")
+                && out.code.contains("__pyris_accepts(request,"),
+            "expected Zero-Context hono/accepts fusion and import pruning:\n{}",
+            out.code
+        );
+    }
 }

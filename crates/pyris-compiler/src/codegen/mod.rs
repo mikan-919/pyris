@@ -251,6 +251,7 @@ pub fn generate_esm(app: &AppIR) -> String {
     features.needs_parse_body_helper = fetch_buf.contains("__pyris_parse_body(");
     features.needs_cookie_helper = fetch_buf.contains("__pyris_get_cookie(");
     features.needs_cookie_obj_helper = fetch_buf.contains("__pyris_cookies_obj(");
+    features.needs_accepts_helper = fetch_buf.contains("__pyris_accepts(");
     features.needs_body_limit_helper = fetch_buf.contains("__pyris_body_limit(");
     features.needs_logger_helper = fetch_buf.contains("__pyris_log_end(");
     features.needs_timeout_helper = fetch_buf.contains("__pyris_timeout(");

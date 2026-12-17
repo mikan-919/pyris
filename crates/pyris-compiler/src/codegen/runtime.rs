@@ -480,6 +480,149 @@ function __pyris_get_cookie(req, name) {
 }
 "#);
     }
+    if f.needs_accepts_helper {
+        out.push_str(r##"
+function __pyris_accepts(req, opts) {
+  const h = req.headers.get(opts.header);
+  if (!h) return opts.default;
+  const len = h.length;
+  if (!opts.match && h.indexOf(",") === -1 && h.indexOf(";") === -1) {
+    let s = 0, e = len;
+    while (s < e) { const c = h.charCodeAt(s); if (c !== 32 && c !== 9 && c !== 10 && c !== 13) break; s++; }
+    while (e > s) { const c = h.charCodeAt(e - 1); if (c !== 32 && c !== 9 && c !== 10 && c !== 13) break; e--; }
+    if (s === e) return opts.default;
+    const al = (s === 0 && e === len ? h : h.slice(s, e)).toLowerCase();
+    if (al === "*/*" || al === "*") return opts.default;
+    const sup = opts.supports;
+    if (al.endsWith("/*")) {
+      const am = al.slice(0, al.indexOf("/"));
+      for (let i = 0; i < sup.length; i++) {
+        const sl = sup[i].toLowerCase();
+        const k = sl.indexOf("/");
+        if ((k === -1 ? sl : sl.slice(0, k)) === am) return sup[i];
+      }
+      return opts.default;
+    }
+    for (let i = 0; i < sup.length; i++) if (sup[i].toLowerCase() === al) return sup[i];
+    return opts.default;
+  }
+  const ws = (c) => c === 32 || c === 9 || c === 10 || c === 13;
+  const cws = (i) => { while (i < len && ws(h.charCodeAt(i))) i++; return i; };
+  const tws = (i) => { while (i > 0 && ws(h.charCodeAt(i - 1))) i--; return i; };
+  const skipP = (i) => {
+    while (i < len) { const c = h.charCodeAt(i); if (c === 59) return [i + 1, true]; if (c === 44) return [i + 1, false]; i++; }
+    return [i, false];
+  };
+  const vals = [];
+  let i = 0, reqSort = false, lastA;
+  while (i < len) {
+    const a = { type: "", params: Object.create(null), q: 1 };
+    const st = cws(i);
+    i = st;
+    let done = false;
+    while (i < len) {
+      const c = h.charCodeAt(i);
+      if (c === 59 || c === 44) {
+        a.type = h.slice(st, tws(i));
+        i++;
+        if (c === 44) { done = true; break; }
+        if (!a.type) {
+          let iq = false;
+          while (i < len) { const ch = h.charCodeAt(i); if (iq && ch === 92) i++; else if (ch === 34) iq = !iq; else if (!iq && ch === 44) { i++; break; } i++; }
+          done = true;
+        }
+        break;
+      }
+      i++;
+    }
+    if (!done && !a.type) { a.type = h.slice(st, tws(len)); i = len; done = true; }
+    if (!done) {
+      while (i < len) {
+        let ps = cws(i), j = ps, key, val, hn = false;
+        while (j < len) {
+          const c = h.charCodeAt(j);
+          if (c === 61) { key = h.slice(ps, tws(j)); j++; break; }
+          if (c === 59) { i = j + 1; hn = true; key = undefined; break; }
+          if (c === 44) { i = j + 1; hn = false; key = undefined; break; }
+          j++;
+        }
+        if (key === undefined) { if (j >= len) i = j; }
+        else {
+          j = cws(j);
+          if (h.charCodeAt(j) === 61) {
+            const sr = skipP(j + 1); i = sr[0]; hn = sr[1];
+          } else {
+            let iq = false, vs = j;
+            while (j < len) {
+              const c = h.charCodeAt(j);
+              if (iq && c === 92) j++;
+              else if (c === 34) {
+                if (iq) {
+                  let ni = cws(j + 1), nc = h.charCodeAt(ni);
+                  if (ni < len && nc !== 59 && nc !== 44) { const sr = skipP(ni); i = sr[0]; hn = sr[1]; val = undefined; break; }
+                  val = h.slice(vs + 1, j);
+                  if (val.includes("\\")) val = val.replace(/\\(.)/g, "$1");
+                  if (nc === 44) { i = ni + 1; hn = false; break; }
+                  if (nc === 59) { hn = true; ni++; }
+                  i = ni; break;
+                }
+                iq = true;
+              } else if (!iq && (c === 59 || c === 44)) {
+                val = h.slice(vs, tws(j));
+                if (c === 59) hn = true;
+                i = j + 1; break;
+              }
+              j++;
+            }
+            if (j >= len) { if (val === undefined) val = h.slice(vs, tws(j)); i = j; }
+          }
+          if (key && val) a.params[key] = val;
+        }
+        if (!hn) break;
+      }
+    }
+    if (a.type) {
+      const qv = a.params.q ?? a.params.Q;
+      let q = 1;
+      if (qv !== undefined && qv !== "") {
+        if (qv === "NaN") q = 0;
+        else { const n = Number(qv); q = Number.isNaN(n) ? 1 : n < 0 ? 0 : n > 1 ? 1 : n; }
+      }
+      a.q = q;
+      vals.push(a);
+      if (lastA && lastA.q < q) reqSort = true;
+      lastA = a;
+    }
+  }
+  if (reqSort) vals.sort((a, b) => b.q - a.q);
+  if (opts.match) return opts.match(vals, opts);
+  const spec = (t) => (t === "*/*" || t === "*") ? 1 : t.endsWith("/*") ? 2 : 3;
+  const exact = new Set();
+  const pos = [];
+  for (let k = 0; k < vals.length; k++) {
+    const v = vals[k];
+    if (spec(v.type) === 3) exact.add(v.type.toLowerCase());
+    if (v.q > 0) pos.push(v);
+  }
+  pos.sort((a, b) => (b.q !== a.q ? b.q - a.q : spec(b.type) - spec(a.type)));
+  const sup = opts.supports;
+  for (let k = 0; k < pos.length; k++) {
+    const at = pos[k].type.toLowerCase();
+    if (at === "*/*" || at === "*") continue;
+    const isWild = at.endsWith("/*");
+    const am = isWild ? at.slice(0, at.indexOf("/")) : "";
+    for (let j = 0; j < sup.length; j++) {
+      const sl = sup[j].toLowerCase();
+      const ok = isWild
+        ? ((sl.indexOf("/") === -1 ? sl : sl.slice(0, sl.indexOf("/"))) === am && !exact.has(sl))
+        : (at === sl);
+      if (ok) return sup[j];
+    }
+  }
+  return opts.default;
+}
+"##);
+    }
     if f.needs_body_limit_helper {
         out.push_str(
             r#"

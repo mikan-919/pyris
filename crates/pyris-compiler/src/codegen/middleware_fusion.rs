@@ -395,6 +395,7 @@ pub(super) struct OfficialMwBindings {
     pub(super) cookie_get: HashSet<String>,
     pub(super) cookie_set: HashSet<String>,
     pub(super) cookie_delete: HashSet<String>,
+    pub(super) accepts: HashSet<String>,
     pub(super) http_exception: HashSet<String>,
 }
 
@@ -491,6 +492,7 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/mount"
             | "hono/factory"
             | "hono/handler"
+            | "hono/accepts"
             | "hono/validator"
             | "@hono/zod-validator"
     ) {
@@ -733,6 +735,8 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                     } else if imported == "deleteCookie" {
                         out.cookie_delete.insert(local);
                     }
+                } else if src == "hono/accepts" && imported == "accepts" {
+                    out.accepts.insert(local);
                 }
             }
         }
