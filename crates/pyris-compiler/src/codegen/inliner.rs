@@ -335,13 +335,12 @@ fn is_valid_cookie_name(name: &str) -> bool {
         })
 }
 
-/// Compile-time serializer matching Hono v5 `hono/cookie` (`generateCookie` + `serialize`).
-fn serialize_static_cookie(
+/// Compile-time cookie name/prefix/attribute serializer matching Hono v5 `hono/cookie`.
+fn serialize_static_cookie_parts(
     name: &str,
-    value: &str,
     opt_arg: Option<&oxc_ast::ast::Argument<'_>>,
     is_delete: bool,
-) -> Option<String> {
+) -> Option<(String, String)> {
     use oxc_ast::ast::{Expression, ObjectPropertyKind, PropertyKey};
     if !is_valid_cookie_name(name) {
         return None;
@@ -464,51 +463,68 @@ fn serialize_static_cookie(
         }
     }
 
-    if partitioned && !secure {
-        return None;
-    }
     let final_name = match prefix.as_deref() {
         Some("secure") => {
-            if !secure {
-                return None;
-            }
+            secure = true;
             format!("__Secure-{name}")
         }
         Some("host") => {
-            if !secure || domain.is_some() || path.as_deref() != Some("/") {
-                return None;
-            }
+            path = Some("/".to_string());
+            secure = true;
+            domain = None;
             format!("__Host-{name}")
         }
         _ => name.to_string(),
     };
+    if final_name.to_ascii_lowercase().starts_with("__secure-") && !secure {
+        return None;
+    }
+    if final_name.to_ascii_lowercase().starts_with("__host-")
+        && (!secure || domain.is_some() || path.as_deref() != Some("/"))
+    {
+        return None;
+    }
+    if partitioned && !secure {
+        return None;
+    }
 
-    let mut cookie = format!("{final_name}={}", encode_uri_component(value));
+    let mut attrs = String::new();
     if let Some(ma) = max_age {
-        cookie.push_str(&format!("; Max-Age={ma}"));
+        attrs.push_str(&format!("; Max-Age={ma}"));
     }
     if let Some(d) = domain {
-        cookie.push_str(&format!("; Domain={d}"));
+        attrs.push_str(&format!("; Domain={d}"));
     }
     if let Some(p) = path {
-        cookie.push_str(&format!("; Path={p}"));
+        attrs.push_str(&format!("; Path={p}"));
     }
     if http_only {
-        cookie.push_str("; HttpOnly");
+        attrs.push_str("; HttpOnly");
     }
     if secure {
-        cookie.push_str("; Secure");
+        attrs.push_str("; Secure");
     }
     if let Some(ss) = same_site {
-        cookie.push_str(&format!("; SameSite={ss}"));
+        attrs.push_str(&format!("; SameSite={ss}"));
     }
     if let Some(pr) = priority {
-        cookie.push_str(&format!("; Priority={pr}"));
+        attrs.push_str(&format!("; Priority={pr}"));
     }
     if partitioned {
-        cookie.push_str("; Partitioned");
+        attrs.push_str("; Partitioned");
     }
-    Some(cookie)
+    Some((final_name, attrs))
+}
+
+/// Compile-time serializer matching Hono v5 `hono/cookie` (`generateCookie` + `serialize`).
+fn serialize_static_cookie(
+    name: &str,
+    value: &str,
+    opt_arg: Option<&oxc_ast::ast::Argument<'_>>,
+    is_delete: bool,
+) -> Option<String> {
+    let (final_name, attrs) = serialize_static_cookie_parts(name, opt_arg, is_delete)?;
+    Some(format!("{final_name}={}{attrs}", encode_uri_component(value)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -549,6 +565,7 @@ pub(super) struct InlineResponse {
     pub(super) body_expr: String,
     pub(super) status: u16,
     pub(super) extra_headers: Vec<(String, String)>,
+    pub(super) dyn_headers: Vec<(String, String, bool)>,
     pub(super) preamble: Vec<String>,
     pub(super) steps: Vec<InlinedStep>,
     pub(super) has_user_call: bool,
@@ -879,6 +896,7 @@ fn parse_http_exception_throw<'a>(
         body_expr,
         status,
         extra_headers: Vec::new(),
+        dyn_headers: Vec::new(),
         preamble: Vec::new(),
         steps: Vec::new(),
         has_user_call: *has_user_call,
@@ -914,6 +932,7 @@ fn parse_throw_stmt<'a>(
         body_expr,
         status: 500,
         extra_headers: Vec::new(),
+        dyn_headers: Vec::new(),
         preamble: Vec::new(),
         steps: Vec::new(),
         has_user_call: true,
@@ -974,6 +993,7 @@ fn parse_inline_return_expr<'a>(
                 body_expr,
                 status,
                 extra_headers,
+                dyn_headers: Vec::new(),
                 preamble: Vec::new(),
                 steps: Vec::new(),
                 has_user_call: *has_user_call,
@@ -1038,6 +1058,7 @@ fn parse_inline_return_expr<'a>(
             body_expr: body,
             status,
             extra_headers,
+            dyn_headers: Vec::new(),
             preamble: Vec::new(),
             steps: Vec::new(),
             has_user_call: *has_user_call,
@@ -1082,6 +1103,7 @@ fn parse_inline_return_expr<'a>(
                     body_expr: "null".to_string(),
                     status,
                     extra_headers,
+                    dyn_headers: Vec::new(),
                     preamble: Vec::new(),
                     steps: Vec::new(),
                     has_user_call: *has_user_call,
@@ -1112,6 +1134,7 @@ fn parse_inline_return_expr<'a>(
             body_expr: rewritten,
             status,
             extra_headers: Vec::new(),
+            dyn_headers: Vec::new(),
             preamble,
             steps: Vec::new(),
             has_user_call: *has_user_call,
@@ -1162,6 +1185,7 @@ fn parse_inline_return_expr<'a>(
             body_expr: inline_fast_decode_calls(&rewritten),
             status,
             extra_headers,
+            dyn_headers: Vec::new(),
             preamble,
             steps: Vec::new(),
             has_user_call: *has_user_call,
@@ -1192,6 +1216,7 @@ fn parse_inline_return_expr<'a>(
                 body_expr: body,
                 status,
                 extra_headers,
+                dyn_headers: Vec::new(),
                 preamble,
                 steps: Vec::new(),
                 has_user_call: *has_user_call,
@@ -1260,6 +1285,7 @@ fn parse_inline_return_expr<'a>(
                     body_expr: inline_fast_decode_calls(&fused.js_expr),
                     status,
                     extra_headers,
+                    dyn_headers: Vec::new(),
                     preamble,
                     steps: Vec::new(),
                     has_user_call: user_call,
@@ -1274,6 +1300,7 @@ fn parse_inline_return_expr<'a>(
                     body_expr: inline_fast_decode_calls(&compiled.js_expr),
                     status,
                     extra_headers,
+                    dyn_headers: Vec::new(),
                     preamble,
                     steps: Vec::new(),
                     has_user_call: user_call,
@@ -1293,6 +1320,7 @@ fn parse_inline_return_expr<'a>(
                     body_expr: inline_fast_decode_calls(&rewritten),
                     status,
                     extra_headers,
+                    dyn_headers: Vec::new(),
                     preamble,
                     steps: Vec::new(),
                     has_user_call: *has_user_call,
@@ -1363,6 +1391,7 @@ pub(super) fn try_inline_dynamic_parts_full(
             body_expr: format!("({rest})(request, env, executionCtx)"),
             status: 200,
             extra_headers: Vec::new(),
+            dyn_headers: Vec::new(),
             preamble: Vec::new(),
             steps: Vec::new(),
             has_user_call: true,
@@ -1381,6 +1410,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                         ),
                         status: 200,
                         extra_headers: Vec::new(),
+                        dyn_headers: Vec::new(),
                         preamble: Vec::new(),
                         steps: Vec::new(),
                         has_user_call: true,
@@ -1468,6 +1498,8 @@ pub(super) fn try_inline_dynamic_parts_full(
     let mut preamble_items: Vec<PreambleItem> = Vec::new();
     let mut pre_status: Option<u16> = None;
     let mut extra_headers: Vec<(String, String)> = Vec::new();
+    let mut dyn_headers: Vec<(String, String, bool)> = Vec::new();
+    let mut sc_counter: usize = 0;
     let mut steps: Vec<InlinedStep> = Vec::new();
 
     let mut final_throw_res: Option<InlineResponse> = None;
@@ -1535,8 +1567,75 @@ pub(super) fn try_inline_dynamic_parts_full(
                 }
                 Statement::ExpressionStatement(es) => {
                     // Round 18 & 20: Standalone `await <safe_expr>;` in async handlers (e.g. `await c.env.KV.put(...)`)
+                    // Round 94: `await setSignedCookie(c, name, val, secret, opt?)`
                     if is_async {
-                        if let Expression::AwaitExpression(_) = &es.expression {
+                        if let Expression::AwaitExpression(aw) = &es.expression {
+                            if let Expression::CallExpression(call) = &aw.argument {
+                                if let Expression::Identifier(fn_id) = &call.callee {
+                                    if official_mw
+                                        .is_some_and(|m| m.cookie_set_signed.contains(fn_id.name.as_str()))
+                                        && (call.arguments.len() == 4 || call.arguments.len() == 5)
+                                    {
+                                        if !matches!(call.arguments[0].as_expression(), Some(Expression::Identifier(id)) if id.name.as_str() == c_name) {
+                                            return None;
+                                        }
+                                        let Some(Expression::StringLiteral(n_lit)) =
+                                            call.arguments[1].as_expression()
+                                        else {
+                                            return None;
+                                        };
+                                        let (final_name, attrs_suffix) =
+                                            serialize_static_cookie_parts(
+                                                n_lit.value.as_str()?,
+                                                call.arguments.get(4),
+                                                false,
+                                            )?;
+                                        let val_expr = call.arguments[2].as_expression()?;
+                                        let sec_expr = call.arguments[3].as_expression()?;
+                                        let mut v_reps = Vec::new();
+                                        if !collect_ctx_replacements(
+                                            val_expr,
+                                            make_ctx!(),
+                                            &mut v_reps,
+                                            &mut has_user_call,
+                                        ) {
+                                            return None;
+                                        }
+                                        let val_js = inline_fast_decode_calls(
+                                            &apply_span_replacements(&wrapped, val_expr.span(), v_reps)?,
+                                        );
+                                        let mut s_reps = Vec::new();
+                                        if !collect_ctx_replacements(
+                                            sec_expr,
+                                            make_ctx!(),
+                                            &mut s_reps,
+                                            &mut has_user_call,
+                                        ) {
+                                            return None;
+                                        }
+                                        let sec_js = inline_fast_decode_calls(
+                                            &apply_span_replacements(&wrapped, sec_expr.span(), s_reps)?,
+                                        );
+                                        let sc_var = format!("__pyris_sc_{sc_counter}");
+                                        sc_counter += 1;
+                                        let init_expr = format!(
+                                            "await __pyris_sign_cookie({final_name:?}, {val_js}, {sec_js}, {attrs_suffix:?})"
+                                        );
+                                        if steps.is_empty() {
+                                            preamble_items.push(PreambleItem::Const {
+                                                lhs: sc_var.clone(),
+                                                init: init_expr,
+                                            });
+                                        } else {
+                                            steps.push(InlinedStep::Stmt(format!(
+                                                "const {sc_var} = {init_expr};"
+                                            )));
+                                        }
+                                        dyn_headers.push(("set-cookie".to_string(), sc_var, true));
+                                        continue;
+                                    }
+                                }
+                            }
                             let mut reps = Vec::new();
                             if !collect_ctx_replacements(
                                 &es.expression,
@@ -1605,16 +1704,41 @@ pub(super) fn try_inline_dynamic_parts_full(
                             let Some(Expression::StringLiteral(n_lit)) = call.arguments[1].as_expression() else {
                                 return None;
                             };
-                            let Some(Expression::StringLiteral(v_lit)) = call.arguments[2].as_expression() else {
-                                return None;
-                            };
-                            let cookie = serialize_static_cookie(
-                                n_lit.value.as_str()?,
-                                v_lit.value.as_str()?,
-                                call.arguments.get(3),
-                                false,
-                            )?;
-                            extra_headers.push(("set-cookie".to_string(), cookie));
+                            if let Some(Expression::StringLiteral(v_lit)) = call.arguments[2].as_expression() {
+                                let cookie = serialize_static_cookie(
+                                    n_lit.value.as_str()?,
+                                    v_lit.value.as_str()?,
+                                    call.arguments.get(3),
+                                    false,
+                                )?;
+                                extra_headers.push(("set-cookie".to_string(), cookie));
+                            } else {
+                                let (final_name, attrs_suffix) = serialize_static_cookie_parts(
+                                    n_lit.value.as_str()?,
+                                    call.arguments.get(3),
+                                    false,
+                                )?;
+                                let val_expr = call.arguments[2].as_expression()?;
+                                let mut v_reps = Vec::new();
+                                if !collect_ctx_replacements(
+                                    val_expr,
+                                    make_ctx!(),
+                                    &mut v_reps,
+                                    &mut has_user_call,
+                                ) {
+                                    return None;
+                                }
+                                let val_js = inline_fast_decode_calls(&apply_span_replacements(
+                                    &wrapped,
+                                    val_expr.span(),
+                                    v_reps,
+                                )?);
+                                dyn_headers.push((
+                                    "set-cookie".to_string(),
+                                    format!("{final_name:?} + \"=\" + encodeURIComponent({val_js}) + {attrs_suffix:?}"),
+                                    true,
+                                ));
+                            }
                             continue;
                         } else if is_del && (call.arguments.len() == 2 || call.arguments.len() == 3) {
                             if !matches!(call.arguments[0].as_expression(), Some(Expression::Identifier(id)) if id.name.as_str() == c_name) {
@@ -1763,7 +1887,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                     let er_res = match branch_stmt {
                         Statement::ReturnStatement(rs) => {
                             let er_expr = rs.argument.as_ref()?;
-                            let r = parse_inline_return_expr(
+                            let mut r = parse_inline_return_expr(
                                 er_expr,
                                 make_ctx!(),
                                 &wrapped,
@@ -1778,6 +1902,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                             if matches!(r.kind, InlineKind::RedirectDynamic) {
                                 return None;
                             }
+                            r.dyn_headers = dyn_headers.clone();
                             r
                         }
                         Statement::ThrowStatement(ts) => {
@@ -1786,7 +1911,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 make_ctx!(),
                                 &wrapped,
                                 &mut has_user_call,
-                                extra_headers.is_empty() && pre_status.is_none(),
+                                extra_headers.is_empty() && dyn_headers.is_empty() && pre_status.is_none(),
                             )?
                         }
                         _ => return None,
@@ -1882,7 +2007,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                     make_ctx!(),
                     &wrapped,
                     &mut has_user_call,
-                    extra_headers.is_empty() && pre_status.is_none(),
+                    extra_headers.is_empty() && dyn_headers.is_empty() && pre_status.is_none(),
                 )?);
                 None
             }
@@ -1910,7 +2035,7 @@ pub(super) fn try_inline_dynamic_parts_full(
             &mut has_user_call,
             jsx_ctx,
             renderer_mw,
-            has_steps,
+            has_steps || !dyn_headers.is_empty(),
         )?
     };
     let er_has_user = steps.iter().any(|s| match s {
@@ -1922,6 +2047,7 @@ pub(super) fn try_inline_dynamic_parts_full(
         InlinedStep::Stmt(_) => false,
     });
     res.steps = steps;
+    res.dyn_headers = dyn_headers;
     res.has_user_call = res.has_user_call || er_has_user;
     res.is_async = is_async || res.is_async || er_is_async;
     if res.steps.is_empty() && matches!(res.kind, InlineKind::Html | InlineKind::Text | InlineKind::Json) {
@@ -2550,6 +2676,100 @@ fn collect_ctx_replacements(
                                 return true;
                             }
                         }
+                    }
+                    return false;
+                }
+                // Round 94 (v0.7.9): Zero-context `getSignedCookie(c, secret, name?, prefix?)`
+                if ctx
+                    .official_mw
+                    .is_some_and(|m| m.cookie_get_signed.contains(fn_id.name.as_str()))
+                {
+                    let first_is_c = matches!(
+                        call.arguments.first().and_then(|a| a.as_expression()),
+                        Some(Expression::Identifier(id)) if id.name.as_str() == c_name
+                    );
+                    if !first_is_c {
+                        return false;
+                    }
+                    if call.arguments.len() == 2 {
+                        let Some(sec_expr) = call.arguments[1].as_expression() else {
+                            return false;
+                        };
+                        let fn_sp = fn_id.span();
+                        out.push((
+                            fn_sp.start as usize,
+                            fn_sp.end as usize,
+                            "__pyris_get_signed_cookies".to_string(),
+                        ));
+                        let arg0_sp = call.arguments[0].span();
+                        out.push((
+                            arg0_sp.start as usize,
+                            arg0_sp.end as usize,
+                            "request".to_string(),
+                        ));
+                        return collect_ctx_replacements(sec_expr, ctx, out, has_user_call);
+                    }
+                    if call.arguments.len() == 3 || call.arguments.len() == 4 {
+                        let Some(sec_expr) = call.arguments[1].as_expression() else {
+                            return false;
+                        };
+                        let Some(name_expr) = call.arguments[2].as_expression() else {
+                            return false;
+                        };
+                        if call.arguments.len() == 4 {
+                            let (
+                                Expression::StringLiteral(k_lit),
+                                Some(Expression::StringLiteral(p_lit)),
+                            ) = (name_expr, call.arguments[3].as_expression())
+                            else {
+                                return false;
+                            };
+                            let Some(key) = k_lit.value.as_str() else {
+                                return false;
+                            };
+                            let final_key = match p_lit.value.as_str() {
+                                Some("secure") => format!("__Secure-{key}"),
+                                Some("host") => format!("__Host-{key}"),
+                                _ => return false,
+                            };
+                            let fn_sp = fn_id.span();
+                            out.push((
+                                fn_sp.start as usize,
+                                fn_sp.end as usize,
+                                "__pyris_get_signed_cookie".to_string(),
+                            ));
+                            let arg0_sp = call.arguments[0].span();
+                            out.push((
+                                arg0_sp.start as usize,
+                                arg0_sp.end as usize,
+                                "request".to_string(),
+                            ));
+                            if !collect_ctx_replacements(sec_expr, ctx, out, has_user_call) {
+                                return false;
+                            }
+                            let a2_sp = call.arguments[2].span();
+                            let a3_sp = call.arguments[3].span();
+                            out.push((
+                                a2_sp.start as usize,
+                                a3_sp.end as usize,
+                                format!("{final_key:?}"),
+                            ));
+                            return true;
+                        }
+                        let fn_sp = fn_id.span();
+                        out.push((
+                            fn_sp.start as usize,
+                            fn_sp.end as usize,
+                            "__pyris_get_signed_cookie".to_string(),
+                        ));
+                        let arg0_sp = call.arguments[0].span();
+                        out.push((
+                            arg0_sp.start as usize,
+                            arg0_sp.end as usize,
+                            "request".to_string(),
+                        ));
+                        return collect_ctx_replacements(sec_expr, ctx, out, has_user_call)
+                            && collect_ctx_replacements(name_expr, ctx, out, has_user_call);
                     }
                     return false;
                 }

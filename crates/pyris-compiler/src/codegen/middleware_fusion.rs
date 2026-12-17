@@ -396,6 +396,8 @@ pub(super) struct OfficialMwBindings {
     pub(super) cookie_get: HashSet<String>,
     pub(super) cookie_set: HashSet<String>,
     pub(super) cookie_delete: HashSet<String>,
+    pub(super) cookie_get_signed: HashSet<String>,
+    pub(super) cookie_set_signed: HashSet<String>,
     pub(super) accepts: HashSet<String>,
     pub(super) route_path_fn: HashSet<String>,
     pub(super) base_route_path_fn: HashSet<String>,
@@ -740,6 +742,10 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                         out.cookie_set.insert(local);
                     } else if imported == "deleteCookie" {
                         out.cookie_delete.insert(local);
+                    } else if imported == "getSignedCookie" {
+                        out.cookie_get_signed.insert(local);
+                    } else if imported == "setSignedCookie" {
+                        out.cookie_set_signed.insert(local);
                     }
                 } else if src == "hono/accepts" && imported == "accepts" {
                     out.accepts.insert(local);

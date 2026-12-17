@@ -899,14 +899,14 @@ dependencies = [
 
 [[package]]
 name = "pyris-cli"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "pyris-compiler",
 ]
 
 [[package]]
 name = "pyris-compiler"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",

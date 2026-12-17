@@ -4798,4 +4798,54 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round94_zero_context_signed_cookie_fusion() {
+        let src = r#"
+import { Hono } from "hono";
+import { getSignedCookie, setSignedCookie, setCookie } from "hono/cookie";
+
+const SECRET = "super-secret-key-94";
+const app = new Hono();
+
+app.post("/login/:id", async (c) => {
+  const id = c.req.param("id");
+  await setSignedCookie(c, "sid", id, SECRET, { path: "/", httpOnly: true, sameSite: "Lax" });
+  await setSignedCookie(c, "sec", "ok", SECRET, { prefix: "secure", httpOnly: true });
+  return c.json({ ok: true, id });
+});
+
+app.get("/me", async (c) => {
+  const sid = await getSignedCookie(c, SECRET, "sid");
+  const sec = await getSignedCookie(c, SECRET, "sec", "secure");
+  return c.json({ sid: sid ?? null, sec: sec ?? null });
+});
+
+app.get("/all", async (c) => {
+  const all = await getSignedCookie(c, SECRET);
+  return c.json(all);
+});
+
+app.get("/theme/:t", (c) => {
+  const t = c.req.param("t");
+  setCookie(c, "theme", t, { path: "/" });
+  return c.text(t);
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r94.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("\"hono/cookie\"")
+                && !out.code.contains("__PyrisContext")
+                && out.code.contains("const __PYRIS_SC_KEYS = new Map();")
+                && out.code.contains("async function __pyris_sign_cookie(")
+                && out.code.contains("async function __pyris_get_signed_cookie(")
+                && out.code.contains("async function __pyris_get_signed_cookies(")
+                && out.code.contains("__r.headers.append(\"set-cookie\",")
+                && out.code.contains("\"__Secure-sec\""),
+            "expected Zero-Context hono/cookie signed cookie & dynamic setCookie fusion and import pruning:\n{}",
+            out.code
+        );
+    }
 }

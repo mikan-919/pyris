@@ -480,6 +480,73 @@ function __pyris_get_cookie(req, name) {
 }
 "#);
     }
+    if f.needs_signed_cookie_helper {
+        out.push_str(r##"
+const __PYRIS_SC_KEYS = new Map();
+const __PYRIS_SC_ENC = new TextEncoder();
+function __pyris_sc_key(secret) {
+  if (typeof secret === "string") {
+    let k = __PYRIS_SC_KEYS.get(secret);
+    if (!k) {
+      k = crypto.subtle.importKey("raw", __PYRIS_SC_ENC.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+      __PYRIS_SC_KEYS.set(secret, k);
+    }
+    return k;
+  }
+  return crypto.subtle.importKey("raw", secret, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+}
+function __pyris_sc_data(name, val) {
+  const enc = __PYRIS_SC_ENC.encode(name + "=" + val);
+  const buf = new Uint8Array(enc.length + 1);
+  buf[0] = 255;
+  buf.set(enc, 1);
+  return buf;
+}
+async function __pyris_sign_cookie(name, val, secret, attrs) {
+  const key = await __pyris_sc_key(secret);
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, __pyris_sc_data(name, val)));
+  let bin = "";
+  for (let i = 0; i < sig.length; i++) bin += String.fromCharCode(sig[i]);
+  return name + "=" + encodeURIComponent(val + "." + btoa(bin)) + attrs;
+}
+async function __pyris_verify_sc(sigB64, name, val, key) {
+  try {
+    const bin = atob(sigB64);
+    const sig = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) sig[i] = bin.charCodeAt(i);
+    return (await crypto.subtle.verify({ name: "HMAC", hash: "SHA-256" }, key, sig, __pyris_sc_data(name, val))) ? val : false;
+  } catch {
+    return false;
+  }
+}
+async function __pyris_get_signed_cookie(req, secret, name) {
+  const raw = __pyris_get_cookie(req, name);
+  if (raw === undefined) return undefined;
+  const dot = raw.lastIndexOf(".");
+  if (dot < 0) return undefined;
+  const val = raw.slice(0, dot);
+  const sig = raw.slice(dot + 1);
+  if (sig.length !== 44 || sig.charCodeAt(43) !== 61) return undefined;
+  return __pyris_verify_sc(sig, name, val, await __pyris_sc_key(secret));
+}
+async function __pyris_get_signed_cookies(req, secret) {
+  if (!req.headers.get("cookie")) return {};
+  const all = __pyris_cookies_obj(req);
+  const out = Object.create(null);
+  const key = await __pyris_sc_key(secret);
+  for (const k in all) {
+    const raw = all[k];
+    const dot = raw.lastIndexOf(".");
+    if (dot < 0) continue;
+    const val = raw.slice(0, dot);
+    const sig = raw.slice(dot + 1);
+    if (sig.length !== 44 || sig.charCodeAt(43) !== 61) continue;
+    out[k] = await __pyris_verify_sc(sig, k, val, key);
+  }
+  return out;
+}
+"##);
+    }
     if f.needs_accepts_helper {
         out.push_str(r##"
 function __pyris_accepts(req, opts) {

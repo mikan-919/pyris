@@ -1188,6 +1188,34 @@ fn wrap_return_with_lang_cookie(
     stmt
 }
 
+fn wrap_return_with_dyn_headers(
+    stmt: String,
+    dyn_headers: &[(String, String, bool)],
+) -> String {
+    if dyn_headers.is_empty() {
+        return stmt;
+    }
+    let mut ops = String::new();
+    for (k, v_expr, append) in dyn_headers {
+        let method = if *append { "append" } else { "set" };
+        ops.push_str(&format!("__r.headers.{method}({k:?}, {v_expr}); "));
+    }
+    let ops = ops.trim_end();
+    if let Some(head) = stmt.strip_suffix("return __r; }") {
+        return format!("{head}{ops} return __r; }}");
+    }
+    if let Some(inner) = stmt.strip_prefix("return ").and_then(|s| s.strip_suffix(';')) {
+        return format!("{{ const __r = {inner}; {ops} return __r; }}");
+    }
+    if let Some(idx) = stmt.rfind("return ") {
+        if let Some(expr) = stmt[idx + "return ".len()..].strip_suffix("; }") {
+            let head = &stmt[..idx];
+            return format!("{head}const __r = {expr}; {ops} return __r; }}");
+        }
+    }
+    stmt
+}
+
 fn build_inlined_return_stmt(
     res: &InlineResponse,
     mws: &[StaticHeaderMw],
@@ -1200,6 +1228,7 @@ fn build_inlined_return_stmt(
     if matches!(res.kind, InlineKind::Throw) {
         return Some(stmt);
     }
+    let stmt = wrap_return_with_dyn_headers(stmt, &res.dyn_headers);
     let dyn_lang_cookie = mws.iter().rev().find_map(|m| {
         m.language_detectors
             .iter()
@@ -1904,6 +1933,7 @@ fn emit_custom_guard_return(
         body_expr: res.body_expr.replace("__PYRIS_MW_", mw_prefix),
         status: res.status,
         extra_headers: res.extra_headers.clone(),
+        dyn_headers: res.dyn_headers.clone(),
         preamble: Vec::new(),
         steps: Vec::new(),
         has_user_call: res.has_user_call,
@@ -3530,6 +3560,7 @@ fn emit_inlined_response_with_mws(
             && (200..=299).contains(&effective_inlined.status)
             && step_stmts.is_empty()
             && inlined.preamble.is_empty()
+            && effective_inlined.dyn_headers.is_empty()
             && flattened_stmts.is_none()
             && auth_guards.len() == et_split
             && mws.iter().all(|m| {
@@ -4775,6 +4806,7 @@ pub(super) fn emit_fetch_function(
                 body_expr: "\"404 Not Found\"".to_string(),
                 status: 404,
                 extra_headers: Vec::new(),
+                dyn_headers: Vec::new(),
                 preamble: Vec::new(),
                 steps: Vec::new(),
                 has_user_call: false,
@@ -5289,6 +5321,7 @@ pub(super) fn emit_fetch_function(
                                 body_expr: "\"Method Not Allowed\"".to_string(),
                                 kind: InlineKind::Text,
                                 extra_headers: vec![("Allow".to_string(), allow)],
+                                dyn_headers: Vec::new(),
                                 is_async: false,
                                 has_user_call: false,
                                 steps: Vec::new(),
@@ -5330,6 +5363,7 @@ pub(super) fn emit_fetch_function(
                             body_expr: "\"Method Not Allowed\"".to_string(),
                             kind: InlineKind::Text,
                             extra_headers: Vec::new(),
+                            dyn_headers: Vec::new(),
                             is_async: false,
                             has_user_call: false,
                             steps: Vec::new(),
@@ -5755,6 +5789,7 @@ pub(super) fn emit_fetch_function(
                     body_expr: "\"404 Not Found\"".to_string(),
                     status: 404,
                     extra_headers: Vec::new(),
+                    dyn_headers: Vec::new(),
                     preamble: Vec::new(),
                     steps: Vec::new(),
                     has_user_call: false,

@@ -251,6 +251,17 @@ pub fn generate_esm(app: &AppIR) -> String {
     features.needs_parse_body_helper = fetch_buf.contains("__pyris_parse_body(");
     features.needs_cookie_helper = fetch_buf.contains("__pyris_get_cookie(");
     features.needs_cookie_obj_helper = fetch_buf.contains("__pyris_cookies_obj(");
+    features.needs_signed_cookie_helper = fetch_buf.contains("__pyris_sign_cookie(")
+        || fetch_buf.contains("__pyris_get_signed_cookie(")
+        || fetch_buf.contains("__pyris_get_signed_cookies(");
+    if features.needs_signed_cookie_helper {
+        if fetch_buf.contains("__pyris_get_signed_cookie(") {
+            features.needs_cookie_helper = true;
+        }
+        if fetch_buf.contains("__pyris_get_signed_cookies(") {
+            features.needs_cookie_obj_helper = true;
+        }
+    }
     features.needs_accepts_helper = fetch_buf.contains("__pyris_accepts(");
     features.needs_body_limit_helper = fetch_buf.contains("__pyris_body_limit(");
     features.needs_logger_helper = fetch_buf.contains("__pyris_log_end(");
