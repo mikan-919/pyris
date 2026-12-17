@@ -790,6 +790,7 @@ impl<'a> Analyzer<'a> {
                     order,
                     method: http_method,
                     path: parsed,
+                    base_path: if prefix.is_empty() { "/".to_string() } else { prefix.to_string() },
                     handlers,
                 });
             }
@@ -829,6 +830,7 @@ impl<'a> Analyzer<'a> {
                                         order,
                                         method: HttpMethod::from_http_verb(m),
                                         path: parsed,
+                                        base_path: if prefix.is_empty() { "/".to_string() } else { prefix.to_string() },
                                         handlers: handlers.clone(),
                                     });
                                 }
@@ -865,6 +867,7 @@ impl<'a> Analyzer<'a> {
                             app.middlewares.push(MiddlewareEntry {
                                 order,
                                 path: parsed,
+                                base_path: if prefix.is_empty() { "/".to_string() } else { prefix.to_string() },
                                 except_paths: Vec::new(),
                                 handlers,
                             });
@@ -904,10 +907,16 @@ impl<'a> Analyzer<'a> {
                     let mut merged_mws = Vec::new();
                     for mw in sub_state.middlewares {
                         let joined = join_paths(&combined_prefix, &mw.path.raw);
+                        let merged_bp = if mw.base_path == "/" {
+                            if combined_prefix.is_empty() { "/".to_string() } else { combined_prefix.clone() }
+                        } else {
+                            join_paths(&combined_prefix, &mw.base_path)
+                        };
                         if let Ok(parsed) = parse_path(&joined) {
                             merged_mws.push(MiddlewareEntry {
                                 order: self.next_order(),
                                 path: parsed,
+                                base_path: merged_bp,
                                 except_paths: mw.except_paths,
                                 handlers: mw.handlers,
                             });
@@ -916,11 +925,17 @@ impl<'a> Analyzer<'a> {
                     let mut merged_routes = Vec::new();
                     for r in sub_state.routes {
                         let joined = join_paths(&combined_prefix, &r.path.raw);
+                        let merged_bp = if r.base_path == "/" {
+                            if combined_prefix.is_empty() { "/".to_string() } else { combined_prefix.clone() }
+                        } else {
+                            join_paths(&combined_prefix, &r.base_path)
+                        };
                         if let Ok(parsed) = parse_path(&joined) {
                             merged_routes.push(RouteEntry {
                                 order: self.next_order(),
                                 method: r.method,
                                 path: parsed,
+                                base_path: merged_bp,
                                 handlers: r.handlers,
                             });
                         }
@@ -1011,6 +1026,7 @@ impl<'a> Analyzer<'a> {
                             order,
                             method: HttpMethod::All,
                             path: exact_path,
+                            base_path: if prefix.is_empty() { "/".to_string() } else { prefix.to_string() },
                             handlers: vec![handler.clone()],
                         });
                     }
@@ -1027,6 +1043,7 @@ impl<'a> Analyzer<'a> {
                             order,
                             method: HttpMethod::All,
                             path: wild_path,
+                            base_path: if prefix.is_empty() { "/".to_string() } else { prefix.to_string() },
                             handlers: vec![handler],
                         });
                     }

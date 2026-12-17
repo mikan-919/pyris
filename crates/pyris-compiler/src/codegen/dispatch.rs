@@ -1815,6 +1815,10 @@ pub(super) fn try_inline_chain(
         }
     }
 
+    let matched_routes: Vec<(String, String, String)> = chain
+        .iter()
+        .filter_map(|id| official_mw.handler_route_meta.get(id).cloned())
+        .collect();
     let mut inlined = try_inline_dynamic_parts_full(
         last_code,
         params,
@@ -1825,6 +1829,7 @@ pub(super) fn try_inline_chain(
         &known_string_vars,
         Some(official_mw),
         route_path,
+        &matched_routes,
     )?;
     if !static_mws.is_empty()
         && matches!(inlined.kind, InlineKind::RedirectDynamic | InlineKind::RawResponse)

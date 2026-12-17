@@ -391,11 +391,16 @@ pub(super) struct OfficialMwBindings {
     cache: HashSet<String>,
     mount: HashSet<String>,
     pub(super) handler_mw_paths: std::collections::HashMap<String, String>,
+    pub(super) handler_route_meta: std::collections::HashMap<String, (String, String, String)>,
     app_name: String,
     pub(super) cookie_get: HashSet<String>,
     pub(super) cookie_set: HashSet<String>,
     pub(super) cookie_delete: HashSet<String>,
     pub(super) accepts: HashSet<String>,
+    pub(super) route_path_fn: HashSet<String>,
+    pub(super) base_route_path_fn: HashSet<String>,
+    pub(super) base_path_fn: HashSet<String>,
+    pub(super) matched_routes_fn: HashSet<String>,
     pub(super) http_exception: HashSet<String>,
 }
 
@@ -493,6 +498,7 @@ pub(super) fn is_prunable_official_mw_import(import_stmt: &str, active_code: &st
             | "hono/factory"
             | "hono/handler"
             | "hono/accepts"
+            | "hono/route"
             | "hono/validator"
             | "@hono/zod-validator"
     ) {
@@ -737,6 +743,22 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                     }
                 } else if src == "hono/accepts" && imported == "accepts" {
                     out.accepts.insert(local);
+                } else if src == "hono/route" {
+                    match imported {
+                        "routePath" => {
+                            out.route_path_fn.insert(local);
+                        }
+                        "baseRoutePath" => {
+                            out.base_route_path_fn.insert(local);
+                        }
+                        "basePath" => {
+                            out.base_path_fn.insert(local);
+                        }
+                        "matchedRoutes" => {
+                            out.matched_routes_fn.insert(local);
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -745,6 +767,22 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
         for h in &mw.handlers {
             out.handler_mw_paths
                 .insert(h.id.clone(), mw.path.raw.clone());
+            out.handler_route_meta.insert(
+                h.id.clone(),
+                (mw.path.raw.clone(), "ALL".to_string(), mw.base_path.clone()),
+            );
+        }
+    }
+    for r in &app.routes {
+        for h in &r.handlers {
+            out.handler_route_meta.insert(
+                h.id.clone(),
+                (
+                    r.path.raw.clone(),
+                    r.method.as_str().to_string(),
+                    r.base_path.clone(),
+                ),
+            );
         }
     }
     out
@@ -3774,6 +3812,7 @@ pub(super) fn normalize_combine_middlewares(app: &AppIR) -> std::borrow::Cow<'_,
             new_middlewares.push(crate::ir::MiddlewareEntry {
                 order: mw.order,
                 path: mw.path.clone(),
+                base_path: mw.base_path.clone(),
                 except_paths: ep,
                 handlers,
             });

@@ -100,6 +100,7 @@ pub struct RouteEntry {
     pub order: usize,
     pub method: HttpMethod,
     pub path: ParsedPath,
+    pub base_path: String,
     pub handlers: Vec<HandlerExpr>,
 }
 
@@ -108,6 +109,7 @@ pub struct MiddlewareEntry {
     /// Global registration order index (preserves Hono onion-model ordering).
     pub order: usize,
     pub path: ParsedPath,
+    pub base_path: String,
     pub except_paths: Vec<ParsedPath>,
     pub handlers: Vec<HandlerExpr>,
 }

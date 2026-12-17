@@ -163,6 +163,11 @@ impl ProjectResolver {
                 // Prefix and insert sub-app middlewares & routes at `req.order`
                 for mw in sub_app.middlewares {
                     let joined = join_paths(&req.prefix, &mw.path.raw);
+                    let merged_bp = if mw.base_path == "/" {
+                        if req.prefix.is_empty() { "/".to_string() } else { req.prefix.clone() }
+                    } else {
+                        join_paths(&req.prefix, &mw.base_path)
+                    };
                     match parse_path(&joined) {
                         Ok(parsed) => {
                             let minor = mw.order;
@@ -172,6 +177,7 @@ impl ProjectResolver {
                                 MiddlewareEntry {
                                     order: 0,
                                     path: parsed,
+                                    base_path: merged_bp,
                                     except_paths: mw.except_paths,
                                     handlers: mw.handlers,
                                 },
@@ -185,6 +191,11 @@ impl ProjectResolver {
 
                 for r in sub_app.routes {
                     let joined = join_paths(&req.prefix, &r.path.raw);
+                    let merged_bp = if r.base_path == "/" {
+                        if req.prefix.is_empty() { "/".to_string() } else { req.prefix.clone() }
+                    } else {
+                        join_paths(&req.prefix, &r.base_path)
+                    };
                     match parse_path(&joined) {
                         Ok(parsed) => {
                             let minor = r.order;
@@ -195,6 +206,7 @@ impl ProjectResolver {
                                     order: 0,
                                     method: r.method,
                                     path: parsed,
+                                    base_path: merged_bp,
                                     handlers: r.handlers,
                                 },
                             ));

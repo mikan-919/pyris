@@ -4753,4 +4753,49 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round93_zero_context_hono_route_folding() {
+        let src = r#"
+import { Hono } from "hono";
+import { routePath, baseRoutePath, basePath, matchedRoutes } from "hono/route";
+
+const app = new Hono();
+app.use("/api/*", async (c, next) => {
+  await next();
+  c.header("X-Api", "1");
+});
+app.get("/users/:id", (c) => c.json({
+  rp: routePath(c),
+  brp: baseRoutePath(c),
+  bp: basePath(c),
+  count: matchedRoutes(c).length,
+}));
+const api = app.basePath("/api");
+api.get("/items/:id", (c) => c.json({
+  rp: routePath(c),
+  rp0: routePath(c, 0),
+  rpNeg: routePath(c, -1),
+  brp: baseRoutePath(c),
+  bp: basePath(c),
+  mr: matchedRoutes(c),
+}));
+const sub = new Hono();
+sub.get("/ping", (c) => c.text(basePath(c) + ":" + routePath(c)));
+app.route("/v1", sub);
+
+export default app;
+"#;
+        let out = compile_source(src, "r93.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("\"hono/route\"")
+                && !out.code.contains("__PyrisContext")
+                && out.code.contains(r#"\"rp\":\"/users/:id\",\"brp\":\"/\",\"bp\":\"/\",\"count\":1"#)
+                && out.code.contains(r#"\"rp\":\"/api/items/:id\",\"rp0\":\"/api/*\",\"rpNeg\":\"/api/items/:id\",\"brp\":\"/api\",\"bp\":\"/api\""#)
+                && out.code.contains("\"/v1\"")
+                && out.code.contains("\"/v1/ping\""),
+            "expected Zero-Context hono/route constant folding and import pruning:\n{}",
+            out.code
+        );
+    }
 }

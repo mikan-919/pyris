@@ -23,6 +23,7 @@ struct InlineCtx<'a> {
     local_renames: &'a [(String, String)],
     official_mw: Option<&'a OfficialMwBindings>,
     route_path: Option<&'a str>,
+    matched_routes: &'a [(String, String, String)],
 }
 
 /// Returns `true` if `s` begins with a non-nullish JS literal (`"..."`, `'...'`, `` `...` ``,
@@ -174,6 +175,7 @@ pub(super) fn rewrite_safe_ctx_expr<'a>(
         local_renames,
         official_mw,
         route_path: None,
+        matched_routes: &[],
     };
     let mut reps = Vec::new();
     let mut has_user_call = false;
@@ -261,6 +263,7 @@ pub(super) fn parse_mw_guard_response<'a>(
         local_renames,
         official_mw,
         route_path: None,
+        matched_routes: &[],
     };
     let empty_jsx = JsxContext::default();
     let mut has_user_call = false;
@@ -1324,6 +1327,7 @@ pub(super) fn try_inline_dynamic_parts_with_jsx(
         &[],
         None,
         None,
+        &[],
     )
 }
 
@@ -1343,6 +1347,7 @@ pub(super) fn try_inline_dynamic_parts_full(
     known_string_vars: &[String],
     official_mw: Option<&OfficialMwBindings>,
     route_path: Option<&str>,
+    matched_routes: &[(String, String, String)],
 ) -> Option<InlineResponse> {
     use oxc_ast::ast::{
         ArrowFunctionBody, BindingPattern, Expression, Statement, VariableDeclarationKind,
@@ -1454,6 +1459,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                 local_renames: &[],
                 official_mw,
                 route_path,
+                matched_routes,
             }
         };
     }
@@ -2394,8 +2400,27 @@ fn collect_ctx_replacements(
             ObjectPropertyKind::MethodProperty(_) => false,
         }),
         Expression::StaticMemberExpression(mem) => {
-            // Round 61: Inline `c.req.matchedRoutes.length` to compile-time integer literal (`1` or `0`)
+            // Round 61 & 93: Inline `c.req.matchedRoutes.length` and `matchedRoutes(c).length` to compile-time integer literal
             if mem.property.name.as_str() == "length" {
+                if let Expression::CallExpression(call) = &mem.object {
+                    if let Expression::Identifier(fn_id) = &call.callee {
+                        if ctx
+                            .official_mw
+                            .is_some_and(|m| m.matched_routes_fn.contains(fn_id.name.as_str()))
+                            && call.arguments.len() == 1
+                            && matches!(call.arguments[0].as_expression(), Some(Expression::Identifier(id)) if id.name.as_str() == c_name)
+                            && !ctx.matched_routes.is_empty()
+                        {
+                            let sp = mem.span();
+                            out.push((
+                                sp.start as usize,
+                                sp.end as usize,
+                                ctx.matched_routes.len().to_string(),
+                            ));
+                            return true;
+                        }
+                    }
+                }
                 if let Expression::StaticMemberExpression(mr) = &mem.object {
                     if mr.property.name.as_str() == "matchedRoutes" {
                         if let Expression::StaticMemberExpression(req) = &mr.object {
@@ -2577,6 +2602,97 @@ fn collect_ctx_replacements(
                         return true;
                     }
                     return false;
+                }
+                // Round 93 (v0.7.8): Zero-context AOT constant-folding for `hono/route`
+                // (`routePath`, `baseRoutePath`, `basePath`, `matchedRoutes`)
+                if let Some(m) = ctx.official_mw {
+                    let fn_name = fn_id.name.as_str();
+                    let is_rp = m.route_path_fn.contains(fn_name);
+                    let is_brp = m.base_route_path_fn.contains(fn_name);
+                    let is_bp = m.base_path_fn.contains(fn_name);
+                    let is_mr = m.matched_routes_fn.contains(fn_name);
+                    if is_rp || is_brp || is_bp || is_mr {
+                        let first_is_c = matches!(
+                            call.arguments.first().and_then(|a| a.as_expression()),
+                            Some(Expression::Identifier(id)) if id.name.as_str() == c_name
+                        );
+                        if !first_is_c || ctx.matched_routes.is_empty() {
+                            return false;
+                        }
+                        if is_mr {
+                            if call.arguments.len() != 1 {
+                                return false;
+                            }
+                            let entries: Vec<String> = ctx
+                                .matched_routes
+                                .iter()
+                                .map(|(p, meth, bp)| {
+                                    format!("{{ path: {p:?}, method: {meth:?}, basePath: {bp:?} }}")
+                                })
+                                .collect();
+                            let sp = call.span();
+                            out.push((
+                                sp.start as usize,
+                                sp.end as usize,
+                                format!("[{}]", entries.join(", ")),
+                            ));
+                            return true;
+                        }
+                        if call.arguments.len() > 2 {
+                            return false;
+                        }
+                        let resolved: Option<&(String, String, String)> =
+                            if call.arguments.len() == 1 {
+                                ctx.matched_routes.last()
+                            } else {
+                                let Some(idx_expr) = call.arguments[1].as_expression() else {
+                                    return false;
+                                };
+                                let idx_val: Option<isize> = match idx_expr {
+                                    Expression::NumericLiteral(n)
+                                        if n.value.fract() == 0.0 =>
+                                    {
+                                        Some(n.value as isize)
+                                    }
+                                    Expression::UnaryExpression(u)
+                                        if u.operator
+                                            == oxc_ast::ast::UnaryOperator::UnaryNegation =>
+                                    {
+                                        match &u.argument {
+                                            Expression::NumericLiteral(n)
+                                                if n.value.fract() == 0.0 =>
+                                            {
+                                                Some(-(n.value as isize))
+                                            }
+                                            _ => None,
+                                        }
+                                    }
+                                    _ => None,
+                                };
+                                let Some(idx) = idx_val else {
+                                    return false;
+                                };
+                                let len = ctx.matched_routes.len() as isize;
+                                let pos = if idx < 0 { len + idx } else { idx };
+                                if pos >= 0 && pos < len {
+                                    ctx.matched_routes.get(pos as usize)
+                                } else {
+                                    None
+                                }
+                            };
+                        let val_str = if is_rp {
+                            resolved.map(|r| r.0.as_str()).unwrap_or("")
+                        } else {
+                            let bp = resolved.map(|r| r.2.as_str()).unwrap_or("");
+                            if is_bp && (bp.contains(':') || bp.contains('*')) {
+                                return false;
+                            }
+                            bp
+                        };
+                        let sp = call.span();
+                        out.push((sp.start as usize, sp.end as usize, format!("{val_str:?}")));
+                        return true;
+                    }
                 }
                 // Round 78 (v0.6.3): Zero-context `startTime`/`endTime`/`setMetric`/`wrapTime` from `hono/timing`
                 if let Some(helper) = ctx.official_mw.and_then(|m| {
