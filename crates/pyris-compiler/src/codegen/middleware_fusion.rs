@@ -409,6 +409,7 @@ pub(super) struct OfficialMwBindings {
     pub(super) adapter_env_fn: HashSet<String>,
     pub(super) adapter_runtime_key_fn: HashSet<String>,
     pub(super) proxy_fn: HashSet<String>,
+    pub(super) has_custom_not_found: bool,
     pub(super) http_exception: HashSet<String>,
 }
 
@@ -591,6 +592,7 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
 
     let mut out = OfficialMwBindings {
         app_name: app.app_name.clone(),
+        has_custom_not_found: app.not_found.is_some(),
         ..Default::default()
     };
     for import_stmt in &app.passthrough_imports {

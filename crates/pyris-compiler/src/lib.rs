@@ -4967,4 +4967,52 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round98_zero_context_if_else_and_not_found() {
+        let src = r#"
+import { Hono } from "hono";
+
+const app = new Hono();
+
+app.get("/role/:r", (c) => {
+  const r = c.req.param("r");
+  if (r === "admin") {
+    return c.json({ ok: true, role: r });
+  } else if (r === "guest") {
+    return c.text("limited", 403);
+  } else {
+    return c.notFound();
+  }
+});
+
+app.get("/hidden", (c) => c.notFound());
+
+export default app;
+"#;
+        let out = compile_source(src, "r98.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("__PyrisContext")
+                && out.code.contains("if (r === \"admin\")")
+                && out.code.contains("if (r === \"guest\")")
+                && out.code.contains("\"404 Not Found\""),
+            "expected Zero-Context if/else if/else chain and c.notFound() inlining:\n{}",
+            out.code
+        );
+
+        // When custom app.notFound() is registered, c.notFound() must NOT inline to hardcoded 404.
+        let src_custom = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.notFound((c) => c.text("custom 404", 404));
+app.get("/hidden", (c) => c.notFound());
+export default app;
+"#;
+        let out_custom = compile_source(src_custom, "r98_custom.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out_custom.code.contains("c.notFound()"),
+            "expected custom app.notFound() to keep c.notFound() delegation:\n{}",
+            out_custom.code
+        );
+    }
 }

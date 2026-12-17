@@ -1185,6 +1185,34 @@ fn parse_inline_return_expr<'a>(
         });
     }
 
+    if obj.name.as_str() == c_name
+        && mem.property.name.as_str() == "notFound"
+        && call.arguments.is_empty()
+        && !ctx.official_mw.is_some_and(|m| m.has_custom_not_found)
+    {
+        if !extra_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
+            extra_headers.push((
+                "content-type".to_string(),
+                "text/plain; charset=UTF-8".to_string(),
+            ));
+        }
+        let preamble = render_preamble_items(preamble_items);
+        return Some(InlineResponse {
+            kind: InlineKind::Text,
+            body_expr: "\"404 Not Found\"".to_string(),
+            status: 404,
+            extra_headers,
+            dyn_headers: Vec::new(),
+            preamble,
+            steps: Vec::new(),
+            has_user_call: *has_user_call,
+            is_async: false,
+        });
+    }
+
     if obj.name.as_str() != c_name || call.arguments.is_empty() || call.arguments.len() > 3 {
         return None;
     }
@@ -2176,6 +2204,107 @@ pub(super) fn try_inline_dynamic_parts_full(
                     extra_headers.is_empty() && dyn_headers.is_empty() && pre_status.is_none(),
                 )?);
                 None
+            }
+            // Round 98 (v0.7.13): Terminal `if (cond) { return/throw } else [if ...] { return/throw }` chains
+            Statement::IfStatement(if_stmt) if if_stmt.alternate.is_some() => {
+                let mut cur_if = if_stmt;
+                loop {
+                    let branch_stmt = match &cur_if.consequent {
+                        Statement::BlockStatement(blk) if blk.body.len() == 1 => &blk.body[0],
+                        other => other,
+                    };
+                    let mut cond_reps = Vec::new();
+                    if !collect_ctx_replacements(
+                        &cur_if.test,
+                        make_ctx!(),
+                        &mut cond_reps,
+                        &mut has_user_call,
+                    ) {
+                        return None;
+                    }
+                    let cond_js = inline_fast_decode_calls(&apply_span_replacements(
+                        &wrapped,
+                        cur_if.test.span(),
+                        cond_reps,
+                    )?);
+                    let er_res = match branch_stmt {
+                        Statement::ReturnStatement(rs) => {
+                            let er_expr = rs.argument.as_ref()?;
+                            let mut r = parse_inline_return_expr(
+                                er_expr,
+                                make_ctx!(),
+                                &wrapped,
+                                pre_status,
+                                extra_headers.clone(),
+                                Vec::new(),
+                                &mut has_user_call,
+                                jsx_ctx,
+                                renderer_mw,
+                                false,
+                            )?;
+                            if matches!(r.kind, InlineKind::RedirectDynamic) {
+                                return None;
+                            }
+                            r.dyn_headers = dyn_headers
+                                .iter()
+                                .filter(|(dk, _, append)| {
+                                    *append
+                                        || !r
+                                            .extra_headers
+                                            .iter()
+                                            .any(|(ek, _)| ek.eq_ignore_ascii_case(dk))
+                                })
+                                .cloned()
+                                .collect();
+                            r
+                        }
+                        Statement::ThrowStatement(ts) => parse_throw_stmt(
+                            &ts.argument,
+                            make_ctx!(),
+                            &wrapped,
+                            &mut has_user_call,
+                            extra_headers.is_empty() && dyn_headers.is_empty() && pre_status.is_none(),
+                        )?,
+                        _ => return None,
+                    };
+                    if steps.is_empty() && !preamble_items.is_empty() {
+                        for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
+                            steps.push(InlinedStep::Stmt(s));
+                        }
+                    }
+                    steps.push(InlinedStep::EarlyReturn(EarlyReturn {
+                        cond: cond_js,
+                        res: er_res,
+                    }));
+                    let alt = cur_if.alternate.as_ref()?;
+                    match alt {
+                        Statement::IfStatement(next_if) if next_if.alternate.is_some() => {
+                            cur_if = next_if;
+                        }
+                        _ => {
+                            let alt_stmt = match alt {
+                                Statement::BlockStatement(blk) if blk.body.len() == 1 => &blk.body[0],
+                                other => other,
+                            };
+                            break match alt_stmt {
+                                Statement::ReturnStatement(rs) => Some(rs.argument.as_ref()?),
+                                Statement::ThrowStatement(ts) => {
+                                    final_throw_res = Some(parse_throw_stmt(
+                                        &ts.argument,
+                                        make_ctx!(),
+                                        &wrapped,
+                                        &mut has_user_call,
+                                        extra_headers.is_empty()
+                                            && dyn_headers.is_empty()
+                                            && pre_status.is_none(),
+                                    )?);
+                                    None
+                                }
+                                _ => return None,
+                            };
+                        }
+                    }
+                }
             }
             _ => return None,
         }
