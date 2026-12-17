@@ -2187,15 +2187,21 @@ pub(super) fn try_inline_dynamic_parts_full(
                         cond_reps,
                     )?);
                     let mut er_stmts: Vec<String> = Vec::with_capacity(er_prefix_stmts.len());
-                    for ps in er_prefix_stmts {
-                        er_stmts.push(lift_simple_block_stmt(
-                            ps,
-                            make_ctx!(),
-                            &wrapped,
-                            c_name,
-                            &mut has_user_call,
-                        )?);
-                    }
+                    let mut er_status = pre_status;
+                    let mut er_extra_headers = extra_headers.clone();
+                    let mut er_dyn_headers = dyn_headers.clone();
+                    lift_branch_prefix_stmts(
+                        er_prefix_stmts,
+                        make_ctx!(),
+                        &wrapped,
+                        c_name,
+                        official_mw,
+                        &mut er_status,
+                        &mut er_extra_headers,
+                        &mut er_dyn_headers,
+                        &mut er_stmts,
+                        &mut has_user_call,
+                    )?;
                     let er_res = match branch_stmt {
                         Statement::ReturnStatement(rs) => {
                             let er_expr = rs.argument.as_ref()?;
@@ -2203,8 +2209,8 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 er_expr,
                                 make_ctx!(),
                                 &wrapped,
-                                pre_status,
-                                extra_headers.clone(),
+                                er_status,
+                                er_extra_headers,
                                 Vec::new(),
                                 &mut has_user_call,
                                 jsx_ctx,
@@ -2214,18 +2220,27 @@ pub(super) fn try_inline_dynamic_parts_full(
                             if matches!(r.kind, InlineKind::RedirectDynamic) {
                                 return None;
                             }
-                            r.dyn_headers = dyn_headers.clone();
+                            r.dyn_headers = er_dyn_headers
+                                .into_iter()
+                                .filter(|(dk, _, append)| {
+                                    *append
+                                        || !r
+                                            .extra_headers
+                                            .iter()
+                                            .any(|(ek, _)| ek.eq_ignore_ascii_case(dk))
+                                })
+                                .collect();
                             r
                         }
-                        Statement::ThrowStatement(ts) => {
-                            parse_throw_stmt(
-                                &ts.argument,
-                                make_ctx!(),
-                                &wrapped,
-                                &mut has_user_call,
-                                extra_headers.is_empty() && dyn_headers.is_empty() && pre_status.is_none(),
-                            )?
-                        }
+                        Statement::ThrowStatement(ts) => parse_throw_stmt(
+                            &ts.argument,
+                            make_ctx!(),
+                            &wrapped,
+                            &mut has_user_call,
+                            er_extra_headers.is_empty()
+                                && er_dyn_headers.is_empty()
+                                && er_status.is_none(),
+                        )?,
                         _ => return None,
                     };
                     for ident in super::json_aot::extract_guarded_typeof_string(&cond_js) {
@@ -2377,15 +2392,21 @@ pub(super) fn try_inline_dynamic_parts_full(
                         }
                         let mut catch_stmts: Vec<String> =
                             Vec::with_capacity(handler.body.body.len().saturating_sub(1));
-                        for cstmt in &handler.body.body[..handler.body.body.len() - 1] {
-                            catch_stmts.push(lift_simple_block_stmt(
-                                cstmt,
-                                make_ctx!(),
-                                &wrapped,
-                                c_name,
-                                &mut has_user_call,
-                            )?);
-                        }
+                        let mut c_status = pre_status;
+                        let mut c_extra_headers = extra_headers.clone();
+                        let mut c_dyn_headers = dyn_headers.clone();
+                        lift_branch_prefix_stmts(
+                            &handler.body.body[..handler.body.body.len() - 1],
+                            make_ctx!(),
+                            &wrapped,
+                            c_name,
+                            official_mw,
+                            &mut c_status,
+                            &mut c_extra_headers,
+                            &mut c_dyn_headers,
+                            &mut catch_stmts,
+                            &mut has_user_call,
+                        )?;
                         let catch_res = match handler.body.body.last()? {
                             Statement::ReturnStatement(rs) => {
                                 let er_expr = rs.argument.as_ref()?;
@@ -2393,8 +2414,8 @@ pub(super) fn try_inline_dynamic_parts_full(
                                     er_expr,
                                     make_ctx!(),
                                     &wrapped,
-                                    pre_status,
-                                    extra_headers.clone(),
+                                    c_status,
+                                    c_extra_headers,
                                     Vec::new(),
                                     &mut has_user_call,
                                     jsx_ctx,
@@ -2404,7 +2425,16 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 if matches!(r.kind, InlineKind::RedirectDynamic) {
                                     return None;
                                 }
-                                r.dyn_headers = dyn_headers.clone();
+                                r.dyn_headers = c_dyn_headers
+                                    .into_iter()
+                                    .filter(|(dk, _, append)| {
+                                        *append
+                                            || !r
+                                                .extra_headers
+                                                .iter()
+                                                .any(|(ek, _)| ek.eq_ignore_ascii_case(dk))
+                                    })
+                                    .collect();
                                 r
                             }
                             Statement::ThrowStatement(ts_err) => parse_throw_stmt(
@@ -2412,9 +2442,9 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 make_ctx!(),
                                 &wrapped,
                                 &mut has_user_call,
-                                extra_headers.is_empty()
-                                    && dyn_headers.is_empty()
-                                    && pre_status.is_none(),
+                                c_extra_headers.is_empty()
+                                    && c_dyn_headers.is_empty()
+                                    && c_status.is_none(),
                             )?,
                             _ => return None,
                         };
@@ -2470,14 +2500,17 @@ pub(super) fn try_inline_dynamic_parts_full(
                 )?);
                 None
             }
-            // Round 98 (v0.7.13): Terminal `if (cond) { return/throw } else [if ...] { return/throw }` chains
+            // Round 98 & 102: Terminal `if (cond) { [stmts/c.header/c.status...] return/throw } else [if ...] { ... }` chains
             Statement::IfStatement(if_stmt) if if_stmt.alternate.is_some() => {
                 let mut cur_if = if_stmt;
                 loop {
-                    let branch_stmt = match &cur_if.consequent {
-                        Statement::BlockStatement(blk) if blk.body.len() == 1 => &blk.body[0],
-                        other => other,
-                    };
+                    let (br_prefix, branch_stmt): (&[Statement<'_>], &Statement<'_>) =
+                        match &cur_if.consequent {
+                            Statement::BlockStatement(blk) if !blk.body.is_empty() => {
+                                (&blk.body[..blk.body.len() - 1], blk.body.last().unwrap())
+                            }
+                            other => (&[], other),
+                        };
                     let mut cond_reps = Vec::new();
                     if !collect_ctx_replacements(
                         &cur_if.test,
@@ -2492,6 +2525,22 @@ pub(super) fn try_inline_dynamic_parts_full(
                         cur_if.test.span(),
                         cond_reps,
                     )?);
+                    let mut br_stmts: Vec<String> = Vec::with_capacity(br_prefix.len());
+                    let mut br_status = pre_status;
+                    let mut br_extra_headers = extra_headers.clone();
+                    let mut br_dyn_headers = dyn_headers.clone();
+                    lift_branch_prefix_stmts(
+                        br_prefix,
+                        make_ctx!(),
+                        &wrapped,
+                        c_name,
+                        official_mw,
+                        &mut br_status,
+                        &mut br_extra_headers,
+                        &mut br_dyn_headers,
+                        &mut br_stmts,
+                        &mut has_user_call,
+                    )?;
                     let er_res = match branch_stmt {
                         Statement::ReturnStatement(rs) => {
                             let er_expr = rs.argument.as_ref()?;
@@ -2499,8 +2548,8 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 er_expr,
                                 make_ctx!(),
                                 &wrapped,
-                                pre_status,
-                                extra_headers.clone(),
+                                br_status,
+                                br_extra_headers,
                                 Vec::new(),
                                 &mut has_user_call,
                                 jsx_ctx,
@@ -2510,8 +2559,8 @@ pub(super) fn try_inline_dynamic_parts_full(
                             if matches!(r.kind, InlineKind::RedirectDynamic) {
                                 return None;
                             }
-                            r.dyn_headers = dyn_headers
-                                .iter()
+                            r.dyn_headers = br_dyn_headers
+                                .into_iter()
                                 .filter(|(dk, _, append)| {
                                     *append
                                         || !r
@@ -2519,7 +2568,6 @@ pub(super) fn try_inline_dynamic_parts_full(
                                             .iter()
                                             .any(|(ek, _)| ek.eq_ignore_ascii_case(dk))
                                 })
-                                .cloned()
                                 .collect();
                             r
                         }
@@ -2528,7 +2576,9 @@ pub(super) fn try_inline_dynamic_parts_full(
                             make_ctx!(),
                             &wrapped,
                             &mut has_user_call,
-                            extra_headers.is_empty() && dyn_headers.is_empty() && pre_status.is_none(),
+                            br_extra_headers.is_empty()
+                                && br_dyn_headers.is_empty()
+                                && br_status.is_none(),
                         )?,
                         _ => return None,
                     };
@@ -2539,7 +2589,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                     }
                     steps.push(InlinedStep::EarlyReturn(EarlyReturn {
                         cond: cond_js,
-                        stmts: Vec::new(),
+                        stmts: br_stmts,
                         res: er_res,
                     }));
                     let alt = cur_if.alternate.as_ref()?;
@@ -2548,10 +2598,29 @@ pub(super) fn try_inline_dynamic_parts_full(
                             cur_if = next_if;
                         }
                         _ => {
-                            let alt_stmt = match alt {
-                                Statement::BlockStatement(blk) if blk.body.len() == 1 => &blk.body[0],
-                                other => other,
-                            };
+                            let (alt_prefix, alt_stmt): (&[Statement<'_>], &Statement<'_>) =
+                                match alt {
+                                    Statement::BlockStatement(blk) if !blk.body.is_empty() => {
+                                        (&blk.body[..blk.body.len() - 1], blk.body.last().unwrap())
+                                    }
+                                    other => (&[], other),
+                                };
+                            let mut alt_stmts: Vec<String> = Vec::with_capacity(alt_prefix.len());
+                            lift_branch_prefix_stmts(
+                                alt_prefix,
+                                make_ctx!(),
+                                &wrapped,
+                                c_name,
+                                official_mw,
+                                &mut pre_status,
+                                &mut extra_headers,
+                                &mut dyn_headers,
+                                &mut alt_stmts,
+                                &mut has_user_call,
+                            )?;
+                            for s in alt_stmts {
+                                steps.push(InlinedStep::Stmt(s));
+                            }
                             break match alt_stmt {
                                 Statement::ReturnStatement(rs) => Some(rs.argument.as_ref()?),
                                 Statement::ThrowStatement(ts) => {
@@ -2601,7 +2670,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                     "__pyris_sw".to_string()
                 };
                 let mut pending_tests: Vec<String> = Vec::new();
-                let mut default_stmt: Option<&Statement<'_>> = None;
+                let mut default_branch: Option<(&[Statement<'_>], &Statement<'_>)> = None;
                 let mut seen_default = false;
                 for case in &sw.cases {
                     if let Some(test_expr) = &case.test {
@@ -2635,17 +2704,40 @@ pub(super) fn try_inline_dynamic_parts_full(
                         }
                         continue;
                     }
-                    if case.consequent.len() != 1 {
-                        return None;
-                    }
-                    let branch_stmt = match &case.consequent[0] {
-                        Statement::BlockStatement(blk) if blk.body.len() == 1 => &blk.body[0],
-                        other => other,
-                    };
+                    let (case_prefix, branch_stmt): (&[Statement<'_>], &Statement<'_>) =
+                        if case.consequent.len() == 1 {
+                            match &case.consequent[0] {
+                                Statement::BlockStatement(blk) if !blk.body.is_empty() => {
+                                    (&blk.body[..blk.body.len() - 1], blk.body.last().unwrap())
+                                }
+                                other => (&[], other),
+                            }
+                        } else {
+                            (
+                                &case.consequent[..case.consequent.len() - 1],
+                                case.consequent.last().unwrap(),
+                            )
+                        };
                     if seen_default {
-                        default_stmt = Some(branch_stmt);
+                        default_branch = Some((case_prefix, branch_stmt));
                         continue;
                     }
+                    let mut br_stmts: Vec<String> = Vec::with_capacity(case_prefix.len());
+                    let mut br_status = pre_status;
+                    let mut br_extra_headers = extra_headers.clone();
+                    let mut br_dyn_headers = dyn_headers.clone();
+                    lift_branch_prefix_stmts(
+                        case_prefix,
+                        make_ctx!(),
+                        &wrapped,
+                        c_name,
+                        official_mw,
+                        &mut br_status,
+                        &mut br_extra_headers,
+                        &mut br_dyn_headers,
+                        &mut br_stmts,
+                        &mut has_user_call,
+                    )?;
                     let er_res = match branch_stmt {
                         Statement::ReturnStatement(rs) => {
                             let er_expr = rs.argument.as_ref()?;
@@ -2653,8 +2745,8 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 er_expr,
                                 make_ctx!(),
                                 &wrapped,
-                                pre_status,
-                                extra_headers.clone(),
+                                br_status,
+                                br_extra_headers,
                                 Vec::new(),
                                 &mut has_user_call,
                                 jsx_ctx,
@@ -2664,8 +2756,8 @@ pub(super) fn try_inline_dynamic_parts_full(
                             if matches!(r.kind, InlineKind::RedirectDynamic) {
                                 return None;
                             }
-                            r.dyn_headers = dyn_headers
-                                .iter()
+                            r.dyn_headers = br_dyn_headers
+                                .into_iter()
                                 .filter(|(dk, _, append)| {
                                     *append
                                         || !r
@@ -2673,7 +2765,6 @@ pub(super) fn try_inline_dynamic_parts_full(
                                             .iter()
                                             .any(|(ek, _)| ek.eq_ignore_ascii_case(dk))
                                 })
-                                .cloned()
                                 .collect();
                             r
                         }
@@ -2682,7 +2773,9 @@ pub(super) fn try_inline_dynamic_parts_full(
                             make_ctx!(),
                             &wrapped,
                             &mut has_user_call,
-                            extra_headers.is_empty() && dyn_headers.is_empty() && pre_status.is_none(),
+                            br_extra_headers.is_empty()
+                                && br_dyn_headers.is_empty()
+                                && br_status.is_none(),
                         )?,
                         _ => return None,
                     };
@@ -2694,14 +2787,35 @@ pub(super) fn try_inline_dynamic_parts_full(
                     let cond_js = std::mem::take(&mut pending_tests).join(" || ");
                     steps.push(InlinedStep::EarlyReturn(EarlyReturn {
                         cond: cond_js,
-                        stmts: Vec::new(),
+                        stmts: br_stmts,
                         res: er_res,
                     }));
                 }
                 if !pending_tests.is_empty() {
                     return None;
                 }
-                let def = default_stmt?;
+                let (def_prefix, def) = default_branch?;
+                let mut def_stmts: Vec<String> = Vec::with_capacity(def_prefix.len());
+                lift_branch_prefix_stmts(
+                    def_prefix,
+                    make_ctx!(),
+                    &wrapped,
+                    c_name,
+                    official_mw,
+                    &mut pre_status,
+                    &mut extra_headers,
+                    &mut dyn_headers,
+                    &mut def_stmts,
+                    &mut has_user_call,
+                )?;
+                if !def_stmts.is_empty() && steps.is_empty() && !preamble_items.is_empty() {
+                    for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
+                        steps.push(InlinedStep::Stmt(s));
+                    }
+                }
+                for s in def_stmts {
+                    steps.push(InlinedStep::Stmt(s));
+                }
                 match def {
                     Statement::ReturnStatement(rs) => Some(rs.argument.as_ref()?),
                     Statement::ThrowStatement(ts) => {
@@ -2989,6 +3103,183 @@ fn lift_simple_block_stmt(
         }
         _ => None,
     }
+}
+
+/// Round 102 (v0.8.2): Lift prefix statements inside a returning/throwing branch (`if`, `else`,
+/// `switch` case/default, `catch`), supporting branch-local `c.status(...)`, `c.header(...)`,
+/// `setCookie(...)`, `deleteCookie(...)`, and general safe statements.
+#[allow(clippy::too_many_arguments)]
+fn lift_branch_prefix_stmts(
+    prefix: &[oxc_ast::ast::Statement<'_>],
+    ctx: InlineCtx<'_>,
+    wrapped: &str,
+    c_name: &str,
+    official_mw: Option<&OfficialMwBindings>,
+    branch_status: &mut Option<u16>,
+    branch_extra_headers: &mut Vec<(String, String)>,
+    branch_dyn_headers: &mut Vec<(String, String, bool)>,
+    branch_stmts: &mut Vec<String>,
+    has_user_call: &mut bool,
+) -> Option<()> {
+    use oxc_ast::ast::{Expression, ObjectPropertyKind, PropertyKey, Statement};
+    use oxc_span::GetSpan;
+    for ps in prefix {
+        if let Statement::ExpressionStatement(es) = ps {
+            if let Expression::CallExpression(call) = &es.expression {
+                if let Expression::Identifier(fn_id) = &call.callee {
+                    let fn_name = fn_id.name.as_str();
+                    let is_set = official_mw.is_some_and(|m| m.cookie_set.contains(fn_name));
+                    let is_del = official_mw.is_some_and(|m| m.cookie_delete.contains(fn_name));
+                    if is_set && (call.arguments.len() == 3 || call.arguments.len() == 4) {
+                        if !matches!(call.arguments[0].as_expression(), Some(Expression::Identifier(id)) if id.name.as_str() == c_name) {
+                            return None;
+                        }
+                        let Some(Expression::StringLiteral(n_lit)) = call.arguments[1].as_expression() else {
+                            return None;
+                        };
+                        if let Some(Expression::StringLiteral(v_lit)) = call.arguments[2].as_expression() {
+                            let cookie = serialize_static_cookie(
+                                n_lit.value.as_str()?,
+                                v_lit.value.as_str()?,
+                                call.arguments.get(3),
+                                false,
+                            )?;
+                            branch_extra_headers.push(("set-cookie".to_string(), cookie));
+                        } else {
+                            let (final_name, attrs_suffix) = serialize_static_cookie_parts(
+                                n_lit.value.as_str()?,
+                                call.arguments.get(3),
+                                false,
+                            )?;
+                            let val_expr = call.arguments[2].as_expression()?;
+                            let mut v_reps = Vec::new();
+                            if !collect_ctx_replacements(val_expr, ctx, &mut v_reps, has_user_call) {
+                                return None;
+                            }
+                            let val_js = inline_fast_decode_calls(&apply_span_replacements(
+                                wrapped,
+                                val_expr.span(),
+                                v_reps,
+                            )?);
+                            branch_dyn_headers.push((
+                                "set-cookie".to_string(),
+                                format!("{final_name:?} + \"=\" + encodeURIComponent({val_js}) + {attrs_suffix:?}"),
+                                true,
+                            ));
+                        }
+                        continue;
+                    } else if is_del && (call.arguments.len() == 2 || call.arguments.len() == 3) {
+                        if !matches!(call.arguments[0].as_expression(), Some(Expression::Identifier(id)) if id.name.as_str() == c_name) {
+                            return None;
+                        }
+                        let Some(Expression::StringLiteral(n_lit)) = call.arguments[1].as_expression() else {
+                            return None;
+                        };
+                        let cookie = serialize_static_cookie(
+                            n_lit.value.as_str()?,
+                            "",
+                            call.arguments.get(2),
+                            true,
+                        )?;
+                        branch_extra_headers.push(("set-cookie".to_string(), cookie));
+                        continue;
+                    } else if is_set || is_del {
+                        return None;
+                    }
+                } else if let Expression::StaticMemberExpression(mem) = &call.callee {
+                    if matches!(&mem.object, Expression::Identifier(obj) if obj.name.as_str() == c_name)
+                    {
+                        match mem.property.name.as_str() {
+                            "status" if call.arguments.len() == 1 => {
+                                *branch_status = Some(parse_static_status_arg(&call.arguments[0])?);
+                                continue;
+                            }
+                            "header" if call.arguments.len() == 2 || call.arguments.len() == 3 => {
+                                let Some(Expression::StringLiteral(k)) =
+                                    call.arguments[0].as_expression()
+                                else {
+                                    return None;
+                                };
+                                let low = k.value.as_str()?.to_ascii_lowercase();
+                                let append = if call.arguments.len() == 3 {
+                                    let Some(Expression::ObjectExpression(obj)) =
+                                        call.arguments[2].as_expression()
+                                    else {
+                                        return None;
+                                    };
+                                    let mut app_flag = false;
+                                    for prop in &obj.properties {
+                                        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                                            return None;
+                                        };
+                                        let key_name = match &p.key {
+                                            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                                            PropertyKey::StringLiteral(s) => s.value.as_str()?,
+                                            _ => return None,
+                                        };
+                                        if key_name == "append" {
+                                            if let Expression::BooleanLiteral(b) = &p.value {
+                                                app_flag = b.value;
+                                            } else {
+                                                return None;
+                                            }
+                                        } else {
+                                            return None;
+                                        }
+                                    }
+                                    app_flag
+                                } else {
+                                    false
+                                };
+                                let val_expr = call.arguments[1].as_expression()?;
+                                if let Expression::StringLiteral(v) = val_expr {
+                                    let val = v.value.as_str()?.to_string();
+                                    if append {
+                                        if low == "set-cookie" {
+                                            branch_extra_headers.push((low, val));
+                                        } else {
+                                            branch_dyn_headers.push((low, format!("{val:?}"), true));
+                                        }
+                                    } else {
+                                        branch_extra_headers.retain(|(ek, _)| ek != &low);
+                                        branch_dyn_headers.retain(|(dk, _, _)| dk != &low);
+                                        branch_extra_headers.push((low, val));
+                                    }
+                                } else {
+                                    if low == "content-type"
+                                        && matches!(val_expr, Expression::Identifier(id) if id.name.as_str() == "undefined")
+                                    {
+                                        return None;
+                                    }
+                                    let mut val_reps = Vec::new();
+                                    if !collect_ctx_replacements(
+                                        val_expr,
+                                        ctx,
+                                        &mut val_reps,
+                                        has_user_call,
+                                    ) {
+                                        return None;
+                                    }
+                                    let val_js = inline_fast_decode_calls(
+                                        &apply_span_replacements(wrapped, val_expr.span(), val_reps)?,
+                                    );
+                                    if !append {
+                                        branch_extra_headers.retain(|(ek, _)| ek != &low);
+                                        branch_dyn_headers.retain(|(dk, _, _)| dk != &low);
+                                    }
+                                    branch_dyn_headers.push((low, val_js, append));
+                                }
+                                continue;
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+        }
+        branch_stmts.push(lift_simple_block_stmt(ps, ctx, wrapped, c_name, has_user_call)?);
+    }
+    Some(())
 }
 
 /// Round 10: Inline top-level `__pyris_hmap(...)` calls into zero-closure `for` loops

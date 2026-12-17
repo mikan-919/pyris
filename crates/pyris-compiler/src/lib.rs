@@ -5210,4 +5210,61 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round102_zero_context_branch_local_headers_status_and_multi_stmt_branches() {
+        let src = r#"
+import { Hono } from "hono";
+
+const app = new Hono();
+
+app.get("/auth/:role", (c) => {
+  const token = c.req.header("authorization");
+  if (!token) {
+    c.header("www-authenticate", "Bearer");
+    return c.text("Unauthorized", 401);
+  }
+  const role = c.req.param("role");
+  if (role === "admin") {
+    c.header("x-role", "admin");
+    const tag = "adm:" + token;
+    return c.json({ ok: true, tag });
+  } else {
+    c.status(403);
+    c.header("x-reason", "denied");
+    return c.text("Forbidden");
+  }
+});
+
+app.get("/sw/:kind", (c) => {
+  const kind = c.req.param("kind");
+  switch (kind) {
+    case "a": {
+      c.header("x-kind", "a");
+      const v = 1;
+      return c.json({ v });
+    }
+    case "b":
+      c.status(201);
+      return c.text("created");
+    default:
+      c.header("x-miss", "1");
+      return c.notFound();
+  }
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r102.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("__PyrisContext")
+                && out.code.contains("\"www-authenticate\": \"Bearer\"")
+                && out.code.contains("\"x-role\": \"admin\"")
+                && out.code.contains("\"x-reason\": \"denied\"")
+                && out.code.contains("\"x-kind\": \"a\"")
+                && out.code.contains("\"x-miss\": \"1\""),
+            "expected Zero-Context branch-local headers/status in if/else and switch:\n{}",
+            out.code
+        );
+    }
 }
