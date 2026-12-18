@@ -1,0 +1,43 @@
+# Changelog
+
+All notable changes to **Pyris** are documented in this file.
+
+## [1.0.0] - 2026-12-18
+
+First stable release of **Pyris**, an ahead-of-time (AOT) compiler for Hono v5 applications powered by Rust and `oxc` (`0.162.0`).
+
+### Highlights
+- **100% Hono v5 API Compatibility & Pure Web Standards Output**: Compiles standard `import { Hono } from "hono"` TypeScript/JavaScript/JSX apps into zero-dependency Web Standards `fetch(req, env, executionCtx)` modules for Cloudflare Workers, Bun, Deno, and Node.js.
+- **Universal Zero-Context AOT Compiler**: Eliminates `class __PyrisContext` completely across static and dynamic routes, supporting:
+  - Full control flow (`if`/`else`, `switch`, `try`/`catch`, `for`/`for..of`/`while`, early returns, callbacks/closures referencing `c`).
+  - Handler-local and cross-middleware `c.set()` / `c.get()` / `c.var` variable promotion (including multi-layer auth → RBAC chains and `requestId()` / `jwt()` / `languageDetector()`).
+  - Static and dynamic `c.status(...)`, `c.header(...)` (including dynamic header names, `{ append: true }`, and 3rd-arg override precedence), `c.notFound()` (default and inlinable custom `app.notFound`), and `c.executionCtx.waitUntil(...)`.
+- **Complete Official Middleware & Validator AOT Fusion**: Fuses `poweredBy`, `secureHeaders`, `cors` (including dedicated `OPTIONS` `204` preflight), `bearerAuth`, `basicAuth`, `csrf`, `requestId`, `trimTrailingSlash`, `appendTrailingSlash`, `bodyLimit`, `logger`, `timing`, `timeout`, `etag`, `compress`, `cache`, `jwt`, `jwk`, `prettyJson`, `languageDetector`, `methodOverride`, `ipRestriction`, `combine`, `accepts`, `cookie`, `http-exception`, `hono/validator`, `@hono/zod-validator`, `streaming`, `proxy`, `factory`, `app.mount()`, and `jsx-renderer` with automatic unused-import pruning.
+- **JSX & `hono/html` SSR AOT Engine**: Compiles `hono/jsx`, `hono/html`, cross-file components, barrel re-exports, spread props, early returns, `.filter().map()` single-loop fusion, and `jsxRenderer` / `c.setRenderer()` into zero-closure HTML string builders (up to **30.8x** vs Hono v5).
+- **Optimization Diagnostics & CI Gate**:
+  - `pyris build --stats` / `--explain` / `--json` report per-route Zero-Context coverage, fused middleware ratio, `__PyrisContext` elimination, pruned imports, and concrete fallback reasons.
+  - `pyris build --fail-on-fallback` enforces 100% Zero-Context coverage in CI pipelines.
+- **Tooling & Ecosystem**: Native Rust CLI (`pyris build`, `pyris dev` with zero-downtime hot reload, `pyris client` AOT typed RPC client), `pyris/vite` and `pyris/bun` bundler plugins, VLQ Source Map v3, and `oxc_minifier` integration.
+
+---
+
+## [0.9.3] - 2026-12-18
+- Added `pyris build --fail-on-fallback` CI Zero-Context gate (with `--json` report support).
+- Refreshed `docs/ARCHITECTURE.md` and added `docs/MIGRATION.md` (Hono v5 → Pyris migration guide).
+
+## [0.9.2] - 2026-12-18
+- Added cross-middleware and intra-middleware `c.get()` / `c.var` Zero-Context fusion (e.g., `requestId()` → Auth `c.set()` → RBAC `c.get()` guard).
+- Added Zero-Context `c.notFound()` inlining when an inlinable custom `app.notFound()` is registered.
+- Fixed `OptimizationReport` to accurately report `jsxRenderer` and `c.setRenderer` middlewares as `[FUSED]`.
+
+## [0.9.1] - 2026-12-18
+- Refreshed `README.md` and `packages/pyris/README.md` with full `v0.9.x` Bun 1.4.4 benchmarks, Zero-Context highlights, and `--stats`/`--explain` CLI examples.
+
+## [0.9.0] - 2026-12-18
+- Added `OptimizationReport` (`RouteReport`, `MiddlewareReport`) to `pyris-compiler` and `pyris build --stats` / `--explain` / `--json` to `pyris-cli`.
+
+## [0.8.0 – 0.8.7] - 2026-12-15 to 2026-12-18
+- Universal Zero-Context compiler expansion: `let`/loops, `switch`/`try-catch`, branch-local headers/status/cookies, dynamic keys/status/header names, closures referencing `c`, handler-local `c.set`/`c.get`/`c.var`, nested `c.executionCtx.waitUntil(...)`, and CI/CD Node 24 workflow upgrades.
+
+## [0.7.0 – 0.7.14] - 2026-12-13 to 2026-12-15
+- Full official Hono middleware AOT fusion (`logger`, `timing`, `timeout`, `etag`, `compress`, `jwt`, `jwk`, `prettyJson`, `languageDetector`, `methodNotAllowed`, `ipRestriction`, `combine`, `methodOverride`, `cache`, `mount`, `factory`, `accepts`, `signedCookie`, `streaming`, `proxy`, `app.route()` folding).

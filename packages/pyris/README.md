@@ -141,6 +141,7 @@ pyris/
 
 - [Architecture & Hono Compatibility Specification](docs/ARCHITECTURE.md)
 - [Migrating from Hono to Pyris](docs/MIGRATION.md)
+- [Changelog](CHANGELOG.md)
 
 ## Development
 
