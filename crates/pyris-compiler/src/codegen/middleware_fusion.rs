@@ -355,6 +355,22 @@ pub(super) struct StaticHeaderMw {
     pub(super) custom_steps_first_async_idx: Option<usize>,
 }
 
+impl StaticHeaderMw {
+    /// Returns `true` if any non-`SetVar` custom middleware step (`LocalConst`, `Stmt`, `Guard`)
+    /// references a deferred cross-middleware `c.get()` / `c.var` placeholder.
+    pub(super) fn custom_steps_use_var_placeholders(&self) -> bool {
+        self.custom_steps.iter().any(|s| match s {
+            CustomMwStep::LocalConst { expr, .. } => expr.contains("__PYRIS_MW_GET_"),
+            CustomMwStep::Stmt(st) => st.contains("__PYRIS_MW_GET_"),
+            CustomMwStep::Guard { cond, res, .. } => {
+                cond.contains("__PYRIS_MW_GET_")
+                    || super::inliner::inline_response_contains_token(res, "__PYRIS_MW_GET_")
+            }
+            CustomMwStep::SetVar { .. } => false,
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct OfficialMwBindings {
     powered_by: HashSet<String>,

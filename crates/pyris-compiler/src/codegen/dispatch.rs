@@ -9,10 +9,12 @@ use crate::trie::{TrieNode, TrieParam, TrieRoute, emit_trie};
 use super::{ChainPool, FusedHeaderPool, build_route_chain};
 use super::analysis::{
     RuntimeFeatures, can_fuse_404_middlewares, can_inline_not_found, can_inline_not_found_body,
-    can_inline_on_error,
-    find_disjoint_fusable_404_mws,
+    can_inline_not_found_for_explicit_call, can_inline_on_error, find_disjoint_fusable_404_mws,
 };
-use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_full};
+use super::inliner::{
+    InlineKind, InlineResponse, InlinedStep, resolve_mw_var_placeholders,
+    resolve_mw_var_placeholders_in_response, try_inline_dynamic_parts_full,
+};
 use super::middleware_fusion::{
     CacheMw, CompressMw, CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, EtagMw, Ip4Rule,
     IpRestrictionGuard, JwtAuthGuard, JwtAuthKind, LanguageDetectorMw, LoggerMw, MethodOverrideMode,
@@ -1711,6 +1713,7 @@ pub(super) fn try_inline_chain(
     jsx_ctx: &JsxContext,
     route_path: Option<&str>,
     inlined_on_error: Option<&InlineResponse>,
+    inlined_not_found: Option<&InlineResponse>,
 ) -> Option<(InlineResponse, Vec<StaticHeaderMw>)> {
     let last_code = chain.last().and_then(|id| handler_code_map.get(id))?;
     let mut static_mws = Vec::with_capacity(chain.len().saturating_sub(1));
@@ -1755,23 +1758,23 @@ pub(super) fn try_inline_chain(
         }
     }
 
-    let mut valid_targets: Vec<&str> = Vec::new();
+    let mut valid_targets: Vec<String> = Vec::new();
     let mut request_id_count = 0usize;
     let mut promoted_vars: Vec<(String, String)> = Vec::new();
     let mut known_string_vars: Vec<String> = Vec::new();
     let mut var_idx = 0usize;
-    for (mw_idx, mw) in static_mws.iter().enumerate() {
+    for (mw_idx, mw) in static_mws.iter_mut().enumerate() {
         for zv in &mw.z_validators {
-            if valid_targets.contains(&zv.target.as_str()) {
+            if valid_targets.iter().any(|t| t == &zv.target) {
                 return None;
             }
-            valid_targets.push(zv.target.as_str());
+            valid_targets.push(zv.target.clone());
         }
         for hv in &mw.hono_validators {
-            if valid_targets.contains(&hv.target.as_str()) {
+            if valid_targets.iter().any(|t| t == &hv.target) {
                 return None;
             }
-            valid_targets.push(hv.target.as_str());
+            valid_targets.push(hv.target.clone());
         }
         for _ in &mw.request_ids {
             request_id_count += 1;
@@ -1793,9 +1796,10 @@ pub(super) fn try_inline_chain(
         let mut mw_known_strings: HashSet<String> = HashSet::new();
         let mut mw_const_strings: HashMap<String, String> = HashMap::new();
         let mut mw_local_consts: HashSet<String> = HashSet::new();
-        for step in &mw.custom_steps {
+        for step in &mut mw.custom_steps {
             match step {
                 CustomMwStep::LocalConst { ident, expr } => {
+                    *expr = resolve_mw_var_placeholders(expr, &promoted_vars);
                     mw_local_consts.insert(ident.clone());
                     if let Some(lit) = super::json_aot::extract_js_string_literal(expr) {
                         mw_const_strings.insert(ident.clone(), lit);
@@ -1804,13 +1808,16 @@ pub(super) fn try_inline_chain(
                         mw_known_strings.insert(ident.clone());
                     }
                 }
-                CustomMwStep::Guard { cond, .. } => {
+                CustomMwStep::Guard { cond, res, .. } => {
+                    *cond = resolve_mw_var_placeholders(cond, &promoted_vars);
+                    resolve_mw_var_placeholders_in_response(res, &promoted_vars);
                     if let Some((id, lit)) = super::json_aot::extract_guarded_string_eq(cond) {
                         mw_const_strings.insert(id.clone(), lit);
                         mw_known_strings.insert(id);
                     }
                 }
                 CustomMwStep::SetVar { key, expr } => {
+                    *expr = resolve_mw_var_placeholders(expr, &promoted_vars);
                     let trimmed = expr.trim();
                     if let Some(lit) = mw_const_strings
                         .get(trimmed)
@@ -1835,7 +1842,9 @@ pub(super) fn try_inline_chain(
                         var_idx += 1;
                     }
                 }
-                CustomMwStep::Stmt(_) => {}
+                CustomMwStep::Stmt(s) => {
+                    *s = resolve_mw_var_placeholders(s, &promoted_vars);
+                }
             }
         }
     }
@@ -1963,17 +1972,19 @@ pub(super) fn try_inline_chain(
         .iter()
         .filter_map(|id| official_mw.handler_route_meta.get(id).cloned())
         .collect();
+    let valid_target_strs: Vec<&str> = valid_targets.iter().map(String::as_str).collect();
     let mut inlined = try_inline_dynamic_parts_full(
         last_code,
         params,
         jsx_ctx,
         active_renderer.as_ref(),
-        &valid_targets,
+        &valid_target_strs,
         &promoted_vars,
         &known_string_vars,
         Some(official_mw),
         route_path,
         &matched_routes,
+        inlined_not_found,
     )?;
     if !static_mws.is_empty()
         && matches!(inlined.kind, InlineKind::RedirectDynamic | InlineKind::RawResponse)
@@ -4387,6 +4398,7 @@ fn emit_static_chain_return(
     jsx_ctx: &JsxContext,
     async_catch: &str,
     inlined_on_error: Option<&InlineResponse>,
+    inlined_not_found: Option<&InlineResponse>,
 ) {
     if let Some((inlined, mws)) = try_inline_chain(
         chain,
@@ -4397,6 +4409,7 @@ fn emit_static_chain_return(
         jsx_ctx,
         Some(route_path),
         inlined_on_error,
+        inlined_not_found,
     ) {
         if emit_inlined_response_with_mws(
             out,
@@ -4440,6 +4453,7 @@ pub(super) fn emit_fetch_function(
     let inlined_oe_for_throw = inlined_oe_opt
         .as_ref()
         .filter(|oe| oe.steps.is_empty());
+    let inlined_nf_for_call = can_inline_not_found_for_explicit_call(app, jsx_ctx);
     let custom_oe_stmt: Option<String> = inlined_oe_opt.as_ref().map(|oe_inlined| {
         let mut s = String::new();
         emit_inlined_response_with_mws(
@@ -4574,6 +4588,7 @@ pub(super) fn emit_fetch_function(
                 jsx_ctx,
                 route.route_path.as_deref(),
                 inlined_oe_for_throw,
+                inlined_nf_for_call.as_ref(),
             ) {
                 if emit_inlined_response_with_mws(
                     buf,
@@ -4689,6 +4704,7 @@ pub(super) fn emit_fetch_function(
                         jsx_ctx,
                         &async_catch,
                         inlined_oe_for_throw,
+                        inlined_nf_for_call.as_ref(),
                     );
                     if let Some(&idx) = group_idx.get(&stmt) {
                         groups[idx].0.push(path.as_str());
@@ -4780,6 +4796,7 @@ pub(super) fn emit_fetch_function(
                         jsx_ctx,
                         &async_catch,
                         inlined_oe_for_throw,
+                        inlined_nf_for_call.as_ref(),
                     );
                     if let Some(&idx) = group_idx.get(&stmt) {
                         groups[idx].0.push(path.as_str());

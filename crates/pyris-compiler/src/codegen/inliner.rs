@@ -24,6 +24,153 @@ struct InlineCtx<'a> {
     official_mw: Option<&'a OfficialMwBindings>,
     route_path: Option<&'a str>,
     matched_routes: &'a [(String, String, String)],
+    allow_mw_var_placeholders: bool,
+    inlined_not_found: Option<&'a InlineResponse>,
+}
+
+const MW_VAR_PLACEHOLDER_PREFIX: &str = "__PYRIS_MW_GET_";
+const MW_VAR_PLACEHOLDER_SUFFIX: &str = "__";
+
+pub(super) fn encode_mw_var_placeholder(key: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(
+        MW_VAR_PLACEHOLDER_PREFIX.len() + key.len() * 2 + MW_VAR_PLACEHOLDER_SUFFIX.len(),
+    );
+    out.push_str(MW_VAR_PLACEHOLDER_PREFIX);
+    for &b in key.as_bytes() {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out.push_str(MW_VAR_PLACEHOLDER_SUFFIX);
+    out
+}
+
+fn decode_hex_key(hex: &str) -> Option<String> {
+    let bytes = hex.as_bytes();
+    if bytes.is_empty() || bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    String::from_utf8(out).ok()
+}
+
+pub(super) fn resolve_mw_var_placeholders(
+    code: &str,
+    promoted_vars: &[(String, String)],
+) -> String {
+    if !code.contains(MW_VAR_PLACEHOLDER_PREFIX) {
+        return code.to_string();
+    }
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code;
+    while let Some(pos) = rest.find(MW_VAR_PLACEHOLDER_PREFIX) {
+        out.push_str(&rest[..pos]);
+        let after_prefix = &rest[pos + MW_VAR_PLACEHOLDER_PREFIX.len()..];
+        if let Some(end) = after_prefix.find(MW_VAR_PLACEHOLDER_SUFFIX) {
+            let hex = &after_prefix[..end];
+            if let Some(key) = decode_hex_key(hex) {
+                if let Some((_, var_expr)) = promoted_vars.iter().rev().find(|(k, _)| k == &key) {
+                    out.push_str(var_expr);
+                } else {
+                    out.push_str("undefined");
+                }
+                rest = &after_prefix[end + MW_VAR_PLACEHOLDER_SUFFIX.len()..];
+                continue;
+            }
+        }
+        out.push_str(MW_VAR_PLACEHOLDER_PREFIX);
+        rest = after_prefix;
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(super) fn resolve_mw_var_placeholders_in_response(
+    res: &mut InlineResponse,
+    promoted_vars: &[(String, String)],
+) {
+    res.body_expr = resolve_mw_var_placeholders(&res.body_expr, promoted_vars);
+    if let Some(se) = &mut res.status_expr {
+        *se = resolve_mw_var_placeholders(se, promoted_vars);
+    }
+    for dh in &mut res.dyn_headers {
+        dh.0 = resolve_mw_var_placeholders(&dh.0, promoted_vars);
+        dh.1 = resolve_mw_var_placeholders(&dh.1, promoted_vars);
+    }
+    for p in &mut res.preamble {
+        *p = resolve_mw_var_placeholders(p, promoted_vars);
+    }
+    for st in &mut res.steps {
+        match st {
+            InlinedStep::Stmt(s) => *s = resolve_mw_var_placeholders(s, promoted_vars),
+            InlinedStep::EarlyReturn(er) => {
+                er.cond = resolve_mw_var_placeholders(&er.cond, promoted_vars);
+                for ps in &mut er.stmts {
+                    *ps = resolve_mw_var_placeholders(ps, promoted_vars);
+                }
+                resolve_mw_var_placeholders_in_response(&mut er.res, promoted_vars);
+            }
+            InlinedStep::TryReturn { stmts, res, .. } => {
+                for ps in stmts {
+                    *ps = resolve_mw_var_placeholders(ps, promoted_vars);
+                }
+                resolve_mw_var_placeholders_in_response(res, promoted_vars);
+            }
+            InlinedStep::TryCatchReturn {
+                stmts,
+                catch_stmts,
+                res,
+                ..
+            } => {
+                for ps in stmts {
+                    *ps = resolve_mw_var_placeholders(ps, promoted_vars);
+                }
+                for ps in catch_stmts {
+                    *ps = resolve_mw_var_placeholders(ps, promoted_vars);
+                }
+                resolve_mw_var_placeholders_in_response(res, promoted_vars);
+            }
+        }
+    }
+}
+
+pub(super) fn inline_response_contains_token(res: &InlineResponse, token: &str) -> bool {
+    if res.body_expr.contains(token)
+        || res.status_expr.as_deref().is_some_and(|s| s.contains(token))
+        || res
+            .dyn_headers
+            .iter()
+            .any(|dh| dh.0.contains(token) || dh.1.contains(token))
+        || res.preamble.iter().any(|p| p.contains(token))
+    {
+        return true;
+    }
+    res.steps.iter().any(|st| match st {
+        InlinedStep::Stmt(s) => s.contains(token),
+        InlinedStep::EarlyReturn(er) => {
+            er.cond.contains(token)
+                || er.stmts.iter().any(|s| s.contains(token))
+                || inline_response_contains_token(&er.res, token)
+        }
+        InlinedStep::TryReturn { stmts, res, .. } => {
+            stmts.iter().any(|s| s.contains(token)) || inline_response_contains_token(res, token)
+        }
+        InlinedStep::TryCatchReturn {
+            stmts,
+            catch_stmts,
+            res,
+            ..
+        } => {
+            stmts.iter().any(|s| s.contains(token))
+                || catch_stmts.iter().any(|s| s.contains(token))
+                || inline_response_contains_token(res, token)
+        }
+    })
 }
 
 /// Returns `true` if `s` begins with a non-nullish JS literal (`"..."`, `'...'`, `` `...` ``,
@@ -176,6 +323,8 @@ pub(super) fn rewrite_safe_ctx_expr<'a>(
         official_mw,
         route_path: None,
         matched_routes: &[],
+        allow_mw_var_placeholders: true,
+        inlined_not_found: None,
     };
     let mut reps = Vec::new();
     let mut has_user_call = false;
@@ -264,6 +413,8 @@ pub(super) fn parse_mw_guard_response<'a>(
         official_mw,
         route_path: None,
         matched_routes: &[],
+        allow_mw_var_placeholders: true,
+        inlined_not_found: None,
     };
     let empty_jsx = JsxContext::default();
     let mut has_user_call = false;
@@ -1283,30 +1434,56 @@ fn parse_inline_return_expr<'a>(
     if obj.name.as_str() == c_name
         && mem.property.name.as_str() == "notFound"
         && call.arguments.is_empty()
-        && !ctx.official_mw.is_some_and(|m| m.has_custom_not_found)
     {
-        if !extra_headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        {
-            extra_headers.push((
-                "content-type".to_string(),
-                "text/plain; charset=UTF-8".to_string(),
-            ));
+        if !ctx.official_mw.is_some_and(|m| m.has_custom_not_found) {
+            if !extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            {
+                extra_headers.push((
+                    "content-type".to_string(),
+                    "text/plain; charset=UTF-8".to_string(),
+                ));
+            }
+            let preamble = render_preamble_items(preamble_items);
+            return Some(InlineResponse {
+                kind: InlineKind::Text,
+                body_expr: "\"404 Not Found\"".to_string(),
+                status: 404,
+                status_expr: None,
+                extra_headers,
+                dyn_headers: Vec::new(),
+                preamble,
+                steps: Vec::new(),
+                has_user_call: *has_user_call,
+                is_async: false,
+            });
         }
-        let preamble = render_preamble_items(preamble_items);
-        return Some(InlineResponse {
-            kind: InlineKind::Text,
-            body_expr: "\"404 Not Found\"".to_string(),
-            status: 404,
-            status_expr: None,
-            extra_headers,
-            dyn_headers: Vec::new(),
-            preamble,
-            steps: Vec::new(),
-            has_user_call: *has_user_call,
-            is_async: false,
-        });
+        if let Some(nf) = ctx.inlined_not_found {
+            for (k, v) in &nf.extra_headers {
+                if let Some(existing) = extra_headers
+                    .iter_mut()
+                    .find(|(ek, _)| ek.eq_ignore_ascii_case(k))
+                {
+                    existing.1 = v.clone();
+                } else {
+                    extra_headers.push((k.clone(), v.clone()));
+                }
+            }
+            let preamble = render_preamble_items(preamble_items);
+            return Some(InlineResponse {
+                kind: nf.kind.clone(),
+                body_expr: nf.body_expr.clone(),
+                status: nf.status,
+                status_expr: nf.status_expr.clone(),
+                extra_headers,
+                dyn_headers: Vec::new(),
+                preamble,
+                steps: Vec::new(),
+                has_user_call: *has_user_call || nf.has_user_call,
+                is_async: false,
+            });
+        }
     }
 
     if obj.name.as_str() != c_name || call.arguments.is_empty() || call.arguments.len() > 3 {
@@ -1656,6 +1833,7 @@ pub(super) fn try_inline_dynamic_parts_with_jsx(
         None,
         None,
         &[],
+        None,
     )
 }
 
@@ -1676,6 +1854,7 @@ pub(super) fn try_inline_dynamic_parts_full(
     official_mw: Option<&OfficialMwBindings>,
     route_path: Option<&str>,
     matched_routes: &[(String, String, String)],
+    inlined_not_found: Option<&InlineResponse>,
 ) -> Option<InlineResponse> {
     use oxc_ast::ast::{
         ArrowFunctionBody, BindingPattern, Expression, Statement, VariableDeclarationKind,
@@ -1794,6 +1973,8 @@ pub(super) fn try_inline_dynamic_parts_full(
                 official_mw,
                 route_path,
                 matched_routes,
+                allow_mw_var_placeholders: false,
+                inlined_not_found,
             }
         };
     }
@@ -2393,6 +2574,8 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 official_mw,
                                 route_path,
                                 matched_routes,
+                                allow_mw_var_placeholders: false,
+                                inlined_not_found,
                             };
                             lift_conditional_ctx_if(
                                 if_stmt,
@@ -2916,6 +3099,8 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 official_mw,
                                 route_path,
                                 matched_routes,
+                                allow_mw_var_placeholders: false,
+                                inlined_not_found,
                             };
                             lift_branch_prefix_stmts(
                                 alt_prefix,
@@ -3147,6 +3332,8 @@ pub(super) fn try_inline_dynamic_parts_full(
                     official_mw,
                     route_path,
                     matched_routes,
+                    allow_mw_var_placeholders: false,
+                    inlined_not_found,
                 };
                 lift_branch_prefix_stmts(
                     def_prefix,
@@ -4742,6 +4929,15 @@ fn collect_ctx_replacements(
                             out.push((sp.start as usize, sp.end as usize, ident.clone()));
                             return true;
                         }
+                        if ctx.allow_mw_var_placeholders && !prop.is_empty() {
+                            let sp = mem.span();
+                            out.push((
+                                sp.start as usize,
+                                sp.end as usize,
+                                encode_mw_var_placeholder(prop),
+                            ));
+                            return true;
+                        }
                         return false;
                     }
                 }
@@ -5215,6 +5411,15 @@ fn collect_ctx_replacements(
                             {
                                 let sp = call.span();
                                 out.push((sp.start as usize, sp.end as usize, ident.clone()));
+                                return true;
+                            }
+                            if ctx.allow_mw_var_placeholders && !key.is_empty() {
+                                let sp = call.span();
+                                out.push((
+                                    sp.start as usize,
+                                    sp.end as usize,
+                                    encode_mw_var_placeholder(key),
+                                ));
                                 return true;
                             }
                         }

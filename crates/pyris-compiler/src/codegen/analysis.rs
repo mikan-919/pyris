@@ -224,6 +224,7 @@ pub(super) fn can_fuse_404_middlewares(
                             && m.some_guards.is_empty()
                             && m.method_overrides.is_empty()
                             && !m.custom_steps_has_user_call
+                            && !m.custom_steps_use_var_placeholders()
                             && !m.custom_steps.iter().any(|s| matches!(s, CustomMwStep::Guard { .. }))
                     }) || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
                 })
@@ -315,6 +316,7 @@ pub(super) fn can_fuse_404_middlewares(
                 }
                 if !m.z_validators.is_empty()
                     || !m.hono_validators.is_empty()
+                    || m.custom_steps_use_var_placeholders()
                     || (!m.etags.is_empty() && app.not_found.is_some())
                     || (!m.pretty_jsons.is_empty() && app.not_found.is_some())
                     || (!m.language_detectors.is_empty() && app.not_found.is_some())
@@ -716,7 +718,12 @@ pub(super) fn find_disjoint_fusable_404_mws(
             let Some(m) = extract_static_header_middleware(mc, official_mw) else {
                 return false;
             };
-            if !m.z_validators.is_empty() || !m.hono_validators.is_empty() || !m.caches.is_empty() || !m.mounts.is_empty() {
+            if !m.z_validators.is_empty()
+                || !m.hono_validators.is_empty()
+                || !m.caches.is_empty()
+                || !m.mounts.is_empty()
+                || m.custom_steps_use_var_placeholders()
+            {
                 return false;
             }
             if m.cors.is_some()
@@ -866,11 +873,24 @@ pub(super) fn can_inline_not_found_body(app: &AppIR, jsx_ctx: &JsxContext) -> Op
     if !app.dynamic_stmts.is_empty() {
         return None;
     }
+    can_inline_not_found_for_explicit_call(app, jsx_ctx)
+}
+
+/// Zero-Context inlinable custom `app.notFound(...)` body usable for explicit `c.notFound()`
+/// calls inside static Zero-Context route handlers (even in hybrid apps with unrelated dynamic statements).
+pub(super) fn can_inline_not_found_for_explicit_call(
+    app: &AppIR,
+    jsx_ctx: &JsxContext,
+) -> Option<InlineResponse> {
+    if app.dynamic_stmts.iter().any(|s| s.contains(".notFound(")) {
+        return None;
+    }
     let nf = app.not_found.as_ref()?;
     let inlined = try_inline_dynamic_parts_with_jsx(&nf.js_code, &[], jsx_ctx, None)?;
     if inlined.is_async
         || !inlined.preamble.is_empty()
         || !inlined.steps.is_empty()
+        || !inlined.dyn_headers.is_empty()
         || matches!(
             inlined.kind,
             InlineKind::RedirectDynamic | InlineKind::RawResponse | InlineKind::Throw
@@ -1067,6 +1087,7 @@ pub(super) fn analyze_runtime_features(
     }
 
     let inlined_oe_for_throw = can_inline_on_error(app, jsx_ctx).filter(|oe| oe.steps.is_empty());
+    let inlined_nf_for_call = can_inline_not_found_for_explicit_call(app, jsx_ctx);
     for route in &app.routes {
         if !route.path.is_static() {
             has_dynamic_route = true;
@@ -1084,6 +1105,7 @@ pub(super) fn analyze_runtime_features(
             jsx_ctx,
             Some(route.path.raw.as_str()),
             inlined_oe_for_throw.as_ref(),
+            inlined_nf_for_call.as_ref(),
         );
 
         if let Some((inlined, static_mws)) = inline_parts {
@@ -1760,6 +1782,7 @@ fn diagnose_route_fallback(
     chain: &[String],
     handler_code_map: &HashMap<String, String>,
     official_mw: &OfficialMwBindings,
+    jsx_ctx: &JsxContext,
 ) -> String {
     if chain.is_empty() {
         return "empty handler chain".to_string();
@@ -1770,7 +1793,9 @@ fn diagnose_route_fallback(
         match code {
             None => return diagnose_middleware_fallback(None, mw_id),
             Some(c) => {
-                if extract_static_header_middleware(c, official_mw).is_none() {
+                if extract_static_header_middleware(c, official_mw).is_none()
+                    && jsx_aot::extract_jsx_renderer_middleware(c, jsx_ctx).is_none()
+                {
                     return diagnose_middleware_fallback(Some(c), mw_id);
                 }
             }
@@ -1849,6 +1874,7 @@ pub(super) fn analyze_inlined_handlers_and_report(
                 let code = handler_code_map.get(h.id.as_str()).map(String::as_str);
                 let ok = code.is_some_and(|c| {
                     extract_static_header_middleware(c, &official_mw).is_some()
+                        || jsx_aot::extract_jsx_renderer_middleware(c, jsx_ctx).is_some()
                 });
                 if !ok {
                     mw_fusable = false;
@@ -1868,6 +1894,7 @@ pub(super) fn analyze_inlined_handlers_and_report(
     }
     let inlined_oe_opt = can_inline_on_error(app, jsx_ctx);
     let inlined_oe_for_throw = inlined_oe_opt.as_ref().filter(|oe| oe.steps.is_empty());
+    let inlined_nf_for_call = can_inline_not_found_for_explicit_call(app, jsx_ctx);
     let mut has_non_inlined_route = false;
     let mut route_reports = Vec::with_capacity(app.routes.len());
     let mut zero_ctx_routes = 0usize;
@@ -1885,6 +1912,7 @@ pub(super) fn analyze_inlined_handlers_and_report(
             jsx_ctx,
             Some(route.path.raw.as_str()),
             inlined_oe_for_throw,
+            inlined_nf_for_call.as_ref(),
         );
         let mw_count = chain.len().saturating_sub(route.handlers.len());
         if let Some((inlined, _mws)) = inlined_opt {
@@ -1904,7 +1932,7 @@ pub(super) fn analyze_inlined_handlers_and_report(
             }
         } else {
             has_non_inlined_route = true;
-            let reason = diagnose_route_fallback(&chain, handler_code_map, &official_mw);
+            let reason = diagnose_route_fallback(&chain, handler_code_map, &official_mw, jsx_ctx);
             route_reports.push(crate::RouteReport {
                 order: route.order,
                 method: route.method.as_str().to_string(),

@@ -5045,7 +5045,7 @@ export default app;
             out.code
         );
 
-        // When custom app.notFound() is registered, c.notFound() must NOT inline to hardcoded 404.
+        // When inlinable custom app.notFound() is registered, c.notFound() inlines the custom body (not hardcoded "404 Not Found").
         let src_custom = r#"
 import { Hono } from "hono";
 const app = new Hono();
@@ -5055,9 +5055,27 @@ export default app;
 "#;
         let out_custom = compile_source(src_custom, "r98_custom.ts", &CompileOptions::default()).unwrap();
         assert!(
-            out_custom.code.contains("c.notFound()"),
-            "expected custom app.notFound() to keep c.notFound() delegation:\n{}",
+            !out_custom.code.contains("class __PyrisContext")
+                && out_custom.code.contains("\"custom 404\"")
+                && !out_custom.code.contains("\"404 Not Found\""),
+            "expected inlinable custom app.notFound() to inline directly:\n{}",
             out_custom.code
+        );
+
+        // When non-inlinable custom app.notFound() is registered, c.notFound() safely keeps delegation.
+        let src_custom_fallback = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.notFound((c) => c.text(String(c.get("missing")), 404));
+app.get("/hidden", (c) => c.notFound());
+export default app;
+"#;
+        let out_custom_fb =
+            compile_source(src_custom_fallback, "r98_custom_fb.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out_custom_fb.code.contains("c.notFound()"),
+            "expected non-inlinable custom app.notFound() to keep c.notFound() delegation:\n{}",
+            out_custom_fb.code
         );
     }
 
@@ -5628,5 +5646,87 @@ export default app;
         assert!(pure_out.report.context_eliminated);
         assert_eq!(pure_out.report.zero_context_routes, 1);
         assert_eq!(pure_out.report.context_fallback_routes, 0);
+    }
+
+    #[test]
+    fn round110_cross_mw_c_get_custom_not_found_and_renderer_report() {
+        // 1. Cross-middleware c.set -> c.get / c.var (including requestId + RBAC guard + intra-mw chain)
+        let src = r#"
+import { Hono } from "hono";
+import { requestId } from "hono/request-id";
+
+const app = new Hono();
+
+app.use("*", requestId());
+app.use("/api/*", async (c, next) => {
+  const role = c.req.header("x-role") || "guest";
+  c.set("role", role);
+  c.set("tag", c.get("role") + ":" + c.var.requestId);
+  await next();
+});
+app.use("/api/admin/*", async (c, next) => {
+  const r = c.get("role");
+  if (r !== "admin") return c.text("Forbidden", 403);
+  c.set("cleared", c.var.role + ":ok");
+  await next();
+});
+
+app.get("/api/admin/stats", (c) => c.json({
+  role: c.get("role"),
+  tag: c.var.tag,
+  cleared: c.get("cleared"),
+}));
+
+app.get(
+  "/chain",
+  async (c, next) => {
+    c.set("step1", "ok");
+    await next();
+  },
+  async (c, next) => {
+    c.set("step2", c.get("step1") + "+2");
+    await next();
+  },
+  (c) => c.text(String(c.get("step2"))),
+);
+
+app.notFound((c) => c.json({ custom: true, path: c.req.path }, 404));
+app.get("/missing", (c) => {
+  c.header("x-route", "yes");
+  return c.notFound();
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r110.ts", &CompileOptions::default()).unwrap();
+        assert_eq!(out.report.total_routes, 3);
+        assert_eq!(out.report.zero_context_routes, 3, "report: {:?}\n{}", out.report, out.code);
+        assert_eq!(out.report.fused_middlewares, 3);
+        assert!(
+            !out.code.contains("__PYRIS_MW_GET_"),
+            "unresolved placeholder leaked into generated code:\n{}",
+            out.code
+        );
+
+        // 2. OptimizationReport accurately reports jsxRenderer / setRenderer middlewares as fused
+        let jsx_src = r#"
+import { Hono } from "hono";
+import { jsxRenderer } from "hono/jsx-renderer";
+
+const app = new Hono();
+app.use("/ssr/*", jsxRenderer(({ children }) => <html><body>{children}</body></html>));
+app.use("/custom/*", async (c, next) => {
+  c.setRenderer((content) => c.html(`<div>${content}</div>`));
+  await next();
+});
+app.get("/ssr/home", (c) => c.render(<h1>Hi</h1>));
+app.get("/custom/page", (c) => c.render("hello"));
+export default app;
+"#;
+        let jsx_out = compile_source(jsx_src, "r110_jsx.tsx", &CompileOptions::default()).unwrap();
+        assert_eq!(jsx_out.report.total_middlewares, 2);
+        assert_eq!(jsx_out.report.fused_middlewares, 2, "report: {:?}", jsx_out.report);
+        assert!(jsx_out.report.middlewares.iter().all(|m| m.fused));
+        assert!(jsx_out.report.context_eliminated);
     }
 }
