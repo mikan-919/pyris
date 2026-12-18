@@ -1198,9 +1198,16 @@ fn wrap_return_with_dyn_headers(
     let mut ops = String::new();
     for (idx, (k, v_expr, append)) in dyn_headers.iter().enumerate() {
         let trimmed = v_expr.trim();
+        let dyn_key = k.strip_prefix('\0');
         if trimmed == "undefined" || trimmed == "void 0" {
             if !*append {
-                ops.push_str(&format!("__r.headers.delete({k:?}); "));
+                if let Some(k_expr) = dyn_key {
+                    ops.push_str(&format!(
+                        "const __hk{idx} = {k_expr}; if (String(__hk{idx}).toLowerCase() !== \"content-type\") __r.headers.delete(__hk{idx}); "
+                    ));
+                } else {
+                    ops.push_str(&format!("__r.headers.delete({k:?}); "));
+                }
             }
             continue;
         }
@@ -1209,7 +1216,29 @@ fn wrap_return_with_dyn_headers(
             || trimmed.starts_with('`')
             || trimmed.starts_with("__pyris_sc_")
             || trimmed.starts_with("encodeURIComponent(");
-        if definitely_string {
+        if let Some(k_expr) = dyn_key {
+            if definitely_string {
+                let method = if *append { "append" } else { "set" };
+                ops.push_str(&format!("__r.headers.{method}({k_expr}, {v_expr}); "));
+            } else if trimmed.starts_with("__pyris_chd") {
+                let method = if *append { "append" } else { "set" };
+                ops.push_str(&format!(
+                    "if ({trimmed} !== undefined) __r.headers.{method}({k_expr}, {trimmed}); "
+                ));
+            } else if *append {
+                ops.push_str(&format!(
+                    "const __hv{idx} = {v_expr}; if (__hv{idx} !== undefined) __r.headers.append({k_expr}, __hv{idx}); "
+                ));
+            } else if k_expr.starts_with("__pyris_hk") || k_expr.starts_with("__pyris_chk") {
+                ops.push_str(&format!(
+                    "const __hv{idx} = {v_expr}; if (__hv{idx} !== undefined) __r.headers.set({k_expr}, __hv{idx}); else if (String({k_expr}).toLowerCase() !== \"content-type\") __r.headers.delete({k_expr}); "
+                ));
+            } else {
+                ops.push_str(&format!(
+                    "const __hk{idx} = {k_expr}; const __hv{idx} = {v_expr}; if (__hv{idx} !== undefined) __r.headers.set(__hk{idx}, __hv{idx}); else if (String(__hk{idx}).toLowerCase() !== \"content-type\") __r.headers.delete(__hk{idx}); "
+                ));
+            }
+        } else if definitely_string {
             let method = if *append { "append" } else { "set" };
             ops.push_str(&format!("__r.headers.{method}({k:?}, {v_expr}); "));
         } else if trimmed.starts_with("__pyris_chd") {

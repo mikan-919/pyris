@@ -5471,4 +5471,62 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn round107_zero_context_handler_set_get_dyn_header_name_and_nested_wait_until() {
+        let src = r#"
+import { Hono } from "hono";
+
+const app = new Hono();
+
+app.use("/ctx/*", async (c, next) => {
+  c.set("tenant", c.req.header("x-tenant") || "public");
+  await next();
+});
+
+app.get("/ctx/profile", (c) => {
+  c.set("count", 1);
+  c.set("count", c.get("count") + 1);
+  if (c.req.query("admin") === "1") {
+    c.set("role", "admin");
+    c.set("tenant", c.get("tenant") + ":adm");
+  } else {
+    c.set("role", "member");
+  }
+  if (c.req.query("early") === "1") {
+    c.set("role", "guest");
+    return c.json({ role: c.var.role, tenant: c.get("tenant"), count: c.get("count") });
+  }
+  return c.json({ role: c.get("role"), vRole: c.var.role, tenant: c.get("tenant"), count: c.get("count") });
+});
+
+app.get("/dyn-hdr", (c) => {
+  let k = c.req.query("k") || "x-custom";
+  c.header(k, c.req.query("v") || "one");
+  k = "x-mutated";
+  c.header(k, "two", { append: true });
+  if (c.req.query("extra") === "1") {
+    c.header(c.req.query("ek") || "x-extra", "yes");
+  }
+  if (c.req.query("bg") === "1") {
+    c.executionCtx.waitUntil(Promise.resolve("logged"));
+  }
+  return c.json({ ok: true }, 200, { "x-win": "arg" });
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r107.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out.code.contains("__PyrisContext")
+                && out.code.contains("let __pyris_cv")
+                && out.code.contains("const __pyris_hk")
+                && out.code.contains("__r.headers.set(__pyris_hk")
+                && out.code.contains("__r.headers.append(__pyris_hk")
+                && out.code.contains("__r.headers.set(__pyris_chk")
+                && out.code.contains("executionCtx.waitUntil("),
+            "expected Zero-Context handler c.set/c.get/c.var, dynamic c.header(dynName, ...), and nested waitUntil:\n{}",
+            out.code
+        );
+    }
 }
