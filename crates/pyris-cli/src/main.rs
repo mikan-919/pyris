@@ -13,7 +13,7 @@ fn print_help() {
     println!("pyris {}", env!("CARGO_PKG_VERSION"));
     println!("Ahead-of-time compiler for Hono-compatible applications\n");
     println!("USAGE:");
-    println!("  pyris build <entry> [-o|--out <file>] [--minify] [--sourcemap] [--strict] [--inspect] [--stats] [--explain] [--watch] [--json]");
+    println!("  pyris build <entry> [-o|--out <file>] [--minify] [--sourcemap] [--strict] [--inspect] [--stats] [--explain] [--fail-on-fallback] [--watch] [--json]");
     println!("  pyris client <entry> [-o|--out <file>]");
     println!("  pyris dev <entry> [-p|--port <port>] [--host <host>] [--runtime bun|node] [--strict] [--no-log]");
     println!("  pyris --version");
@@ -56,6 +56,7 @@ fn run_build(args: &[String]) {
     let mut inspect = false;
     let mut stats = false;
     let mut explain = false;
+    let mut fail_on_fallback = false;
     let mut watch = false;
     let mut json_output = false;
 
@@ -76,6 +77,7 @@ fn run_build(args: &[String]) {
             "--inspect" => inspect = true,
             "--stats" => stats = true,
             "--explain" => explain = true,
+            "--fail-on-fallback" => fail_on_fallback = true,
             "-w" | "--watch" => watch = true,
             "--json" => json_output = true,
             arg if arg.starts_with('-') => {
@@ -107,6 +109,7 @@ fn run_build(args: &[String]) {
         inspect,
         stats,
         explain,
+        fail_on_fallback,
         json_output,
     );
     if !watch {
@@ -147,6 +150,7 @@ fn run_build(args: &[String]) {
                 inspect,
                 stats,
                 explain,
+                fail_on_fallback,
                 json_output,
             ) {
                 tracked_deps = new_deps;
@@ -305,6 +309,11 @@ fn format_optimization_report(report: &OptimizationReport, explain: bool) -> Str
     out
 }
 
+fn has_fallback(report: &OptimizationReport) -> bool {
+    report.context_fallback_routes > 0 || report.fused_middlewares < report.total_middlewares
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_once(
     entry_path: &Path,
     out_path: Option<&Path>,
@@ -312,10 +321,12 @@ fn build_once(
     inspect: bool,
     stats: bool,
     explain: bool,
+    fail_on_fallback: bool,
     json_output: bool,
 ) -> Option<Vec<PathBuf>> {
     match compile_file(entry_path, options) {
         Ok(result) => {
+            let fallback_triggered = fail_on_fallback && has_fallback(&result.report);
             if json_output {
                 let code_json = json_escape(&result.code);
                 let map_json = result.sourcemap.as_deref().unwrap_or("null");
@@ -329,7 +340,7 @@ fn build_once(
                     .iter()
                     .map(|d| json_escape(&d.to_string()))
                     .collect();
-                if stats || explain {
+                if stats || explain || fail_on_fallback {
                     let report_json = format_report_json(&result.report);
                     println!(
                         "{{\"code\":{code_json},\"map\":{map_json},\"dependencies\":[{}],\"diagnostics\":[{}],\"report\":{report_json}}}",
@@ -342,6 +353,17 @@ fn build_once(
                         deps_json.join(","),
                         diags_json.join(",")
                     );
+                }
+                if fallback_triggered {
+                    let unfused_mws = result
+                        .report
+                        .total_middlewares
+                        .saturating_sub(result.report.fused_middlewares);
+                    eprintln!(
+                        "error: `--fail-on-fallback` triggered ({} fallback route(s), {} unfused middleware(s))",
+                        result.report.context_fallback_routes, unfused_mws
+                    );
+                    return None;
                 }
                 return Some(result.dependencies);
             }
@@ -416,6 +438,20 @@ fn build_once(
                 print!("{}", format_optimization_report(&result.report, explain));
             } else if !inspect {
                 print!("{}", result.code);
+            }
+            if fallback_triggered {
+                if !explain {
+                    eprint!("{}", format_optimization_report(&result.report, true));
+                }
+                let unfused_mws = result
+                    .report
+                    .total_middlewares
+                    .saturating_sub(result.report.fused_middlewares);
+                eprintln!(
+                    "error: `--fail-on-fallback` triggered ({} fallback route(s), {} unfused middleware(s))",
+                    result.report.context_fallback_routes, unfused_mws
+                );
+                return None;
             }
             Some(result.dependencies)
         }
@@ -733,7 +769,7 @@ fn run_dev(args: &[String]) {
     let mut child: Option<Child> = None;
     let mut reload_gen: u64 = 0;
 
-    let mut tracked_deps = match build_once(&entry_path, Some(&out_js), &options, false, false, false, false) {
+    let mut tracked_deps = match build_once(&entry_path, Some(&out_js), &options, false, false, false, false, false) {
         Some(deps) => {
             child = spawn_dev_server(&runtime, &runner_js);
             deps
@@ -777,7 +813,7 @@ fn run_dev(args: &[String]) {
             let env_changed = prev.get(&dotenv_path) != next.get(&dotenv_path);
             let t0 = Instant::now();
             println!("pyris dev: change detected, rebuilding...");
-            if let Some(new_deps) = build_once(&entry_path, Some(&out_js), &options, false, false, false, false) {
+            if let Some(new_deps) = build_once(&entry_path, Some(&out_js), &options, false, false, false, false, false) {
                 tracked_deps = new_deps;
                 let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 reload_gen += 1;
@@ -1001,5 +1037,20 @@ export default app;
         assert!(json.contains("\"zeroContextRoutes\":1"));
         assert!(json.contains("\"fusedMiddlewares\":1"));
         assert!(json.contains("\"fallbackReason\":"));
+        assert!(has_fallback(&out.report));
+
+        let clean_src = r#"
+import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono();
+app.use("*", poweredBy());
+app.get("/ok", (c) => c.json({ ok: true }));
+export default app;
+"#;
+        let clean_out =
+            pyris_compiler::compile_source(clean_src, "cli_clean.ts", &CompileOptions::default())
+                .unwrap();
+        assert!(!has_fallback(&clean_out.report));
     }
 }

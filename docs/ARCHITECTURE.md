@@ -25,7 +25,7 @@ AOT compilation must never alter observable Hono behavior:
 ### 1.3 Minimal Runtime Footprint & Zero-Context Elimination
 Generated output contains only the helpers actually referenced by the application:
 - If every route is compiled via the **Zero-Context** fast path (sync or async), `class __PyrisContext` is completely omitted from the output bundle — even when external runtime imports (such as `zod`) remain.
-- Fully fused imports (`hono`, `hono/powered-by`, `hono/secure-headers`, `hono/cors`, `hono/bearer-auth`, `hono/basic-auth`, `hono/csrf`, `hono/request-id`, `hono/cookie`, `hono/http-exception`, `@hono/zod-validator`, `hono/html`, `hono/jsx`) are automatically pruned when no remaining runtime reference needs them.
+- Fully fused imports (`hono`, `hono/powered-by`, `hono/secure-headers`, `hono/cors`, `hono/bearer-auth`, `hono/basic-auth`, `hono/csrf`, `hono/request-id`, `hono/trailing-slash`, `hono/body-limit`, `hono/logger`, `hono/timing`, `hono/timeout`, `hono/etag`, `hono/compress`, `hono/cache`, `hono/jwt`, `hono/jwk`, `hono/pretty-json`, `hono/language`, `hono/method-override`, `hono/ip-restriction`, `hono/combine`, `hono/accepts`, `hono/cookie`, `hono/http-exception`, `hono/validator`, `@hono/zod-validator`, `hono/streaming`, `hono/proxy`, `hono/factory`, `hono/html`, `hono/jsx`, `hono/jsx-renderer`) are automatically pruned when no remaining runtime reference needs them.
 
 ---
 
@@ -86,24 +86,22 @@ Source (.ts / .tsx / .js / .jsx)
 
 ### Stage 4: AOT Specialization Passes
 
-#### 4.1 Zero-Context Sync & Async Inlining (`codegen/inliner.rs`)
+#### 4.1 Universal Zero-Context Sync & Async Inlining (`codegen/inliner.rs`)
 Handlers that only use statically analyzable `Context` operations are compiled directly into `new Response(...)` without allocating a `__PyrisContext` instance:
-- Supports `c.text`, `c.json`, `c.html`, `c.body`, `c.redirect`, `c.notFound`, `c.status`, `c.header`.
-- Supports `c.req.param()`, `c.req.query()`, `c.req.header()`, `await c.req.json()`, `await c.req.text()`.
-- Supports Cloudflare Workers bindings: `c.env.<BINDING>` (direct `env.<BINDING>` access), `c.executionCtx.waitUntil(...)`, `c.executionCtx.passThroughOnException()`, and standalone `await <expr>;` statements (e.g., `await c.env.KV.put(...)`) in async handlers.
-- Supports local `const`/`let` bindings, safe guard `if (...) return c.json(..., 404);` early returns, and `hono/cookie` (`getCookie`, `setCookie`, `deleteCookie` with compile-time static `Set-Cookie` serialization).
+- Supports `c.text`, `c.json`, `c.html`, `c.body`, `c.redirect`, `c.notFound` (both default 404 and inlinable custom `app.notFound(...)`), `c.status` (static and dynamic status expressions), and `c.header` (static and dynamic header names/values with `{ append?: true }` and 3rd-arg override precedence).
+- Supports `c.req.param()`, `c.req.query()`, `c.req.queries()`, `c.req.header()`, `c.req.parseBody()`, `await c.req.json()`, `await c.req.text()`, `await c.req.arrayBuffer()`, `await c.req.blob()`, `await c.req.formData()`, `c.req.routePath`, and `c.req.matchedRoutes`.
+- Supports handler-local `c.set("key", val)` / `c.get("key")` / `c.var.<key>` (including overwrites, conditional `if`/`else`, early-return, `switch`, and `try`/`catch` branches) as well as promoted cross-middleware variables.
+- Supports Cloudflare Workers bindings: `c.env.<BINDING>` (direct `env.<BINDING>` access), top-level and nested `c.executionCtx.waitUntil(...)`, `c.executionCtx.passThroughOnException()`, and standalone `await <expr>;` statements in async handlers.
+- Supports local `const`/`let` bindings, loops (`for`/`for..of`/`while`), `if`/`else` & `switch` & `try`/`catch` control flow, callbacks/closures referencing `c`, conditional headers/cookies/status, `hono/cookie` (`getCookie`, `setCookie`, `deleteCookie`, `getSignedCookie`, `setSignedCookie`), `hono/streaming` (`stream`, `streamText`, `streamSSE`), `hono/proxy`, and `hono/accepts`.
 
-#### 4.2 Official Middleware & `@hono/zod-validator` AOT Fusion (`codegen/middleware_fusion.rs`)
+#### 4.2 Official Middleware & Validator AOT Fusion (`codegen/middleware_fusion.rs`)
 Official Hono middlewares are fused directly into the route's Zero-Context code path when their options are statically known:
-- `poweredBy()` — injects `X-Powered-By` directly into response headers.
-- `secureHeaders()` — merges static security headers directly into the response init object.
-- `cors()` — compiles static `origin` (wildcard, single string with zero-allocation dual `__HDR` fast path, or string array), `allowMethods`, `allowHeaders` (including `Access-Control-Request-Headers` reflection), `exposeHeaders`, `credentials`, `maxAge`, `Vary: Origin`, and `OPTIONS` `204` preflight responses inline.
-- `bearerAuth()` / `basicAuth()` — compiles `Authorization` header checks and `401 Unauthorized` short-circuits inline.
-- `csrf()` — eliminates CSRF checks completely on `GET`/`HEAD` routes at compile time, and inlines `Content-Type` / `Sec-Fetch-Site` / `Origin` `403 Forbidden` guards on state-changing routes.
-- `requestId()` — inlines incoming header validation / `crypto.randomUUID()` fallback, promotes `c.get("requestId")` & `c.var.requestId` to a local variable, and injects the response header directly.
-- Custom sync & async middlewares — fuses `c.set("key", expr)` → `c.get("key")`/`c.var.<key>` local variable promotion (with onion-model inner override), alpha-renamed local `const` bindings (including `await` expressions), standalone `await` statements, and early-return / `throw new HTTPException(...)` guards with exact outer `pre`/`post` header merging.
-- `@hono/zod-validator` (`zValidator('json' | 'query' | 'param' | 'header' | 'cookie', schema)`) — fuses input extraction (including malformed JSON `400` parity, `__pyris_query_obj`, and `__pyris_cookies_obj`), `schema.safeParseAsync(...)`, `c.req.valid(...)` binding, and outer middleware header merging directly into the Zero-Context async handler.
-- `hono/http-exception` (`throw new HTTPException(status, { message? })`) — lowers conditional and top-level throws directly into Zero-Context `new Response(...)` early returns when no custom `app.onError` is registered.
+- **Headers & Security**: `poweredBy()`, `secureHeaders()`, `cors()` (including dedicated `OPTIONS` `204` preflight fast paths), `csrf()`, `etag()`, `compress()`, `prettyJson()`, `cache()`.
+- **Auth & Access Control**: `bearerAuth()`, `basicAuth()`, `jwt()` (HS256/WebCrypto), `jwk()`, `ipRestriction()`, `combine` (`some`/`every`/`except`).
+- **Request Lifecycle & Routing**: `requestId()`, `trimTrailingSlash()` / `appendTrailingSlash()`, `bodyLimit()`, `logger()`, `timing()`, `timeout()`, `languageDetector()`, `methodOverride()`, `methodNotAllowed()`, `app.mount()`.
+- **Custom Sync & Async Middlewares**: Fuses `c.set("key", expr)` → `c.get("key")`/`c.var.<key>` across both multi-middleware chains (e.g., `requestId()` → auth `c.set("user", ...)` → RBAC guard reading `c.get("user")` → route handler) and intra-middleware chains, alpha-renamed local `const` bindings (including `await`), standalone `await` statements, and early-return / `throw new HTTPException(...)` guards with exact outer `pre`/`post` header merging.
+- **Validators**: `hono/validator` and `@hono/zod-validator` (`json` | `query` | `param` | `header` | `cookie`) fuse input extraction, validation, `c.req.valid(...)` binding, and outer middleware header merging directly into Zero-Context handlers.
+- **Exceptions & Renderers**: `hono/http-exception` lowers directly into Zero-Context responses (including inlinable `app.onError`), and `hono/jsx-renderer` / `c.setRenderer()` fuse directly into `c.render(...)` AOT string builders.
 
 #### 4.3 JSON AOT Serialization (`codegen/json_aot.rs`)
 - Static JSON object/array literals are pre-serialized at compile time into constant strings (`"{\"ok\":true}"`).
@@ -117,9 +115,10 @@ Organized into five focused submodules under `crates/pyris-compiler/src/jsx_aot/
 - `renderer.rs`: Emits HTML-escaped string concatenation (`__pyris_esc`) and `hono/html` tagged template lowering.
 - `mod.rs`: Public entry points and JSX AOT integration tests.
 
-### Stage 5: Source Maps, Minification & Diagnostics (`sourcemap.rs`, `diagnostics.rs`)
+### Stage 5: Source Maps, Minification, Optimization Report & Diagnostics (`sourcemap.rs`, `diagnostics.rs`, `codegen/analysis.rs`)
 - `--sourcemap`: Generates VLQ Source Map v3 (`.js.map` + `//# sourceMappingURL=...`).
 - `--minify`: Runs `oxc_minifier` (mangle + compress) on the generated JS output.
+- `--stats` / `--explain` / `--fail-on-fallback` / `--json`: Emits `OptimizationReport` (Zero-Context route coverage, fused middleware ratio, `__PyrisContext` elimination status, pruned import count, output size, and per-route/per-middleware fallback reasons). `--fail-on-fallback` exits with status code `1` if any route or middleware falls back to runtime Context, enabling CI Zero-Context regression gates.
 - Diagnostics with `oxc_span`:
   - `W001`: Dynamic route/middleware registration detected (falling back to runtime router; error under `--strict`).
   - `W002`: Shadowed / unreachable route detected (e.g., `/*` registered before `/users`).

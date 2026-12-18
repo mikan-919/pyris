@@ -108,9 +108,10 @@ bunx pyris dev src/index.ts --port 3000
 # Build a Hono entry file ahead of time (with optional minification & source map)
 bunx pyris build src/index.ts -o dist/index.js --minify --sourcemap
 
-# Diagnose Zero-Context optimization coverage and per-route fallback reasons
+# Diagnose Zero-Context optimization coverage, per-route fallback reasons, or enforce CI gate
 bunx pyris build src/index.ts --stats
 bunx pyris build src/index.ts --explain
+bunx pyris build src/index.ts -o dist/index.js --minify --fail-on-fallback
 
 # Inspect extracted routes/middlewares, watch for changes, or disallow dynamic fallback
 bunx pyris build src/index.ts -o dist/index.js --inspect --watch --strict
@@ -139,6 +140,7 @@ pyris/
 ## Documentation
 
 - [Architecture & Hono Compatibility Specification](docs/ARCHITECTURE.md)
+- [Migrating from Hono to Pyris](docs/MIGRATION.md)
 
 ## Development
 
