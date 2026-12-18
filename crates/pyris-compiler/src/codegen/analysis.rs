@@ -1703,13 +1703,120 @@ fn route_dummy_params(route: &RouteEntry) -> Vec<TrieParam> {
     out
 }
 
+fn diagnose_middleware_fallback(js_code: Option<&str>, id: &str) -> String {
+    let Some(code) = js_code else {
+        return format!("references external middleware `{id}` (not statically fusable)");
+    };
+    if code.contains(".res") {
+        return "middleware reads or mutates `c.res` directly".to_string();
+    }
+    if code.contains(".finalized") {
+        return "middleware inspects `c.finalized`".to_string();
+    }
+    if code.contains("next()") {
+        if code.contains("try") || code.contains("catch") {
+            return "middleware wraps `next()` in try/catch".to_string();
+        }
+        return "custom middleware uses dynamic Context or post-`next()` logic".to_string();
+    }
+    "middleware factory or expression is not statically fusable".to_string()
+}
+
+fn diagnose_handler_fallback(js_code: Option<&str>, id: &str) -> String {
+    let Some(code) = js_code else {
+        return format!("references external handler `{id}`");
+    };
+    if code.contains(".res") {
+        return "handler reads or mutates `c.res` directly".to_string();
+    }
+    if code.contains(".finalized") {
+        return "handler inspects `c.finalized`".to_string();
+    }
+    if code.contains(".error") {
+        return "handler accesses `c.error`".to_string();
+    }
+    if code.contains(".render(") || code.contains(".setRenderer(") {
+        return "handler uses `c.render()` without a statically fused JSX renderer".to_string();
+    }
+    if code.contains(".get(") || code.contains(".var.") {
+        return "handler reads an unpromoted `c.get()` / `c.var` variable".to_string();
+    }
+    if code.contains(".set(") {
+        return "handler calls `c.set()` with a dynamic key or unsupported expression".to_string();
+    }
+    if code.contains("stream(") || code.contains("streamText(") || code.contains("streamSSE(") {
+        return "handler uses streaming response helper with unsupported Context usage".to_string();
+    }
+    if code.contains(".notFound()") {
+        return "handler calls `c.notFound()` with unfused middlewares or custom handler".to_string();
+    }
+    if code.contains("while ") || code.contains("while(") || code.contains("do {") {
+        return "handler uses loop or control flow with unsupported Context operations".to_string();
+    }
+    "handler uses unsupported Context expression or control flow".to_string()
+}
+
+fn diagnose_route_fallback(
+    chain: &[String],
+    handler_code_map: &HashMap<String, String>,
+    official_mw: &OfficialMwBindings,
+) -> String {
+    if chain.is_empty() {
+        return "empty handler chain".to_string();
+    }
+    let mw_ids = &chain[..chain.len() - 1];
+    for mw_id in mw_ids {
+        let code = handler_code_map.get(mw_id.as_str()).map(String::as_str);
+        match code {
+            None => return diagnose_middleware_fallback(None, mw_id),
+            Some(c) => {
+                if extract_static_header_middleware(c, official_mw).is_none() {
+                    return diagnose_middleware_fallback(Some(c), mw_id);
+                }
+            }
+        }
+    }
+    let last_id = chain.last().unwrap();
+    let last_code = handler_code_map.get(last_id.as_str()).map(String::as_str);
+    if last_code.is_none() {
+        return diagnose_handler_fallback(None, last_id);
+    }
+    if mw_ids.len() > 1 {
+        let mws: Vec<_> = mw_ids
+            .iter()
+            .filter_map(|id| {
+                handler_code_map
+                    .get(id.as_str())
+                    .and_then(|c| extract_static_header_middleware(c, official_mw))
+            })
+            .collect();
+        let has_conflict = mws.iter().filter(|m| !m.loggers.is_empty()).count() > 1
+            || mws.iter().filter(|m| !m.etags.is_empty()).count() > 1
+            || mws.iter().filter(|m| !m.compresses.is_empty()).count() > 1
+            || mws.iter().filter(|m| !m.caches.is_empty()).count() > 1
+            || (mws.iter().any(|m| !m.etags.is_empty())
+                && mws
+                    .iter()
+                    .any(|m| !m.loggers.is_empty() || !m.timings.is_empty()))
+            || (mws.iter().any(|m| !m.compresses.is_empty())
+                && mws
+                    .iter()
+                    .any(|m| !m.loggers.is_empty() || !m.timings.is_empty() || !m.etags.is_empty()));
+        if has_conflict {
+            return "middleware combination requires runtime Context composition".to_string();
+        }
+    }
+    diagnose_handler_fallback(last_code, last_id)
+}
+
 /// Collect handler IDs that are ONLY used in Zero-Context inlined / fused routes,
-/// so their `const __h_N = ...;` declarations can be omitted completely.
-pub(super) fn find_inlined_only_handlers(
+/// so their `const __h_N = ...;` declarations can be omitted completely,
+/// and build the per-route / per-middleware `OptimizationReport` in the same pass.
+pub(super) fn analyze_inlined_handlers_and_report(
     app: &AppIR,
     handler_code_map: &HashMap<String, String>,
     jsx_ctx: &JsxContext,
-) -> HashSet<String> {
+) -> (HashSet<String>, crate::OptimizationReport) {
     let official_mw = collect_official_mw_bindings(app);
     let fuse_404_mw = can_fuse_404_middlewares(app, handler_code_map, &official_mw, jsx_ctx);
     let disjoint_404_orders = if fuse_404_mw {
@@ -1727,24 +1834,49 @@ pub(super) fn find_inlined_only_handlers(
     let mut used_directly = HashSet::<String>::new();
     let mut inlined_ids = HashSet::<String>::new();
 
+    let mut mw_reports = Vec::with_capacity(app.middlewares.len());
+    let mut fused_mw_count = 0usize;
     for mw in &app.middlewares {
+        let mut mw_fusable = true;
+        let mut mw_reason: Option<String> = None;
         for h in &mw.handlers {
             if all_404_fused || disjoint_404_orders.contains(mw.order) {
                 inlined_ids.insert(h.id.clone());
             } else {
                 used_directly.insert(h.id.clone());
             }
+            if mw_fusable {
+                let code = handler_code_map.get(h.id.as_str()).map(String::as_str);
+                let ok = code.is_some_and(|c| {
+                    extract_static_header_middleware(c, &official_mw).is_some()
+                });
+                if !ok {
+                    mw_fusable = false;
+                    mw_reason = Some(diagnose_middleware_fallback(code, &h.id));
+                }
+            }
         }
+        if mw_fusable {
+            fused_mw_count += 1;
+        }
+        mw_reports.push(crate::MiddlewareReport {
+            order: mw.order,
+            path: mw.path.raw.clone(),
+            fused: mw_fusable,
+            fallback_reason: mw_reason,
+        });
     }
     let inlined_oe_opt = can_inline_on_error(app, jsx_ctx);
     let inlined_oe_for_throw = inlined_oe_opt.as_ref().filter(|oe| oe.steps.is_empty());
     let mut has_non_inlined_route = false;
+    let mut route_reports = Vec::with_capacity(app.routes.len());
+    let mut zero_ctx_routes = 0usize;
     for route in &app.routes {
         let chain = build_route_chain(app, &[route]);
         let dummy_params = route_dummy_params(route);
         let allow_non_options =
             route.method != HttpMethod::Options && route.method != HttpMethod::All;
-        let can_inline = try_inline_chain(
+        let inlined_opt = try_inline_chain(
             &chain,
             &dummy_params,
             allow_non_options,
@@ -1753,14 +1885,36 @@ pub(super) fn find_inlined_only_handlers(
             jsx_ctx,
             Some(route.path.raw.as_str()),
             inlined_oe_for_throw,
-        )
-        .is_some();
-        if can_inline {
+        );
+        let mw_count = chain.len().saturating_sub(route.handlers.len());
+        if let Some((inlined, _mws)) = inlined_opt {
+            zero_ctx_routes += 1;
+            route_reports.push(crate::RouteReport {
+                order: route.order,
+                method: route.method.as_str().to_string(),
+                path: route.path.raw.clone(),
+                is_static: route.path.is_static(),
+                zero_context: true,
+                is_async: inlined.is_async,
+                fused_middlewares: mw_count,
+                fallback_reason: None,
+            });
             for id in chain {
                 inlined_ids.insert(id);
             }
         } else {
             has_non_inlined_route = true;
+            let reason = diagnose_route_fallback(&chain, handler_code_map, &official_mw);
+            route_reports.push(crate::RouteReport {
+                order: route.order,
+                method: route.method.as_str().to_string(),
+                path: route.path.raw.clone(),
+                is_static: route.path.is_static(),
+                zero_context: false,
+                is_async: false,
+                fused_middlewares: 0,
+                fallback_reason: Some(reason),
+            });
             for id in chain {
                 used_directly.insert(id);
             }
@@ -1791,10 +1945,24 @@ pub(super) fn find_inlined_only_handlers(
         }
     }
 
-    inlined_ids
+    let inlined_only = inlined_ids
         .into_iter()
         .filter(|id| !used_directly.contains(id))
-        .collect()
+        .collect();
+    let total_routes = route_reports.len();
+    let report = crate::OptimizationReport {
+        total_routes,
+        zero_context_routes: zero_ctx_routes,
+        context_fallback_routes: total_routes - zero_ctx_routes,
+        total_middlewares: mw_reports.len(),
+        fused_middlewares: fused_mw_count,
+        context_eliminated: false,
+        pruned_imports: 0,
+        output_bytes: 0,
+        routes: route_reports,
+        middlewares: mw_reports,
+    };
+    (inlined_only, report)
 }
 
 #[derive(Default)]

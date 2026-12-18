@@ -30,6 +30,45 @@ pub struct CompileOptions {
     pub sourcemap: bool,
 }
 
+/// Per-route AOT optimization & Zero-Context diagnostic entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteReport {
+    pub order: usize,
+    pub method: String,
+    pub path: String,
+    pub is_static: bool,
+    pub zero_context: bool,
+    pub is_async: bool,
+    pub fused_middlewares: usize,
+    /// Human-readable reason when `zero_context` is `false`.
+    pub fallback_reason: Option<String>,
+}
+
+/// Per-middleware AOT fusion diagnostic entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MiddlewareReport {
+    pub order: usize,
+    pub path: String,
+    pub fused: bool,
+    /// Human-readable reason when `fused` is `false`.
+    pub fallback_reason: Option<String>,
+}
+
+/// Aggregated AOT optimization report emitted by Pyris (`--stats` / `--explain`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OptimizationReport {
+    pub total_routes: usize,
+    pub zero_context_routes: usize,
+    pub context_fallback_routes: usize,
+    pub total_middlewares: usize,
+    pub fused_middlewares: usize,
+    pub context_eliminated: bool,
+    pub pruned_imports: usize,
+    pub output_bytes: usize,
+    pub routes: Vec<RouteReport>,
+    pub middlewares: Vec<MiddlewareReport>,
+}
+
 /// Output produced by the Pyris compiler.
 #[derive(Debug, Clone)]
 pub struct CompileOutput {
@@ -39,6 +78,8 @@ pub struct CompileOutput {
     pub diagnostics: Vec<Diagnostic>,
     /// Resolved cross-file dependency paths (sub-apps, JSX components, barrel files).
     pub dependencies: Vec<PathBuf>,
+    /// Per-route & per-middleware AOT optimization summary (`--stats` / `--explain`).
+    pub report: OptimizationReport,
 }
 
 /// Compile a single TypeScript or JavaScript Hono-compatible source file into pre-compiled ESM.
@@ -57,10 +98,11 @@ pub fn compile_source(
         return Err(analyzed.diagnostics);
     }
 
-    let mut code = codegen::generate_esm(&analyzed.app);
+    let (mut code, mut report) = codegen::generate_esm_with_report(&analyzed.app);
     if options.minify {
         code = codegen::minify_js(&code);
     }
+    report.output_bytes = code.len();
 
     let sourcemap = if options.sourcemap {
         Some(sourcemap::generate_sourcemap(
@@ -76,6 +118,7 @@ pub fn compile_source(
         app: analyzed.app,
         diagnostics: analyzed.diagnostics,
         dependencies: Vec::new(),
+        report,
     })
 }
 
@@ -94,10 +137,11 @@ pub fn compile_file(
         return Err(analyzed.diagnostics);
     }
 
-    let mut code = codegen::generate_esm(&analyzed.app);
+    let (mut code, mut report) = codegen::generate_esm_with_report(&analyzed.app);
     if options.minify {
         code = codegen::minify_js(&code);
     }
+    report.output_bytes = code.len();
 
     let sourcemap = if options.sourcemap {
         let orig = fs::read_to_string(entry_path).unwrap_or_default();
@@ -118,6 +162,7 @@ pub fn compile_file(
         app: analyzed.app,
         diagnostics: analyzed.diagnostics,
         dependencies: analyzed.dependencies,
+        report,
     })
 }
 
@@ -5528,5 +5573,60 @@ export default app;
             "expected Zero-Context handler c.set/c.get/c.var, dynamic c.header(dynName, ...), and nested waitUntil:\n{}",
             out.code
         );
+    }
+
+    #[test]
+    fn round108_optimization_report_zero_context_and_fallback_reasons() {
+        let src = r#"
+import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono();
+app.use("/health", poweredBy());
+app.get("/health", (c) => c.text("ok"));
+app.get("/users/:id", async (c) => {
+  const id = c.req.param("id");
+  return c.json({ id });
+});
+app.get("/legacy", (c) => {
+  c.res = new Response("raw");
+  return c.res;
+});
+
+export default app;
+"#;
+        let out = compile_source(src, "r108.ts", &CompileOptions::default()).unwrap();
+        assert_eq!(out.report.total_routes, 3);
+        assert_eq!(out.report.zero_context_routes, 2);
+        assert_eq!(out.report.context_fallback_routes, 1);
+        assert_eq!(out.report.total_middlewares, 1);
+        assert_eq!(out.report.fused_middlewares, 1);
+        assert!(!out.report.context_eliminated);
+        assert_eq!(out.report.pruned_imports, 1);
+        assert_eq!(out.report.output_bytes, out.code.len());
+        assert!(out.report.routes[0].zero_context);
+        assert_eq!(out.report.routes[0].fused_middlewares, 1);
+        assert!(out.report.routes[1].zero_context);
+        assert!(out.report.routes[1].is_async);
+        assert!(!out.report.routes[2].zero_context);
+        assert!(
+            out.report.routes[2]
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("c.res")),
+            "expected c.res fallback reason, got: {:?}",
+            out.report.routes[2].fallback_reason
+        );
+
+        let pure_src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/ping", (c) => c.text("pong"));
+export default app;
+"#;
+        let pure_out = compile_source(pure_src, "r108_pure.ts", &CompileOptions::default()).unwrap();
+        assert!(pure_out.report.context_eliminated);
+        assert_eq!(pure_out.report.zero_context_routes, 1);
+        assert_eq!(pure_out.report.context_fallback_routes, 0);
     }
 }

@@ -7,13 +7,13 @@ use std::process::{self, Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use pyris_compiler::{CompileOptions, compile_file, generate_client_file};
+use pyris_compiler::{CompileOptions, OptimizationReport, compile_file, generate_client_file};
 
 fn print_help() {
     println!("pyris {}", env!("CARGO_PKG_VERSION"));
     println!("Ahead-of-time compiler for Hono-compatible applications\n");
     println!("USAGE:");
-    println!("  pyris build <entry> [-o|--out <file>] [--minify] [--sourcemap] [--strict] [--inspect] [--watch] [--json]");
+    println!("  pyris build <entry> [-o|--out <file>] [--minify] [--sourcemap] [--strict] [--inspect] [--stats] [--explain] [--watch] [--json]");
     println!("  pyris client <entry> [-o|--out <file>]");
     println!("  pyris dev <entry> [-p|--port <port>] [--host <host>] [--runtime bun|node] [--strict] [--no-log]");
     println!("  pyris --version");
@@ -54,6 +54,8 @@ fn run_build(args: &[String]) {
     let mut minify = false;
     let mut sourcemap = false;
     let mut inspect = false;
+    let mut stats = false;
+    let mut explain = false;
     let mut watch = false;
     let mut json_output = false;
 
@@ -72,6 +74,8 @@ fn run_build(args: &[String]) {
             "-m" | "--minify" => minify = true,
             "--sourcemap" => sourcemap = true,
             "--inspect" => inspect = true,
+            "--stats" => stats = true,
+            "--explain" => explain = true,
             "-w" | "--watch" => watch = true,
             "--json" => json_output = true,
             arg if arg.starts_with('-') => {
@@ -96,7 +100,15 @@ fn run_build(args: &[String]) {
     };
 
     let options = CompileOptions { strict, minify, sourcemap };
-    let initial_deps = build_once(&entry_path, out_path.as_deref(), &options, inspect, json_output);
+    let initial_deps = build_once(
+        &entry_path,
+        out_path.as_deref(),
+        &options,
+        inspect,
+        stats,
+        explain,
+        json_output,
+    );
     if !watch {
         if initial_deps.is_none() {
             process::exit(1);
@@ -128,9 +140,15 @@ fn run_build(args: &[String]) {
         thread::sleep(Duration::from_millis(200));
         let next = snapshot_mtimes_with_deps(&watch_root, &tracked_deps);
         if next != prev {
-            if let Some(new_deps) =
-                build_once(&entry_path, out_path.as_deref(), &options, inspect, json_output)
-            {
+            if let Some(new_deps) = build_once(
+                &entry_path,
+                out_path.as_deref(),
+                &options,
+                inspect,
+                stats,
+                explain,
+                json_output,
+            ) {
                 tracked_deps = new_deps;
             }
             prev = snapshot_mtimes_with_deps(&watch_root, &tracked_deps);
@@ -158,11 +176,142 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+fn format_report_json(report: &OptimizationReport) -> String {
+    let routes_json: Vec<String> = report
+        .routes
+        .iter()
+        .map(|r| {
+            let reason = match &r.fallback_reason {
+                Some(s) => json_escape(s),
+                None => "null".to_string(),
+            };
+            format!(
+                "{{\"order\":{},\"method\":{},\"path\":{},\"static\":{},\"zeroContext\":{},\"async\":{},\"fusedMiddlewares\":{},\"fallbackReason\":{reason}}}",
+                r.order,
+                json_escape(&r.method),
+                json_escape(&r.path),
+                r.is_static,
+                r.zero_context,
+                r.is_async,
+                r.fused_middlewares,
+            )
+        })
+        .collect();
+    let mws_json: Vec<String> = report
+        .middlewares
+        .iter()
+        .map(|m| {
+            let reason = match &m.fallback_reason {
+                Some(s) => json_escape(s),
+                None => "null".to_string(),
+            };
+            format!(
+                "{{\"order\":{},\"path\":{},\"fused\":{},\"fallbackReason\":{reason}}}",
+                m.order,
+                json_escape(&m.path),
+                m.fused,
+            )
+        })
+        .collect();
+    format!(
+        "{{\"totalRoutes\":{},\"zeroContextRoutes\":{},\"contextFallbackRoutes\":{},\"totalMiddlewares\":{},\"fusedMiddlewares\":{},\"contextEliminated\":{},\"prunedImports\":{},\"outputBytes\":{},\"routes\":[{}],\"middlewares\":[{}]}}",
+        report.total_routes,
+        report.zero_context_routes,
+        report.context_fallback_routes,
+        report.total_middlewares,
+        report.fused_middlewares,
+        report.context_eliminated,
+        report.pruned_imports,
+        report.output_bytes,
+        routes_json.join(","),
+        mws_json.join(","),
+    )
+}
+
+fn format_optimization_report(report: &OptimizationReport, explain: bool) -> String {
+    let mut out = String::new();
+    let route_pct = if report.total_routes == 0 {
+        100.0
+    } else {
+        (report.zero_context_routes as f64 / report.total_routes as f64) * 100.0
+    };
+    let mw_pct = if report.total_middlewares == 0 {
+        100.0
+    } else {
+        (report.fused_middlewares as f64 / report.total_middlewares as f64) * 100.0
+    };
+    let ctx_status = if report.context_eliminated {
+        "eliminated"
+    } else {
+        "kept (fallback routes present)"
+    };
+    let size_kb = report.output_bytes as f64 / 1024.0;
+    out.push_str("pyris: optimization summary\n");
+    out.push_str(&format!(
+        "  Zero-Context routes : {}/{} ({:.1}%)\n",
+        report.zero_context_routes, report.total_routes, route_pct
+    ));
+    out.push_str(&format!(
+        "  Fused middlewares   : {}/{} ({:.1}%)\n",
+        report.fused_middlewares, report.total_middlewares, mw_pct
+    ));
+    out.push_str(&format!("  __PyrisContext      : {ctx_status}\n"));
+    out.push_str(&format!(
+        "  Pruned imports      : {}\n",
+        report.pruned_imports
+    ));
+    out.push_str(&format!(
+        "  Output size         : {:.2} KB ({} bytes)\n",
+        size_kb, report.output_bytes
+    ));
+
+    if explain {
+        if !report.middlewares.is_empty() {
+            out.push_str(&format!("\n  Middlewares ({}):\n", report.middlewares.len()));
+            for mw in &report.middlewares {
+                if mw.fused {
+                    out.push_str(&format!("    [FUSED]    USE {}\n", mw.path));
+                } else {
+                    let reason = mw.fallback_reason.as_deref().unwrap_or("not fused");
+                    out.push_str(&format!("    [FALLBACK] USE {} -> {reason}\n", mw.path));
+                }
+            }
+        }
+        if !report.routes.is_empty() {
+            out.push_str(&format!("\n  Routes ({}):\n", report.routes.len()));
+            for r in &report.routes {
+                let kind = if r.is_static { "static" } else { "dynamic" };
+                if r.zero_context {
+                    let mode = if r.is_async { "async" } else { "sync" };
+                    let mw_note = if r.fused_middlewares > 0 {
+                        format!(", {} fused mw", r.fused_middlewares)
+                    } else {
+                        String::new()
+                    };
+                    out.push_str(&format!(
+                        "    [ZERO-CTX] {:6} {:<28} ({kind}, {mode}{mw_note})\n",
+                        r.method, r.path
+                    ));
+                } else {
+                    let reason = r.fallback_reason.as_deref().unwrap_or("fallback");
+                    out.push_str(&format!(
+                        "    [FALLBACK] {:6} {:<28} ({kind}) -> {reason}\n",
+                        r.method, r.path
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
 fn build_once(
     entry_path: &Path,
     out_path: Option<&Path>,
     options: &CompileOptions,
     inspect: bool,
+    stats: bool,
+    explain: bool,
     json_output: bool,
 ) -> Option<Vec<PathBuf>> {
     match compile_file(entry_path, options) {
@@ -180,11 +329,20 @@ fn build_once(
                     .iter()
                     .map(|d| json_escape(&d.to_string()))
                     .collect();
-                println!(
-                    "{{\"code\":{code_json},\"map\":{map_json},\"dependencies\":[{}],\"diagnostics\":[{}]}}",
-                    deps_json.join(","),
-                    diags_json.join(",")
-                );
+                if stats || explain {
+                    let report_json = format_report_json(&result.report);
+                    println!(
+                        "{{\"code\":{code_json},\"map\":{map_json},\"dependencies\":[{}],\"diagnostics\":[{}],\"report\":{report_json}}}",
+                        deps_json.join(","),
+                        diags_json.join(",")
+                    );
+                } else {
+                    println!(
+                        "{{\"code\":{code_json},\"map\":{map_json},\"dependencies\":[{}],\"diagnostics\":[{}]}}",
+                        deps_json.join(","),
+                        diags_json.join(",")
+                    );
+                }
                 return Some(result.dependencies);
             }
 
@@ -251,6 +409,11 @@ fn build_once(
                     result.app.routes.len(),
                     result.app.middlewares.len()
                 );
+                if stats || explain {
+                    print!("{}", format_optimization_report(&result.report, explain));
+                }
+            } else if stats || explain {
+                print!("{}", format_optimization_report(&result.report, explain));
             } else if !inspect {
                 print!("{}", result.code);
             }
@@ -570,7 +733,7 @@ fn run_dev(args: &[String]) {
     let mut child: Option<Child> = None;
     let mut reload_gen: u64 = 0;
 
-    let mut tracked_deps = match build_once(&entry_path, Some(&out_js), &options, false, false) {
+    let mut tracked_deps = match build_once(&entry_path, Some(&out_js), &options, false, false, false, false) {
         Some(deps) => {
             child = spawn_dev_server(&runtime, &runner_js);
             deps
@@ -614,7 +777,7 @@ fn run_dev(args: &[String]) {
             let env_changed = prev.get(&dotenv_path) != next.get(&dotenv_path);
             let t0 = Instant::now();
             println!("pyris dev: change detected, rebuilding...");
-            if let Some(new_deps) = build_once(&entry_path, Some(&out_js), &options, false, false) {
+            if let Some(new_deps) = build_once(&entry_path, Some(&out_js), &options, false, false, false, false) {
                 tracked_deps = new_deps;
                 let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 reload_gen += 1;
@@ -802,5 +965,41 @@ export default app;
 
         let quiet = generate_dev_runner_js("127.0.0.1", 3000, false);
         assert!(quiet.contains("const logRequests = false;"));
+    }
+
+    #[test]
+    fn format_optimization_report_and_json_cover_stats_and_explain() {
+        let src = r#"
+import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono();
+app.use("/ok", poweredBy());
+app.get("/ok", (c) => c.json({ ok: true }));
+app.get("/fallback", (c) => {
+  c.res = new Response("custom");
+  return c.res;
+});
+
+export default app;
+"#;
+        let out = pyris_compiler::compile_source(src, "cli_report.ts", &CompileOptions::default()).unwrap();
+        let stats_txt = format_optimization_report(&out.report, false);
+        assert!(stats_txt.contains("Zero-Context routes : 1/2 (50.0%)"));
+        assert!(stats_txt.contains("Fused middlewares   : 1/1 (100.0%)"));
+        assert!(stats_txt.contains("Pruned imports      : 1"));
+        assert!(!stats_txt.contains("[ZERO-CTX]"));
+
+        let explain_txt = format_optimization_report(&out.report, true);
+        assert!(explain_txt.contains("[FUSED]    USE /ok"));
+        assert!(explain_txt.contains("[ZERO-CTX] GET    /ok"));
+        assert!(explain_txt.contains("[FALLBACK] GET    /fallback"));
+        assert!(explain_txt.contains("c.res"));
+
+        let json = format_report_json(&out.report);
+        assert!(json.contains("\"totalRoutes\":2"));
+        assert!(json.contains("\"zeroContextRoutes\":1"));
+        assert!(json.contains("\"fusedMiddlewares\":1"));
+        assert!(json.contains("\"fallbackReason\":"));
     }
 }

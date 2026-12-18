@@ -29,8 +29,8 @@ use crate::path::PathSegment;
 use crate::trie::match_inline_char_class;
 
 use analysis::{
-    analyze_runtime_features, can_inline_on_error, compute_jsx_prune_plan,
-    find_inlined_only_handlers,
+    analyze_inlined_handlers_and_report, analyze_runtime_features, can_inline_on_error,
+    compute_jsx_prune_plan,
 };
 use dispatch::emit_fetch_function;
 use runtime::{DYNAMIC_FALLBACK_RUNTIME_JS, emit_runtime};
@@ -53,6 +53,11 @@ pub fn minify_js(code: &str) -> String {
 
 /// Emit a standalone, runnable ESM module from a statically analyzed `AppIR`.
 pub fn generate_esm(app: &AppIR) -> String {
+    generate_esm_with_report(app).0
+}
+
+/// Emit a standalone, runnable ESM module along with a per-route/per-middleware `OptimizationReport`.
+pub fn generate_esm_with_report(app: &AppIR) -> (String, crate::OptimizationReport) {
     let normalized_app = middleware_fusion::normalize_combine_middlewares(app);
     let app = normalized_app.as_ref();
 
@@ -77,7 +82,8 @@ pub fn generate_esm(app: &AppIR) -> String {
         }
     }
 
-    let inlined_only = find_inlined_only_handlers(app, &handler_code_map, &jsx_ctx);
+    let (inlined_only, mut report) =
+        analyze_inlined_handlers_and_report(app, &handler_code_map, &jsx_ctx);
     let prune = compute_jsx_prune_plan(app, &inlined_only, &jsx_ctx);
     let features = analyze_runtime_features(
         app,
@@ -89,23 +95,29 @@ pub fn generate_esm(app: &AppIR) -> String {
 
     // 1. Passthrough imports (pruning unused hono/jsx, hono/jsx-renderer, hono/html, and inlined cross-file JSX imports)
     let mut emitted_any_import = false;
+    let mut pruned_imports = 0usize;
     for (idx, imp) in app.passthrough_imports.iter().enumerate() {
         if prune.skipped_import_indices.contains(&idx) {
+            pruned_imports += 1;
             continue;
         }
         if prune.skip_jsx_runtime_import && jsx_aot::is_jsx_runtime_import(imp) {
+            pruned_imports += 1;
             continue;
         }
         if prune.skip_jsx_renderer_import && jsx_aot::is_jsx_renderer_only_import(imp) {
+            pruned_imports += 1;
             continue;
         }
         if prune.skip_hono_html_import && jsx_aot::is_hono_html_only_import(imp) {
+            pruned_imports += 1;
             continue;
         }
         out.push_str(imp);
         out.push('\n');
         emitted_any_import = true;
     }
+    report.pruned_imports = pruned_imports;
     if emitted_any_import {
         out.push('\n');
     }
@@ -426,7 +438,9 @@ pub fn generate_esm(app: &AppIR) -> String {
         ExportKind::None => {}
     }
 
-    out
+    report.context_eliminated = !features.needs_context;
+    report.output_bytes = out.len();
+    (out, report)
 }
 
 fn emit_handler(
