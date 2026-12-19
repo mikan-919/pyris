@@ -668,7 +668,9 @@ if (typeof Bun !== "undefined") {{
     const webReq = new Request(url, {{ method: req.method, headers: req.headers, body }});
     const webRes = await handleFetch(webReq);
     res.statusCode = webRes.status;
-    webRes.headers.forEach((v, k) => res.setHeader(k, v));
+    const setCookies = typeof webRes.headers.getSetCookie === "function" ? webRes.headers.getSetCookie() : [];
+    webRes.headers.forEach((v, k) => {{ if (k.toLowerCase() !== "set-cookie") res.setHeader(k, v); }});
+    if (setCookies.length > 0) res.setHeader("set-cookie", setCookies);
     const outBuf = Buffer.from(await webRes.arrayBuffer());
     res.end(outBuf);
   }});
@@ -1133,7 +1135,11 @@ const server = http.createServer(async (req, res) => {
   const webReq = new Request(url, { method: req.method, headers: req.headers, body });
   const webRes = await app.fetch(webReq);
   res.statusCode = webRes.status;
-  webRes.headers.forEach((v, k) => res.setHeader(k, v));
+  const setCookies = typeof webRes.headers.getSetCookie === "function" ? webRes.headers.getSetCookie() : [];
+  webRes.headers.forEach((v, k) => {
+    if (k.toLowerCase() !== "set-cookie") res.setHeader(k, v);
+  });
+  if (setCookies.length > 0) res.setHeader("set-cookie", setCookies);
   res.end(Buffer.from(await webRes.arrayBuffer()));
 });
 

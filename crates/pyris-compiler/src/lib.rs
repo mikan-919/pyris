@@ -5729,4 +5729,118 @@ export default app;
         assert!(jsx_out.report.middlewares.iter().all(|m| m.fused));
         assert!(jsx_out.report.context_eliminated);
     }
+
+    #[test]
+    fn round111_dogfood_selective_module_scope_dead_mw_prune_and_chain_pool_soundness() {
+        // 1. Cross-file app.route() with a local helper only wraps handlers referencing that helper,
+        //    leaving independent routes Zero-Context, AND trailing middlewares registered after a
+        //    terminating route handler are pruned from its chain.
+        let base = std::env::temp_dir().join(format!(
+            "pyris_r111_dogfood_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("routes")).unwrap();
+
+        std::fs::write(
+            base.join("routes/api.ts"),
+            r#"import { Hono } from "hono";
+import { getCookie, setCookie } from "hono/cookie";
+const api = new Hono();
+const localHelper = (x: string) => x.toUpperCase();
+api.get("/fast/:id{[0-9]+}", (c) => c.json({ id: Number(c.req.param("id")) }));
+api.get("/scoped", (c) => c.text(localHelper("hi")));
+api.get("/session", (c) => {
+  const sid = getCookie(c, "sid") ?? "none";
+  setCookie(c, "sid", "abc", { httpOnly: true, path: "/" });
+  setCookie(c, "theme", "dark", { path: "/" });
+  return c.json({ sid });
+});
+export default api;
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            base.join("routes/pages.tsx"),
+            r#"import { Hono } from "hono";
+import { jsxRenderer } from "hono/jsx-renderer";
+const pages = new Hono();
+pages.use("*", jsxRenderer(({ children }) => <html><body>{children}</body></html>));
+pages.get("/", (c) => c.render(<h1>Home</h1>));
+export default pages;
+"#,
+        )
+        .unwrap();
+
+        let entry = base.join("index.ts");
+        std::fs::write(
+            &entry,
+            r#"import { Hono } from "hono";
+import { cors } from "hono/cors";
+import { requestId } from "hono/request-id";
+import api from "./routes/api";
+import pages from "./routes/pages";
+const app = new Hono();
+app.use("*", requestId());
+app.use("/api/*", cors({ origin: "https://example.com", credentials: true }));
+app.route("/api", api);
+app.route("/", pages);
+export default app;
+"#,
+        )
+        .unwrap();
+
+        let out = compile_file(&entry, &CompileOptions::default()).expect("compile failed");
+
+        // `/api/fast/:id{[0-9]+}` and `/` must both be Zero-Context (trailing jsxRenderer pruned
+        // from `/api/fast`, and `localHelper` didn't force `/api/fast` into ModuleScope).
+        let fast_r = out
+            .report
+            .routes
+            .iter()
+            .find(|r| r.path == "/api/fast/:id{[0-9]+}")
+            .expect("missing /api/fast route");
+        assert!(fast_r.zero_context, "expected /api/fast to be Zero-Context: {fast_r:?}");
+
+        let home_r = out
+            .report
+            .routes
+            .iter()
+            .find(|r| r.path == "/")
+            .expect("missing / route");
+        assert!(home_r.zero_context, "expected / to be Zero-Context: {home_r:?}");
+
+        // Soundness: every `__m1___h_N` referenced in any `__CH_` array must have a declaration,
+        // and if `getCookie(` appears in the generated output, `hono/cookie` import must be kept.
+        if out.code.contains("getCookie(") {
+            assert!(
+                out.code.contains("from \"hono/cookie\""),
+                "hono/cookie import was erroneously pruned while getCookie() is still called:\n{}",
+                out.code
+            );
+        }
+        for line in out.code.lines() {
+            if let Some(rest) = line.strip_prefix("const __CH_") {
+                if let Some(bracket) = rest.find('[') {
+                    let inner = &rest[bracket + 1..rest.find(']').unwrap_or(rest.len())];
+                    for id in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let decl1 = format!("const {id} =");
+                        let has_decl = out.code.contains(&decl1)
+                            || out.code.contains(&format!("const [{id}]"))
+                            || out.code.contains(&format!("const [{id},"))
+                            || out.code.contains(&format!(", {id}]"))
+                            || out.code.contains(&format!(", {id},"));
+                        assert!(
+                            has_decl,
+                            "handler `{id}` referenced in `{line}` has no declaration!\n{}",
+                            out.code
+                        );
+                    }
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

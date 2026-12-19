@@ -2,6 +2,16 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.0.2] - 2026-12-19
+
+### Fixed
+- **Post-codegen handler & import pruning soundness**: Generate `fetch()` and `ChainPool` before handler hoisting and import pruning so handlers still referenced by fallback chains (e.g., `HEAD` fallbacks of Zero-Context `GET` routes) and their imports (such as `hono/cookie`) are never erroneously pruned.
+- **Node.js multi-`Set-Cookie` forwarding**: Preserve multiple `Set-Cookie` headers via `headers.getSetCookie()` in both `pyris dev` (Node.js runner) and `pyris init --template node` (`server.mjs`).
+
+### Improved
+- **Selective cross-file `app.route()` IIFE isolation**: Only wrap sub-app handlers/middlewares that actually reference a module-local top-level binding in `ModuleScope`, unlocking Zero-Context inlining and AOT middleware fusion for all other routes in multi-file apps.
+- **Dead trailing middleware pruning**: Prune middlewares registered after a terminating route handler (`<= 1` parameter, no `next`), preventing later global middlewares (such as `jsxRenderer` mounted on a separate sub-app) from blocking Zero-Context optimization on earlier routes.
+
 ## [1.0.1] - 2026-12-19
 
 ### Added

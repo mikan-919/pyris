@@ -82,16 +82,73 @@ pub fn generate_esm_with_report(app: &AppIR) -> (String, crate::OptimizationRepo
         }
     }
 
-    let (inlined_only, mut report) =
+    let (mut inlined_only, mut report) =
         analyze_inlined_handlers_and_report(app, &handler_code_map, &jsx_ctx);
-    let prune = compute_jsx_prune_plan(app, &inlined_only, &jsx_ctx);
-    let features = analyze_runtime_features(
+    let mut prune = compute_jsx_prune_plan(app, &inlined_only, &jsx_ctx);
+    let mut features = analyze_runtime_features(
         app,
         &handler_code_map,
         &inlined_only,
         &jsx_ctx,
         &prune.kept_imports,
     );
+
+    // Collect regexes for `:param{regex}` and compound segments (`:name.:ext`)
+    let mut regex_table: Vec<String> = Vec::new();
+    let mut regex_map: HashMap<String, usize> = HashMap::new();
+    for route in &app.routes {
+        for seg in &route.path.segments {
+            let maybe_re = match seg {
+                PathSegment::Param {
+                    regex: Some(re), ..
+                } if match_inline_char_class(re).is_none() => Some(re),
+                PathSegment::Compound { regex, .. } => Some(regex),
+                _ => None,
+            };
+            if let Some(re) = maybe_re {
+                if !regex_map.contains_key(re) {
+                    let idx = regex_table.len();
+                    regex_table.push(re.clone());
+                    regex_map.insert(re.clone(), idx);
+                }
+            }
+        }
+    }
+
+    // Generate compiled fetch dispatcher first so post-codegen tree-shaking
+    // can precisely keep any handler still referenced in `chain_pool` or `fetch_buf`
+    // (e.g., HEAD fallbacks of Zero-Context GET routes) and preserve their imports.
+    let mut header_pool = FusedHeaderPool::default();
+    let mut chain_pool = ChainPool::default();
+    let mut fetch_buf = String::with_capacity(4096);
+    let custom_err_expr = emit_fetch_function(
+        &mut fetch_buf,
+        app,
+        &regex_map,
+        &handler_code_map,
+        &features,
+        &jsx_ctx,
+        &mut header_pool,
+        &mut chain_pool,
+    );
+
+    let prev_inlined_len = inlined_only.len();
+    for chain in &chain_pool.entries {
+        for id in chain {
+            inlined_only.remove(id);
+        }
+    }
+    inlined_only.retain(|id| !crate::jsx_aot::contains_ident(&fetch_buf, id));
+    if inlined_only.len() != prev_inlined_len {
+        prune = compute_jsx_prune_plan(app, &inlined_only, &jsx_ctx);
+        features = analyze_runtime_features(
+            app,
+            &handler_code_map,
+            &inlined_only,
+            &jsx_ctx,
+            &prune.kept_imports,
+        );
+    }
 
     // 1. Passthrough imports (pruning unused hono/jsx, hono/jsx-renderer, hono/html, and inlined cross-file JSX imports)
     let mut emitted_any_import = false;
@@ -139,6 +196,18 @@ pub fn generate_esm_with_report(app: &AppIR) -> (String, crate::OptimizationRepo
     // 2.5. Lexically isolated module scopes for imported cross-file sub-apps
     for scope in &app.module_scopes {
         out.push_str(&format!("// Module scope: {}\n", scope.label));
+        if scope.handlers.is_empty() {
+            out.push_str("(() => {\n");
+            for stmt in &scope.stmts {
+                for line in stmt.lines() {
+                    out.push_str("  ");
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+            out.push_str("})();\n\n");
+            continue;
+        }
         let ids: Vec<&str> = scope.handlers.iter().map(|h| h.id.as_str()).collect();
         out.push_str(&format!("const [{}] = (() => {{\n", ids.join(", ")));
         for stmt in &scope.stmts {
@@ -159,7 +228,6 @@ pub fn generate_esm_with_report(app: &AppIR) -> (String, crate::OptimizationRepo
     }
 
     // 3. Hoisted handler & middleware functions
-
     let mut emitted_handlers = HashMap::<String, ()>::new();
     for mw in &app.middlewares {
         for h in &mw.handlers {
@@ -178,27 +246,6 @@ pub fn generate_esm_with_report(app: &AppIR) -> (String, crate::OptimizationRepo
         emit_handler(&mut out, oe, &mut emitted_handlers, &inlined_only);
     }
 
-    // 4. Hoisted regexes for `:param{regex}` and compound segments (`:name.:ext`)
-    let mut regex_table: Vec<String> = Vec::new();
-    let mut regex_map: HashMap<String, usize> = HashMap::new();
-    for route in &app.routes {
-        for seg in &route.path.segments {
-            let maybe_re = match seg {
-                PathSegment::Param {
-                    regex: Some(re), ..
-                } if match_inline_char_class(re).is_none() => Some(re),
-                PathSegment::Compound { regex, .. } => Some(regex),
-                _ => None,
-            };
-            if let Some(re) = maybe_re {
-                if !regex_map.contains_key(re) {
-                    let idx = regex_table.len();
-                    regex_table.push(re.clone());
-                    regex_map.insert(re.clone(), idx);
-                }
-            }
-        }
-    }
     if !regex_table.is_empty() {
         out.push('\n');
         for (idx, re) in regex_table.iter().enumerate() {
@@ -207,23 +254,6 @@ pub fn generate_esm_with_report(app: &AppIR) -> (String, crate::OptimizationRepo
         }
     }
 
-    // 5. Generate compiled fetch dispatcher first so post-codegen tree-shaking
-    //    can precisely prune unused compose/single/helper functions & constants.
-    let mut header_pool = FusedHeaderPool::default();
-    let mut chain_pool = ChainPool::default();
-    let mut fetch_buf = String::with_capacity(4096);
-    let custom_err_expr = emit_fetch_function(
-        &mut fetch_buf,
-        app,
-        &regex_map,
-        &handler_code_map,
-        &features,
-        &jsx_ctx,
-        &mut header_pool,
-        &mut chain_pool,
-    );
-
-    let mut features = features;
     let has_dyn_fallback = !app.dynamic_stmts.is_empty();
     features.needs_single = has_dyn_fallback || fetch_buf.contains("__pyris_single(");
     features.needs_compose2 = fetch_buf.contains("__pyris_compose2(");
@@ -456,9 +486,36 @@ fn emit_handler(
     out.push_str(&format!("const {} = {};\n", h.id, h.js_code));
 }
 
+/// Returns `true` if `js_code` is a literal arrow/function expression taking at most 1 parameter
+/// (no `next` parameter and no rest/arguments), meaning it can never invoke `next()` and any
+/// subsequent handler/middleware in the chain is unreachable dead code.
+fn is_terminating_handler(js_code: &str) -> bool {
+    let wrapped = format!("({js_code})");
+    let allocator = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&allocator, &wrapped, oxc_span::SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return false;
+    }
+    let Some(oxc_ast::ast::Statement::ExpressionStatement(es)) = parsed.program.body.first() else {
+        return false;
+    };
+    let expr = es.expression.without_parentheses();
+    match expr {
+        oxc_ast::ast::Expression::ArrowFunctionExpression(f) => {
+            f.params.items.len() <= 1 && f.params.rest.is_none()
+        }
+        oxc_ast::ast::Expression::FunctionExpression(f) => {
+            f.params.items.len() <= 1
+                && f.params.rest.is_none()
+                && !js_code.contains("arguments")
+        }
+        _ => false,
+    }
+}
+
 /// Build the pre-resolved, registration-ordered handler chain for a route.
 pub(super) fn build_route_chain(app: &AppIR, routes: &[&RouteEntry]) -> Vec<String> {
-    let mut items: Vec<(usize, String)> = Vec::new();
+    let mut items: Vec<(usize, String, bool)> = Vec::new();
 
     if let Some(first_route) = routes.first() {
         for mw in &app.middlewares {
@@ -472,7 +529,7 @@ pub(super) fn build_route_chain(app: &AppIR, routes: &[&RouteEntry]) -> Vec<Stri
                     continue;
                 }
                 for h in &mw.handlers {
-                    items.push((mw.order, h.id.clone()));
+                    items.push((mw.order, h.id.clone(), false));
                 }
             }
         }
@@ -480,12 +537,20 @@ pub(super) fn build_route_chain(app: &AppIR, routes: &[&RouteEntry]) -> Vec<Stri
 
     for r in routes {
         for h in &r.handlers {
-            items.push((r.order, h.id.clone()));
+            let terminates = !h.from_module_scope && is_terminating_handler(&h.js_code);
+            items.push((r.order, h.id.clone(), terminates));
         }
     }
 
-    items.sort_by_key(|(order, _)| *order);
-    items.into_iter().map(|(_, id)| id).collect()
+    items.sort_by_key(|(order, _, _)| *order);
+    let mut chain = Vec::with_capacity(items.len());
+    for (_, id, terminates) in items {
+        chain.push(id);
+        if terminates {
+            break;
+        }
+    }
+    chain
 }
 
 #[derive(Default)]

@@ -4,6 +4,11 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{ArrayPatternElement, BindingPattern, Statement};
+use oxc_parser::Parser;
+use oxc_span::SourceType;
+
 use crate::analyzer::{analyze_source_with_options, transpile_to_js};
 use crate::diagnostics::Diagnostic;
 use crate::ir::{
@@ -124,16 +129,24 @@ impl ProjectResolver {
                 app.imported_jsx_modules
                     .extend(sub_app.imported_jsx_modules.drain(..));
 
-                // If the sub-app has local top-level statements (helpers/constants), wrap its
-                // own handlers in a lexically isolated IIFE ModuleScope to prevent collisions.
+                // If the sub-app has local top-level statements (helpers/constants), wrap ONLY
+                // the handlers/middlewares that actually reference a local binding from those
+                // statements in a lexically isolated IIFE ModuleScope. Handlers that do not
+                // touch any sub-app local binding stay eligible for Zero-Context inlining and
+                // AOT middleware fusion.
                 let wrap_in_scope = !sub_app.passthrough_stmts.is_empty();
                 let mut scope_handlers: Vec<HandlerExpr> = Vec::new();
                 let mut seen_ids: HashSet<String> = HashSet::new();
 
                 if wrap_in_scope {
+                    let local_bindings = collect_top_level_bindings(&sub_app.passthrough_stmts);
                     for mw in &mut sub_app.middlewares {
                         for h in &mut mw.handlers {
-                            if !h.from_module_scope && seen_ids.insert(h.id.clone()) {
+                            let needs_scope = match &local_bindings {
+                                Some(bindings) => references_any_ident(&h.js_code, bindings),
+                                None => true,
+                            };
+                            if needs_scope && !h.from_module_scope && seen_ids.insert(h.id.clone()) {
                                 scope_handlers.push(h.clone());
                                 h.from_module_scope = true;
                             }
@@ -141,23 +154,25 @@ impl ProjectResolver {
                     }
                     for r in &mut sub_app.routes {
                         for h in &mut r.handlers {
-                            if !h.from_module_scope && seen_ids.insert(h.id.clone()) {
+                            let needs_scope = match &local_bindings {
+                                Some(bindings) => references_any_ident(&h.js_code, bindings),
+                                None => true,
+                            };
+                            if needs_scope && !h.from_module_scope && seen_ids.insert(h.id.clone()) {
                                 scope_handlers.push(h.clone());
                                 h.from_module_scope = true;
                             }
                         }
                     }
 
-                    if !scope_handlers.is_empty() {
-                        app.module_scopes.push(ModuleScope {
-                            label: resolved_path
-                                .file_name()
-                                .map(|s| s.to_string_lossy().to_string())
-                                .unwrap_or_else(|| format!("module_{mod_id}")),
-                            stmts: sub_app.passthrough_stmts,
-                            handlers: scope_handlers,
-                        });
-                    }
+                    app.module_scopes.push(ModuleScope {
+                        label: resolved_path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| format!("module_{mod_id}")),
+                        stmts: sub_app.passthrough_stmts,
+                        handlers: scope_handlers,
+                    });
                 }
 
                 // Prefix and insert sub-app middlewares & routes at `req.order`
@@ -492,6 +507,122 @@ fn resolve_module_path(base_dir: &Path, specifier: &str) -> Option<PathBuf> {
     }
 
     None
+}
+
+/// Collect all top-level binding names declared in `passthrough_stmts`.
+/// Returns `None` if any statement fails to parse (conservative fallback: wrap all handlers).
+fn collect_top_level_bindings(stmts: &[String]) -> Option<HashSet<String>> {
+    let mut bindings = HashSet::new();
+    let allocator = Allocator::default();
+    let source_type = SourceType::mjs();
+    for stmt_src in stmts {
+        let parsed = Parser::new(&allocator, stmt_src, source_type).parse();
+        if !parsed.diagnostics.is_empty() {
+            return None;
+        }
+        for stmt in &parsed.program.body {
+            match stmt {
+                Statement::VariableDeclaration(vd) => {
+                    for decl in &vd.declarations {
+                        collect_binding_pattern_names(&decl.id, &mut bindings);
+                    }
+                }
+                Statement::FunctionDeclaration(fd) => {
+                    if let Some(id) = &fd.id {
+                        bindings.insert(id.name.to_string());
+                    }
+                }
+                Statement::ClassDeclaration(cd) => {
+                    if let Some(id) = &cd.id {
+                        bindings.insert(id.name.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(bindings)
+}
+
+fn collect_binding_pattern_names(pat: &BindingPattern<'_>, out: &mut HashSet<String>) {
+    match pat {
+        BindingPattern::BindingIdentifier(id) => {
+            out.insert(id.name.to_string());
+        }
+        BindingPattern::ObjectPattern(obj) => {
+            for prop in &obj.properties {
+                collect_binding_pattern_names(&prop.value, out);
+            }
+            if let Some(rest) = &obj.rest {
+                collect_binding_pattern_names(&rest.argument, out);
+            }
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            for elem in &arr.elements {
+                match elem {
+                    ArrayPatternElement::Elision(_) => {}
+                    ArrayPatternElement::BindingIdentifier(id) => {
+                        out.insert(id.name.to_string());
+                    }
+                    ArrayPatternElement::ObjectPattern(obj) => {
+                        for prop in &obj.properties {
+                            collect_binding_pattern_names(&prop.value, out);
+                        }
+                        if let Some(rest) = &obj.rest {
+                            collect_binding_pattern_names(&rest.argument, out);
+                        }
+                    }
+                    ArrayPatternElement::ArrayPattern(inner) => {
+                        for sub in &inner.elements {
+                            if let ArrayPatternElement::BindingIdentifier(id) = sub {
+                                out.insert(id.name.to_string());
+                            }
+                        }
+                        if let Some(rest) = &inner.rest {
+                            collect_binding_pattern_names(&rest.argument, out);
+                        }
+                    }
+                    ArrayPatternElement::AssignmentPattern(assign) => {
+                        collect_binding_pattern_names(&assign.left, out);
+                    }
+                }
+            }
+            if let Some(rest) = &arr.rest {
+                collect_binding_pattern_names(&rest.argument, out);
+            }
+        }
+        BindingPattern::AssignmentPattern(assign) => {
+            collect_binding_pattern_names(&assign.left, out);
+        }
+    }
+}
+
+/// Returns true if `js_code` contains any identifier token matching a name in `bindings`.
+fn references_any_ident(js_code: &str, bindings: &HashSet<String>) -> bool {
+    if bindings.is_empty() {
+        return false;
+    }
+    let bytes = js_code.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            let start = i;
+            i += 1;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            if bindings.contains(&js_code[start..i]) {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 /// Analyze an entry file and statically resolve all cross-file `app.route()` imports.
