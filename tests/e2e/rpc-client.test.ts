@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import pyrisApp from "./dist/fixture.js";
 import { createClient } from "./dist/fixture.client.ts";
 
@@ -11,6 +13,8 @@ describe("Feature #3: pyris client — AOT Lightweight Typed RPC Client", () => 
     expect(src).toContain("export function createClient(");
     expect(src).toContain("Promise<PyrisResponse<{ list: string[] }>>");
     expect(src).toContain("Promise<PyrisResponse<{ subId: string }>>");
+    expect(src).toContain("Promise<PyrisResponse<{ postId: number }>>");
+    expect(src).toContain("Promise<PyrisResponse<{ type: string }>>");
   });
 
   test("executes static, query, JSON POST, regex param, optional param, basePath+route, and $url end-to-end", async () => {
@@ -57,5 +61,188 @@ describe("Feature #3: pyris client — AOT Lightweight Typed RPC Client", () => 
     // $url helper
     const builtUrl = client.posts[":id"].$url({ param: { id: "99" }, query: { sort: "asc" } });
     expect(builtUrl.toString()).toBe("http://localhost/posts/99?sort=asc");
+  });
+
+  test("infers zValidator & hono/validator input schemas (json, query, param, header) and c.req.valid() response types with tsc verification", async () => {
+    const dir = mkdtempSync(new URL("./dist/rpc-schema-", import.meta.url).pathname);
+    try {
+      const appSrc = `
+import { Hono } from "hono";
+import { validator } from "hono/validator";
+import { zValidator } from "@hono/zod-validator";
+import { z } from "zod";
+
+const CreateUserSchema = z.object({
+  name: z.string().min(1),
+  role: z.enum(["admin", "member"]).default("member"),
+  tags: z.array(z.string()).optional(),
+});
+
+const SearchQuerySchema = z.object({
+  q: z.string(),
+  limit: z.coerce.number().default(10),
+});
+
+const HeaderSchema = z.object({
+  "x-tenant-id": z.string(),
+});
+
+const app = new Hono();
+
+app.post(
+  "/users",
+  zValidator("header", HeaderSchema),
+  zValidator("json", CreateUserSchema),
+  (c) => {
+    const payload = c.req.valid("json");
+    const hdr = c.req.valid("header");
+    return c.json({ ok: true, tenant: hdr["x-tenant-id"], ...payload }, 201);
+  },
+);
+
+app.get(
+  "/users/search",
+  zValidator("query", SearchQuerySchema),
+  (c) => {
+    const { q, limit } = c.req.valid("query");
+    return c.json({ query: q, limit, exact: limit > 0 });
+  },
+);
+
+app.post(
+  "/notes",
+  validator("json", (value: any, c) => {
+    const title = value.title;
+    if (!title || typeof title !== "string") {
+      return c.json({ error: "title required" }, 400);
+    }
+    const pinned = Boolean(value.pinned ?? false);
+    return { title: title.trim(), pinned };
+  }),
+  (c) => {
+    const note = c.req.valid("json");
+    return c.json({ saved: note });
+  },
+);
+
+export default app;
+`;
+      const entryPath = join(dir, "app.ts");
+      const outJsPath = join(dir, "app.js");
+      const clientTsPath = join(dir, "client.ts");
+      const checkTsPath = join(dir, "typecheck.ts");
+      const tsconfigPath = join(dir, "tsconfig.json");
+
+      writeFileSync(entryPath, appSrc);
+
+      const pyrisBin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+      const buildProc = Bun.spawnSync([pyrisBin, "build", entryPath, "--fail-on-fallback", "-o", outJsPath]);
+      expect(buildProc.exitCode).toBe(0);
+
+      const clientProc = Bun.spawnSync([pyrisBin, "client", entryPath, "-o", clientTsPath]);
+      expect(clientProc.exitCode).toBe(0);
+
+      const clientCode = readFileSync(clientTsPath, "utf8");
+      // Verify inferred input & output types in generated client
+      expect(clientCode).toContain('json: { name: string; role?: "admin" | "member"; tags?: string[] }');
+      expect(clientCode).toContain('headers: { "x-tenant-id": string } & Record<string, string>');
+      expect(clientCode).toContain(
+        'Promise<PyrisResponse<{ ok: boolean; tenant: string; name: string; role: "admin" | "member"; tags?: string[] }>>',
+      );
+      expect(clientCode).toContain("query: { limit?: number | string; q: string }");
+      expect(clientCode).toContain("Promise<PyrisResponse<{ query: string; limit: number; exact: boolean }>>");
+      expect(clientCode).toContain("json: { pinned?: boolean; title: string }");
+      expect(clientCode).toContain("Promise<PyrisResponse<{ saved: { title: string; pinned: boolean } }>>");
+
+      // Strict TypeScript compile check with both positive & @ts-expect-error negative assertions
+      writeFileSync(
+        tsconfigPath,
+        JSON.stringify({
+          compilerOptions: {
+            target: "ES2022",
+            module: "ESNext",
+            moduleResolution: "bundler",
+            strict: true,
+            noEmit: true,
+            skipLibCheck: true,
+          },
+          include: ["client.ts", "typecheck.ts"],
+        }),
+      );
+      writeFileSync(
+        checkTsPath,
+        `
+import { createClient } from "./client";
+const api = createClient("http://localhost");
+
+async function verifyTypes() {
+  const created = await api.users.$post({
+    headers: { "x-tenant-id": "acme" },
+    json: { name: "Ada" },
+  });
+  const createdBody = await created.json();
+  const roleCheck: "admin" | "member" = createdBody.role;
+  const tenantCheck: string = createdBody.tenant;
+
+  const found = await api.users.search.$get({ query: { q: "rust", limit: 5 } });
+  const foundBody = await found.json();
+  const limitNum: number = foundBody.limit;
+
+  const note = await api.notes.$post({ json: { title: "hello" } });
+  const noteBody = await note.json();
+  const noteTitle: string = noteBody.saved.title;
+
+  // @ts-expect-error missing required json & headers on /users
+  await api.users.$post({});
+  // @ts-expect-error invalid enum role on /users
+  await api.users.$post({ headers: { "x-tenant-id": "acme" }, json: { name: "Ada", role: "guest" } });
+  // @ts-expect-error missing required q in search query
+  await api.users.search.$get({ query: { limit: 5 } });
+
+  return { roleCheck, tenantCheck, limitNum, noteTitle };
+}
+void verifyTypes;
+`,
+      );
+
+      const tscProc = Bun.spawnSync(["bunx", "--bun", "tsc", "-p", tsconfigPath], {
+        cwd: process.cwd(),
+      });
+      if (tscProc.exitCode !== 0) {
+        throw new Error(
+          `tsc failed:\n${tscProc.stdout.toString()}\n${tscProc.stderr.toString()}\nClient:\n${clientCode}`,
+        );
+      }
+
+      // Live runtime execution against compiled Zero-Context app
+      const compiledMod = await import(`${outJsPath}?t=${Date.now()}`);
+      const clientMod = await import(`${clientTsPath}?t=${Date.now()}`);
+      const liveClient = clientMod.createClient("http://localhost", {
+        fetch: ((input: RequestInfo | URL, init?: RequestInit) =>
+          compiledMod.default.fetch(new Request(input, init))) as typeof fetch,
+      });
+
+      const uRes = await liveClient.users.$post({
+        headers: { "x-tenant-id": "t-42" },
+        json: { name: "Mikan" },
+      });
+      expect(uRes.status).toBe(201);
+      expect(await uRes.json()).toEqual({
+        ok: true,
+        tenant: "t-42",
+        name: "Mikan",
+        role: "member",
+      });
+
+      const sRes = await liveClient.users.search.$get({ query: { q: "pyris", limit: "25" } });
+      expect(sRes.status).toBe(200);
+      expect(await sRes.json()).toEqual({ query: "pyris", limit: 25, exact: true });
+
+      const nRes = await liveClient.notes.$post({ json: { title: "  AOT RPC  " } });
+      expect(nRes.status).toBe(200);
+      expect(await nRes.json()).toEqual({ saved: { title: "AOT RPC", pinned: false } });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

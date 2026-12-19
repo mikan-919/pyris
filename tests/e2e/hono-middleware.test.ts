@@ -322,7 +322,7 @@ describe("Pyris + Official Hono Built-in Middlewares", () => {
     expect(multiPreflight.headers.get("x-powered-by")).toBe("Pyris");
 
     const compiled = readFileSync(new URL("./dist/hono-middleware.js", import.meta.url), "utf8");
-    expect(compiled).toContain('if (method === "OPTIONS") {');
-    expect(compiled).toContain('if (pathname === "/api" || pathname.startsWith("/api/")) return new Response(null,');
+    expect(compiled).not.toContain("class __PyrisContext");
+    expect(compiled).toContain('if (pathname === "/api" || pathname.startsWith("/api/")) { if (method === "OPTIONS") return new Response(null,');
   });
 });

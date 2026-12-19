@@ -19,10 +19,10 @@ use super::inliner::{
     resolve_mw_var_placeholders_in_response, try_inline_dynamic_parts_full,
 };
 use super::middleware_fusion::{
-    CacheMw, CompressMw, CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, EtagMw, Ip4Rule,
-    IpRestrictionGuard, JwtAuthGuard, JwtAuthKind, LanguageDetectorMw, LoggerMw, MethodOverrideMode,
-    MountMw, OfficialMwBindings, PrettyJsonMw, RequestIdMw, SomeBranch, StaticHeaderMw, TimingMw,
-    TrailingSlashKind, TrailingSlashMw, collect_official_mw_bindings,
+    CacheMw, CompressMw, CorsMw, CorsOrigin, CsrfGuard, CustomMwStep, CustomPostStep, EtagMw,
+    Ip4Rule, IpRestrictionGuard, JwtAuthGuard, JwtAuthKind, LanguageDetectorMw, LoggerMw,
+    MethodOverrideMode, MountMw, OfficialMwBindings, PrettyJsonMw, RequestIdMw, SomeBranch,
+    StaticHeaderMw, TimingMw, TrailingSlashKind, TrailingSlashMw, collect_official_mw_bindings,
     extract_static_header_middleware, fuse_static_mws_headers, sha1_hex,
 };
 
@@ -85,6 +85,16 @@ fn emit_cors_preflight_return(
     outer_mws: &[&StaticHeaderMw],
     header_pool: &mut FusedHeaderPool,
 ) -> String {
+    emit_cors_preflight_return_ex(cm, outer_mws, header_pool, None, false)
+}
+
+fn emit_cors_preflight_return_ex(
+    cm: &CorsMw,
+    outer_mws: &[&StaticHeaderMw],
+    header_pool: &mut FusedHeaderPool,
+    async_catch: Option<&str>,
+    precomputed_dyn_co: bool,
+) -> String {
     let mut base = BTreeMap::new();
     for outer in outer_mws {
         for (k, v) in &outer.pre {
@@ -123,6 +133,51 @@ fn emit_cors_preflight_return(
     }
     base.remove("content-length");
     base.remove("content-type");
+    let rid_set_js = outer_mws
+        .iter()
+        .flat_map(|o| &o.request_ids)
+        .filter_map(|r| r.header_name.as_ref().map(|h| h.to_ascii_lowercase()))
+        .next_back()
+        .map(|rk| format!("__r.headers.set({rk:?}, __pyris_req_id); "))
+        .unwrap_or_default();
+
+    if let CorsOrigin::Dynamic {
+        expr_js, is_async, ..
+    } = &cm.origin
+    {
+        let hdr_no = header_pool.intern(204, base.clone());
+        let (co_setup, ao_var) = if precomputed_dyn_co {
+            (String::new(), "__pyris_co")
+        } else {
+            let eval = expr_js.replace("__PYRIS_CORS_ORIGIN__", "__co_in");
+            (
+                format!(
+                    "const __co_in = request.headers.get(\"origin\") || \"\"; const __ao = {eval}; "
+                ),
+                "__ao",
+            )
+        };
+        let core_body = if cm.allow_headers.is_some() {
+            format!(
+                "{co_setup}const __r = new Response(null, {hdr_no}); {rid_set_js}if ({ao_var}) __r.headers.set(\"access-control-allow-origin\", {ao_var}); return __r;"
+            )
+        } else {
+            let mut with_rh = base;
+            append_vary_header(&mut with_rh, "Access-Control-Request-Headers");
+            let hdr_rh = header_pool.intern(204, with_rh);
+            let rh_val_expr = "__rh.split(\",\").map((h) => h.trim()).join(\",\")";
+            format!(
+                "{co_setup}const __rh = request.headers.get(\"access-control-request-headers\"); if (!__rh) {{ const __r = new Response(null, {hdr_no}); {rid_set_js}if ({ao_var}) __r.headers.set(\"access-control-allow-origin\", {ao_var}); return __r; }} const __r = new Response(null, {hdr_rh}); {rid_set_js}if ({ao_var}) __r.headers.set(\"access-control-allow-origin\", {ao_var}); __r.headers.set(\"access-control-allow-headers\", {rh_val_expr}); return __r;"
+            )
+        };
+        if *is_async && !precomputed_dyn_co {
+            let catch_js = async_catch.unwrap_or("return __pyris_err(err);");
+            return format!(
+                "return (async () => {{ try {{ {core_body} }} catch (err) {{ {catch_js} }} }})();"
+            );
+        }
+        return format!("{{ {core_body} }}");
+    }
 
     let build_no_req_hdrs_expr = |pool: &mut FusedHeaderPool| -> String {
         match &cm.origin {
@@ -155,6 +210,7 @@ fn emit_cors_preflight_return(
                     "((__co) => {{ const __r = new Response(null, {hdr_no}); if ({cond}) __r.headers.set(\"access-control-allow-origin\", __co); return __r; }})(request.headers.get(\"origin\"))"
                 )
             }
+            CorsOrigin::Dynamic { .. } => unreachable!(),
         }
     };
 
@@ -252,6 +308,7 @@ fn emit_cors_preflight_return(
                 )
             }
         }
+        CorsOrigin::Dynamic { .. } => unreachable!(),
     };
     format!(
         "{{ const __rh = request.headers.get(\"access-control-request-headers\"); if (!__rh) return {fast_resp}; {slow_body} }}"
@@ -481,6 +538,7 @@ fn is_pure_static_header_mw(m: &StaticHeaderMw) -> bool {
         && m.some_guards.is_empty()
         && m.method_overrides.is_empty()
         && m.custom_steps.is_empty()
+        && m.custom_post_steps.is_empty()
 }
 
 fn is_options_noop_mw(m: &StaticHeaderMw) -> bool {
@@ -501,6 +559,7 @@ fn is_options_noop_mw(m: &StaticHeaderMw) -> bool {
         && m.jwt_auths.is_empty()
         && m.language_detectors.iter().all(|ld| ld.cache_cookie.is_none())
         && m.custom_steps.is_empty()
+        && m.custom_post_steps.is_empty()
         && (!m.csrf_guards.is_empty()
             || !m.trailing_slashes.is_empty()
             || !m.etags.is_empty()
@@ -546,6 +605,8 @@ fn emit_options_preflight_fast_path(
                         && m.csrf_guards.is_empty()
                         && m.request_ids.is_empty()
                         && m.custom_steps.is_empty()
+                        && m.custom_post_steps.is_empty()
+                        && !cm.origin.expr_uses_placeholders()
                     {
                         cors_found = Some((h_pos, cm, local_outers));
                     }
@@ -1131,9 +1192,66 @@ fn csrf_fail_cond(cg: &CsrfGuard, skip_method_check: bool) -> String {
     )
 }
 
+fn emit_csrf_guard_js_with_ret(
+    cg: &CsrfGuard,
+    ret_403_stmt: &str,
+    skip_method_check: bool,
+    uid: usize,
+) -> String {
+    if !cg.has_callback() {
+        let cond = csrf_fail_cond(cg, skip_method_check);
+        return format!("if ({cond}) {ret_403_stmt}");
+    }
+    let method_cond = if skip_method_check {
+        String::new()
+    } else {
+        "method !== \"GET\" && method !== \"HEAD\" && method !== \"OPTIONS\" && ".to_string()
+    };
+    let sfs_var = format!("__sfs_{uid}");
+    let sfs_ok_var = format!("__sfs_ok_{uid}");
+    let ori_var = format!("__ori_{uid}");
+    let ori_ok_var = format!("__ori_ok_{uid}");
+    let sfs_allowed_expr = if let Some(cb) = &cg.sec_fetch_site_cb {
+        let body = cb.expr_js.replace("__PYRIS_CSRF_SFS__", &sfs_var);
+        format!(
+            "({sfs_var} !== null && ({sfs_var} === \"same-origin\" || {sfs_var} === \"same-site\" || {sfs_var} === \"none\" || {sfs_var} === \"cross-site\") ? {body} : false)"
+        )
+    } else {
+        match cg.sec_fetch_sites.as_slice() {
+            [] => "false".to_string(),
+            [single] => format!("{sfs_var} === {single:?}"),
+            many => many
+                .iter()
+                .map(|s| format!("{sfs_var} === {s:?}"))
+                .collect::<Vec<_>>()
+                .join(" || "),
+        }
+    };
+    let ori_allowed_expr = if let Some(cb) = &cg.origin_cb {
+        let body = cb.expr_js.replace("__PYRIS_CSRF_ORIGIN__", &ori_var);
+        format!("({ori_var} !== null ? {body} : false)")
+    } else {
+        match &cg.origins {
+            None => format!("{ori_var} === new URL(__url).origin"),
+            Some(list) => match list.as_slice() {
+                [] => "false".to_string(),
+                [single] => format!("{ori_var} === {single:?}"),
+                many => many
+                    .iter()
+                    .map(|s| format!("{ori_var} === {s:?}"))
+                    .collect::<Vec<_>>()
+                    .join(" || "),
+            },
+        }
+    };
+    format!(
+        "if ({method_cond}__CSRF_CT_RE.test(request.headers.get(\"content-type\") || \"text/plain\")) {{ const {sfs_var} = request.headers.get(\"sec-fetch-site\"); const {sfs_ok_var} = {sfs_allowed_expr}; if (!{sfs_ok_var}) {{ const {ori_var} = request.headers.get(\"origin\"); const {ori_ok_var} = {ori_allowed_expr}; if (!{ori_ok_var}) {ret_403_stmt} }} }}"
+    )
+}
+
 fn emit_csrf_guard_js(cg: &CsrfGuard, hdr: &str, skip_method_check: bool) -> String {
-    let cond = csrf_fail_cond(cg, skip_method_check);
-    format!("if ({cond}) return new Response(\"Forbidden\", {hdr});")
+    let ret = format!("return new Response(\"Forbidden\", {hdr});");
+    emit_csrf_guard_js_with_ret(cg, &ret, skip_method_check, 0)
 }
 
 fn build_ctx_ctor(
@@ -1549,7 +1667,7 @@ fn build_inlined_return_stmt_inner(
                     headers.insert("access-control-allow-origin".to_string(), "*".to_string());
                     dyn_cors_origin = None;
                 }
-                CorsOrigin::Single(_) | CorsOrigin::List(_) => {
+                CorsOrigin::Single(_) | CorsOrigin::List(_) | CorsOrigin::Dynamic { .. } => {
                     headers.remove("access-control-allow-origin");
                     dyn_cors_origin = Some(&cm.origin);
                 }
@@ -1683,6 +1801,24 @@ fn build_inlined_return_stmt_inner(
     }
     if let Some(cors_origin) = dyn_cors_origin {
         match (cors_origin, &dyn_req_id_hdr) {
+            (CorsOrigin::Dynamic { .. }, req_id_opt) => {
+                let base_hdr = header_pool.intern(status, headers);
+                let mk_res = if head_aware && !is_null_body {
+                    format!(
+                        "const __r = __isHead ? new Response(null, {base_hdr}) : new Response({body_expr}, {base_hdr});"
+                    )
+                } else {
+                    format!("const __r = new Response({body_expr}, {base_hdr});")
+                };
+                if let Some(req_id_key) = req_id_opt {
+                    return Some(format!(
+                        "{{ {mk_res} __r.headers.set({req_id_key:?}, __pyris_req_id); if (__pyris_co) __r.headers.set(\"access-control-allow-origin\", __pyris_co); return __r; }}"
+                    ));
+                }
+                return Some(format!(
+                    "{{ {mk_res} if (__pyris_co) __r.headers.set(\"access-control-allow-origin\", __pyris_co); return __r; }}"
+                ));
+            }
             (CorsOrigin::Single(s), None) => {
                 let hdr_no = header_pool.intern(status, headers.clone());
                 let mut h_yes = headers;
@@ -1816,9 +1952,7 @@ pub(super) fn try_inline_chain(
         let mw_code = handler_code_map.get(mw_id)?;
         if let Some(mut parsed_mw) = extract_static_header_middleware(mw_code, official_mw) {
             if parsed_mw.cors.is_some() {
-                if !allow_non_options_mw {
-                    return None;
-                }
+                let _ = allow_non_options_mw;
                 cors_count += 1;
                 if cors_count > 1 {
                     return None;
@@ -1888,6 +2022,19 @@ pub(super) fn try_inline_chain(
         let mut mw_known_strings: HashSet<String> = HashSet::new();
         let mut mw_const_strings: HashMap<String, String> = HashMap::new();
         let mut mw_local_consts: HashSet<String> = HashSet::new();
+        if let Some(CorsOrigin::Dynamic { expr_js, .. }) =
+            mw.cors.as_mut().map(|c| &mut c.origin)
+        {
+            *expr_js = resolve_mw_var_placeholders(expr_js, &promoted_vars, params);
+        }
+        for cg in &mut mw.csrf_guards {
+            if let Some(cb) = &mut cg.origin_cb {
+                cb.expr_js = resolve_mw_var_placeholders(&cb.expr_js, &promoted_vars, params);
+            }
+            if let Some(cb) = &mut cg.sec_fetch_site_cb {
+                cb.expr_js = resolve_mw_var_placeholders(&cb.expr_js, &promoted_vars, params);
+            }
+        }
         for (_, expr) in &mut mw.pre_dyn {
             *expr = resolve_mw_var_placeholders(expr, &promoted_vars, params)
                 .replace("__PYRIS_MW_", &mw_prefix);
@@ -1943,6 +2090,9 @@ pub(super) fn try_inline_chain(
                 }
             }
         }
+        for cps in &mut mw.custom_post_steps {
+            cps.resolve_placeholders(&promoted_vars, params);
+        }
     }
     if request_id_count > 1 {
         return None;
@@ -1991,6 +2141,8 @@ pub(super) fn try_inline_chain(
     let mw_is_async = |m: &StaticHeaderMw| {
         !m.z_validators.is_empty()
             || m.custom_steps_is_async
+            || m.cors.as_ref().is_some_and(|c| c.origin.is_async())
+            || m.csrf_guards.iter().any(|cg| cg.is_async())
             || !m.body_limits.is_empty()
             || !m.jwt_auths.is_empty()
             || !m.mounts.is_empty()
@@ -2179,6 +2331,9 @@ pub(super) fn try_inline_chain(
             || !m.jwt_auths.is_empty()
             || !m.mounts.is_empty()
             || m.custom_steps_is_async
+            || m.custom_post_is_async
+            || m.cors.as_ref().is_some_and(|c| c.origin.is_async())
+            || m.csrf_guards.iter().any(|cg| cg.is_async())
             || m.hono_validators
                 .iter()
                 .any(|hv| hv.target == "json" || hv.is_async)
@@ -3017,6 +3172,8 @@ fn emit_inlined_response_with_mws(
     let mut async_guards = Vec::new();
     let mut entered_async = false;
     let mut var_idx = 0usize;
+    let mut hoisted_let_decls: Vec<String> = Vec::new();
+    let mut custom_post_splits: Vec<(usize, usize, bool)> = Vec::new();
     let mut logger_info: Option<(usize, usize, &LoggerMw)> = None;
     let mut timing_info: Option<(usize, usize, &TimingMw)> = None;
     let mut etag_info: Option<(usize, usize, &EtagMw)> = None;
@@ -3025,6 +3182,12 @@ fn emit_inlined_response_with_mws(
     let mut pretty_json_info: Option<(usize, usize, &PrettyJsonMw)> = None;
     let mut min_timeout: Option<(usize, u64)> = None;
     for (mw_idx, mw) in mws.iter().enumerate() {
+        let mw_prefix = format!("__pyris_m{mw_idx}_");
+        let mut post_expr_scan = String::new();
+        for cps in &mw.custom_post_steps {
+            cps.push_all_exprs(&mut post_expr_scan);
+        }
+        let post_expr_renamed = post_expr_scan.replace("__PYRIS_MW_", &mw_prefix);
         if let Some(lg) = mw.loggers.first() {
             logger_info = Some((mw_idx, auth_guards.len(), lg));
         }
@@ -3082,8 +3245,46 @@ fn emit_inlined_response_with_mws(
             };
             target.push(emit_language_detect_stmt(ld));
         }
-        let mw_prefix = format!("__pyris_m{mw_idx}_");
         let outer_refs: Vec<&StaticHeaderMw> = mws[..mw_idx].iter().collect();
+        if let Some(cm) = &mw.cors {
+            if let CorsOrigin::Dynamic {
+                expr_js, is_async, ..
+            } = &cm.origin
+            {
+                if *is_async {
+                    entered_async = true;
+                }
+                let target = if entered_async {
+                    &mut async_guards
+                } else {
+                    &mut auth_guards
+                };
+                let eval = expr_js.replace("__PYRIS_CORS_ORIGIN__", "__pyris_co_in");
+                target.push(format!(
+                    "const __pyris_co_in = request.headers.get(\"origin\") || \"\"; const __pyris_co = {eval};"
+                ));
+            }
+            if known_method.is_none() || known_method == Some("OPTIONS") {
+                let precomputed = matches!(cm.origin, CorsOrigin::Dynamic { .. });
+                let ret = emit_cors_preflight_return_ex(
+                    cm,
+                    &outer_refs,
+                    header_pool,
+                    Some(async_catch),
+                    precomputed,
+                );
+                let target = if entered_async {
+                    &mut async_guards
+                } else {
+                    &mut auth_guards
+                };
+                if known_method == Some("OPTIONS") {
+                    target.push(ret);
+                } else {
+                    target.push(format!("if (method === \"OPTIONS\") {ret}"));
+                }
+            }
+        }
         let (folded_setvars, alias_setvars) = compute_const_folded_setvars(&mw.custom_steps);
         let mut pending_inline_header: Option<(String, String)> = None;
         for (step_idx, step) in mw.custom_steps.iter().enumerate() {
@@ -3103,7 +3304,10 @@ fn emit_inlined_response_with_mws(
             };
             match step {
                 CustomMwStep::LocalConst { ident, expr } => {
-                    if mw.pre_dyn.is_empty() {
+                    let local_id = ident.replace("__PYRIS_MW_", &mw_prefix);
+                    let used_in_post = !mw.custom_post_steps.is_empty()
+                        && crate::jsx_aot::contains_ident(&post_expr_renamed, &local_id);
+                    if !used_in_post && mw.pre_dyn.is_empty() {
                         if let Some(bare_hdr) = strip_header_nullish_undef(expr) {
                             if can_inline_header_const_into_next_guard(
                                 &mw.custom_steps,
@@ -3117,9 +3321,13 @@ fn emit_inlined_response_with_mws(
                             }
                         }
                     }
-                    let local_id = ident.replace("__PYRIS_MW_", &mw_prefix);
                     let local_expr = expr.replace("__PYRIS_MW_", &mw_prefix);
-                    target_guards.push(format!("const {local_id} = {local_expr};"));
+                    if used_in_post {
+                        hoisted_let_decls.push(format!("let {local_id};"));
+                        target_guards.push(format!("{local_id} = {local_expr};"));
+                    } else {
+                        target_guards.push(format!("const {local_id} = {local_expr};"));
+                    }
                 }
                 CustomMwStep::Stmt(s) => {
                     target_guards.push(s.replace("__PYRIS_MW_", &mw_prefix));
@@ -3228,7 +3436,10 @@ fn emit_inlined_response_with_mws(
         let skip_csrf_method_check =
             matches!(known_method, Some(m) if m != "GET" && m != "HEAD" && m != "OPTIONS");
         if !is_csrf_safe {
-            for cg in &mw.csrf_guards {
+            for (ci, cg) in mw.csrf_guards.iter().enumerate() {
+                if cg.is_async() {
+                    entered_async = true;
+                }
                 let mut h = BTreeMap::new();
                 for outer in &mws[..mw_idx] {
                     for (k, v) in &outer.pre {
@@ -3244,9 +3455,45 @@ fn emit_inlined_response_with_mws(
                     }
                 }
                 let hdr = header_pool.intern(403, h);
-                target_guards.push(emit_csrf_guard_js(cg, &hdr, skip_csrf_method_check));
+                let csrf_res = InlineResponse {
+                    kind: InlineKind::Body,
+                    body_expr: "\"Forbidden\"".to_string(),
+                    status: 403,
+                    status_expr: None,
+                    extra_headers: Vec::new(),
+                    dyn_headers: Vec::new(),
+                    preamble: Vec::new(),
+                    steps: Vec::new(),
+                    has_user_call: false,
+                    is_async: false,
+                };
+                let ret_403 = emit_custom_guard_return(
+                    &csrf_res,
+                    true,
+                    &outer_refs,
+                    "",
+                    false,
+                    header_pool,
+                )
+                .unwrap_or_else(|| format!("return new Response(\"Forbidden\", {hdr});"));
+                let csrf_target = if entered_async {
+                    &mut async_guards
+                } else {
+                    &mut auth_guards
+                };
+                csrf_target.push(emit_csrf_guard_js_with_ret(
+                    cg,
+                    &ret_403,
+                    skip_csrf_method_check,
+                    mw_idx * 16 + ci,
+                ));
             }
         }
+        let target_guards = if entered_async {
+            &mut async_guards
+        } else {
+            &mut auth_guards
+        };
         for (ii, ir) in mw.ip_restrictions.iter().enumerate() {
             let mut h = BTreeMap::new();
             for outer in &mws[..mw_idx] {
@@ -3720,6 +3967,25 @@ fn emit_inlined_response_with_mws(
                 ));
             }
         }
+        if !mw.custom_post_steps.is_empty() {
+            let needs_pn = entered_async || !custom_post_splits.is_empty()
+                || logger_info.is_some()
+                || timing_info.is_some()
+                || etag_info.is_some()
+                || compress_info.is_some()
+                || cache_info.is_some()
+                || pretty_json_info.is_some();
+            if needs_pn {
+                hoisted_let_decls.push(format!("let __pyris_pn{mw_idx} = false;"));
+                let target_pn = if entered_async {
+                    &mut async_guards
+                } else {
+                    &mut auth_guards
+                };
+                target_pn.push(format!("__pyris_pn{mw_idx} = true;"));
+            }
+            custom_post_splits.push((mw_idx, auth_guards.len(), needs_pn));
+        }
     }
 
     let mut step_stmts = Vec::with_capacity(inlined.steps.len());
@@ -3924,6 +4190,7 @@ fn emit_inlined_response_with_mws(
             && mws.iter().all(|m| {
                 m.cors.is_none()
                     && m.request_ids.is_empty()
+                    && m.custom_post_steps.is_empty()
                     && m.language_detectors.iter().all(|ld| ld.cache_cookie.is_none())
             })
             && (head_aware || matches!(known_method, Some("GET" | "HEAD" | "QUERY")))
@@ -4049,6 +4316,7 @@ fn emit_inlined_response_with_mws(
         let has_unsafe_outer = mws[..et_idx].iter().any(|outer| {
             outer.cors.is_some()
                 || !outer.request_ids.is_empty()
+                || !outer.custom_post_steps.is_empty()
                 || outer.language_detectors.iter().any(|ld| ld.cache_cookie.is_some())
                 || outer.post.iter().any(|(k, _)| {
                     let low = k.to_ascii_lowercase();
@@ -4111,8 +4379,11 @@ fn emit_inlined_response_with_mws(
         + usize::from(compress_info.is_some())
         + usize::from(cache_info.is_some())
         + usize::from(pretty_json_info.is_some());
-    let multi_post_async = active_post_count >= 2
-        && !(active_post_count == 2 && logger_info.is_some() && timing_info.is_some());
+    let has_custom_post = !custom_post_splits.is_empty();
+    let any_custom_post_async = mws.iter().any(|m| m.custom_post_is_async);
+    let multi_post_async = (active_post_count >= 2
+        && !(active_post_count == 2 && logger_info.is_some() && timing_info.is_some()))
+        || (has_custom_post && (any_custom_post_async || active_post_count >= 1));
 
     if inlined.is_async || !async_guards.is_empty() || multi_post_async {
         let mut pre_guards = auth_guards;
@@ -4124,6 +4395,7 @@ fn emit_inlined_response_with_mws(
             compress_info.map(|(_, s, _)| s),
             cache_info.map(|(_, s, _)| s),
             pretty_json_info.map(|(_, s, _)| s),
+            custom_post_splits.first().map(|(_, s, _)| *s),
         ]
         .into_iter()
         .flatten()
@@ -4153,9 +4425,48 @@ fn emit_inlined_response_with_mws(
             Compress(String, u64),
             Cache(&'static str, String),
             PrettyJson(u64, String, bool),
+            CustomPost {
+                body_js: String,
+                is_async: bool,
+                has_user_call: bool,
+            },
         }
         let mut wraps: Vec<(usize, AsyncWrap)> = Vec::new();
         let mut pre_stmts: Vec<(usize, String)> = Vec::new();
+        for &(cp_mw_idx, _, needs_pn) in &custom_post_splits {
+            let mw = &mws[cp_mw_idx];
+            let mw_prefix = format!("__pyris_m{cp_mw_idx}_");
+            let mut body_js =
+                emit_custom_post_steps_js(&mw.custom_post_steps, &mw_prefix, "__cpr");
+            // Re-apply any outer static post/post_delete headers so outer onion layers win
+            for outer in mws[..cp_mw_idx].iter().rev() {
+                for (k, v) in &outer.post {
+                    let low = k.to_ascii_lowercase();
+                    body_js.push_str(&format!(
+                        " __cpr = __pyris_res_hdr(__cpr, {low:?}, {v:?}, false);"
+                    ));
+                }
+                for k in &outer.post_delete {
+                    let low = k.to_ascii_lowercase();
+                    body_js.push_str(&format!(
+                        " __cpr = __pyris_res_hdr(__cpr, {low:?}, void 0, false);"
+                    ));
+                }
+            }
+            let guarded_body = if needs_pn {
+                format!("if (!__pyris_pn{cp_mw_idx}) return __cpr; {body_js} return __cpr;")
+            } else {
+                format!("{body_js} return __cpr;")
+            };
+            wraps.push((
+                cp_mw_idx,
+                AsyncWrap::CustomPost {
+                    body_js: guarded_body,
+                    is_async: mw.custom_post_is_async,
+                    has_user_call: mw.custom_post_has_user_call,
+                },
+            ));
+        }
         if let Some((to_idx, to_ms)) = min_timeout {
             let outer_refs: Vec<&StaticHeaderMw> = mws[..to_idx].iter().collect();
             let hdr_504 = emit_timeout_504_hdr(&outer_refs, header_pool);
@@ -4228,19 +4539,103 @@ fn emit_inlined_response_with_mws(
                         );
                     }
                 }
+                AsyncWrap::CustomPost {
+                    body_js,
+                    is_async,
+                    has_user_call,
+                } => {
+                    let async_kw = if is_async { "async " } else { "" };
+                    let inner_body = if has_user_call && !async_catch.is_empty() {
+                        format!("try {{ {body_js} }} catch (err) {{ {async_catch} }}")
+                    } else {
+                        body_js
+                    };
+                    promise_expr = format!("{promise_expr}.then({async_kw}(__cpr) => {{ {inner_body} }})");
+                }
             }
         }
         let async_ret = format!("return {promise_expr};");
-        if pre_guards.is_empty() && pre_stmts.is_empty() {
+        if hoisted_let_decls.is_empty() && pre_guards.is_empty() && pre_stmts.is_empty() {
             out.push_str(&format!("{indent}{async_ret}\n"));
         } else {
-            let mut parts = pre_guards;
+            let mut parts = hoisted_let_decls;
+            parts.extend(pre_guards);
             for (_, ps) in pre_stmts {
                 parts.push(ps);
             }
             parts.push(async_ret);
             out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
         }
+    } else if has_custom_post {
+        let split_idx = custom_post_splits[0].1;
+        let mut pre_guards = auth_guards;
+        let post_guards = pre_guards.split_off(split_idx);
+        let has_early_ret = !post_guards.is_empty()
+            || inlined.steps.iter().any(|s| {
+                matches!(
+                    s,
+                    InlinedStep::EarlyReturn(_)
+                        | InlinedStep::TryReturn { .. }
+                        | InlinedStep::TryCatchReturn { .. }
+                )
+            });
+        let mut parts = hoisted_let_decls;
+        parts.extend(pre_guards);
+        if !has_early_ret {
+            parts.extend(step_stmts);
+            parts.extend(inlined.preamble.iter().cloned());
+            if let Some(fs) = flattened_stmts {
+                parts.push(fs);
+            }
+            if let Some(expr) = ret_stmt
+                .strip_prefix("return ")
+                .and_then(|s| s.strip_suffix(';'))
+            {
+                parts.push(format!("let __cpr = {expr};"));
+            } else {
+                parts.push(format!("let __cpr = (() => {{ {ret_stmt} }})();"));
+            }
+        } else {
+            let mut inner = Vec::new();
+            inner.extend(post_guards);
+            inner.extend(step_stmts);
+            inner.extend(inlined.preamble.iter().cloned());
+            if let Some(fs) = flattened_stmts {
+                inner.push(fs);
+            }
+            inner.push(ret_stmt);
+            parts.push(format!(
+                "let __cpr = (() => {{ {} }})();",
+                inner.join(" ")
+            ));
+        }
+        for &(cp_mw_idx, _, needs_pn) in custom_post_splits.iter().rev() {
+            let mw = &mws[cp_mw_idx];
+            let mw_prefix = format!("__pyris_m{cp_mw_idx}_");
+            let mut body_js =
+                emit_custom_post_steps_js(&mw.custom_post_steps, &mw_prefix, "__cpr");
+            for outer in mws[..cp_mw_idx].iter().rev() {
+                for (k, v) in &outer.post {
+                    let low = k.to_ascii_lowercase();
+                    body_js.push_str(&format!(
+                        " __cpr = __pyris_res_hdr(__cpr, {low:?}, {v:?}, false);"
+                    ));
+                }
+                for k in &outer.post_delete {
+                    let low = k.to_ascii_lowercase();
+                    body_js.push_str(&format!(
+                        " __cpr = __pyris_res_hdr(__cpr, {low:?}, void 0, false);"
+                    ));
+                }
+            }
+            if needs_pn {
+                parts.push(format!("if (__pyris_pn{cp_mw_idx}) {{ {body_js} }}"));
+            } else {
+                parts.push(body_js);
+            }
+        }
+        parts.push("return __cpr;".to_string());
+        out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
     } else if let Some((_, ca_split, ca)) = cache_info {
         let mut pre_guards = auth_guards;
         let post_guards = pre_guards.split_off(ca_split);
@@ -4668,19 +5063,19 @@ pub(super) fn emit_fetch_function(
     if emitted_query_start {
         out.push_str("  const __queryStart = __pathStart === -1 ? -1 : __url.indexOf(\"?\", __pathStart);\n");
         out.push_str(&format!(
-            "  {path_decl} pathname = __pathStart === -1 ? \"/\" : (__queryStart === -1 ? __url.slice(__pathStart) : __url.slice(__pathStart, __queryStart));\n"
+            "  {path_decl} pathname = __pathStart === -1 || __pathStart + 1 === __url.length ? \"/\" : (__queryStart === -1 ? __url.slice(__pathStart) : __url.slice(__pathStart, __queryStart));\n"
         ));
     } else {
-        // Optimization 18: Single `__pathStart === -1` check when query helper is not needed
+        // Optimization 18 & v1.1.0: Root-path O(1) interned "/" fast path + single `__pathStart === -1` check
         out.push_str("  let __q;\n");
         out.push_str(&format!(
-            "  {path_decl} pathname = __pathStart === -1 ? \"/\" : ((__q = __url.indexOf(\"?\", __pathStart)) === -1 ? __url.slice(__pathStart) : __url.slice(__pathStart, __q));\n"
+            "  {path_decl} pathname = __pathStart === -1 || __pathStart + 1 === __url.length ? \"/\" : ((__q = __url.indexOf(\"?\", __pathStart)) === -1 ? __url.slice(__pathStart) : __url.slice(__pathStart, __q));\n"
         ));
     }
     let query_hdr_end = out.len();
 
     if needs_path_decode {
-        out.push_str("  if (pathname.indexOf(\"%\") !== -1) pathname = __pyris_dec_path(pathname);\n");
+        out.push_str("  if (pathname.length > 1 && pathname.indexOf(\"%\") !== -1) pathname = __pyris_dec_path(pathname);\n");
     }
 
     if !app.strict {
@@ -5421,7 +5816,10 @@ pub(super) fn emit_fetch_function(
                     ));
                 }
             }
-            for cg in &mw_val.csrf_guards {
+            for (ci, cg) in mw_val.csrf_guards.iter().enumerate() {
+                if cg.is_async() {
+                    entered_async_nf = true;
+                }
                 let mut h = BTreeMap::new();
                 for (op, outer) in &parsed_entries[..i] {
                     if *op == "*" || *op == "/*" {
@@ -5441,8 +5839,24 @@ pub(super) fn emit_fetch_function(
                     }
                 }
                 let hdr = header_pool.intern(403, h);
-                guards.push(emit_csrf_guard_js(cg, &hdr, false));
+                let ret_403 = format!("return new Response(\"Forbidden\", {hdr});");
+                let csrf_target = if entered_async_nf {
+                    &mut async_guards
+                } else {
+                    &mut sync_guards
+                };
+                csrf_target.push(emit_csrf_guard_js_with_ret(
+                    cg,
+                    &ret_403,
+                    false,
+                    i * 16 + ci,
+                ));
             }
+            let guards = if entered_async_nf {
+                &mut async_guards
+            } else {
+                &mut sync_guards
+            };
             for (ii, ir) in mw_val.ip_restrictions.iter().enumerate() {
                 let mut h = BTreeMap::new();
                 for (op, outer) in &parsed_entries[..i] {
@@ -5535,7 +5949,9 @@ pub(super) fn emit_fetch_function(
                     "return (async () => {{ try {{ {mount_js} {global_404_ret_stmt} }} catch (err) {{ {async_catch} }} }})();"
                 ));
             }
-            if mw_val.custom_steps_is_async {
+            if mw_val.custom_steps_is_async
+                || mw_val.csrf_guards.iter().any(|cg| cg.is_async())
+            {
                 let sync_block = sync_guards.join(" ");
                 let async_block = async_guards.join(" ");
                 let async_ret = format!(
@@ -5856,13 +6272,26 @@ pub(super) fn emit_fetch_function(
                     ..Default::default()
                 })
                 .collect();
+            let dyn_co_prelude = if let CorsOrigin::Dynamic { expr_js, .. } = &cm.origin {
+                let eval = expr_js.replace("__PYRIS_CORS_ORIGIN__", "__pyris_co_in");
+                Some(format!(
+                    "const __pyris_co_in = request.headers.get(\"origin\") || \"\"; const __pyris_co = {eval};"
+                ))
+            } else {
+                None
+            };
             nf_mws.push(StaticHeaderMw {
                 cors: Some(cm),
                 ..Default::default()
             });
-            if let Some(cors_nf_stmt) =
+            if let Some(raw_cors_nf_stmt) =
                 build_inlined_return_stmt(&base_nf_res, &nf_mws, false, header_pool, None)
             {
+                let cors_nf_stmt = if let Some(pre_co) = dyn_co_prelude {
+                    format!("{{ {pre_co} {raw_cors_nf_stmt} }}")
+                } else {
+                    raw_cors_nf_stmt
+                };
                 if cors_path == "*" || cors_path == "/*" {
                     out.push_str(&format!("    {cors_nf_stmt}\n"));
                     emitted_unconditional_404 = true;
@@ -6152,6 +6581,17 @@ pub(super) fn emit_fetch_function(
                 _ => {}
             }
         }
+    } else if emit_unified_404_middlewares(
+        out,
+        app,
+        handler_code_map,
+        &official_mw,
+        jsx_ctx,
+        header_pool,
+        &async_catch,
+        inlined_oe_for_throw,
+    ) {
+        // v1.1.0: Laminar unified Zero-Context 404 fusion (custom_post_steps, async cors/auth/csrf combos)
     } else {
         // Round 27: Dedicated Zero-Context OPTIONS CORS preflight fast path even when unrelated middlewares block full 404 fusion
         emit_options_preflight_fast_path(
@@ -6663,7 +7103,7 @@ pub(super) fn emit_fetch_function(
     // throw `ReferenceError: __queryStart is not defined`.
     if !emitted_query_start && out[query_hdr_end..].contains("__queryStart") {
         let replacement = format!(
-            "  const __queryStart = __pathStart === -1 ? -1 : __url.indexOf(\"?\", __pathStart);\n  {path_decl} pathname = __pathStart === -1 ? \"/\" : (__queryStart === -1 ? __url.slice(__pathStart) : __url.slice(__pathStart, __queryStart));\n"
+            "  const __queryStart = __pathStart === -1 ? -1 : __url.indexOf(\"?\", __pathStart);\n  {path_decl} pathname = __pathStart === -1 || __pathStart + 1 === __url.length ? \"/\" : (__queryStart === -1 ? __url.slice(__pathStart) : __url.slice(__pathStart, __queryStart));\n"
         );
         out.replace_range(query_hdr_start..query_hdr_end, &replacement);
     }
@@ -6686,4 +7126,416 @@ pub(super) fn emit_fetch_function(
         }
     }
     None
+}
+
+fn emit_custom_post_steps_js(
+    steps: &[CustomPostStep],
+    mw_prefix: &str,
+    res_var: &str,
+) -> String {
+    let mut parts = Vec::with_capacity(steps.len());
+    for step in steps {
+        match step {
+            CustomPostStep::LocalConst { ident, expr } => {
+                let lid = ident.replace("__PYRIS_MW_", mw_prefix);
+                let lexpr = expr
+                    .replace("__PYRIS_MW_", mw_prefix)
+                    .replace("__PYRIS_POST_RES__", res_var);
+                parts.push(format!("const {lid} = {lexpr};"));
+            }
+            CustomPostStep::SetHeader {
+                key_expr,
+                val_expr,
+                append,
+            } => {
+                let k = key_expr
+                    .replace("__PYRIS_MW_", mw_prefix)
+                    .replace("__PYRIS_POST_RES__", res_var);
+                let v = val_expr
+                    .replace("__PYRIS_MW_", mw_prefix)
+                    .replace("__PYRIS_POST_RES__", res_var);
+                let app_js = if *append { "true" } else { "false" };
+                parts.push(format!("{res_var} = __pyris_res_hdr({res_var}, {k}, {v}, {app_js});"));
+            }
+            CustomPostStep::Stmt(st) => {
+                let s = st
+                    .replace("__PYRIS_MW_", mw_prefix)
+                    .replace("__PYRIS_POST_RES__", res_var);
+                parts.push(s);
+            }
+            CustomPostStep::If {
+                cond,
+                then_steps,
+                else_steps,
+            } => {
+                let c = cond
+                    .replace("__PYRIS_MW_", mw_prefix)
+                    .replace("__PYRIS_POST_RES__", res_var);
+                let tb = emit_custom_post_steps_js(then_steps, mw_prefix, res_var);
+                if else_steps.is_empty() {
+                    parts.push(format!("if ({c}) {{ {tb} }}"));
+                } else {
+                    let eb = emit_custom_post_steps_js(else_steps, mw_prefix, res_var);
+                    parts.push(format!("if ({c}) {{ {tb} }} else {{ {eb} }}"));
+                }
+            }
+        }
+    }
+    parts.join(" ")
+}
+
+fn prepare_mws_for_404(
+    static_mws: &mut [StaticHeaderMw],
+    base_nf_res: &InlineResponse,
+) -> Option<InlineResponse> {
+    if static_mws.iter().filter(|m| m.cors.is_some()).count() > 1 {
+        return None;
+    }
+    let mut request_id_count = 0usize;
+    let mut promoted_vars: Vec<(String, String)> = Vec::new();
+    let mut var_idx = 0usize;
+    for (mw_idx, mw) in static_mws.iter_mut().enumerate() {
+        for _ in &mw.request_ids {
+            request_id_count += 1;
+            promoted_vars.push(("requestId".to_string(), "__pyris_req_id".to_string()));
+        }
+        for _ in &mw.language_detectors {
+            promoted_vars.push(("language".to_string(), "__pyris_lang".to_string()));
+        }
+        for (ji, _) in mw.jwt_auths.iter().enumerate() {
+            let var_name = if mw.jwt_auths.len() == 1 {
+                format!("__pyris_jwt_{mw_idx}")
+            } else {
+                format!("__pyris_jwt_{mw_idx}_{ji}")
+            };
+            promoted_vars.push(("jwtPayload".to_string(), var_name));
+        }
+        let mw_prefix = format!("__pyris_m{mw_idx}_");
+        let mut mw_const_strings: HashMap<String, String> = HashMap::new();
+        let mut mw_local_consts: HashSet<String> = HashSet::new();
+        if let Some(CorsOrigin::Dynamic { expr_js, .. }) = mw.cors.as_mut().map(|c| &mut c.origin) {
+            *expr_js = resolve_mw_var_placeholders(expr_js, &promoted_vars, &[]);
+        }
+        for cg in &mut mw.csrf_guards {
+            if let Some(cb) = &mut cg.origin_cb {
+                cb.expr_js = resolve_mw_var_placeholders(&cb.expr_js, &promoted_vars, &[]);
+            }
+            if let Some(cb) = &mut cg.sec_fetch_site_cb {
+                cb.expr_js = resolve_mw_var_placeholders(&cb.expr_js, &promoted_vars, &[]);
+            }
+        }
+        for (_, expr) in &mut mw.pre_dyn {
+            *expr = resolve_mw_var_placeholders(expr, &promoted_vars, &[])
+                .replace("__PYRIS_MW_", &mw_prefix);
+        }
+        for step in &mut mw.custom_steps {
+            match step {
+                CustomMwStep::LocalConst { ident, expr } => {
+                    *expr = resolve_mw_var_placeholders(expr, &promoted_vars, &[]);
+                    mw_local_consts.insert(ident.clone());
+                    if let Some(lit) = super::json_aot::extract_js_string_literal(expr) {
+                        mw_const_strings.insert(ident.clone(), lit);
+                    }
+                }
+                CustomMwStep::Guard { cond, res, .. } => {
+                    *cond = resolve_mw_var_placeholders(cond, &promoted_vars, &[]);
+                    resolve_mw_var_placeholders_in_response(res, &promoted_vars, &[]);
+                    if let Some((id, lit)) = super::json_aot::extract_guarded_string_eq(cond) {
+                        mw_const_strings.insert(id, lit);
+                    }
+                }
+                CustomMwStep::SetVar { key, expr } => {
+                    *expr = resolve_mw_var_placeholders(expr, &promoted_vars, &[]);
+                    let trimmed = expr.trim();
+                    if let Some(lit) = mw_const_strings
+                        .get(trimmed)
+                        .cloned()
+                        .or_else(|| super::json_aot::extract_js_string_literal(expr))
+                    {
+                        promoted_vars.push((key.clone(), format!("{lit:?}")));
+                    } else if mw_local_consts.contains(trimmed) {
+                        let aliased = trimmed.replace("__PYRIS_MW_", &mw_prefix);
+                        promoted_vars.push((key.clone(), aliased));
+                    } else {
+                        let var_name = format!("__pyris_var_{var_idx}");
+                        promoted_vars.push((key.clone(), var_name));
+                        var_idx += 1;
+                    }
+                }
+                CustomMwStep::Stmt(s) => {
+                    *s = resolve_mw_var_placeholders(s, &promoted_vars, &[]);
+                }
+            }
+        }
+        for cps in &mut mw.custom_post_steps {
+            cps.resolve_placeholders(&promoted_vars, &[]);
+        }
+    }
+    if request_id_count > 1
+        || static_mws.iter().map(|m| m.loggers.len()).sum::<usize>() > 1
+        || static_mws.iter().map(|m| m.timings.len()).sum::<usize>() > 1
+        || static_mws.iter().map(|m| m.etags.len()).sum::<usize>() > 1
+        || static_mws.iter().map(|m| m.compresses.len()).sum::<usize>() > 1
+        || static_mws.iter().map(|m| m.pretty_jsons.len()).sum::<usize>() > 1
+        || static_mws.iter().map(|m| m.language_detectors.len()).sum::<usize>() > 1
+    {
+        return None;
+    }
+    let mw_is_async = |m: &StaticHeaderMw| {
+        m.custom_steps_is_async
+            || m.cors.as_ref().is_some_and(|c| c.origin.is_async())
+            || m.csrf_guards.iter().any(|cg| cg.is_async())
+            || !m.body_limits.is_empty()
+            || !m.jwt_auths.is_empty()
+    };
+    let lg_pos = static_mws.iter().position(|m| !m.loggers.is_empty());
+    let tm_pos = static_mws.iter().position(|m| !m.timings.is_empty());
+    let et_pos = static_mws.iter().position(|m| !m.etags.is_empty());
+    let cp_pos = static_mws.iter().position(|m| !m.compresses.is_empty());
+    let pj_pos = static_mws.iter().position(|m| !m.pretty_jsons.is_empty());
+    for pos in [lg_pos, tm_pos, et_pos, cp_pos, pj_pos].into_iter().flatten() {
+        if static_mws[..pos].iter().any(mw_is_async) {
+            return None;
+        }
+    }
+    let post_positions: Vec<usize> = [lg_pos, tm_pos, et_pos, cp_pos, pj_pos]
+        .into_iter()
+        .flatten()
+        .collect();
+    if post_positions.len() >= 2 {
+        let lo = *post_positions.iter().min().unwrap();
+        let hi = *post_positions.iter().max().unwrap();
+        if static_mws[lo + 1..hi].iter().any(|m| {
+            m.cors.is_some()
+                || !m.bearer_tokens.is_empty()
+                || !m.basic_auths.is_empty()
+                || !m.csrf_guards.is_empty()
+                || !m.ip_restrictions.is_empty()
+                || !m.some_guards.is_empty()
+                || !m.custom_steps.is_empty()
+                || !m.body_limits.is_empty()
+                || !m.jwt_auths.is_empty()
+        }) {
+            return None;
+        }
+    }
+
+    let mut nf_res = base_nf_res.clone();
+    if static_mws.iter().any(|m| !m.pre_dyn.is_empty()) {
+        let mut combined_pre_dyn: Vec<(String, String, bool)> = Vec::new();
+        for (mw_i, mw) in static_mws.iter().enumerate() {
+            for (k, v_expr) in &mw.pre_dyn {
+                if k != "set-cookie" {
+                    let overridden = static_mws[mw_i + 1..].iter().any(|later| {
+                        later.pre.iter().any(|(pk, _)| pk.eq_ignore_ascii_case(k))
+                            || later.pre_dyn.iter().any(|(dk, _)| dk == k)
+                    }) || static_mws.iter().any(|any_mw| {
+                        any_mw.post.iter().any(|(pk, _)| pk.eq_ignore_ascii_case(k))
+                            || any_mw.post_delete.iter().any(|dk| dk.eq_ignore_ascii_case(k))
+                    });
+                    if overridden {
+                        continue;
+                    }
+                }
+                combined_pre_dyn.push((k.clone(), v_expr.clone(), k == "set-cookie"));
+            }
+        }
+        if !combined_pre_dyn.is_empty() {
+            combined_pre_dyn.append(&mut nf_res.dyn_headers);
+            nf_res.dyn_headers = combined_pre_dyn;
+        }
+    }
+    if static_mws.iter().any(|m| {
+        !m.jwt_auths.is_empty()
+            || !m.body_limits.is_empty()
+            || m.custom_steps_is_async
+            || m.custom_post_is_async
+            || m.cors.as_ref().is_some_and(|c| c.origin.is_async())
+            || m.csrf_guards.iter().any(|cg| cg.is_async())
+    }) {
+        nf_res.is_async = true;
+    }
+    Some(nf_res)
+}
+
+pub(super) fn can_emit_unified_404_middlewares(
+    app: &AppIR,
+    handler_code_map: &HashMap<String, String>,
+    official_mw: &OfficialMwBindings,
+    jsx_ctx: &JsxContext,
+) -> bool {
+    let mut scratch = String::new();
+    let mut dummy_pool = FusedHeaderPool::default();
+    let inlined_oe = can_inline_on_error(app, jsx_ctx);
+    let inlined_oe_for_throw = inlined_oe.as_ref().filter(|oe| oe.steps.is_empty());
+    emit_unified_404_middlewares(
+        &mut scratch,
+        app,
+        handler_code_map,
+        official_mw,
+        jsx_ctx,
+        &mut dummy_pool,
+        "return __pyris_err(err);",
+        inlined_oe_for_throw,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_unified_404_middlewares(
+    out: &mut String,
+    app: &AppIR,
+    handler_code_map: &HashMap<String, String>,
+    official_mw: &OfficialMwBindings,
+    jsx_ctx: &JsxContext,
+    header_pool: &mut FusedHeaderPool,
+    async_catch: &str,
+    inlined_on_error: Option<&InlineResponse>,
+) -> bool {
+    if !app.dynamic_stmts.is_empty() || app.middlewares.is_empty() {
+        return false;
+    }
+    let base_nf_res = if app.not_found.is_some() {
+        let Some(nf) = can_inline_not_found_body(app, jsx_ctx) else {
+            return false;
+        };
+        nf
+    } else {
+        InlineResponse {
+            kind: InlineKind::Text,
+            body_expr: "\"404 Not Found\"".to_string(),
+            status: 404,
+            status_expr: None,
+            extra_headers: Vec::new(),
+            dyn_headers: Vec::new(),
+            preamble: Vec::new(),
+            steps: Vec::new(),
+            has_user_call: false,
+            is_async: false,
+        }
+    };
+
+    let mut sorted_mws: Vec<_> = app.middlewares.iter().collect();
+    sorted_mws.sort_by_key(|m| m.order);
+
+    let mut parsed_entries: Vec<(&str, StaticHeaderMw)> = Vec::new();
+    let mut scopes: Vec<&str> = Vec::new();
+    for mw in &sorted_mws {
+        if !mw.except_paths.is_empty()
+            || mw.handlers.is_empty()
+            || !is_simple_static_mw_path(&mw.path.raw)
+        {
+            return false;
+        }
+        if mw.path.raw != "*" && mw.path.raw != "/*" {
+            scopes.push(mw.path.raw.as_str());
+        }
+        for h in &mw.handlers {
+            let Some(mc) = handler_code_map.get(&h.id) else {
+                return false;
+            };
+            if let Some(m) = extract_static_header_middleware(mc, official_mw) {
+                if !m.z_validators.is_empty()
+                    || !m.hono_validators.is_empty()
+                    || !m.caches.is_empty()
+                    || !m.mounts.is_empty()
+                    || !m.trailing_slashes.is_empty()
+                    || m.has_method_not_allowed
+                    || !m.method_overrides.is_empty()
+                    || (!m.etags.is_empty() && app.not_found.is_some())
+                    || (!m.pretty_jsons.is_empty() && app.not_found.is_some())
+                    || (!m.language_detectors.is_empty() && app.not_found.is_some())
+                {
+                    return false;
+                }
+                parsed_entries.push((mw.path.raw.as_str(), m));
+            } else if jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some() {
+                // Renderer-only middleware is a no-op on 404
+            } else {
+                return false;
+            }
+        }
+    }
+
+    scopes.sort_by(|a, b| {
+        let a_base = a.strip_suffix("/*").unwrap_or(a);
+        let b_base = b.strip_suffix("/*").unwrap_or(b);
+        b_base
+            .len()
+            .cmp(&a_base.len())
+            .then_with(|| a.ends_with("/*").cmp(&b.ends_with("/*")))
+            .then_with(|| a.cmp(b))
+    });
+    scopes.dedup();
+
+    let mut staged_out = String::new();
+    let mut staged_pool = FusedHeaderPool {
+        entries: header_pool.entries.clone(),
+    };
+
+    for sc in &scopes {
+        let mut chain_mws: Vec<StaticHeaderMw> = parsed_entries
+            .iter()
+            .filter(|(p, _)| mw_path_covers(p, sc))
+            .map(|(_, m)| m.clone())
+            .collect();
+        let Some(nf_res) = prepare_mws_for_404(&mut chain_mws, &base_nf_res) else {
+            return false;
+        };
+        let mut branch_buf = String::new();
+        if !emit_inlined_response_with_mws(
+            &mut branch_buf,
+            "",
+            &nf_res,
+            &chain_mws,
+            &[],
+            false,
+            None,
+            &mut staged_pool,
+            async_catch,
+            inlined_on_error,
+        ) {
+            return false;
+        }
+        let trimmed = branch_buf.trim();
+        let cond = if let Some(prefix) = sc.strip_suffix("/*") {
+            let prefix_slash = format!("{prefix}/");
+            format!("pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})")
+        } else {
+            format!("pathname === {sc:?}")
+        };
+        if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+            || (trimmed.starts_with("return ") && trimmed.matches(';').count() == 1)
+        {
+            staged_out.push_str(&format!("    if ({cond}) {trimmed}\n"));
+        } else {
+            staged_out.push_str(&format!("    if ({cond}) {{ {trimmed} }}\n"));
+        }
+    }
+
+    let mut global_mws: Vec<StaticHeaderMw> = parsed_entries
+        .iter()
+        .filter(|(p, _)| *p == "*" || *p == "/*")
+        .map(|(_, m)| m.clone())
+        .collect();
+    let Some(global_nf_res) = prepare_mws_for_404(&mut global_mws, &base_nf_res) else {
+        return false;
+    };
+    if !emit_inlined_response_with_mws(
+        &mut staged_out,
+        "    ",
+        &global_nf_res,
+        &global_mws,
+        &[],
+        false,
+        None,
+        &mut staged_pool,
+        async_catch,
+        inlined_on_error,
+    ) {
+        return false;
+    }
+
+    *header_pool = staged_pool;
+    out.push_str(&staged_out);
+    true
 }

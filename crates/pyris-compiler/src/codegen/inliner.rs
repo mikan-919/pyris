@@ -26,6 +26,7 @@ struct InlineCtx<'a> {
     matched_routes: &'a [(String, String, String)],
     allow_mw_var_placeholders: bool,
     inlined_not_found: Option<&'a InlineResponse>,
+    post_res_var: Option<&'a str>,
 }
 
 const MW_VAR_PLACEHOLDER_PREFIX: &str = "__PYRIS_MW_GET_";
@@ -387,6 +388,382 @@ pub(super) fn rewrite_safe_ctx_expr<'a>(
         matched_routes: &[],
         allow_mw_var_placeholders: true,
         inlined_not_found: None,
+        post_res_var: None,
+    };
+    let mut reps = Vec::new();
+    let mut has_user_call = false;
+    if !collect_ctx_replacements(expr, ctx, &mut reps, &mut has_user_call) {
+        return None;
+    }
+    let used_await = allow_await && expr_has_await(expr);
+    let rewritten = simplify_header_coalesce(&inline_fast_decode_calls(&apply_span_replacements(
+        wrapped,
+        expr.span(),
+        reps,
+    )?));
+    Some((rewritten, has_user_call, used_await))
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct MwCallbackExpr {
+    pub(super) expr_js: String,
+    pub(super) is_async: bool,
+    pub(super) has_user_call: bool,
+}
+
+fn is_provably_sync_callback_expr(
+    expr: &oxc_ast::ast::Expression<'_>,
+    c_name: &str,
+    official_mw: Option<&OfficialMwBindings>,
+) -> bool {
+    use oxc_ast::ast::{ArrayExpressionElement, Expression, ObjectPropertyKind};
+    match expr {
+        Expression::StringLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::RegExpLiteral(_)
+        | Expression::Identifier(_) => true,
+        Expression::ParenthesizedExpression(p) => {
+            is_provably_sync_callback_expr(&p.expression, c_name, official_mw)
+        }
+        Expression::UnaryExpression(u) => {
+            is_provably_sync_callback_expr(&u.argument, c_name, official_mw)
+        }
+        Expression::BinaryExpression(b) => {
+            is_provably_sync_callback_expr(&b.left, c_name, official_mw)
+                && is_provably_sync_callback_expr(&b.right, c_name, official_mw)
+        }
+        Expression::LogicalExpression(l) => {
+            is_provably_sync_callback_expr(&l.left, c_name, official_mw)
+                && is_provably_sync_callback_expr(&l.right, c_name, official_mw)
+        }
+        Expression::ConditionalExpression(c) => {
+            is_provably_sync_callback_expr(&c.test, c_name, official_mw)
+                && is_provably_sync_callback_expr(&c.consequent, c_name, official_mw)
+                && is_provably_sync_callback_expr(&c.alternate, c_name, official_mw)
+        }
+        Expression::TemplateLiteral(t) => t
+            .expressions
+            .iter()
+            .all(|e| is_provably_sync_callback_expr(e, c_name, official_mw)),
+        Expression::ArrayExpression(a) => a.elements.iter().all(|el| match el {
+            ArrayExpressionElement::SpreadElement(sp) => {
+                is_provably_sync_callback_expr(&sp.argument, c_name, official_mw)
+            }
+            ArrayExpressionElement::Elision(_) => true,
+            other => other
+                .as_expression()
+                .is_some_and(|e| is_provably_sync_callback_expr(e, c_name, official_mw)),
+        }),
+        Expression::ObjectExpression(o) => o.properties.iter().all(|p| match p {
+            ObjectPropertyKind::ObjectProperty(prop) => {
+                is_provably_sync_callback_expr(&prop.value, c_name, official_mw)
+            }
+            ObjectPropertyKind::SpreadProperty(sp) => {
+                is_provably_sync_callback_expr(&sp.argument, c_name, official_mw)
+            }
+            ObjectPropertyKind::MethodProperty(_) => false,
+        }),
+        Expression::StaticMemberExpression(m) => {
+            is_provably_sync_callback_expr(&m.object, c_name, official_mw)
+        }
+        Expression::ComputedMemberExpression(m) => {
+            is_provably_sync_callback_expr(&m.object, c_name, official_mw)
+                && is_provably_sync_callback_expr(&m.expression, c_name, official_mw)
+        }
+        Expression::CallExpression(call) => {
+            if !call.arguments.iter().all(|a| {
+                a.as_expression()
+                    .is_some_and(|e| is_provably_sync_callback_expr(e, c_name, official_mw))
+            }) {
+                return false;
+            }
+            match &call.callee {
+                Expression::Identifier(id) => {
+                    let n = id.name.as_str();
+                    matches!(
+                        n,
+                        "String"
+                            | "Number"
+                            | "Boolean"
+                            | "parseInt"
+                            | "parseFloat"
+                            | "encodeURIComponent"
+                            | "decodeURIComponent"
+                    ) || official_mw.is_some_and(|m| {
+                        m.cookie_get.contains(n)
+                            || m.adapter_env_fn.contains(n)
+                            || m.adapter_runtime_key_fn.contains(n)
+                            || m.route_path_fn.contains(n)
+                            || m.base_route_path_fn.contains(n)
+                            || m.base_path_fn.contains(n)
+                            || m.matched_routes_fn.contains(n)
+                    })
+                }
+                Expression::StaticMemberExpression(mem) => {
+                    let prop = mem.property.name.as_str();
+                    if matches!(&mem.object, Expression::Identifier(id) if !c_name.is_empty() && id.name.as_str() == c_name)
+                    {
+                        return matches!(prop, "get" | "param");
+                    }
+                    if let Expression::StaticMemberExpression(inner) = &mem.object {
+                        if inner.property.name.as_str() == "req"
+                            && matches!(&inner.object, Expression::Identifier(id) if !c_name.is_empty() && id.name.as_str() == c_name)
+                        {
+                            return matches!(prop, "header" | "query" | "queries" | "param");
+                        }
+                    }
+                    is_provably_sync_callback_expr(&mem.object, c_name, official_mw)
+                        && matches!(
+                            prop,
+                            "endsWith"
+                                | "startsWith"
+                                | "includes"
+                                | "trim"
+                                | "trimStart"
+                                | "trimEnd"
+                                | "toLowerCase"
+                                | "toUpperCase"
+                                | "slice"
+                                | "substring"
+                                | "split"
+                                | "replace"
+                                | "replaceAll"
+                                | "match"
+                                | "test"
+                                | "has"
+                                | "indexOf"
+                                | "lastIndexOf"
+                                | "charAt"
+                                | "charCodeAt"
+                                | "isArray"
+                                | "isFinite"
+                                | "isInteger"
+                                | "isNaN"
+                        )
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn stmt_has_await_or_unproven_return(
+    stmt: &oxc_ast::ast::Statement<'_>,
+    c_name: &str,
+    official_mw: Option<&OfficialMwBindings>,
+) -> bool {
+    use oxc_ast::ast::Statement;
+    match stmt {
+        Statement::VariableDeclaration(vd) => vd
+            .declarations
+            .iter()
+            .any(|d| d.init.as_ref().is_some_and(expr_has_await)),
+        Statement::ExpressionStatement(es) => expr_has_await(&es.expression),
+        Statement::ReturnStatement(rs) => rs.argument.as_ref().is_some_and(|e| {
+            expr_has_await(e) || !is_provably_sync_callback_expr(e, c_name, official_mw)
+        }),
+        Statement::ThrowStatement(ts) => expr_has_await(&ts.argument),
+        Statement::BlockStatement(b) => b
+            .body
+            .iter()
+            .any(|s| stmt_has_await_or_unproven_return(s, c_name, official_mw)),
+        Statement::IfStatement(ifs) => {
+            expr_has_await(&ifs.test)
+                || stmt_has_await_or_unproven_return(&ifs.consequent, c_name, official_mw)
+                || ifs
+                    .alternate
+                    .as_ref()
+                    .is_some_and(|a| stmt_has_await_or_unproven_return(a, c_name, official_mw))
+        }
+        _ => true,
+    }
+}
+
+/// Rewrite an official middleware option callback (`cors.origin`, `csrf.origin`,
+/// `csrf.secFetchSite`, `bearerAuth.verifyToken`, `basicAuth.verifyUser`) into a Zero-Context
+/// expression parameterized by `val_placeholders` (up to `val_placeholders.len()` value params,
+/// followed by optional `c` Context parameter).
+pub(super) fn rewrite_mw_callback_fn<'a>(
+    fn_expr: &'a oxc_ast::ast::Expression<'a>,
+    val_placeholders: &[&str],
+    official_mw: Option<&OfficialMwBindings>,
+    wrapped: &str,
+) -> Option<MwCallbackExpr> {
+    use oxc_ast::ast::{ArrowFunctionBody, BindingPattern, Expression};
+    let expr = fn_expr.without_parentheses();
+    let (is_async_fn, params, arrow_expr_opt, func_body_opt) = match expr {
+        Expression::ArrowFunctionExpression(arrow) => {
+            if let Some(e) = arrow.body.as_expression() {
+                (arrow.r#async, &arrow.params, Some(e), None)
+            } else if let ArrowFunctionBody::FunctionBody(body) = &arrow.body {
+                (arrow.r#async, &arrow.params, None, Some(body.as_ref()))
+            } else {
+                return None;
+            }
+        }
+        Expression::FunctionExpression(func) if !func.generator => {
+            let body = func.body.as_ref()?;
+            (func.r#async, &func.params, None, Some(body.as_ref()))
+        }
+        _ => return None,
+    };
+
+    if params.rest.is_some() || params.items.len() > val_placeholders.len() + 1 {
+        return None;
+    }
+    let c_name = if let Some(ctx_param) = params.items.get(val_placeholders.len()) {
+        let BindingPattern::BindingIdentifier(id) = &ctx_param.pattern else {
+            return None;
+        };
+        id.name.as_str()
+    } else {
+        ""
+    };
+    let val_param_count = params.items.len().min(val_placeholders.len());
+    for item in &params.items[..val_param_count] {
+        if !c_name.is_empty() && !is_safe_binding_pattern(&item.pattern, c_name) {
+            return None;
+        }
+    }
+
+    if let Some(body_expr) = arrow_expr_opt {
+        let mut local_renames: Vec<(String, String)> = Vec::with_capacity(val_param_count);
+        let mut all_ident_params = true;
+        for (i, item) in params.items[..val_param_count].iter().enumerate() {
+            if let BindingPattern::BindingIdentifier(id) = &item.pattern {
+                local_renames.push((id.name.as_str().to_string(), val_placeholders[i].to_string()));
+            } else {
+                all_ident_params = false;
+                break;
+            }
+        }
+        if all_ident_params {
+            let (rewritten, has_user_call, used_await) = rewrite_safe_ctx_expr(
+                body_expr,
+                c_name,
+                &local_renames,
+                is_async_fn,
+                official_mw,
+                wrapped,
+            )?;
+            let needs_await = is_async_fn
+                || used_await
+                || !is_provably_sync_callback_expr(body_expr, c_name, official_mw);
+            let expr_js = if needs_await && !rewritten.trim_start().starts_with("await ") {
+                format!("(await ({rewritten}))")
+            } else {
+                format!("({rewritten})")
+            };
+            return Some(MwCallbackExpr {
+                expr_js,
+                is_async: needs_await,
+                has_user_call: has_user_call || needs_await,
+            });
+        }
+    }
+
+    let body = func_body_opt?;
+    let ctx = InlineCtx {
+        c_name,
+        params: &[],
+        allow_await: is_async_fn,
+        valid_targets: &[],
+        promoted_vars: &[],
+        known_string_vars: &[],
+        local_renames: &[],
+        official_mw,
+        route_path: None,
+        matched_routes: &[],
+        allow_mw_var_placeholders: true,
+        inlined_not_found: None,
+        post_res_var: None,
+    };
+    let mut reps = Vec::new();
+    let mut has_user_call = false;
+    for item in &params.items[..val_param_count] {
+        if let BindingPattern::AssignmentPattern(ap) = &item.pattern {
+            if !collect_ctx_replacements(&ap.right, ctx, &mut reps, &mut has_user_call) {
+                return None;
+            }
+        }
+    }
+    for s in &body.statements {
+        if !collect_stmt_ctx_replacements(s, ctx, &mut reps, &mut has_user_call, true) {
+            return None;
+        }
+    }
+    let mut param_strs = Vec::with_capacity(val_param_count);
+    for item in &params.items[..val_param_count] {
+        let p_reps: Vec<_> = reps
+            .iter()
+            .filter(|(s, e, _)| {
+                *s >= item.span.start as usize && *e <= item.span.end as usize
+            })
+            .cloned()
+            .collect();
+        param_strs.push(inline_fast_decode_calls(&apply_span_replacements(
+            wrapped,
+            item.span,
+            p_reps,
+        )?));
+    }
+    let body_reps: Vec<_> = reps
+        .into_iter()
+        .filter(|(s, e, _)| *s >= body.span.start as usize && *e <= body.span.end as usize)
+        .collect();
+    let body_js = simplify_header_coalesce(&inline_fast_decode_calls(&apply_span_replacements(
+        wrapped,
+        body.span,
+        body_reps,
+    )?));
+    let needs_await = is_async_fn
+        || body
+            .statements
+            .iter()
+            .any(|s| stmt_has_await_or_unproven_return(s, c_name, official_mw));
+    let call_args = val_placeholders[..val_param_count].join(", ");
+    let params_sig = param_strs.join(", ");
+    let expr_js = if needs_await {
+        format!("(await (async ({params_sig}) => {body_js})({call_args}))")
+    } else {
+        format!("((({params_sig}) => {body_js})({call_args}))")
+    };
+    Some(MwCallbackExpr {
+        expr_js,
+        is_async: needs_await,
+        has_user_call: true,
+    })
+}
+
+/// Rewrite a safe expression appearing AFTER `await next()` in a custom middleware,
+/// additionally rewriting `c.res.{status,statusText,ok,redirected,type,url}` and
+/// `c.res.headers.{get,has}(...)` against `__PYRIS_POST_RES__`.
+pub(super) fn rewrite_safe_post_ctx_expr<'a>(
+    expr: &'a oxc_ast::ast::Expression<'a>,
+    c_name: &str,
+    local_renames: &[(String, String)],
+    allow_await: bool,
+    official_mw: Option<&OfficialMwBindings>,
+    wrapped: &str,
+) -> Option<(String, bool, bool)> {
+    let ctx = InlineCtx {
+        c_name,
+        params: &[],
+        allow_await,
+        valid_targets: &[],
+        promoted_vars: &[],
+        known_string_vars: &[],
+        local_renames,
+        official_mw,
+        route_path: None,
+        matched_routes: &[],
+        allow_mw_var_placeholders: true,
+        inlined_not_found: None,
+        post_res_var: Some("__PYRIS_POST_RES__"),
     };
     let mut reps = Vec::new();
     let mut has_user_call = false;
@@ -531,6 +908,7 @@ pub(super) fn parse_mw_guard_response<'a>(
         matched_routes: &[],
         allow_mw_var_placeholders: true,
         inlined_not_found: None,
+        post_res_var: None,
     };
     let empty_jsx = JsxContext::default();
     let mut has_user_call = false;
@@ -2084,6 +2462,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                 matched_routes,
                 allow_mw_var_placeholders: false,
                 inlined_not_found,
+                post_res_var: None,
             }
         };
     }
@@ -2693,6 +3072,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 matched_routes,
                                 allow_mw_var_placeholders: false,
                                 inlined_not_found,
+                                post_res_var: None,
                             };
                             lift_conditional_ctx_if(
                                 if_stmt,
@@ -3218,6 +3598,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 matched_routes,
                                 allow_mw_var_placeholders: false,
                                 inlined_not_found,
+                                post_res_var: None,
                             };
                             lift_branch_prefix_stmts(
                                 alt_prefix,
@@ -3451,6 +3832,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                     matched_routes,
                     allow_mw_var_placeholders: false,
                     inlined_not_found,
+                    post_res_var: None,
                 };
                 lift_branch_prefix_stmts(
                     def_prefix,
@@ -5065,6 +5447,25 @@ fn collect_ctx_replacements(
                         }
                         return false;
                     }
+                    // v1.1.0: Post-`await next()` read-only `c.res.{status,statusText,ok,redirected,type,url}`
+                    if obj.name.as_str() == c_name && inner.property.name.as_str() == "res" {
+                        if let Some(res_var) = ctx.post_res_var {
+                            let prop = mem.property.name.as_str();
+                            if matches!(
+                                prop,
+                                "status" | "statusText" | "ok" | "redirected" | "type" | "url"
+                            ) {
+                                let sp = mem.span();
+                                out.push((
+                                    sp.start as usize,
+                                    sp.end as usize,
+                                    format!("{res_var}.{prop}"),
+                                ));
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
                 }
             }
             if let Expression::Identifier(obj) = &mem.object {
@@ -5127,6 +5528,38 @@ fn collect_ctx_replacements(
                                 ")".to_string(),
                             ));
                             return true;
+                        }
+                    }
+                }
+                // v1.1.0: Post-`await next()` `c.res.headers.get(...)` / `c.res.headers.has(...)`
+                if let Some(res_var) = ctx.post_res_var {
+                    if matches!(mem.property.name.as_str(), "get" | "has")
+                        && call.arguments.len() == 1
+                    {
+                        if let Expression::StaticMemberExpression(hdrs) = &mem.object {
+                            if hdrs.property.name.as_str() == "headers" {
+                                if let Expression::StaticMemberExpression(res_m) = &hdrs.object {
+                                    if res_m.property.name.as_str() == "res"
+                                        && matches!(&res_m.object, Expression::Identifier(id) if id.name.as_str() == c_name)
+                                    {
+                                        if let Some(arg_expr) = call.arguments[0].as_expression() {
+                                            let callee_sp = mem.span();
+                                            out.push((
+                                                callee_sp.start as usize,
+                                                callee_sp.end as usize,
+                                                format!("{res_var}.headers.{}", mem.property.name),
+                                            ));
+                                            return collect_ctx_replacements(
+                                                arg_expr,
+                                                ctx,
+                                                out,
+                                                has_user_call,
+                                            );
+                                        }
+                                        return false;
+                                    }
+                                }
+                            }
                         }
                     }
                 }

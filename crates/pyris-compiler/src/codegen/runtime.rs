@@ -160,6 +160,49 @@ function __pyris_hchild(v) {
             "\nfunction __pyris_no_ectx() { throw new Error(\"This context has no ExecutionContext\"); }\n",
         );
     }
+    if f.needs_basic_creds_helper {
+        out.push_str(r#"
+const __PYRIS_BASIC_CREDS_RE = /^ *(?:[Bb][Aa][Ss][Ii][Cc]) +([A-Za-z0-9._~+/-]+=*) *$/;
+const __PYRIS_BASIC_TD = new TextDecoder();
+function __pyris_basic_creds(req) {
+  const h = req.headers.get("authorization");
+  if (!h) return null;
+  const m = __PYRIS_BASIC_CREDS_RE.exec(h);
+  if (!m) return null;
+  let dec;
+  try {
+    const bin = atob(m[1]);
+    const u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    dec = __PYRIS_BASIC_TD.decode(u8);
+  } catch { return null; }
+  const idx = dec.indexOf(":");
+  if (idx === -1 || dec.indexOf("\n") !== -1 || dec.indexOf("\r") !== -1) {
+    const up = /^([^:]*):(.*)$/.exec(dec);
+    return up ? [up[1], up[2]] : null;
+  }
+  return [dec.slice(0, idx), dec.slice(idx + 1)];
+}
+"#);
+    }
+    if f.needs_res_hdr_helper {
+        out.push_str(r#"
+function __pyris_res_hdr(res, k, v, append) {
+  try {
+    if (v === void 0) res.headers.delete(k);
+    else if (append) res.headers.append(k, v);
+    else res.headers.set(k, v);
+    return res;
+  } catch {
+    const h = new Headers(res.headers);
+    if (v === void 0) h.delete(k);
+    else if (append) h.append(k, v);
+    else h.set(k, v);
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
+  }
+}
+"#);
+    }
     if f.needs_hattr {
         out.push_str(r#"
 function __pyris_hattr(k, v) {

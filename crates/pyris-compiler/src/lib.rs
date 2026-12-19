@@ -1447,14 +1447,37 @@ export default app;
 "#;
         let out = compile_source(src, "app.ts", &CompileOptions::default()).unwrap();
         assert!(
-            out.code.contains("if (method === \"OPTIONS\") {\n      if (pathname === \"/api\" || pathname.startsWith(\"/api/\")) return new Response(null,"),
-            "expected dedicated OPTIONS fast path for /api/*:\n{}",
+            out.report.context_eliminated,
+            "expected unified 404 fusion to eliminate __PyrisContext completely:\n{}",
             out.code
         );
         assert!(
-            !out.code.contains("if (pathname === \"/blocked\" || pathname.startsWith(\"/blocked/\")) return new Response(null,"),
-            "must NOT fast-path /blocked/* when an overlapping guard middleware precedes cors():\n{}",
+            out.code.contains("if (pathname === \"/api\" || pathname.startsWith(\"/api/\")) { if (method === \"OPTIONS\") return new Response(null,"),
+            "expected fused OPTIONS branch for /api/*:\n{}",
             out.code
+        );
+        assert!(
+            out.code.contains("if (pathname === \"/blocked\" || pathname.startsWith(\"/blocked/\")) { if (!request.headers.get(\"x-ok\")) return new Response(\"blocked\","),
+            "must run /blocked/* guard middleware before cors() preflight:\n{}",
+            out.code
+        );
+
+        // Also verify dedicated OPTIONS fast path when a genuinely unfusable external middleware exists
+        let src_with_ext = src.replace(
+            "const app = new Hono();",
+            "declare const externalLegacyMw: any;\nconst app = new Hono();\napp.use(\"/legacy/*\", externalLegacyMw);",
+        );
+        let out_ext =
+            compile_source(&src_with_ext, "app_ext.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out_ext.code.contains("if (method === \"OPTIONS\") {\n      if (pathname === \"/api\" || pathname.startsWith(\"/api/\")) return new Response(null,"),
+            "expected dedicated OPTIONS fast path for /api/* with unfused external mw:\n{}",
+            out_ext.code
+        );
+        assert!(
+            !out_ext.code.contains("if (pathname === \"/blocked\" || pathname.startsWith(\"/blocked/\")) return new Response(null,"),
+            "must NOT fast-path /blocked/* when an overlapping guard middleware precedes cors():\n{}",
+            out_ext.code
         );
     }
 
@@ -6368,5 +6391,113 @@ export default app;
                 && dep_names.iter().any(|n| n == "constants.ts"),
             "expected transitive passthrough TS files in dependencies, got: {dep_names:?}"
         );
+    }
+
+    #[test]
+    fn round116_v1_1_callback_official_mws_and_custom_post_next_zero_context() {
+        let src = r#"
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+import { csrf } from "hono/csrf";
+import { bearerAuth } from "hono/bearer-auth";
+import { basicAuth } from "hono/basic-auth";
+
+async function checkApiToken(tok: string) {
+  return tok === "tok-live";
+}
+
+const auditEvents: string[] = [];
+
+const app = new Hono();
+
+app.use(
+  "*",
+  cors({
+    origin: (origin, c) =>
+      origin.endsWith(".example.com") ? origin : (c.req.header("x-default-origin") ?? null),
+    credentials: true,
+  })
+);
+
+app.use("*", async (c, next) => {
+  const t0 = performance.now();
+  const traceId = c.req.header("x-trace-id") ?? "anon";
+  c.set("traceId", traceId);
+  await next();
+  const elapsed = Math.max(0, Math.round(performance.now() - t0));
+  c.header("X-Response-Time", `${elapsed}ms`);
+  c.header("X-Trace-Status", `${traceId}:${c.res.status}`);
+  if (!c.res.ok) {
+    c.header("X-Audit-Warn", "non-2xx", { append: true });
+  }
+  auditEvents.push(`${c.req.method}:${c.req.path}:${c.res.status}`);
+});
+
+app.use(
+  "/api/*",
+  bearerAuth({
+    verifyToken: async (token, c) => {
+      const ok = await checkApiToken(token);
+      return ok && c.req.header("x-client") !== "banned";
+    },
+  })
+);
+
+app.use(
+  "/admin/*",
+  basicAuth({
+    realm: "Admin Area",
+    verifyUser: (username, password, c) => {
+      if (username !== "root" || password !== (c.req.header("x-admin-pw") ?? "s3cr3t")) {
+        return false;
+      }
+      c.set("adminUser", username);
+      return true;
+    },
+  })
+);
+
+app.use(
+  "/form/*",
+  csrf({
+    origin: (origin) => origin === "https://portal.example.com",
+    secFetchSite: (sfs) => sfs === "same-origin",
+  })
+);
+
+app.get("/api/profile", (c) => c.json({ ok: true, trace: c.get("traceId") }));
+app.get("/admin/dashboard", (c) => c.json({ admin: c.get("adminUser"), trace: c.get("traceId") }));
+app.post("/form/submit", (c) => c.json({ submitted: true }));
+
+export default app;
+"#;
+        let out = compile_source(src, "v1_1.ts", &CompileOptions::default()).unwrap();
+        assert_eq!(
+            out.report.context_fallback_routes, 0,
+            "expected 0 fallback routes:\n{:#?}\n{}",
+            out.report, out.code
+        );
+        assert_eq!(
+            out.report.fused_middlewares, out.report.total_middlewares,
+            "expected 100% fused middlewares:\n{:#?}",
+            out.report
+        );
+        assert!(
+            out.report.context_eliminated && !out.code.contains("class __PyrisContext"),
+            "expected __PyrisContext to be 100% eliminated:\n{}",
+            out.code
+        );
+        for pruned_mod in [
+            "hono/cors",
+            "hono/csrf",
+            "hono/bearer-auth",
+            "hono/basic-auth",
+        ] {
+            assert!(
+                !out.code.contains(pruned_mod),
+                "expected `{pruned_mod}` import to be pruned:\n{}",
+                out.code
+            );
+        }
     }
 }

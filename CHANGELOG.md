@@ -2,6 +2,17 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.0] - 2026-12-20
+
+### Added
+- **Zero-Context AOT fusion for callback-configured official Hono middlewares**: Fuse `cors({ origin: (origin, c) => ... })`, `csrf({ origin: fn, secFetchSite: fn })`, `bearerAuth({ verifyToken: (token, c) => ... })` (including multi-token arrays and custom realm/prefix/headerName/messages), and `basicAuth({ verifyUser: (u, p, c) => ..., onAuthSuccess })` with sync-first header rejection before any `async` boundary, outer `requestId`/`cors` header preservation on 204/403/401 short-circuits, and automatic unused-import pruning.
+- **Zero-Context AOT fusion for custom `(c, next)` middlewares with post-`await next()` logic**: Fuse post-`next()` `const` bindings, dynamic `c.header(k, v, { append })` and `c.header(k, undefined)` header deletion, `c.res.{status,statusText,ok,redirected,type,url}`, `c.res.headers.{get,has}(...)`, `if`/`else` branches, sync/async audit statements, and `c.executionCtx.waitUntil(...)` with exact Hono v5 onion unwind semantics (`__pyris_pn` flags).
+- **Laminar Unified 404 & `OPTIONS` preflight fusion**: Fuse static-prefix official and custom middleware stacks across unmatched 404 and `OPTIONS` preflight branches sorted by laminar prefix specificity, eliminating `class __PyrisContext` completely across multi-middleware apps.
+- **`pyris client` Zod v4 & `hono/validator` input/output schema AOT inference**: Infer distinct TypeScript input and validated output types from `@hono/zod-validator` (Zod v4 AST: `z.object`, primitives, `literal`, `enum`, `array`, `record`, `tuple`, `union`/`discriminatedUnion`, `intersection`, `z.coerce.*`, `.default()`, `.optional()`, `.nullable()`, `.transform()`, `.pipe()`) and `hono/validator` (`json`, `query`, `param`, `header`, `form`), propagating `c.req.valid(...)` types into RPC response types in O(1) time without running `tsc`.
+
+### Improved
+- **Web-Standards `Bun.serve()` real HTTP throughput (`>1.0x` across all 5 scenarios)**: Add a zero-slice root-path fast path (`__pathStart === -1 || __pathStart + 1 === __url.length ? "/"`) and `pathname.length > 1` `%`-scan guard in `dispatch.rs`, achieving `1.05x`–`1.70x` throughput over Hono v5 across all 5 `Bun.serve()` HTTP scenarios (`GET /`, `GET /api/v1/health`, `GET /users/42`, `GET /posts/98765`, `GET /does-not-exist`).
+
 ## [1.0.6] - 2026-12-20
 
 ### Fixed

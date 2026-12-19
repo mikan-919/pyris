@@ -94,6 +94,8 @@ pub(super) struct RuntimeFeatures {
     pub(super) needs_language_helper: bool,
     pub(super) needs_ip4_helper: bool,
     pub(super) needs_no_ectx_helper: bool,
+    pub(super) needs_basic_creds_helper: bool,
+    pub(super) needs_res_hdr_helper: bool,
     pub(super) needs_dec_path: bool,
     pub(super) needs_compose: bool,
     pub(super) needs_compose2: bool,
@@ -177,6 +179,8 @@ impl RuntimeFeatures {
         needs_language_helper: false,
         needs_ip4_helper: false,
         needs_no_ectx_helper: false,
+        needs_basic_creds_helper: false,
+        needs_res_hdr_helper: false,
         needs_dec_path: false,
             needs_compose: true,
             needs_compose2: true,
@@ -232,6 +236,7 @@ pub(super) fn can_fuse_404_middlewares(
                             && !m.custom_steps_has_user_call
                             && !m.custom_steps_use_var_placeholders()
                             && !m.custom_steps.iter().any(|s| matches!(s, CustomMwStep::Guard { .. }))
+                            && m.custom_post_steps.is_empty()
                     }) || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
                 })
             })
@@ -316,12 +321,15 @@ pub(super) fn can_fuse_404_middlewares(
                         || m.has_method_not_allowed
                         || !m.method_overrides.is_empty()
                         || !m.custom_steps.is_empty()
+                        || !m.custom_post_steps.is_empty()
+                        || m.csrf_guards.iter().any(|cg| cg.is_async())
                     {
                         return false;
                     }
                 }
                 if !m.z_validators.is_empty()
                     || !m.hono_validators.is_empty()
+                    || !m.custom_post_steps.is_empty()
                     || m.custom_steps_use_var_placeholders()
                     || (!m.etags.is_empty() && app.not_found.is_some())
                     || (!m.pretty_jsons.is_empty() && app.not_found.is_some())
@@ -349,7 +357,10 @@ pub(super) fn can_fuse_404_middlewares(
                 }
                 if m.cors.is_some() {
                     total_cors += 1;
-                    if total_cors > 1 || !super::dispatch::is_simple_static_mw_path(&mw.path.raw) {
+                    if total_cors > 1
+                        || !super::dispatch::is_simple_static_mw_path(&mw.path.raw)
+                        || m.cors.as_ref().is_some_and(|c| c.origin.is_async())
+                    {
                         return false;
                     }
                     cors_paths.push(mw.path.raw.as_str());
@@ -364,6 +375,7 @@ pub(super) fn can_fuse_404_middlewares(
                     }
                 }
                 if m.custom_steps_is_async
+                    || m.csrf_guards.iter().any(|cg| cg.is_async())
                     || !m.body_limits.is_empty()
                     || !m.jwt_auths.is_empty()
                     || !m.mounts.is_empty()
@@ -375,7 +387,11 @@ pub(super) fn can_fuse_404_middlewares(
                         return false;
                     }
                     has_async_404 = true;
-                    if m.custom_steps_is_async || !m.jwt_auths.is_empty() || !m.mounts.is_empty() {
+                    if m.custom_steps_is_async
+                        || m.csrf_guards.iter().any(|cg| cg.is_async())
+                        || !m.jwt_auths.is_empty()
+                        || !m.mounts.is_empty()
+                    {
                         async_mw_indices.push((idx, mw.path.raw.as_str()));
                     }
                 }
@@ -456,7 +472,8 @@ pub(super) fn can_fuse_404_middlewares(
                         || !m.ip_restrictions.is_empty()
                         || !m.some_guards.is_empty()
                         || !m.method_overrides.is_empty()
-                        || !m.custom_steps.is_empty());
+                        || !m.custom_steps.is_empty()
+                        || !m.custom_post_steps.is_empty());
                 if !is_global && !is_scoped_only {
                     return false;
                 }
@@ -685,6 +702,7 @@ pub(super) fn find_disjoint_fusable_404_mws(
                                 && m.jwt_auths.is_empty()
                                 && m.request_ids.is_empty()
                                 && m.custom_steps.is_empty()
+                                && m.custom_post_steps.is_empty()
                         }) || jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some()
                     })
                 })
@@ -740,6 +758,8 @@ pub(super) fn find_disjoint_fusable_404_mws(
                 || !m.jwt_auths.is_empty()
                 || m.custom_steps_is_async
                 || m.custom_steps_has_user_call
+                || !m.custom_post_steps.is_empty()
+                || m.csrf_guards.iter().any(|cg| cg.has_callback())
             {
                 is_sync_hdr_or_guard = false;
                 is_pure_sync_guard_or_setvar = false;
@@ -988,7 +1008,13 @@ pub(super) fn analyze_runtime_features(
     }
 
     let official_mw = collect_official_mw_bindings(app);
-    let fuse_404_mw_raw = can_fuse_404_middlewares(app, handler_code_map, &official_mw, jsx_ctx);
+    let fuse_404_mw_raw = can_fuse_404_middlewares(app, handler_code_map, &official_mw, jsx_ctx)
+        || super::dispatch::can_emit_unified_404_middlewares(
+            app,
+            handler_code_map,
+            &official_mw,
+            jsx_ctx,
+        );
     let fuse_404_mw = if fuse_404_mw_raw {
         true
     } else {
@@ -1056,8 +1082,45 @@ pub(super) fn analyze_runtime_features(
                     .get(&h.id)
                     .and_then(|mc| extract_static_header_middleware(mc, &official_mw))
                 {
-                    if m.custom_steps_has_user_call && !m.custom_steps_is_async {
+                    if (m.custom_steps_has_user_call && !m.custom_steps_is_async)
+                        || (m.custom_post_has_user_call && !m.custom_post_is_async)
+                        || m.cors
+                            .as_ref()
+                            .is_some_and(|c| c.origin.has_user_call() && !c.origin.is_async())
+                        || m.csrf_guards
+                            .iter()
+                            .any(|cg| cg.has_user_call() && !cg.is_async())
+                    {
                         has_user_call = true;
+                    }
+                    let mut mw_404_expr = String::new();
+                    if let Some(super::middleware_fusion::CorsOrigin::Dynamic { expr_js, .. }) =
+                        m.cors.as_ref().map(|c| &c.origin)
+                    {
+                        mw_404_expr.push(' ');
+                        mw_404_expr.push_str(expr_js);
+                    }
+                    for cg in &m.csrf_guards {
+                        if let Some(cb) = &cg.origin_cb {
+                            mw_404_expr.push(' ');
+                            mw_404_expr.push_str(&cb.expr_js);
+                        }
+                        if let Some(cb) = &cg.sec_fetch_site_cb {
+                            mw_404_expr.push(' ');
+                            mw_404_expr.push_str(&cb.expr_js);
+                        }
+                    }
+                    for cps in &m.custom_post_steps {
+                        cps.push_all_exprs(&mut mw_404_expr);
+                    }
+                    if mw_404_expr.contains("__pyris_get_cookie(") {
+                        needs_cookie_helper = true;
+                    }
+                    if mw_404_expr.contains("__pyris_query(") {
+                        needs_query_helper = true;
+                    }
+                    if mw_404_expr.contains("__pyris_queries(") {
+                        needs_queries_helper = true;
                     }
                     for step in &m.custom_steps {
                         let s_ref = match step {
@@ -1134,8 +1197,33 @@ pub(super) fn analyze_runtime_features(
                     all_expr.push_str(dv);
                 }
                 for (mw_idx, mw) in static_mws.iter().enumerate() {
-                    if (mw.custom_steps_has_user_call || !mw.loggers.is_empty()) && !inlined.is_async {
+                    if (mw.custom_steps_has_user_call
+                        || mw.custom_post_has_user_call
+                        || !mw.loggers.is_empty()
+                        || mw.cors.as_ref().is_some_and(|c| c.origin.has_user_call())
+                        || mw.csrf_guards.iter().any(|cg| cg.has_user_call()))
+                        && !inlined.is_async
+                    {
                         has_user_call = true;
+                    }
+                    if let Some(super::middleware_fusion::CorsOrigin::Dynamic { expr_js, .. }) =
+                        mw.cors.as_ref().map(|c| &c.origin)
+                    {
+                        all_expr.push(' ');
+                        all_expr.push_str(expr_js);
+                    }
+                    for cg in &mw.csrf_guards {
+                        if let Some(cb) = &cg.origin_cb {
+                            all_expr.push(' ');
+                            all_expr.push_str(&cb.expr_js);
+                        }
+                        if let Some(cb) = &cg.sec_fetch_site_cb {
+                            all_expr.push(' ');
+                            all_expr.push_str(&cb.expr_js);
+                        }
+                    }
+                    for cps in &mw.custom_post_steps {
+                        cps.push_all_exprs(&mut all_expr);
                     }
                     for step in &mw.custom_steps {
                         match step {
@@ -1534,6 +1622,8 @@ pub(super) fn analyze_runtime_features(
         needs_language_helper: false,
         needs_ip4_helper: false,
         needs_no_ectx_helper: false,
+        needs_basic_creds_helper: false,
+        needs_res_hdr_helper: false,
         needs_dec_path: false,
             needs_compose: false,
             needs_compose2: false,
@@ -1701,6 +1791,8 @@ pub(super) fn analyze_runtime_features(
         needs_language_helper: false,
         needs_ip4_helper: false,
         needs_no_ectx_helper: false,
+        needs_basic_creds_helper: false,
+        needs_res_hdr_helper: false,
         needs_dec_path: false,
         needs_compose,
         needs_compose2,
@@ -2053,7 +2145,13 @@ pub(super) fn analyze_inlined_handlers_and_report(
     jsx_ctx: &JsxContext,
 ) -> (HashSet<String>, crate::OptimizationReport) {
     let official_mw = collect_official_mw_bindings(app);
-    let fuse_404_mw = can_fuse_404_middlewares(app, handler_code_map, &official_mw, jsx_ctx);
+    let fuse_404_mw = can_fuse_404_middlewares(app, handler_code_map, &official_mw, jsx_ctx)
+        || super::dispatch::can_emit_unified_404_middlewares(
+            app,
+            handler_code_map,
+            &official_mw,
+            jsx_ctx,
+        );
     let disjoint_404_orders = if fuse_404_mw {
         Disjoint404Plan::default()
     } else {

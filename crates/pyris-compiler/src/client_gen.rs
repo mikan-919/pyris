@@ -1,26 +1,72 @@
 //! Ahead-of-time lightweight typed RPC client generator (`pyris client`).
 //!
 //! Generates a zero-dependency, statically typed TypeScript client directly from
-//! Pyris's analyzed `AppIR` without relying on heavy recursive TypeScript type
-//! inference (`hc<AppType>()`).
+//! Pyris's analyzed `AppIR` — inferring both request input schemas (`zValidator`
+//! and `hono/validator` across `json`, `query`, `param`, `header`, and `form`)
+//! and response JSON return shapes (including `c.req.valid(...)`, local `const`
+//! bindings, destructuring, and object spreads) without relying on heavy
+//! recursive TypeScript type inference (`hc<AppType>()`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, ArrowFunctionBody, CallExpression, Expression, ObjectPropertyKind, PropertyKey,
-    Statement,
+    Argument, ArrayExpressionElement, ArrowFunctionBody, BinaryOperator, BindingPattern,
+    CallExpression, Expression, LogicalOperator, ObjectPropertyKind, PropertyKey, Statement,
+    UnaryOperator,
 };
 use oxc_parser::Parser;
-use oxc_span::SourceType;
+use oxc_span::{GetSpan, SourceType};
 
-use crate::ir::{AppIR, HttpMethod, RouteEntry};
+use crate::ir::{AppIR, HandlerExpr, HttpMethod, RouteEntry};
 use crate::path::PathSegment;
 
 #[derive(Debug, Clone)]
 struct ParamSpec {
     name: String,
+    ts_type: String,
     optional: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ValidatedTargetType {
+    input_ts: String,
+    output_ts: String,
+    output_fields: Option<BTreeMap<String, (String, bool)>>,
+    has_required_input: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RouteInputSpecs {
+    json: Option<ValidatedTargetType>,
+    query: Option<ValidatedTargetType>,
+    param: Option<ValidatedTargetType>,
+    header: Option<ValidatedTargetType>,
+    form: Option<ValidatedTargetType>,
+}
+
+impl RouteInputSpecs {
+    fn get_target(&self, target: &str) -> Option<&ValidatedTargetType> {
+        match target {
+            "json" => self.json.as_ref(),
+            "query" => self.query.as_ref(),
+            "param" => self.param.as_ref(),
+            "header" => self.header.as_ref(),
+            "form" => self.form.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn set_target(&mut self, target: &str, spec: ValidatedTargetType) {
+        match target {
+            "json" => self.json = Some(spec),
+            "query" => self.query = Some(spec),
+            "param" => self.param = Some(spec),
+            "header" => self.header = Some(spec),
+            "form" => self.form = Some(spec),
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -29,6 +75,7 @@ struct EndpointSpec {
     method_key: String,
     raw_path: String,
     params: Vec<ParamSpec>,
+    inputs: RouteInputSpecs,
     response_ts_type: String,
 }
 
@@ -40,9 +87,22 @@ struct RouteTreeNode {
     children: BTreeMap<String, RouteTreeNode>,
 }
 
+#[derive(Default)]
+struct ValidatorBindings {
+    zod_validators: HashSet<String>,
+    hono_validators: HashSet<String>,
+    zod_namespaces: HashSet<String>,
+    /// Top-level `const SchemaName = <expr source>` definitions from `passthrough_stmts` & `module_scopes`.
+    schema_defs: HashMap<String, String>,
+}
+
 /// Generate a standalone, zero-dependency typed TypeScript RPC client from `AppIR`.
 pub fn generate_client_ts(app: &AppIR) -> String {
+    let bindings = collect_validator_bindings(app);
     let mut root = RouteTreeNode::default();
+
+    let mut sorted_mws: Vec<_> = app.middlewares.iter().collect();
+    sorted_mws.sort_by_key(|m| m.order);
 
     for route in &app.routes {
         let methods: Vec<&str> = match &route.method {
@@ -57,8 +117,24 @@ pub fn generate_client_ts(app: &AppIR) -> String {
             HttpMethod::Custom(m) => vec![m.as_str()],
         };
 
-        let response_ts_type = infer_route_json_type(route);
-        let params = extract_path_params(&route.path.segments);
+        let inputs = infer_route_input_specs(route, &sorted_mws, &bindings);
+        let mut params = extract_path_params(&route.path.segments);
+        if let Some(p_spec) = &inputs.param {
+            if let Some(fields) = &p_spec.output_fields {
+                for p in &mut params {
+                    if let Some((ty, opt)) = fields.get(&p.name) {
+                        // URL path params serialize via `String(val)`, so widen refined primitive/literal input types
+                        p.ts_type = p_spec
+                            .input_fields_lookup(&p.name)
+                            .unwrap_or_else(|| ty.clone());
+                        if *opt {
+                            p.optional = true;
+                        }
+                    }
+                }
+            }
+        }
+        let response_ts_type = infer_route_json_type(route, &inputs);
 
         for verb in methods {
             let method_key = format!("${}", verb.to_ascii_lowercase());
@@ -69,6 +145,7 @@ pub fn generate_client_ts(app: &AppIR) -> String {
                 method_key,
                 raw_path: route.path.raw.clone(),
                 params: params.clone(),
+                inputs: inputs.clone(),
                 response_ts_type: response_ts_type.clone(),
             });
         }
@@ -98,7 +175,7 @@ pub fn generate_client_ts(app: &AppIR) -> String {
     out.push_str("function __buildUrl(\n");
     out.push_str("  baseUrl: string,\n");
     out.push_str("  template: string,\n");
-    out.push_str("  param?: Record<string, string | undefined>,\n");
+    out.push_str("  param?: Record<string, string | number | boolean | undefined>,\n");
     out.push_str("  query?: PyrisQuery,\n");
     out.push_str("): string {\n");
     out.push_str("  let path = template;\n");
@@ -138,7 +215,7 @@ pub fn generate_client_ts(app: &AppIR) -> String {
     out.push_str("  async function __req<T>(\n");
     out.push_str("    method: string,\n");
     out.push_str("    template: string,\n");
-    out.push_str("    args?: { param?: Record<string, string | undefined>; query?: PyrisQuery; json?: unknown; headers?: Record<string, string>; init?: RequestInit },\n");
+    out.push_str("    args?: { param?: Record<string, string | number | boolean | undefined>; query?: PyrisQuery; json?: unknown; form?: Record<string, string | Blob>; headers?: Record<string, string>; init?: RequestInit },\n");
     out.push_str("  ): Promise<PyrisResponse<T>> {\n");
     out.push_str("    const url = __buildUrl(baseUrl, template, args?.param, args?.query);\n");
     out.push_str("    const baseHeaders = typeof options.headers === \"function\" ? await options.headers() : (options.headers ?? {});\n");
@@ -149,6 +226,15 @@ pub fn generate_client_ts(app: &AppIR) -> String {
     out.push_str("        headers[\"Content-Type\"] = \"application/json\";\n");
     out.push_str("      }\n");
     out.push_str("      body = JSON.stringify(args.json);\n");
+    out.push_str("    } else if (args && \"form\" in args && args.form !== undefined) {\n");
+    out.push_str("      const sp = new URLSearchParams();\n");
+    out.push_str("      for (const [k, v] of Object.entries(args.form)) {\n");
+    out.push_str("        if (v !== undefined) sp.append(k, String(v));\n");
+    out.push_str("      }\n");
+    out.push_str("      if (!(\"content-type\" in headers) && !(\"Content-Type\" in headers)) {\n");
+    out.push_str("        headers[\"Content-Type\"] = \"application/x-www-form-urlencoded\";\n");
+    out.push_str("      }\n");
+    out.push_str("      body = sp.toString();\n");
     out.push_str("    }\n");
     out.push_str("    return customFetch(url, { ...(args?.init ?? {}), method, headers, body }) as Promise<PyrisResponse<T>>;\n");
     out.push_str("  }\n\n");
@@ -159,6 +245,1189 @@ pub fn generate_client_ts(app: &AppIR) -> String {
     out.push_str("}\n");
 
     out
+}
+
+impl ValidatedTargetType {
+    fn input_fields_lookup(&self, field: &str) -> Option<String> {
+        let alloc = Allocator::default();
+        let src = format!("type __T = {};", self.input_ts);
+        let parsed = Parser::new(&alloc, &src, SourceType::ts()).parse();
+        if !parsed.diagnostics.is_empty() {
+            return None;
+        }
+        if let Some(Statement::TSTypeAliasDeclaration(alias)) = parsed.program.body.first() {
+            if let oxc_ast::ast::TSType::TSTypeLiteral(lit) = &alias.type_annotation {
+                for m in &lit.members {
+                    if let oxc_ast::ast::TSSignature::TSPropertySignature(ps) = m {
+                        let k = match &ps.key {
+                            PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
+                            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                                s.value.as_str()
+                            }
+                            _ => None,
+                        };
+                        if k == Some(field) {
+                            if let Some(ann) = &ps.type_annotation {
+                                let sp = ann.type_annotation.span();
+                                return Some(src[sp.start as usize..sp.end as usize].to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+fn collect_validator_bindings(app: &AppIR) -> ValidatorBindings {
+    use oxc_ast::ast::ImportDeclarationSpecifier;
+    let mut b = ValidatorBindings::default();
+    b.zod_validators.insert("zValidator".to_string());
+    b.hono_validators.insert("validator".to_string());
+    b.zod_namespaces.insert("z".to_string());
+
+    for imp in &app.passthrough_imports {
+        let alloc = Allocator::default();
+        let parsed = Parser::new(&alloc, imp, SourceType::mjs()).parse();
+        if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+            continue;
+        }
+        let Statement::ImportDeclaration(decl) = &parsed.program.body[0] else {
+            continue;
+        };
+        let Some(src) = decl.source.value.as_str() else {
+            continue;
+        };
+        let Some(specs) = &decl.specifiers else {
+            continue;
+        };
+        for sp in specs {
+            match sp {
+                ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                    let imported = s.imported.name().as_str();
+                    let local = s.local.name.as_str();
+                    if src == "@hono/zod-validator" && imported == "zValidator" {
+                        b.zod_validators.insert(local.to_string());
+                    } else if src == "hono/validator" && imported == "validator" {
+                        b.hono_validators.insert(local.to_string());
+                    } else if (src == "zod" || src.starts_with("zod/")) && imported == "z" {
+                        b.zod_namespaces.insert(local.to_string());
+                    }
+                }
+                ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
+                    if src == "zod" || src.starts_with("zod/") {
+                        b.zod_namespaces.insert(ns.local.name.as_str().to_string());
+                    }
+                }
+                ImportDeclarationSpecifier::ImportDefaultSpecifier(def) => {
+                    if src == "zod" || src.starts_with("zod/") {
+                        b.zod_namespaces.insert(def.local.name.as_str().to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut all_stmts: Vec<&str> = app.passthrough_stmts.iter().map(String::as_str).collect();
+    for ms in &app.module_scopes {
+        for st in &ms.stmts {
+            all_stmts.push(st.as_str());
+        }
+    }
+    for stmt_src in all_stmts {
+        let normalized = stmt_src
+            .trim_start()
+            .strip_prefix("export ")
+            .unwrap_or(stmt_src);
+        let alloc = Allocator::default();
+        let parsed = Parser::new(&alloc, normalized, SourceType::mjs()).parse();
+        if !parsed.diagnostics.is_empty() {
+            continue;
+        }
+        for st in &parsed.program.body {
+            if let Statement::VariableDeclaration(vd) = st {
+                for d in &vd.declarations {
+                    if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) {
+                        let sp = init.span();
+                        if let Some(expr_src) = normalized.get(sp.start as usize..sp.end as usize) {
+                            b.schema_defs
+                                .insert(id.name.as_str().to_string(), expr_src.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    b
+}
+
+fn infer_route_input_specs(
+    route: &RouteEntry,
+    sorted_mws: &[&crate::ir::MiddlewareEntry],
+    bindings: &ValidatorBindings,
+) -> RouteInputSpecs {
+    let mut specs = RouteInputSpecs::default();
+    let mut candidate_handlers: Vec<&HandlerExpr> = Vec::new();
+    for mw in sorted_mws {
+        if mw.order < route.order && mw.path.matches_route_pattern(&route.path) {
+            for h in &mw.handlers {
+                candidate_handlers.push(h);
+            }
+        }
+    }
+    if route.handlers.len() > 1 {
+        for h in &route.handlers[..route.handlers.len() - 1] {
+            candidate_handlers.push(h);
+        }
+    }
+
+    for h in candidate_handlers {
+        let wrapped = format!("({});", h.js_code);
+        let alloc = Allocator::default();
+        let parsed = Parser::new(&alloc, &wrapped, SourceType::mjs()).parse();
+        if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+            continue;
+        }
+        let Statement::ExpressionStatement(es) = &parsed.program.body[0] else {
+            continue;
+        };
+        let expr = unwrap_parens(&es.expression);
+        let Expression::CallExpression(call) = expr else {
+            continue;
+        };
+        let callee_name = match &call.callee {
+            Expression::Identifier(id) => Some(id.name.as_str()),
+            Expression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
+            _ => None,
+        };
+        let Some(cname) = callee_name else {
+            continue;
+        };
+        if call.arguments.len() < 2 {
+            continue;
+        }
+        let Some(Expression::StringLiteral(target_lit)) =
+            call.arguments[0].as_expression().map(unwrap_parens)
+        else {
+            continue;
+        };
+        let Some(target) = target_lit.value.as_str() else {
+            continue;
+        };
+        if !matches!(target, "json" | "query" | "param" | "header" | "form") {
+            continue;
+        }
+        let Some(second_arg) = call.arguments[1].as_expression() else {
+            continue;
+        };
+
+        if bindings.zod_validators.contains(cname) {
+            let mut visited = HashSet::new();
+            if let Some(zod_ty) = lower_zod_expr(second_arg, bindings, &mut visited) {
+                specs.set_target(
+                    target,
+                    ValidatedTargetType {
+                        input_ts: zod_ty.input_ts,
+                        output_ts: zod_ty.output_ts,
+                        output_fields: zod_ty.output_fields,
+                        has_required_input: zod_ty.has_required_input,
+                    },
+                );
+            }
+        } else if bindings.hono_validators.contains(cname) {
+            if let Some(hv_ty) = infer_hono_validator_fn(target, second_arg) {
+                specs.set_target(target, hv_ty);
+            }
+        }
+    }
+
+    specs
+}
+
+#[derive(Debug, Clone)]
+struct LoweredZod {
+    input_ts: String,
+    output_ts: String,
+    in_optional: bool,
+    out_optional: bool,
+    has_required_input: bool,
+    input_fields: Option<BTreeMap<String, (String, bool)>>,
+    output_fields: Option<BTreeMap<String, (String, bool)>>,
+}
+
+impl LoweredZod {
+    fn simple(in_ts: impl Into<String>, out_ts: impl Into<String>) -> Self {
+        Self {
+            input_ts: in_ts.into(),
+            output_ts: out_ts.into(),
+            in_optional: false,
+            out_optional: false,
+            has_required_input: true,
+            input_fields: None,
+            output_fields: None,
+        }
+    }
+}
+
+fn append_null_union(ts: &str) -> String {
+    if ts == "unknown" || ts == "any" || ts.ends_with("| null") {
+        ts.to_string()
+    } else {
+        format!("{ts} | null")
+    }
+}
+
+fn format_array_ts(elem: &str) -> String {
+    if elem.contains(" | ") || elem.contains(" & ") {
+        format!("({elem})[]")
+    } else {
+        format!("{elem}[]")
+    }
+}
+
+fn format_object_fields_ts(fields: &BTreeMap<String, (String, bool)>) -> String {
+    if fields.is_empty() {
+        return "Record<string, never>".to_string();
+    }
+    let parts: Vec<String> = fields
+        .iter()
+        .map(|(k, (ty, opt))| {
+            let key = format_prop_key(k);
+            if *opt {
+                format!("{key}?: {ty}")
+            } else {
+                format!("{key}: {ty}")
+            }
+        })
+        .collect();
+    format!("{{ {} }}", parts.join("; "))
+}
+
+fn lower_zod_expr(
+    expr: &Expression<'_>,
+    bindings: &ValidatorBindings,
+    visited: &mut HashSet<String>,
+) -> Option<LoweredZod> {
+    let expr = unwrap_parens(expr);
+    if let Expression::Identifier(id) = expr {
+        let name = id.name.as_str();
+        if visited.contains(name) {
+            return None;
+        }
+        let def_src = bindings.schema_defs.get(name)?;
+        visited.insert(name.to_string());
+        let wrapped = format!("({def_src});");
+        let alloc = Allocator::default();
+        let parsed = Parser::new(&alloc, &wrapped, SourceType::mjs()).parse();
+        let res = if parsed.diagnostics.is_empty() && parsed.program.body.len() == 1 {
+            if let Statement::ExpressionStatement(es) = &parsed.program.body[0] {
+                lower_zod_expr(&es.expression, bindings, visited)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        visited.remove(name);
+        return res;
+    }
+
+    let Expression::CallExpression(call) = expr else {
+        return None;
+    };
+    let Expression::StaticMemberExpression(mem) = unwrap_parens(&call.callee) else {
+        return None;
+    };
+    let method = mem.property.name.as_str();
+    let recv = unwrap_parens(&mem.object);
+
+    // 1. `z.coerce.<prim>()`
+    if let Expression::StaticMemberExpression(inner_mem) = recv {
+        if let Expression::Identifier(z_id) = unwrap_parens(&inner_mem.object) {
+            if bindings.zod_namespaces.contains(z_id.name.as_str())
+                && inner_mem.property.name == "coerce"
+            {
+                return match method {
+                    "number" | "int" | "float32" | "float64" => {
+                        Some(LoweredZod::simple("number | string", "number"))
+                    }
+                    "boolean" => Some(LoweredZod::simple("boolean | string | number", "boolean")),
+                    "string" => Some(LoweredZod::simple("string | number | boolean", "string")),
+                    "bigint" => Some(LoweredZod::simple("bigint | number | string", "bigint")),
+                    _ => None,
+                };
+            }
+            if bindings.zod_namespaces.contains(z_id.name.as_str())
+                && inner_mem.property.name == "iso"
+            {
+                return Some(LoweredZod::simple("string", "string"));
+            }
+        }
+    }
+
+    // 2. Root `z.<builder>(...)` calls
+    if let Expression::Identifier(z_id) = recv {
+        if bindings.zod_namespaces.contains(z_id.name.as_str()) {
+            return match method {
+                "string" | "email" | "url" | "uuid" | "guid" | "cuid" | "cuid2" | "ulid"
+                | "nanoid" | "ipv4" | "ipv6" | "cidrv4" | "cidrv6" | "base64" | "base64url"
+                | "jwt" | "emoji" | "e164" => Some(LoweredZod::simple("string", "string")),
+                "number" | "int" | "int32" | "uint32" | "float32" | "float64" => {
+                    Some(LoweredZod::simple("number", "number"))
+                }
+                "boolean" => Some(LoweredZod::simple("boolean", "boolean")),
+                "bigint" => Some(LoweredZod::simple("bigint", "bigint")),
+                "null" => Some(LoweredZod::simple("null", "null")),
+                "undefined" => {
+                    let mut z = LoweredZod::simple("undefined", "undefined");
+                    z.in_optional = true;
+                    z.out_optional = true;
+                    z.has_required_input = false;
+                    Some(z)
+                }
+                "any" => {
+                    let mut z = LoweredZod::simple("any", "any");
+                    z.in_optional = true;
+                    z.has_required_input = false;
+                    Some(z)
+                }
+                "unknown" => {
+                    let mut z = LoweredZod::simple("unknown", "unknown");
+                    z.in_optional = true;
+                    z.has_required_input = false;
+                    Some(z)
+                }
+                "literal" => {
+                    let arg = call.arguments.first()?.as_expression()?;
+                    let lit = lower_zod_literal_arg(arg)?;
+                    Some(LoweredZod::simple(lit.clone(), lit))
+                }
+                "enum" => {
+                    let arg = call.arguments.first()?.as_expression()?;
+                    let Expression::ArrayExpression(arr) = unwrap_parens(arg) else {
+                        return None;
+                    };
+                    let mut vals = Vec::new();
+                    for el in &arr.elements {
+                        let ArrayExpressionElement::StringLiteral(s) = el else {
+                            return None;
+                        };
+                        vals.push(format!("{:?}", s.value.as_str()?));
+                    }
+                    if vals.is_empty() {
+                        return None;
+                    }
+                    let joined = vals.join(" | ");
+                    Some(LoweredZod::simple(joined.clone(), joined))
+                }
+                "array" => {
+                    let arg = call.arguments.first()?.as_expression()?;
+                    let inner = lower_zod_expr(arg, bindings, visited)?;
+                    Some(LoweredZod::simple(
+                        format_array_ts(&inner.input_ts),
+                        format_array_ts(&inner.output_ts),
+                    ))
+                }
+                "record" => {
+                    let (k_ty, v_ty) = if call.arguments.len() >= 2 {
+                        let k = lower_zod_expr(
+                            call.arguments[0].as_expression()?,
+                            bindings,
+                            visited,
+                        )?;
+                        let v = lower_zod_expr(
+                            call.arguments[1].as_expression()?,
+                            bindings,
+                            visited,
+                        )?;
+                        (k, v)
+                    } else if call.arguments.len() == 1 {
+                        let v = lower_zod_expr(
+                            call.arguments[0].as_expression()?,
+                            bindings,
+                            visited,
+                        )?;
+                        (LoweredZod::simple("string", "string"), v)
+                    } else {
+                        return None;
+                    };
+                    Some(LoweredZod::simple(
+                        format!("Record<{}, {}>", k_ty.input_ts, v_ty.input_ts),
+                        format!("Record<{}, {}>", k_ty.output_ts, v_ty.output_ts),
+                    ))
+                }
+                "tuple" => {
+                    let arg = call.arguments.first()?.as_expression()?;
+                    let Expression::ArrayExpression(arr) = unwrap_parens(arg) else {
+                        return None;
+                    };
+                    let mut ins = Vec::with_capacity(arr.elements.len());
+                    let mut outs = Vec::with_capacity(arr.elements.len());
+                    for el in &arr.elements {
+                        let e = el.as_expression()?;
+                        let item = lower_zod_expr(e, bindings, visited)?;
+                        ins.push(item.input_ts);
+                        outs.push(item.output_ts);
+                    }
+                    Some(LoweredZod::simple(
+                        format!("[{}]", ins.join(", ")),
+                        format!("[{}]", outs.join(", ")),
+                    ))
+                }
+                "union" | "discriminatedUnion" => {
+                    let arr_arg = if method == "discriminatedUnion" {
+                        call.arguments.get(1)?.as_expression()?
+                    } else {
+                        call.arguments.first()?.as_expression()?
+                    };
+                    let Expression::ArrayExpression(arr) = unwrap_parens(arr_arg) else {
+                        return None;
+                    };
+                    let mut ins = Vec::new();
+                    let mut outs = Vec::new();
+                    let mut all_req = true;
+                    for el in &arr.elements {
+                        let item = lower_zod_expr(el.as_expression()?, bindings, visited)?;
+                        all_req &= item.has_required_input && !item.in_optional;
+                        ins.push(item.input_ts);
+                        outs.push(item.output_ts);
+                    }
+                    if ins.is_empty() {
+                        return None;
+                    }
+                    let mut res = LoweredZod::simple(ins.join(" | "), outs.join(" | "));
+                    res.has_required_input = all_req;
+                    Some(res)
+                }
+                "intersection" => {
+                    if call.arguments.len() < 2 {
+                        return None;
+                    }
+                    let a = lower_zod_expr(call.arguments[0].as_expression()?, bindings, visited)?;
+                    let b = lower_zod_expr(call.arguments[1].as_expression()?, bindings, visited)?;
+                    let mut res = LoweredZod::simple(
+                        format!("{} & {}", a.input_ts, b.input_ts),
+                        format!("{} & {}", a.output_ts, b.output_ts),
+                    );
+                    res.has_required_input = a.has_required_input || b.has_required_input;
+                    Some(res)
+                }
+                "object" | "strictObject" | "looseObject" => {
+                    let mut in_fields = BTreeMap::new();
+                    let mut out_fields = BTreeMap::new();
+                    if let Some(arg0) = call.arguments.first().and_then(Argument::as_expression) {
+                        let Expression::ObjectExpression(obj) = unwrap_parens(arg0) else {
+                            return None;
+                        };
+                        for prop in &obj.properties {
+                            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                                return None;
+                            };
+                            let key = extract_static_prop_name(&p.key)?;
+                            let field_z = lower_zod_expr(&p.value, bindings, visited)?;
+                            in_fields.insert(
+                                key.clone(),
+                                (field_z.input_ts, field_z.in_optional),
+                            );
+                            out_fields
+                                .insert(key, (field_z.output_ts, field_z.out_optional));
+                        }
+                    }
+                    let has_req = in_fields.values().any(|(_, opt)| !*opt);
+                    let in_ts = format_object_fields_ts(&in_fields);
+                    let out_ts = format_object_fields_ts(&out_fields);
+                    Some(LoweredZod {
+                        input_ts: in_ts,
+                        output_ts: out_ts,
+                        in_optional: false,
+                        out_optional: false,
+                        has_required_input: has_req,
+                        input_fields: Some(in_fields),
+                        output_fields: Some(out_fields),
+                    })
+                }
+                _ => None,
+            };
+        }
+    }
+
+    // 3. Chained schema methods (`schema.optional()`, `schema.default(...)`, `schema.min(...)`, etc.)
+    let mut base = lower_zod_expr(recv, bindings, visited)?;
+    match method {
+        "optional" | "exactOptional" => {
+            base.in_optional = true;
+            base.out_optional = true;
+            base.has_required_input = false;
+            Some(base)
+        }
+        "default" | "prefault" | "catch" => {
+            base.in_optional = true;
+            base.out_optional = false;
+            base.has_required_input = false;
+            Some(base)
+        }
+        "nullable" => {
+            base.input_ts = append_null_union(&base.input_ts);
+            base.output_ts = append_null_union(&base.output_ts);
+            base.input_fields = None;
+            base.output_fields = None;
+            Some(base)
+        }
+        "nullish" => {
+            base.in_optional = true;
+            base.out_optional = true;
+            base.has_required_input = false;
+            base.input_ts = append_null_union(&base.input_ts);
+            base.output_ts = append_null_union(&base.output_ts);
+            base.input_fields = None;
+            base.output_fields = None;
+            Some(base)
+        }
+        "array" => Some(LoweredZod::simple(
+            format_array_ts(&base.input_ts),
+            format_array_ts(&base.output_ts),
+        )),
+        "or" => {
+            let rhs = lower_zod_expr(call.arguments.first()?.as_expression()?, bindings, visited)?;
+            let mut res = LoweredZod::simple(
+                format!("{} | {}", base.input_ts, rhs.input_ts),
+                format!("{} | {}", base.output_ts, rhs.output_ts),
+            );
+            res.has_required_input =
+                (base.has_required_input && !base.in_optional) && (rhs.has_required_input && !rhs.in_optional);
+            Some(res)
+        }
+        "and" => {
+            let rhs = lower_zod_expr(call.arguments.first()?.as_expression()?, bindings, visited)?;
+            let mut res = LoweredZod::simple(
+                format!("{} & {}", base.input_ts, rhs.input_ts),
+                format!("{} & {}", base.output_ts, rhs.output_ts),
+            );
+            res.has_required_input = base.has_required_input || rhs.has_required_input;
+            Some(res)
+        }
+        "partial" => {
+            if let (Some(mut inf), Some(mut outf)) =
+                (base.input_fields.take(), base.output_fields.take())
+            {
+                for (_, opt) in inf.values_mut() {
+                    *opt = true;
+                }
+                for (_, opt) in outf.values_mut() {
+                    *opt = true;
+                }
+                base.input_ts = format_object_fields_ts(&inf);
+                base.output_ts = format_object_fields_ts(&outf);
+                base.has_required_input = false;
+                base.input_fields = Some(inf);
+                base.output_fields = Some(outf);
+            }
+            Some(base)
+        }
+        "required" => {
+            if let (Some(mut inf), Some(mut outf)) =
+                (base.input_fields.take(), base.output_fields.take())
+            {
+                for (_, opt) in inf.values_mut() {
+                    *opt = false;
+                }
+                for (_, opt) in outf.values_mut() {
+                    *opt = false;
+                }
+                base.has_required_input = !inf.is_empty();
+                base.input_ts = format_object_fields_ts(&inf);
+                base.output_ts = format_object_fields_ts(&outf);
+                base.input_fields = Some(inf);
+                base.output_fields = Some(outf);
+            }
+            Some(base)
+        }
+        "extend" => {
+            if let (Some(mut inf), Some(mut outf), Some(arg0)) = (
+                base.input_fields.clone(),
+                base.output_fields.clone(),
+                call.arguments.first().and_then(Argument::as_expression),
+            ) {
+                if let Expression::ObjectExpression(obj) = unwrap_parens(arg0) {
+                    for prop in &obj.properties {
+                        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                            return None;
+                        };
+                        let key = extract_static_prop_name(&p.key)?;
+                        let fz = lower_zod_expr(&p.value, bindings, visited)?;
+                        inf.insert(key.clone(), (fz.input_ts, fz.in_optional));
+                        outf.insert(key, (fz.output_ts, fz.out_optional));
+                    }
+                    base.has_required_input = inf.values().any(|(_, opt)| !*opt);
+                    base.input_ts = format_object_fields_ts(&inf);
+                    base.output_ts = format_object_fields_ts(&outf);
+                    base.input_fields = Some(inf);
+                    base.output_fields = Some(outf);
+                }
+            }
+            Some(base)
+        }
+        "merge" => {
+            if let (Some(mut inf), Some(mut outf), Some(arg0)) = (
+                base.input_fields.clone(),
+                base.output_fields.clone(),
+                call.arguments.first().and_then(Argument::as_expression),
+            ) {
+                let other = lower_zod_expr(arg0, bindings, visited)?;
+                if let (Some(oin), Some(oout)) = (other.input_fields, other.output_fields) {
+                    inf.extend(oin);
+                    outf.extend(oout);
+                    base.has_required_input = inf.values().any(|(_, opt)| !*opt);
+                    base.input_ts = format_object_fields_ts(&inf);
+                    base.output_ts = format_object_fields_ts(&outf);
+                    base.input_fields = Some(inf);
+                    base.output_fields = Some(outf);
+                }
+            }
+            Some(base)
+        }
+        "pick" | "omit" => {
+            if let (Some(mut inf), Some(mut outf), Some(arg0)) = (
+                base.input_fields.clone(),
+                base.output_fields.clone(),
+                call.arguments.first().and_then(Argument::as_expression),
+            ) {
+                if let Expression::ObjectExpression(mask_obj) = unwrap_parens(arg0) {
+                    let mut keys = HashSet::new();
+                    for prop in &mask_obj.properties {
+                        if let ObjectPropertyKind::ObjectProperty(p) = prop {
+                            if let Some(k) = extract_static_prop_name(&p.key) {
+                                if !matches!(&p.value, Expression::BooleanLiteral(b) if !b.value) {
+                                    keys.insert(k);
+                                }
+                            }
+                        }
+                    }
+                    if method == "pick" {
+                        inf.retain(|k, _| keys.contains(k));
+                        outf.retain(|k, _| keys.contains(k));
+                    } else {
+                        inf.retain(|k, _| !keys.contains(k));
+                        outf.retain(|k, _| !keys.contains(k));
+                    }
+                    base.has_required_input = inf.values().any(|(_, opt)| !*opt);
+                    base.input_ts = format_object_fields_ts(&inf);
+                    base.output_ts = format_object_fields_ts(&outf);
+                    base.input_fields = Some(inf);
+                    base.output_fields = Some(outf);
+                }
+            }
+            Some(base)
+        }
+        "transform" | "pipe" => {
+            // Input type remains `base`, while output comes from transform/target if inferable
+            if let Some(arg0) = call.arguments.first().and_then(Argument::as_expression) {
+                if method == "pipe" {
+                    if let Some(piped) = lower_zod_expr(arg0, bindings, visited) {
+                        base.output_ts = piped.output_ts;
+                        base.output_fields = piped.output_fields;
+                        return Some(base);
+                    }
+                } else if let Some((out_ts, out_fields)) = infer_fn_output_type(arg0) {
+                    base.output_ts = out_ts;
+                    base.output_fields = out_fields;
+                    return Some(base);
+                }
+            }
+            base.output_ts = "unknown".to_string();
+            base.output_fields = None;
+            Some(base)
+        }
+        // Refinement & metadata modifiers preserve both input and output types
+        "min" | "max" | "length" | "nonempty" | "email" | "url" | "uuid" | "guid" | "cuid"
+        | "cuid2" | "ulid" | "nanoid" | "regex" | "includes" | "startsWith" | "endsWith"
+        | "trim" | "toLowerCase" | "toUpperCase" | "normalize" | "int" | "positive"
+        | "nonnegative" | "negative" | "nonpositive" | "multipleOf" | "step" | "gt" | "gte"
+        | "lt" | "lte" | "finite" | "safe" | "strict" | "passthrough" | "strip" | "readonly"
+        | "refine" | "superRefine" | "check" | "describe" | "meta" | "brand" => Some(base),
+        _ => Some(base),
+    }
+}
+
+fn lower_zod_literal_arg(expr: &Expression<'_>) -> Option<String> {
+    match unwrap_parens(expr) {
+        Expression::StringLiteral(s) => Some(format!("{:?}", s.value.as_str()?)),
+        Expression::NumericLiteral(n) => Some(n.raw.as_ref().map(|r| r.as_str().to_string()).unwrap_or_else(|| n.value.to_string())),
+        Expression::BooleanLiteral(b) => Some(b.value.to_string()),
+        Expression::NullLiteral(_) => Some("null".to_string()),
+        Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
+            if let Expression::NumericLiteral(n) = unwrap_parens(&u.argument) {
+                Some(format!("-{}", n.value))
+            } else {
+                None
+            }
+        }
+        Expression::ArrayExpression(arr) => {
+            let mut parts = Vec::new();
+            for el in &arr.elements {
+                parts.push(lower_zod_literal_arg(el.as_expression()?)?);
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(" | "))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn infer_hono_validator_fn(target: &str, fn_expr: &Expression<'_>) -> Option<ValidatedTargetType> {
+    let fn_expr = unwrap_parens(fn_expr);
+    let (params, expr_body, stmts_body) = match fn_expr {
+        Expression::ArrowFunctionExpression(arrow) => {
+            if let Some(eb) = arrow.body.as_expression() {
+                (&arrow.params, Some(eb), None)
+            } else if let ArrowFunctionBody::FunctionBody(fb) = &arrow.body {
+                (&arrow.params, None, Some(fb.statements.as_slice()))
+            } else {
+                return None;
+            }
+        }
+        Expression::FunctionExpression(func) => {
+            let fb = func.body.as_ref()?;
+            (&func.params, None, Some(fb.statements.as_slice()))
+        }
+        _ => return None,
+    };
+
+    let val_param = params.items.first().and_then(|p| match &p.pattern {
+        BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
+        _ => None,
+    });
+    let c_param = params.items.get(1).and_then(|p| match &p.pattern {
+        BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
+        _ => None,
+    });
+
+    let (output_ts, output_fields) = infer_validator_return_shape(expr_body, stmts_body, c_param);
+
+    // Infer input keys accessed on `value` (e.g. `value.q`, `value["page"]`, or `const { title } = value`)
+    let mut accessed_keys: BTreeMap<String, bool> = BTreeMap::new();
+    if let Some(vp) = val_param {
+        if let Some(p0) = params.items.first() {
+            let _ = p0;
+        }
+        if let Some(eb) = expr_body {
+            collect_accessed_keys_in_expr(eb, vp, &mut accessed_keys);
+        }
+        if let Some(stmts) = stmts_body {
+            collect_accessed_keys_in_stmts(stmts, vp, &mut accessed_keys);
+        }
+    } else if let Some(p0) = params.items.first() {
+        if let BindingPattern::ObjectPattern(obj_pat) = &p0.pattern {
+            for prop in &obj_pat.properties {
+                if let Some(k) = extract_static_prop_name(&prop.key) {
+                    let has_default = matches!(prop.value, BindingPattern::AssignmentPattern(_));
+                    accessed_keys.insert(k, has_default);
+                }
+            }
+        }
+    }
+
+    let default_val_ty = match target {
+        "query" => "string | number | boolean",
+        "param" | "header" => "string",
+        _ => "unknown",
+    };
+
+    let (input_ts, has_req) = if !accessed_keys.is_empty() {
+        let mut in_fields = BTreeMap::new();
+        for (k, has_default) in &accessed_keys {
+            let field_ty = if target == "json" {
+                output_fields
+                    .as_ref()
+                    .and_then(|of| of.get(k))
+                    .map(|(ty, _)| ty.clone())
+                    .unwrap_or_else(|| default_val_ty.to_string())
+            } else {
+                default_val_ty.to_string()
+            };
+            let out_opt = output_fields
+                .as_ref()
+                .and_then(|of| of.get(k))
+                .map(|(_, opt)| *opt)
+                .unwrap_or(false);
+            in_fields.insert(k.clone(), (field_ty, *has_default || out_opt));
+        }
+        let req = in_fields.values().any(|(_, opt)| !*opt);
+        (format_object_fields_ts(&in_fields), req)
+    } else if let Some(of) = &output_fields {
+        let mut in_fields = BTreeMap::new();
+        for (k, (ty, opt)) in of {
+            let fty = if target == "query" {
+                "string | number | boolean".to_string()
+            } else if target == "param" || target == "header" {
+                "string".to_string()
+            } else {
+                ty.clone()
+            };
+            in_fields.insert(k.clone(), (fty, *opt));
+        }
+        let req = in_fields.values().any(|(_, opt)| !*opt);
+        (format_object_fields_ts(&in_fields), req)
+    } else {
+        let fallback_in = match target {
+            "query" => "PyrisQuery",
+            "header" => "Record<string, string>",
+            _ => "unknown",
+        };
+        (fallback_in.to_string(), false)
+    };
+
+    Some(ValidatedTargetType {
+        input_ts,
+        output_ts,
+        output_fields,
+        has_required_input: has_req,
+    })
+}
+
+fn infer_fn_output_type(
+    fn_expr: &Expression<'_>,
+) -> Option<(String, Option<BTreeMap<String, (String, bool)>>)> {
+    match unwrap_parens(fn_expr) {
+        Expression::ArrowFunctionExpression(arrow) => {
+            if let Some(eb) = arrow.body.as_expression() {
+                Some(infer_validator_return_shape(Some(eb), None, None))
+            } else if let ArrowFunctionBody::FunctionBody(fb) = &arrow.body {
+                Some(infer_validator_return_shape(
+                    None,
+                    Some(fb.statements.as_slice()),
+                    None,
+                ))
+            } else {
+                None
+            }
+        }
+        Expression::FunctionExpression(func) => {
+            let fb = func.body.as_ref()?;
+            Some(infer_validator_return_shape(
+                None,
+                Some(fb.statements.as_slice()),
+                None,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn infer_validator_return_shape(
+    expr_body: Option<&Expression<'_>>,
+    stmts_body: Option<&[Statement<'_>]>,
+    c_param: Option<&str>,
+) -> (String, Option<BTreeMap<String, (String, bool)>>) {
+    let env = LocalTypeEnv::default();
+    if let Some(eb) = expr_body {
+        if is_error_response_expr(eb, c_param) {
+            return ("unknown".to_string(), None);
+        }
+        return infer_expr_type_with_fields(eb, &env);
+    }
+    let Some(stmts) = stmts_body else {
+        return ("unknown".to_string(), None);
+    };
+    let mut env = env;
+    let mut types = BTreeSet::new();
+    let mut last_fields: Option<BTreeMap<String, (String, bool)>> = None;
+    let mut return_count = 0usize;
+    collect_validator_returns(
+        stmts,
+        c_param,
+        &mut env,
+        &mut types,
+        &mut last_fields,
+        &mut return_count,
+    );
+    if types.is_empty() {
+        ("unknown".to_string(), None)
+    } else {
+        let fields = if return_count == 1 { last_fields } else { None };
+        (types.into_iter().collect::<Vec<_>>().join(" | "), fields)
+    }
+}
+
+fn is_error_response_expr(expr: &Expression<'_>, c_param: Option<&str>) -> bool {
+    match unwrap_parens(expr) {
+        Expression::NewExpression(ne) => {
+            matches!(&ne.callee, Expression::Identifier(id) if id.name == "Response")
+        }
+        Expression::CallExpression(call) => {
+            if let Expression::StaticMemberExpression(m) = &call.callee {
+                if let (Some(cp), Expression::Identifier(obj)) = (c_param, &m.object) {
+                    if obj.name.as_str() == cp
+                        && matches!(
+                            m.property.name.as_str(),
+                            "json" | "text" | "html" | "body" | "newResponse" | "redirect" | "notFound"
+                        )
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn collect_validator_returns(
+    stmts: &[Statement<'_>],
+    c_param: Option<&str>,
+    env: &mut LocalTypeEnv,
+    types: &mut BTreeSet<String>,
+    last_fields: &mut Option<BTreeMap<String, (String, bool)>>,
+    return_count: &mut usize,
+) {
+    for st in stmts {
+        match st {
+            Statement::VariableDeclaration(vd) => {
+                record_var_decl_types(vd, env);
+            }
+            Statement::ReturnStatement(ret) => {
+                if let Some(arg) = &ret.argument {
+                    if !is_error_response_expr(arg, c_param) {
+                        let (ty, fields) = infer_expr_type_with_fields(arg, env);
+                        types.insert(ty);
+                        *last_fields = fields;
+                        *return_count += 1;
+                    }
+                }
+            }
+            Statement::IfStatement(ifs) => {
+                // Narrow `typeof x !== "string"` / `!x` early-return guards for subsequent statements!
+                if ifs.alternate.is_none() && stmt_always_exits(&ifs.consequent) {
+                    apply_typeof_guard_narrowing(&ifs.test, env);
+                }
+                let mut branch_env = env.clone();
+                collect_validator_returns(
+                    std::slice::from_ref(&ifs.consequent),
+                    c_param,
+                    &mut branch_env,
+                    types,
+                    last_fields,
+                    return_count,
+                );
+                if let Some(alt) = &ifs.alternate {
+                    let mut alt_env = env.clone();
+                    collect_validator_returns(
+                        std::slice::from_ref(alt),
+                        c_param,
+                        &mut alt_env,
+                        types,
+                        last_fields,
+                        return_count,
+                    );
+                }
+            }
+            Statement::BlockStatement(blk) => {
+                collect_validator_returns(
+                    &blk.body,
+                    c_param,
+                    env,
+                    types,
+                    last_fields,
+                    return_count,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn stmt_always_exits(st: &Statement<'_>) -> bool {
+    match st {
+        Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => true,
+        Statement::BlockStatement(b) => b.body.iter().any(stmt_always_exits),
+        _ => false,
+    }
+}
+
+fn apply_typeof_guard_narrowing(cond: &Expression<'_>, env: &mut LocalTypeEnv) {
+    match unwrap_parens(cond) {
+        Expression::LogicalExpression(le) if le.operator == LogicalOperator::Or => {
+            apply_typeof_guard_narrowing(&le.left, env);
+            apply_typeof_guard_narrowing(&le.right, env);
+        }
+        Expression::UnaryExpression(ue) if ue.operator == UnaryOperator::LogicalNot => {
+            if let Expression::Identifier(id) = unwrap_parens(&ue.argument) {
+                let name = id.name.as_str();
+                if let Some(existing) = env.vars.get(name).cloned() {
+                    let stripped = existing
+                        .replace(" | undefined", "")
+                        .replace("undefined | ", "");
+                    env.vars.insert(name.to_string(), stripped);
+                }
+            }
+        }
+        Expression::BinaryExpression(be)
+            if matches!(
+                be.operator,
+                BinaryOperator::StrictInequality | BinaryOperator::Inequality
+            ) =>
+        {
+            if let (Expression::UnaryExpression(ue), Expression::StringLiteral(sl)) =
+                (unwrap_parens(&be.left), unwrap_parens(&be.right))
+            {
+                if ue.operator == UnaryOperator::Typeof {
+                    if let (Expression::Identifier(id), Some(prim)) =
+                        (unwrap_parens(&ue.argument), sl.value.as_str())
+                    {
+                        if matches!(prim, "string" | "number" | "boolean") {
+                            env.vars.insert(id.name.as_str().to_string(), prim.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_accessed_keys_in_stmts(
+    stmts: &[Statement<'_>],
+    val_name: &str,
+    keys: &mut BTreeMap<String, bool>,
+) {
+    for st in stmts {
+        match st {
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    if let Some(init) = &d.init {
+                        if matches!(unwrap_parens(init), Expression::Identifier(id) if id.name.as_str() == val_name)
+                        {
+                            if let BindingPattern::ObjectPattern(obj_pat) = &d.id {
+                                for prop in &obj_pat.properties {
+                                    if let Some(k) = extract_static_prop_name(&prop.key) {
+                                        let has_def = matches!(
+                                            prop.value,
+                                            BindingPattern::AssignmentPattern(_)
+                                        );
+                                        keys.entry(k).or_insert(has_def);
+                                    }
+                                }
+                            }
+                        }
+                        collect_accessed_keys_in_expr(init, val_name, keys);
+                    }
+                }
+            }
+            Statement::ExpressionStatement(es) => {
+                collect_accessed_keys_in_expr(&es.expression, val_name, keys);
+            }
+            Statement::ReturnStatement(rs) => {
+                if let Some(arg) = &rs.argument {
+                    collect_accessed_keys_in_expr(arg, val_name, keys);
+                }
+            }
+            Statement::IfStatement(ifs) => {
+                collect_accessed_keys_in_expr(&ifs.test, val_name, keys);
+                collect_accessed_keys_in_stmts(std::slice::from_ref(&ifs.consequent), val_name, keys);
+                if let Some(alt) = &ifs.alternate {
+                    collect_accessed_keys_in_stmts(std::slice::from_ref(alt), val_name, keys);
+                }
+            }
+            Statement::BlockStatement(b) => {
+                collect_accessed_keys_in_stmts(&b.body, val_name, keys);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_accessed_keys_in_expr(
+    expr: &Expression<'_>,
+    val_name: &str,
+    keys: &mut BTreeMap<String, bool>,
+) {
+    match unwrap_parens(expr) {
+        Expression::StaticMemberExpression(m) => {
+            if matches!(unwrap_parens(&m.object), Expression::Identifier(id) if id.name.as_str() == val_name)
+            {
+                keys.entry(m.property.name.as_str().to_string()).or_insert(false);
+            } else {
+                collect_accessed_keys_in_expr(&m.object, val_name, keys);
+            }
+        }
+        Expression::ComputedMemberExpression(cm) => {
+            if matches!(unwrap_parens(&cm.object), Expression::Identifier(id) if id.name.as_str() == val_name)
+            {
+                if let Expression::StringLiteral(s) = unwrap_parens(&cm.expression) {
+                    if let Some(k) = s.value.as_str() {
+                        keys.entry(k.to_string()).or_insert(false);
+                    }
+                }
+            } else {
+                collect_accessed_keys_in_expr(&cm.object, val_name, keys);
+                collect_accessed_keys_in_expr(&cm.expression, val_name, keys);
+            }
+        }
+        Expression::CallExpression(c) => {
+            collect_accessed_keys_in_expr(&c.callee, val_name, keys);
+            for a in &c.arguments {
+                if let Some(e) = a.as_expression() {
+                    collect_accessed_keys_in_expr(e, val_name, keys);
+                }
+            }
+        }
+        Expression::BinaryExpression(b) => {
+            collect_accessed_keys_in_expr(&b.left, val_name, keys);
+            collect_accessed_keys_in_expr(&b.right, val_name, keys);
+        }
+        Expression::LogicalExpression(l) => {
+            let is_fallback = matches!(l.operator, LogicalOperator::Coalesce | LogicalOperator::Or);
+            if is_fallback {
+                let mut sub = BTreeMap::new();
+                collect_accessed_keys_in_expr(&l.left, val_name, &mut sub);
+                for (k, _) in sub {
+                    keys.insert(k, true);
+                }
+            } else {
+                collect_accessed_keys_in_expr(&l.left, val_name, keys);
+            }
+            collect_accessed_keys_in_expr(&l.right, val_name, keys);
+        }
+        Expression::ConditionalExpression(ce) => {
+            collect_accessed_keys_in_expr(&ce.test, val_name, keys);
+            collect_accessed_keys_in_expr(&ce.consequent, val_name, keys);
+            collect_accessed_keys_in_expr(&ce.alternate, val_name, keys);
+        }
+        Expression::UnaryExpression(u) => {
+            collect_accessed_keys_in_expr(&u.argument, val_name, keys);
+        }
+        Expression::ObjectExpression(obj) => {
+            for p in &obj.properties {
+                if let ObjectPropertyKind::ObjectProperty(op) = p {
+                    collect_accessed_keys_in_expr(&op.value, val_name, keys);
+                }
+            }
+        }
+        Expression::ArrayExpression(arr) => {
+            for el in &arr.elements {
+                if let Some(e) = el.as_expression() {
+                    collect_accessed_keys_in_expr(e, val_name, keys);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_static_prop_name(key: &PropertyKey<'_>) -> Option<String> {
+    match key {
+        PropertyKey::StaticIdentifier(id) => Some(id.name.as_str().to_string()),
+        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+            s.value.as_str().map(|v| v.to_string())
+        }
+        _ => None,
+    }
 }
 
 fn segment_key(seg: &PathSegment) -> String {
@@ -201,6 +1470,7 @@ fn extract_path_params(segments: &[PathSegment]) -> Vec<ParamSpec> {
             } => {
                 params.push(ParamSpec {
                     name: name.clone(),
+                    ts_type: "string".to_string(),
                     optional: *optional,
                 });
             }
@@ -208,6 +1478,7 @@ fn extract_path_params(segments: &[PathSegment]) -> Vec<ParamSpec> {
                 for name in param_names {
                     params.push(ParamSpec {
                         name: name.clone(),
+                        ts_type: "string".to_string(),
                         optional: false,
                     });
                 }
@@ -243,9 +1514,9 @@ fn format_param_ts_type(params: &[ParamSpec]) -> String {
         .map(|p| {
             let key = format_prop_key(&p.name);
             if p.optional {
-                format!("{key}?: string")
+                format!("{key}?: {}", p.ts_type)
             } else {
-                format!("{key}: string")
+                format!("{key}: {}", p.ts_type)
             }
         })
         .collect();
@@ -264,6 +1535,29 @@ fn emit_node_ts_type(node: &RouteTreeNode, indent: usize, out: &mut String) {
     let pad = "  ".repeat(indent);
     for ep in node.endpoints.values() {
         let req_param = has_required_param(&ep.params);
+        let req_query = ep
+            .inputs
+            .query
+            .as_ref()
+            .is_some_and(|q| q.has_required_input);
+        let req_json = has_request_body(&ep.method)
+            && ep
+                .inputs
+                .json
+                .as_ref()
+                .is_some_and(|j| j.has_required_input);
+        let req_form = has_request_body(&ep.method)
+            && ep
+                .inputs
+                .form
+                .as_ref()
+                .is_some_and(|f| f.has_required_input);
+        let req_header = ep
+            .inputs
+            .header
+            .as_ref()
+            .is_some_and(|h| h.has_required_input);
+
         let mut arg_fields = Vec::new();
         if !ep.params.is_empty() {
             let opt_mark = if req_param { "" } else { "?" };
@@ -272,14 +1566,40 @@ fn emit_node_ts_type(node: &RouteTreeNode, indent: usize, out: &mut String) {
                 format_param_ts_type(&ep.params)
             ));
         }
-        arg_fields.push("query?: PyrisQuery".to_string());
-        if has_request_body(&ep.method) {
-            arg_fields.push("json?: unknown".to_string());
+
+        if let Some(q_spec) = &ep.inputs.query {
+            let opt_mark = if req_query { "" } else { "?" };
+            arg_fields.push(format!("query{opt_mark}: {}", q_spec.input_ts));
+        } else {
+            arg_fields.push("query?: PyrisQuery".to_string());
         }
-        arg_fields.push("headers?: Record<string, string>".to_string());
+
+        if has_request_body(&ep.method) {
+            if let Some(j_spec) = &ep.inputs.json {
+                let opt_mark = if req_json { "" } else { "?" };
+                arg_fields.push(format!("json{opt_mark}: {}", j_spec.input_ts));
+            } else {
+                arg_fields.push("json?: unknown".to_string());
+            }
+            if let Some(f_spec) = &ep.inputs.form {
+                let opt_mark = if req_form { "" } else { "?" };
+                arg_fields.push(format!("form{opt_mark}: {}", f_spec.input_ts));
+            }
+        }
+
+        if let Some(h_spec) = &ep.inputs.header {
+            let opt_mark = if req_header { "" } else { "?" };
+            arg_fields.push(format!(
+                "headers{opt_mark}: {} & Record<string, string>",
+                h_spec.input_ts
+            ));
+        } else {
+            arg_fields.push("headers?: Record<string, string>".to_string());
+        }
         arg_fields.push("init?: RequestInit".to_string());
 
-        let args_opt = if req_param { "" } else { "?" };
+        let any_required = req_param || req_query || req_json || req_form || req_header;
+        let args_opt = if any_required { "" } else { "?" };
         out.push_str(&format!(
             "{pad}{}(args{args_opt}: {{ {} }}): Promise<PyrisResponse<{}>>;\n",
             format_prop_key(&ep.method_key),
@@ -290,6 +1610,11 @@ fn emit_node_ts_type(node: &RouteTreeNode, indent: usize, out: &mut String) {
 
     if let Some(any_ep) = node.endpoints.values().next() {
         let req_param = has_required_param(&any_ep.params);
+        let req_query = any_ep
+            .inputs
+            .query
+            .as_ref()
+            .is_some_and(|q| q.has_required_input);
         let mut url_fields = Vec::new();
         if !any_ep.params.is_empty() {
             let opt_mark = if req_param { "" } else { "?" };
@@ -298,8 +1623,13 @@ fn emit_node_ts_type(node: &RouteTreeNode, indent: usize, out: &mut String) {
                 format_param_ts_type(&any_ep.params)
             ));
         }
-        url_fields.push("query?: PyrisQuery".to_string());
-        let args_opt = if req_param { "" } else { "?" };
+        if let Some(q_spec) = &any_ep.inputs.query {
+            let opt_mark = if req_query { "" } else { "?" };
+            url_fields.push(format!("query{opt_mark}: {}", q_spec.input_ts));
+        } else {
+            url_fields.push("query?: PyrisQuery".to_string());
+        }
+        let args_opt = if req_param || req_query { "" } else { "?" };
         out.push_str(&format!(
             "{pad}$url(args{args_opt}: {{ {} }}): URL;\n",
             url_fields.join("; ")
@@ -339,8 +1669,16 @@ fn emit_node_runtime(node: &RouteTreeNode, indent: usize, out: &mut String) {
     }
 }
 
-/// Lightweight AOT inference of `c.json(...)` return shapes from the route's final handler.
-fn infer_route_json_type(route: &RouteEntry) -> String {
+#[derive(Clone, Default)]
+struct LocalTypeEnv {
+    vars: HashMap<String, String>,
+    obj_fields: HashMap<String, BTreeMap<String, (String, bool)>>,
+    valid_targets: HashMap<String, ValidatedTargetType>,
+}
+
+/// Lightweight AOT inference of `c.json(...)` return shapes from the route's final handler,
+/// propagating `c.req.valid(...)` schemas, local `const` aliases, destructuring, and spreads.
+fn infer_route_json_type(route: &RouteEntry, inputs: &RouteInputSpecs) -> String {
     let Some(handler) = route.handlers.last() else {
         return "unknown".to_string();
     };
@@ -349,6 +1687,13 @@ fn infer_route_json_type(route: &RouteEntry) -> String {
     let parsed = Parser::new(&alloc, &wrapped, SourceType::mjs()).parse();
     if !parsed.diagnostics.is_empty() {
         return "unknown".to_string();
+    }
+
+    let mut env = LocalTypeEnv::default();
+    for target in ["json", "query", "param", "header", "form"] {
+        if let Some(spec) = inputs.get_target(target) {
+            env.valid_targets.insert(target.to_string(), spec.clone());
+        }
     }
 
     let mut types = BTreeSet::new();
@@ -364,12 +1709,14 @@ fn infer_route_json_type(route: &RouteEntry) -> String {
                             if let Some(expr_body) = arrow.body.as_expression() {
                                 collect_return_expr_type(
                                     expr_body,
+                                    &env,
                                     &mut types,
                                     &mut saw_non_json_return,
                                 );
                             } else if let ArrowFunctionBody::FunctionBody(body) = &arrow.body {
                                 collect_stmts_return_types(
                                     &body.statements,
+                                    &mut env,
                                     &mut types,
                                     &mut saw_non_json_return,
                                 );
@@ -379,6 +1726,7 @@ fn infer_route_json_type(route: &RouteEntry) -> String {
                             if let Some(body) = &func.body {
                                 collect_stmts_return_types(
                                     &body.statements,
+                                    &mut env,
                                     &mut types,
                                     &mut saw_non_json_return,
                                 );
@@ -405,31 +1753,98 @@ fn unwrap_parens<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
     expr
 }
 
+fn record_var_decl_types(vd: &oxc_ast::ast::VariableDeclaration<'_>, env: &mut LocalTypeEnv) {
+    for d in &vd.declarations {
+        let Some(init) = &d.init else {
+            continue;
+        };
+        let (ty, fields_opt) = infer_expr_type_with_fields(init, env);
+        match &d.id {
+            BindingPattern::BindingIdentifier(id) => {
+                let name = id.name.as_str().to_string();
+                env.vars.insert(name.clone(), ty);
+                if let Some(f) = fields_opt {
+                    env.obj_fields.insert(name, f);
+                }
+            }
+            BindingPattern::ObjectPattern(obj_pat) => {
+                if let Some(fields) = &fields_opt {
+                    for prop in &obj_pat.properties {
+                        let Some(k) = extract_static_prop_name(&prop.key) else {
+                            continue;
+                        };
+                        match &prop.value {
+                            BindingPattern::BindingIdentifier(bind_id) => {
+                                if let Some((fty, opt)) = fields.get(&k) {
+                                    let resolved = if *opt {
+                                        format!("{fty} | undefined")
+                                    } else {
+                                        fty.clone()
+                                    };
+                                    env.vars.insert(bind_id.name.as_str().to_string(), resolved);
+                                }
+                            }
+                            BindingPattern::AssignmentPattern(assign) => {
+                                if let BindingPattern::BindingIdentifier(bind_id) = &assign.left {
+                                    let base_ty = fields.get(&k).map(|(fty, _)| fty.clone());
+                                    let def_ty = infer_js_expr_ts_type(&assign.right, env);
+                                    let resolved = match base_ty {
+                                        Some(bt) if bt == def_ty || def_ty == "unknown" => bt,
+                                        Some(bt) => format!("{bt} | {def_ty}"),
+                                        None => def_ty,
+                                    };
+                                    env.vars.insert(bind_id.name.as_str().to_string(), resolved);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn collect_stmts_return_types(
     stmts: &[Statement<'_>],
+    env: &mut LocalTypeEnv,
     types: &mut BTreeSet<String>,
     saw_non_json: &mut bool,
 ) {
     for stmt in stmts {
         match stmt {
+            Statement::VariableDeclaration(vd) => {
+                record_var_decl_types(vd, env);
+            }
             Statement::ReturnStatement(ret) => {
                 if let Some(arg) = &ret.argument {
-                    collect_return_expr_type(arg, types, saw_non_json);
+                    collect_return_expr_type(arg, env, types, saw_non_json);
                 }
             }
             Statement::BlockStatement(b) => {
-                collect_stmts_return_types(&b.body, types, saw_non_json);
+                let mut child_env = env.clone();
+                collect_stmts_return_types(&b.body, &mut child_env, types, saw_non_json);
             }
             Statement::IfStatement(ifs) => {
-                collect_stmt_return_types(&ifs.consequent, types, saw_non_json);
+                let mut then_env = env.clone();
+                collect_stmt_return_types(&ifs.consequent, &mut then_env, types, saw_non_json);
                 if let Some(alt) = &ifs.alternate {
-                    collect_stmt_return_types(alt, types, saw_non_json);
+                    let mut alt_env = env.clone();
+                    collect_stmt_return_types(alt, &mut alt_env, types, saw_non_json);
                 }
             }
             Statement::TryStatement(ts) => {
-                collect_stmts_return_types(&ts.block.body, types, saw_non_json);
+                let mut try_env = env.clone();
+                collect_stmts_return_types(&ts.block.body, &mut try_env, types, saw_non_json);
                 if let Some(handler) = &ts.handler {
-                    collect_stmts_return_types(&handler.body.body, types, saw_non_json);
+                    let mut catch_env = env.clone();
+                    collect_stmts_return_types(
+                        &handler.body.body,
+                        &mut catch_env,
+                        types,
+                        saw_non_json,
+                    );
                 }
             }
             _ => {}
@@ -439,22 +1854,25 @@ fn collect_stmts_return_types(
 
 fn collect_stmt_return_types(
     stmt: &Statement<'_>,
+    env: &mut LocalTypeEnv,
     types: &mut BTreeSet<String>,
     saw_non_json: &mut bool,
 ) {
     match stmt {
         Statement::ReturnStatement(ret) => {
             if let Some(arg) = &ret.argument {
-                collect_return_expr_type(arg, types, saw_non_json);
+                collect_return_expr_type(arg, env, types, saw_non_json);
             }
         }
         Statement::BlockStatement(b) => {
-            collect_stmts_return_types(&b.body, types, saw_non_json);
+            collect_stmts_return_types(&b.body, env, types, saw_non_json);
         }
         Statement::IfStatement(ifs) => {
-            collect_stmt_return_types(&ifs.consequent, types, saw_non_json);
+            let mut then_env = env.clone();
+            collect_stmt_return_types(&ifs.consequent, &mut then_env, types, saw_non_json);
             if let Some(alt) = &ifs.alternate {
-                collect_stmt_return_types(alt, types, saw_non_json);
+                let mut alt_env = env.clone();
+                collect_stmt_return_types(alt, &mut alt_env, types, saw_non_json);
             }
         }
         _ => {}
@@ -463,6 +1881,7 @@ fn collect_stmt_return_types(
 
 fn collect_return_expr_type(
     expr: &Expression<'_>,
+    env: &LocalTypeEnv,
     types: &mut BTreeSet<String>,
     saw_non_json: &mut bool,
 ) {
@@ -470,7 +1889,7 @@ fn collect_return_expr_type(
     if let Expression::CallExpression(call) = expr {
         if is_ctx_json_call(call) {
             if let Some(first) = call.arguments.first().and_then(Argument::as_expression) {
-                types.insert(infer_js_expr_ts_type(first));
+                types.insert(infer_js_expr_ts_type(first, env));
                 return;
             }
         }
@@ -485,18 +1904,242 @@ fn is_ctx_json_call(call: &CallExpression<'_>) -> bool {
     }
 }
 
-fn infer_js_expr_ts_type(expr: &Expression<'_>) -> String {
+fn infer_expr_type_with_fields(
+    expr: &Expression<'_>,
+    env: &LocalTypeEnv,
+) -> (String, Option<BTreeMap<String, (String, bool)>>) {
+    let expr = unwrap_parens(expr);
+    match expr {
+        Expression::Identifier(id) => {
+            let name = id.name.as_str();
+            if name == "undefined" {
+                return ("undefined".to_string(), None);
+            }
+            let ty = env
+                .vars
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| "unknown".to_string());
+            let fields = env.obj_fields.get(name).cloned();
+            (ty, fields)
+        }
+        Expression::ObjectExpression(obj) => {
+            let mut fields_map = BTreeMap::new();
+            let mut ordered_fields: Vec<(String, String, bool)> = Vec::new();
+            for prop in &obj.properties {
+                match prop {
+                    ObjectPropertyKind::ObjectProperty(p) => {
+                        let Some(raw_key) = extract_static_prop_name(&p.key) else {
+                            return ("Record<string, unknown>".to_string(), None);
+                        };
+                        let val_ty = infer_js_expr_ts_type(&p.value, env);
+                        if let Some(existing) =
+                            ordered_fields.iter_mut().find(|(k, _, _)| k == &raw_key)
+                        {
+                            existing.1 = val_ty.clone();
+                            existing.2 = false;
+                        } else {
+                            ordered_fields.push((raw_key.clone(), val_ty.clone(), false));
+                        }
+                        fields_map.insert(raw_key, (val_ty, false));
+                    }
+                    ObjectPropertyKind::SpreadProperty(sp) => {
+                        let (_, spread_fields) = infer_expr_type_with_fields(&sp.argument, env);
+                        let Some(sf) = spread_fields else {
+                            return ("Record<string, unknown>".to_string(), None);
+                        };
+                        for (k, (vty, opt)) in sf {
+                            if let Some(existing) =
+                                ordered_fields.iter_mut().find(|(ek, _, _)| ek == &k)
+                            {
+                                existing.1 = vty.clone();
+                                existing.2 = opt;
+                            } else {
+                                ordered_fields.push((k.clone(), vty.clone(), opt));
+                            }
+                            fields_map.insert(k, (vty, opt));
+                        }
+                    }
+                    ObjectPropertyKind::MethodProperty(_) => {
+                        return ("Record<string, unknown>".to_string(), None);
+                    }
+                }
+            }
+            if ordered_fields.is_empty() {
+                ("Record<string, never>".to_string(), Some(fields_map))
+            } else {
+                let parts: Vec<String> = ordered_fields
+                    .iter()
+                    .map(|(k, ty, opt)| {
+                        let fk = format_prop_key(k);
+                        if *opt {
+                            format!("{fk}?: {ty}")
+                        } else {
+                            format!("{fk}: {ty}")
+                        }
+                    })
+                    .collect();
+                (format!("{{ {} }}", parts.join("; ")), Some(fields_map))
+            }
+        }
+        Expression::CallExpression(call) => {
+            if let Expression::StaticMemberExpression(m) = &call.callee {
+                if m.property.name == "valid" && call.arguments.len() == 1 {
+                    if let Some(Expression::StringLiteral(s)) =
+                        call.arguments[0].as_expression().map(unwrap_parens)
+                    {
+                        if let Some(target) = s.value.as_str() {
+                            if let Some(vt) = env.valid_targets.get(target) {
+                                return (vt.output_ts.clone(), vt.output_fields.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            (infer_js_expr_ts_type(expr, env), None)
+        }
+        _ => (infer_js_expr_ts_type(expr, env), None),
+    }
+}
+
+fn infer_js_expr_ts_type(expr: &Expression<'_>, env: &LocalTypeEnv) -> String {
     match unwrap_parens(expr) {
         Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => "string".to_string(),
         Expression::NumericLiteral(_) => "number".to_string(),
         Expression::BooleanLiteral(_) => "boolean".to_string(),
         Expression::NullLiteral(_) => "null".to_string(),
+        Expression::Identifier(id) => {
+            let name = id.name.as_str();
+            if name == "undefined" {
+                "undefined".to_string()
+            } else {
+                env.vars
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| "unknown".to_string())
+            }
+        }
+        Expression::StaticMemberExpression(m) => {
+            let (_, fields_opt) = infer_expr_type_with_fields(&m.object, env);
+            if let Some(fields) = fields_opt {
+                if let Some((fty, opt)) = fields.get(m.property.name.as_str()) {
+                    return if *opt {
+                        format!("{fty} | undefined")
+                    } else {
+                        fty.clone()
+                    };
+                }
+            }
+            let obj_ty = infer_js_expr_ts_type(&m.object, env);
+            if (obj_ty == "string" || obj_ty.ends_with("[]")) && m.property.name == "length" {
+                return "number".to_string();
+            }
+            "unknown".to_string()
+        }
+        Expression::ComputedMemberExpression(cm) => {
+            if let Expression::StringLiteral(s) = unwrap_parens(&cm.expression) {
+                if let Some(key) = s.value.as_str() {
+                    let (_, fields_opt) = infer_expr_type_with_fields(&cm.object, env);
+                    if let Some(fields) = fields_opt {
+                        if let Some((fty, opt)) = fields.get(key) {
+                            return if *opt {
+                                format!("{fty} | undefined")
+                            } else {
+                                fty.clone()
+                            };
+                        }
+                    }
+                }
+            }
+            "unknown".to_string()
+        }
+        Expression::UnaryExpression(u) => match u.operator {
+            UnaryOperator::LogicalNot => "boolean".to_string(),
+            UnaryOperator::UnaryPlus | UnaryOperator::UnaryNegation | UnaryOperator::BitwiseNot => {
+                "number".to_string()
+            }
+            UnaryOperator::Typeof => "string".to_string(),
+            UnaryOperator::Void => "undefined".to_string(),
+            _ => "unknown".to_string(),
+        },
+        Expression::BinaryExpression(b) => match b.operator {
+            BinaryOperator::Equality
+            | BinaryOperator::Inequality
+            | BinaryOperator::StrictEquality
+            | BinaryOperator::StrictInequality
+            | BinaryOperator::LessThan
+            | BinaryOperator::LessEqualThan
+            | BinaryOperator::GreaterThan
+            | BinaryOperator::GreaterEqualThan
+            | BinaryOperator::In
+            | BinaryOperator::Instanceof => "boolean".to_string(),
+            BinaryOperator::Subtraction
+            | BinaryOperator::Multiplication
+            | BinaryOperator::Division
+            | BinaryOperator::Remainder
+            | BinaryOperator::Exponential => "number".to_string(),
+            BinaryOperator::Addition => {
+                let lt = infer_js_expr_ts_type(&b.left, env);
+                let rt = infer_js_expr_ts_type(&b.right, env);
+                if lt == "string" || rt == "string" {
+                    "string".to_string()
+                } else if lt == "number" && rt == "number" {
+                    "number".to_string()
+                } else {
+                    "unknown".to_string()
+                }
+            }
+            _ => "unknown".to_string(),
+        },
+        Expression::LogicalExpression(le) => {
+            let lt = infer_js_expr_ts_type(&le.left, env);
+            let rt = infer_js_expr_ts_type(&le.right, env);
+            match le.operator {
+                LogicalOperator::Coalesce => {
+                    let non_null_left = lt
+                        .replace(" | undefined", "")
+                        .replace("undefined | ", "")
+                        .replace(" | null", "")
+                        .replace("null | ", "");
+                    if non_null_left == "undefined" || non_null_left == "null" {
+                        rt
+                    } else if non_null_left == rt {
+                        rt
+                    } else if non_null_left == "unknown" || rt == "unknown" {
+                        "unknown".to_string()
+                    } else {
+                        format!("{non_null_left} | {rt}")
+                    }
+                }
+                LogicalOperator::Or => {
+                    if lt == rt {
+                        lt
+                    } else if lt == "string | undefined" && rt == "string" {
+                        "string".to_string()
+                    } else {
+                        "unknown".to_string()
+                    }
+                }
+                LogicalOperator::And => rt,
+            }
+        }
+        Expression::ConditionalExpression(ce) => {
+            let ct = infer_js_expr_ts_type(&ce.consequent, env);
+            let at = infer_js_expr_ts_type(&ce.alternate, env);
+            if ct == at {
+                ct
+            } else if ct == "unknown" || at == "unknown" {
+                "unknown".to_string()
+            } else {
+                format!("{ct} | {at}")
+            }
+        }
         Expression::ArrayExpression(arr) => {
             let mut elem_types = BTreeSet::new();
             for el in &arr.elements {
                 match el.as_expression() {
                     Some(e) => {
-                        elem_types.insert(infer_js_expr_ts_type(e));
+                        elem_types.insert(infer_js_expr_ts_type(e, env));
                     }
                     None => {
                         elem_types.insert("unknown".to_string());
@@ -517,43 +2160,59 @@ fn infer_js_expr_ts_type(expr: &Expression<'_>) -> String {
                 format!("({joined})[]")
             }
         }
-        Expression::ObjectExpression(obj) => {
-            let mut fields = Vec::new();
-            for prop in &obj.properties {
-                match prop {
-                    ObjectPropertyKind::ObjectProperty(p) => {
-                        let key = match &p.key {
-                            PropertyKey::StaticIdentifier(id) => format_prop_key(&id.name),
-                            PropertyKey::StringLiteral(s) => {
-                                let Some(ks) = s.value.as_str() else {
-                                    return "Record<string, unknown>".to_string();
-                                };
-                                format_prop_key(ks)
-                            }
-                            _ => return "Record<string, unknown>".to_string(),
-                        };
-                        let val_ty = infer_js_expr_ts_type(&p.value);
-                        fields.push(format!("{key}: {val_ty}"));
-                    }
-                    ObjectPropertyKind::SpreadProperty(_) | ObjectPropertyKind::MethodProperty(_) => {
-                        return "Record<string, unknown>".to_string();
-                    }
+        Expression::ObjectExpression(_) => infer_expr_type_with_fields(expr, env).0,
+        Expression::CallExpression(call) => {
+            if let Expression::Identifier(fn_id) = &call.callee {
+                match fn_id.name.as_str() {
+                    "Number" | "parseInt" | "parseFloat" => return "number".to_string(),
+                    "String" => return "string".to_string(),
+                    "Boolean" => return "boolean".to_string(),
+                    _ => {}
                 }
             }
-            if fields.is_empty() {
-                "Record<string, never>".to_string()
-            } else {
-                format!("{{ {} }}", fields.join("; "))
-            }
-        }
-        Expression::CallExpression(call) => {
-            // Recognize `c.req.param("id")` -> `string`
             if let Expression::StaticMemberExpression(m) = &call.callee {
                 if m.property.name == "param" && call.arguments.len() == 1 {
                     return "string".to_string();
                 }
                 if m.property.name == "query" && call.arguments.len() == 1 {
                     return "string | undefined".to_string();
+                }
+                if m.property.name == "queries" && call.arguments.len() == 1 {
+                    return "string[] | undefined".to_string();
+                }
+                if m.property.name == "header" && call.arguments.len() == 1 {
+                    return "string | undefined".to_string();
+                }
+                if m.property.name == "valid" && call.arguments.len() == 1 {
+                    if let Some(Expression::StringLiteral(s)) =
+                        call.arguments[0].as_expression().map(unwrap_parens)
+                    {
+                        if let Some(target) = s.value.as_str() {
+                            if let Some(vt) = env.valid_targets.get(target) {
+                                return vt.output_ts.clone();
+                            }
+                        }
+                    }
+                }
+                let recv_ty = infer_js_expr_ts_type(&m.object, env);
+                if recv_ty == "string"
+                    && matches!(
+                        m.property.name.as_str(),
+                        "trim"
+                            | "trimStart"
+                            | "trimEnd"
+                            | "toLowerCase"
+                            | "toUpperCase"
+                            | "slice"
+                            | "substring"
+                            | "replace"
+                            | "replaceAll"
+                    )
+                {
+                    return "string".to_string();
+                }
+                if recv_ty == "number" && m.property.name == "toFixed" {
+                    return "string".to_string();
                 }
             }
             "unknown".to_string()
