@@ -5956,10 +5956,11 @@ export default app;
         assert!(out.code.contains("function __pyris_hattr("), "expected __pyris_hattr helper:\n{}", out.code);
         assert!(!out.code.contains("components"), "expected pruned components import:\n{}", out.code);
 
-        // 2. Non-JSX relative passthrough import from nested sub-app is rewritten relative to `out_dir` (`../src/lib/money`).
+        // 2. Non-JSX relative passthrough import from nested sub-app is rewritten relative to `out_dir`
+        //    with concrete `.ts` extension resolved for Node.js/Deno ESM compatibility (`../src/lib/money.ts`).
         assert!(
-            out.code.contains("from \"../src/lib/money\""),
-            "expected rewritten relative import `../src/lib/money`:\n{}",
+            out.code.contains("from \"../src/lib/money.ts\""),
+            "expected rewritten relative import `../src/lib/money.ts`:\n{}",
             out.code
         );
 
@@ -5981,5 +5982,120 @@ export default app;
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn round113_dogfood_saas_basepath_404_params_except_and_tdz() {
+        // 1. Chained `new Hono().basePath("/v2")` + `timing()` + `prettyJSON()` + parameterized 404 mw
+        let src = r#"
+import { Hono } from "hono";
+import { timing } from "hono/timing";
+import { prettyJSON } from "hono/pretty-json";
+import { bearerAuth } from "hono/bearer-auth";
+
+const app = new Hono().basePath("/v2");
+app.use("*", timing());
+app.use("*", prettyJSON());
+app.use("/tenants/:tenantId/*", bearerAuth({ token: "secret" }));
+app.get("/health", (c) => c.json({ ok: true }));
+app.get("/tenants/:tenantId/profile", (c) => c.json({ id: c.req.param("tenantId") }));
+export default app;
+"#;
+        let out = compile_source(src, "index.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out.report.routes.iter().any(|r| r.path == "/v2/health"),
+            "expected chained basePath `/v2/health`: {:?}",
+            out.report.routes
+        );
+        assert!(
+            out.report
+                .routes
+                .iter()
+                .any(|r| r.path == "/v2/tenants/:tenantId/profile"),
+            "expected chained basePath `/v2/tenants/:tenantId/profile`: {:?}",
+            out.report.routes
+        );
+        // Parameterized 404 middleware must use regex `.exec(pathname)` and populate `__nfParams`,
+        // NEVER a literal `pathname.startsWith("/v2/tenants/:tenantId/")`.
+        assert!(
+            !out.code.contains("\"/v2/tenants/:tenantId/\""),
+            "parameterized 404 middleware must not use literal startsWith:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("__nfParams") && out.code.contains("[\"tenantId\"]"),
+            "expected parameterized 404 middleware to extract tenantId into __nfParams:\n{}",
+            out.code
+        );
+        // `--explain` must diagnose `timing` + `prettyJSON` as middleware combination conflict, not handler error.
+        let health = out
+            .report
+            .routes
+            .iter()
+            .find(|r| r.path == "/v2/health")
+            .unwrap();
+        assert_eq!(
+            health.fallback_reason.as_deref(),
+            Some("middleware combination requires runtime Context composition"),
+            "unexpected fallback_reason: {health:?}"
+        );
+
+        // 2. Chained `factory.createApp().basePath("/v3")` + RPC client generation
+        let factory_src = r#"
+import { createFactory } from "hono/factory";
+const factory = createFactory();
+const app = factory.createApp().basePath("/v3");
+app.get("/ping", (c) => c.json({ pong: true }));
+export default app;
+"#;
+        let factory_out =
+            compile_source(factory_src, "factory.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            factory_out.report.routes.iter().any(|r| r.path == "/v3/ping"),
+            "expected factory.createApp().basePath(\"/v3\") route: {:?}",
+            factory_out.report.routes
+        );
+        let client_out = generate_client_source(factory_src, "factory.ts").unwrap();
+        assert!(
+            client_out.code.contains("v3:") && client_out.code.contains("ping:"),
+            "expected RPC client to include basePath `v3.ping`:\n{}",
+            client_out.code
+        );
+
+        // 3. `except()` in 404 fallback & `methodOverride({ app })` hoisting (no TDZ ReferenceError)
+        let extra_src = r#"
+import { Hono } from "hono";
+import { except } from "hono/combine";
+import { bearerAuth } from "hono/bearer-auth";
+import { methodOverride } from "hono/method-override";
+
+const app = new Hono();
+app.use("/api/*", except("/api/public", bearerAuth({ token: "s" })));
+app.use("/forms/*", methodOverride({ app }));
+app.use("/forms/*", async (c, next) => { console.log(c.req.path); await next(); });
+app.get("/api/public", (c) => c.json({ public: true }));
+app.delete("/forms/item/:id", (c) => c.json({ deleted: c.req.param("id") }));
+export default app;
+"#;
+        let extra_out =
+            compile_source(extra_src, "extra.ts", &CompileOptions::default()).unwrap();
+        let app_decl_pos = extra_out
+            .code
+            .find("const app = {")
+            .expect("missing hoisted `const app = {`");
+        let mo_pos = extra_out
+            .code
+            .find("= methodOverride(")
+            .expect("missing `= methodOverride(`");
+        assert!(
+            app_decl_pos < mo_pos,
+            "expected `const app = {{ ... }}` to be hoisted before `methodOverride({{ app }})`:\n{}",
+            extra_out.code
+        );
+        assert!(
+            extra_out.code.contains("!(pathname === \"/api/public\")"),
+            "expected 404 fallback to guard `except(\"/api/public\", ...)`:\n{}",
+            extra_out.code
+        );
     }
 }

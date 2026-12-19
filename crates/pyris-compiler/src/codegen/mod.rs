@@ -179,6 +179,17 @@ pub fn generate_esm_with_report(app: &AppIR) -> (String, crate::OptimizationRepo
         out.push('\n');
     }
 
+    // 1.5. Hoist `const app = { fetch, request }` before top-level statements & handlers
+    // so middlewares that reference `app` at module-load time (e.g. `methodOverride({ app })`)
+    // never hit a Temporal Dead Zone ReferenceError. `__pyris_fetch` and `__pyris_request`
+    // are hoisted `function` declarations.
+    if app.dynamic_stmts.is_empty() {
+        out.push_str(&format!(
+            "const {} = {{\n  fetch: __pyris_fetch,\n  request: __pyris_request,\n}};\n\n",
+            app.app_name
+        ));
+    }
+
     // 2. Passthrough top-level statements (pruning fully-inlined local JSX components)
     let mut emitted_any_stmt = false;
     for (idx, stmt) in app.passthrough_stmts.iter().enumerate() {
@@ -437,12 +448,7 @@ pub fn generate_esm_with_report(app: &AppIR) -> (String, crate::OptimizationRepo
     out.push_str(&fetch_buf);
 
     // 8. Exported app object with `fetch` and `request`
-    if app.dynamic_stmts.is_empty() {
-        out.push_str(&format!(
-            "\nconst {} = {{\n  fetch: __pyris_fetch,\n  request: __pyris_request,\n}};\n",
-            app.app_name
-        ));
-    } else {
+    if !app.dynamic_stmts.is_empty() {
         out.push_str(&format!(
             "\nconst {} = __pyris_dyn.attach({{\n  fetch: __pyris_fetch,\n  request: __pyris_request,\n}});\n",
             app.app_name
@@ -452,6 +458,8 @@ pub fn generate_esm_with_report(app: &AppIR) -> (String, crate::OptimizationRepo
             out.push_str(stmt);
             out.push('\n');
         }
+    } else {
+        out.push('\n');
     }
 
     match &app.export_kind {

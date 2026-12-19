@@ -1819,18 +1819,41 @@ fn diagnose_route_fallback(
                     .and_then(|c| extract_static_header_middleware(c, official_mw))
             })
             .collect();
-        let has_conflict = mws.iter().filter(|m| !m.loggers.is_empty()).count() > 1
-            || mws.iter().filter(|m| !m.etags.is_empty()).count() > 1
-            || mws.iter().filter(|m| !m.compresses.is_empty()).count() > 1
-            || mws.iter().filter(|m| !m.caches.is_empty()).count() > 1
-            || (mws.iter().any(|m| !m.etags.is_empty())
-                && mws
-                    .iter()
-                    .any(|m| !m.loggers.is_empty() || !m.timings.is_empty()))
-            || (mws.iter().any(|m| !m.compresses.is_empty())
-                && mws
-                    .iter()
-                    .any(|m| !m.loggers.is_empty() || !m.timings.is_empty() || !m.etags.is_empty()));
+        let total_request_ids: usize = mws.iter().map(|m| m.request_ids.len()).sum();
+        let total_loggers: usize = mws.iter().map(|m| m.loggers.len()).sum();
+        let total_timings: usize = mws.iter().map(|m| m.timings.len()).sum();
+        let total_etags: usize = mws.iter().map(|m| m.etags.len()).sum();
+        let total_compresses: usize = mws.iter().map(|m| m.compresses.len()).sum();
+        let total_pretty_jsons: usize = mws.iter().map(|m| m.pretty_jsons.len()).sum();
+        let total_caches: usize = mws.iter().map(|m| m.caches.len()).sum();
+        let total_language_detectors: usize =
+            mws.iter().map(|m| m.language_detectors.len()).sum();
+        let total_method_not_alloweds =
+            mws.iter().filter(|m| m.has_method_not_allowed).count();
+        let has_conflict = total_request_ids > 1
+            || total_loggers > 1
+            || total_timings > 1
+            || total_etags > 1
+            || total_compresses > 1
+            || total_pretty_jsons > 1
+            || total_caches > 1
+            || total_language_detectors > 1
+            || total_method_not_alloweds > 1
+            || (total_etags > 0 && (total_loggers > 0 || total_timings > 0))
+            || (total_compresses > 0
+                && (total_loggers > 0 || total_timings > 0 || total_etags > 0))
+            || (total_pretty_jsons > 0
+                && (total_loggers > 0
+                    || total_timings > 0
+                    || total_etags > 0
+                    || total_compresses > 0))
+            || (total_caches > 0
+                && (total_loggers > 0
+                    || total_timings > 0
+                    || total_etags > 0
+                    || total_compresses > 0
+                    || total_pretty_jsons > 0
+                    || mws.iter().any(|m| !m.timeouts.is_empty())));
         if has_conflict {
             return "middleware combination requires runtime Context composition".to_string();
         }

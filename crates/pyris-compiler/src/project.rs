@@ -307,17 +307,29 @@ pub(crate) fn rewrite_relative_import_specifier(
 
     let from_norm = normalize_dir_for_rel(from_dir, to_dir);
     let to_norm = normalize_dir_for_rel(to_dir, from_dir);
-    if from_norm == to_norm {
+
+    let mut target = normalize_lexical_path(&from_norm.join(src));
+    // Resolve extensionless relative imports (e.g. `../lib/format` -> `../src/lib/format.ts`)
+    // when a concrete file exists on disk so Node.js / Deno ESM can load the compiled bundle directly.
+    if !target.is_file() {
+        if let Some(resolved) = resolve_existing_module_file(&target) {
+            target = resolved;
+        } else if from_norm == to_norm {
+            return import_stmt.to_string();
+        }
+    } else if from_norm == to_norm {
         return import_stmt.to_string();
     }
 
-    let target = normalize_lexical_path(&from_norm.join(src));
     let Some(rel) = relative_path_between(&to_norm, &target) else {
         return import_stmt.to_string();
     };
     let mut new_spec = rel.to_string_lossy().replace('\\', "/");
     if !new_spec.starts_with("./") && !new_spec.starts_with("../") {
         new_spec = format!("./{new_spec}");
+    }
+    if new_spec == src {
+        return import_stmt.to_string();
     }
 
     let sp = decl.source.span;
@@ -326,6 +338,28 @@ pub(crate) fn rewrite_relative_import_specifier(
     out.push_str(&format!("{new_spec:?}"));
     out.push_str(&import_stmt[sp.end as usize..]);
     out
+}
+
+fn resolve_existing_module_file(base: &Path) -> Option<PathBuf> {
+    const EXTS: &[&str] = &["ts", "tsx", "mts", "js", "jsx", "mjs", "cjs"];
+    if base.extension().is_none() {
+        for ext in EXTS {
+            let mut candidate = base.as_os_str().to_os_string();
+            candidate.push(".");
+            candidate.push(ext);
+            let p = PathBuf::from(candidate);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        for ext in EXTS {
+            let p = base.join(format!("index.{ext}"));
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 fn normalize_dir_for_rel(dir: &Path, other: &Path) -> PathBuf {

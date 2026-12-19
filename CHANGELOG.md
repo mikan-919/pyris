@@ -2,6 +2,18 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.0.4] - 2026-12-19
+
+### Fixed
+- **Chained `.basePath()` on app construction**: Persist the `basePath` prefix in `const app = new Hono().basePath("/v2")` and `const app = factory.createApp().basePath("/v2")` (previously discarded during analysis, causing routes, middlewares, and `pyris client` RPC types to register at `/` instead of `/v2`).
+- **Parameterized 404 fallback middleware matching & param extraction**: Match parameterized middleware paths (such as `app.use("/v2/tenants/:tenantId/*", jwt(...))`) in the 404 fallback branch via compiled regex `.exec(pathname)` and populate `c.req.param(...)` (`__nfParams`), fixing auth bypass on unmatched sub-paths and matching Hono v5 parity.
+- **`hono/combine` `except()` in 404 fallback**: Honor `except_paths` exclusions in the 404 fallback middleware dispatch so unmatched requests to excluded paths (e.g. `POST /api/public` under `except("/api/public", bearerAuth(...))`) skip the guarded middleware.
+- **`methodOverride({ app })` module-load TDZ `ReferenceError`**: Hoist `const app = { fetch: __pyris_fetch, request: __pyris_request }` ahead of top-level statements and handler declarations when `dynamic_stmts` is empty so `methodOverride({ app })` never crashes at import time.
+- **Node.js / Deno ESM extensionless relative import resolution**: Resolve extensionless relative passthrough imports (e.g. `../lib/format` -> `../src/lib/format.ts`) to existing files on disk when rewriting imports so compiled bundles run natively on Node.js ESM as well as Bun and Cloudflare Workers.
+
+### Improved
+- **Accurate `--explain` diagnostics for post-response middleware combinations**: Report `middleware combination requires runtime Context composition` for incompatible middleware combinations (such as `timing()` + `prettyJSON()`, `cache()` + `timing()`, or duplicate `timing()` / `requestId()` / `languageDetector()`) instead of misdiagnosing them as handler fallbacks.
+
 ## [1.0.3] - 2026-12-19
 
 ### Fixed

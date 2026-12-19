@@ -604,6 +604,11 @@ impl<'a> Analyzer<'a> {
                         self.apply_app_method(&var_name, &prefix, step.method, step.call);
                     }
                 }
+                if !prefix.is_empty() {
+                    if let Some(app_state) = self.apps.get_mut(&var_name) {
+                        app_state.base_path = prefix;
+                    }
+                }
                 if is_exported {
                     self.exported_apps
                         .insert(var_name.clone(), var_name.clone());
@@ -634,6 +639,11 @@ impl<'a> Analyzer<'a> {
                                 }
                             } else {
                                 self.apply_app_method(&var_name, &prefix, step.method, step.call);
+                            }
+                        }
+                        if !prefix.is_empty() {
+                            if let Some(app_state) = self.apps.get_mut(&var_name) {
+                                app_state.base_path = prefix;
                             }
                         }
                         if is_exported {

@@ -272,6 +272,95 @@ pub(super) fn is_simple_static_mw_path(p: &str) -> bool {
     !check.contains('*') && !check.contains(':') && !check.contains('?')
 }
 
+fn parsed_path_to_js_regex_with_params(
+    path: &crate::path::ParsedPath,
+) -> Option<(String, Vec<String>)> {
+    use crate::path::PathSegment;
+    if path.segments.is_empty() {
+        return Some(("^\\/$".to_string(), Vec::new()));
+    }
+    let mut re = String::from("^");
+    let mut params = Vec::new();
+    let total = path.segments.len();
+    for (idx, seg) in path.segments.iter().enumerate() {
+        match seg {
+            PathSegment::Static(s) => {
+                re.push_str("\\/");
+                for ch in s.chars() {
+                    if matches!(
+                        ch,
+                        '\\' | '^' | '$' | '.' | '|' | '?' | '*' | '+' | '(' | ')' | '[' | ']' | '{' | '}' | '/'
+                    ) {
+                        re.push('\\');
+                    }
+                    re.push(ch);
+                }
+            }
+            PathSegment::Param {
+                name,
+                regex: Some(custom_re),
+                optional,
+            } => {
+                if custom_re.contains('/') || custom_re.contains('\n') || custom_re.contains('\r') {
+                    return None;
+                }
+                params.push(name.clone());
+                if *optional {
+                    re.push_str("(?:\\/(");
+                    re.push_str(custom_re);
+                    re.push_str("))?");
+                } else {
+                    re.push_str("\\/(");
+                    re.push_str(custom_re);
+                    re.push(')');
+                }
+            }
+            PathSegment::Param {
+                name,
+                regex: None,
+                optional,
+            } => {
+                params.push(name.clone());
+                if *optional {
+                    re.push_str("(?:\\/([^\\/]+))?");
+                } else {
+                    re.push_str("\\/([^\\/]+)");
+                }
+            }
+            PathSegment::Wildcard if idx + 1 == total => {
+                re.push_str("(?:\\/.*)?");
+            }
+            PathSegment::Wildcard => {
+                re.push_str("\\/[^\\/]*");
+            }
+            PathSegment::Compound { .. } => return None,
+        }
+    }
+    if path.has_trailing_slash {
+        re.push_str("\\/");
+    }
+    re.push('$');
+    Some((re, params))
+}
+
+fn emit_mw_path_test_expr(path: &crate::path::ParsedPath) -> String {
+    let raw = path.raw.as_str();
+    if raw == "*" || raw == "/*" {
+        return "true".to_string();
+    }
+    if is_simple_static_mw_path(raw) {
+        if let Some(prefix) = raw.strip_suffix("/*") {
+            let prefix_slash = format!("{prefix}/");
+            return format!("(pathname === {prefix:?} || pathname.startsWith({prefix_slash:?}))");
+        }
+        return format!("pathname === {raw:?}");
+    }
+    if let Some((re, _)) = parsed_path_to_js_regex_with_params(path) {
+        return format!("/{re}/.test(pathname)");
+    }
+    format!("pathname === {raw:?}")
+}
+
 fn parsed_path_to_js_regex(path: &crate::path::ParsedPath) -> Option<String> {
     use crate::path::PathSegment;
     if path.segments.is_empty() {
@@ -6150,7 +6239,7 @@ pub(super) fn emit_fetch_function(
             let mut leading_global_ids: Vec<String> = Vec::new();
             let mut split_idx = 0usize;
             for mw in &remaining_mws {
-                if mw.path.raw == "*" || mw.path.raw == "/*" {
+                if (mw.path.raw == "*" || mw.path.raw == "/*") && mw.except_paths.is_empty() {
                     for h in &mw.handlers {
                         leading_global_ids.push(h.id.clone());
                     }
@@ -6189,6 +6278,7 @@ pub(super) fn emit_fetch_function(
             }
             let all_rest_simple = !coalesced_rest.is_empty()
                 && !has_dyn_ctx
+                && rest.iter().all(|m| m.except_paths.is_empty())
                 && coalesced_rest.iter().all(|(p, _)| {
                     *p != "*" && *p != "/*" && is_simple_static_mw_path(p)
                 });
@@ -6300,6 +6390,14 @@ pub(super) fn emit_fetch_function(
                 } else {
                     out.push_str("    let __nfMws = null;\n");
                 }
+                let has_nf_params = rest.iter().any(|mw| {
+                    !is_simple_static_mw_path(&mw.path.raw)
+                        && parsed_path_to_js_regex_with_params(&mw.path)
+                            .is_some_and(|(_, p)| !p.is_empty())
+                });
+                if has_nf_params {
+                    out.push_str("    let __nfParams = null;\n");
+                }
                 let init_arr = if lazy_global_static_404 {
                     format!("[{}]", leading_global_ids.join(", "))
                 } else {
@@ -6307,9 +6405,15 @@ pub(super) fn emit_fetch_function(
                 };
                 let mut idx = 0usize;
                 while idx < rest.len() {
-                    let raw_path = rest[idx].path.raw.as_str();
+                    let mw_entry = rest[idx];
+                    let raw_path = mw_entry.path.raw.as_str();
+                    let except_paths = &mw_entry.except_paths;
+                    let group_idx = idx;
                     let mut handler_ids: Vec<&str> = Vec::new();
-                    while idx < rest.len() && rest[idx].path.raw.as_str() == raw_path {
+                    while idx < rest.len()
+                        && rest[idx].path.raw.as_str() == raw_path
+                        && rest[idx].except_paths == *except_paths
+                    {
                         for h in &rest[idx].handlers {
                             handler_ids.push(h.id.as_str());
                         }
@@ -6321,23 +6425,87 @@ pub(super) fn emit_fetch_function(
                     } else {
                         format!("(__nfMws ??= {init_arr}).push({args});")
                     };
-                    if raw_path == "*" || raw_path == "/*" {
-                        out.push_str(&format!("    {push_stmt}\n"));
-                    } else if let Some(prefix) = raw_path.strip_suffix("/*") {
-                        let prefix_slash = format!("{prefix}/");
-                        out.push_str(&format!(
-                            "    if (pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})) {{ {push_stmt} }}\n"
-                        ));
+                    let except_guard = if except_paths.is_empty() {
+                        None
                     } else {
-                        out.push_str(&format!(
-                            "    if (pathname === {raw_path:?}) {{ {push_stmt} }}\n"
-                        ));
+                        let tests: Vec<String> = except_paths
+                            .iter()
+                            .map(emit_mw_path_test_expr)
+                            .collect();
+                        Some(format!("!({})", tests.join(" || ")))
+                    };
+                    if raw_path == "*" || raw_path == "/*" {
+                        if let Some(eg) = except_guard {
+                            out.push_str(&format!("    if ({eg}) {{ {push_stmt} }}\n"));
+                        } else {
+                            out.push_str(&format!("    {push_stmt}\n"));
+                        }
+                    } else if is_simple_static_mw_path(raw_path) {
+                        let base_cond = if let Some(prefix) = raw_path.strip_suffix("/*") {
+                            let prefix_slash = format!("{prefix}/");
+                            format!("pathname === {prefix:?} || pathname.startsWith({prefix_slash:?})")
+                        } else {
+                            format!("pathname === {raw_path:?}")
+                        };
+                        let cond = match except_guard {
+                            Some(eg) => format!("({base_cond}) && {eg}"),
+                            None => base_cond,
+                        };
+                        out.push_str(&format!("    if ({cond}) {{ {push_stmt} }}\n"));
+                    } else if let Some((re, params)) =
+                        parsed_path_to_js_regex_with_params(&mw_entry.path)
+                    {
+                        if params.is_empty() {
+                            let base_cond = format!("/{re}/.test(pathname)");
+                            let cond = match except_guard {
+                                Some(eg) => format!("{base_cond} && {eg}"),
+                                None => base_cond,
+                            };
+                            out.push_str(&format!("    if ({cond}) {{ {push_stmt} }}\n"));
+                        } else {
+                            let m_var = format!("__nfm{group_idx}");
+                            out.push_str(&format!(
+                                "    const {m_var} = /{re}/.exec(pathname);\n"
+                            ));
+                            let cond = match except_guard {
+                                Some(eg) => format!("{m_var} && {eg}"),
+                                None => m_var.clone(),
+                            };
+                            let mut set_params = String::from("(__nfParams ??= {});");
+                            for (pi, pname) in params.iter().enumerate() {
+                                let cap_idx = pi + 1;
+                                set_params.push_str(&format!(
+                                    " if ({m_var}[{cap_idx}] !== undefined) __nfParams[{pname:?}] = {m_var}[{cap_idx}];"
+                                ));
+                            }
+                            out.push_str(&format!(
+                                "    if ({cond}) {{ {set_params} {push_stmt} }}\n"
+                            ));
+                        }
+                    } else {
+                        let base_cond = format!("pathname === {raw_path:?}");
+                        let cond = match except_guard {
+                            Some(eg) => format!("{base_cond} && {eg}"),
+                            None => base_cond,
+                        };
+                        out.push_str(&format!("    if ({cond}) {{ {push_stmt} }}\n"));
                     }
                 }
+                let nf_ctx_final = if has_nf_params {
+                    if has_dyn_ctx {
+                        out.push_str("    if (__nfParams) __dynC._p = __nfParams;\n");
+                        "__dynC".to_string()
+                    } else {
+                        "new __PyrisContext(request, pathname, env, executionCtx, \"\", __nfParams)"
+                            .to_string()
+                    }
+                } else {
+                    nf_ctx_expr.to_string()
+                };
                 if app.not_found.is_none() {
                     if always_non_null {
                         out.push_str(&format!(
-                            "    return __pyris_compose_head(__nfMws, {nf_ctx_expr}{nf_head_suffix});\n"
+                            "    return __pyris_compose_head(__nfMws, {nf_ctx_final}{nf_head_suffix});\n"
                         ));
                     } else if lazy_global_static_404 {
                         let headers = fuse_static_mws_headers(
@@ -6350,23 +6518,25 @@ pub(super) fn emit_fetch_function(
                             header_pool.intern(404, headers)
                         };
                         out.push_str(&format!(
-                            "    return __nfMws === null ? new Response(\"404 Not Found\", {global_404_hdr}) : __pyris_compose_head(__nfMws, {nf_ctx_expr}{nf_head_suffix});\n"
+                            "    return __nfMws === null ? new Response(\"404 Not Found\", {global_404_hdr}) : __pyris_compose_head(__nfMws, {nf_ctx_final}{nf_head_suffix});\n"
                         ));
                     } else {
                         out.push_str(&format!(
-                            "    return __nfMws === null ? new Response(\"404 Not Found\", __NOT_FOUND_404) : __pyris_compose_head(__nfMws, {nf_ctx_expr}{nf_head_suffix});\n"
+                            "    return __nfMws === null ? new Response(\"404 Not Found\", __NOT_FOUND_404) : __pyris_compose_head(__nfMws, {nf_ctx_final}{nf_head_suffix});\n"
                         ));
                     }
                 } else if always_non_null {
                     out.push_str(&format!(
-                        "    return __pyris_compose_head(__nfMws, {nf_ctx_expr}{nf_head_suffix});\n"
+                        "    return __pyris_compose_head(__nfMws, {nf_ctx_final}{nf_head_suffix});\n"
                     ));
                 } else if has_dyn_ctx {
                     out.push_str(&format!(
                         "    return __nfMws === null ? __pyris_not_found(__dynC) : __pyris_compose_head(__nfMws, __dynC{nf_head_suffix});\n"
                     ));
                 } else {
-                    out.push_str("    const __nfC = new __PyrisContext(request, pathname, env, executionCtx);\n");
+                    out.push_str(&format!(
+                        "    const __nfC = {nf_ctx_final};\n"
+                    ));
                     out.push_str(&format!(
                         "    return __nfMws === null ? __pyris_not_found(__nfC) : __pyris_compose_head(__nfMws, __nfC{nf_head_suffix});\n"
                     ));
