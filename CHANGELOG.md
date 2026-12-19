@@ -2,6 +2,12 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.0.5] - 2026-12-19
+
+### Fixed
+- **Post-codegen `__queryStart` declaration soundness**: Upgrade the `let __q;` pathname header to `const __queryStart = ...` whenever any merged or fused route (such as same-path `next()` fallthrough handlers reading `c.req.query(...)`) emits a `__queryStart` reference, preventing `ReferenceError: __queryStart is not defined` at runtime.
+- **Hono v5 `set res()` header-merge parity**: Align `__PyrisContext.set res(val)` with Hono v5's `context.ts` by merging only existing `this._res.headers` (not unmaterialized `this._headers`), fixing spurious `X-Request-Id` headers on `timeout()` / `onError` `err.getResponse()` responses while keeping `c.header()` preservation in `get res()`, `newResponse()`, `body()`, `text()`, `json()`, `html()`, and `redirect()`.
+
 ## [1.0.4] - 2026-12-19
 
 ### Fixed

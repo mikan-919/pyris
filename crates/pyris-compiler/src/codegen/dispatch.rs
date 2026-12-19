@@ -4572,12 +4572,13 @@ pub(super) fn emit_fetch_function(
     out.push_str("  const __url = request.url;\n");
     out.push_str("  const __pathStart = __url.charCodeAt(4) === 58 || __url.charCodeAt(5) === 58 ? __url.indexOf(\"/\", 8) : __url.indexOf(\"/\", __url.indexOf(\"://\") + 3);\n");
     let path_decl = if app.strict { "const" } else { "let" };
-    if features.needs_query_helper
+    let query_hdr_start = out.len();
+    let emitted_query_start = features.needs_query_helper
         || features.needs_query_obj_helper
         || features.needs_queries_helper
         || features.needs_query_all_helper
-        || features.needs_queries_all_helper
-    {
+        || features.needs_queries_all_helper;
+    if emitted_query_start {
         out.push_str("  const __queryStart = __pathStart === -1 ? -1 : __url.indexOf(\"?\", __pathStart);\n");
         out.push_str(&format!(
             "  {path_decl} pathname = __pathStart === -1 ? \"/\" : (__queryStart === -1 ? __url.slice(__pathStart) : __url.slice(__pathStart, __queryStart));\n"
@@ -4589,6 +4590,7 @@ pub(super) fn emit_fetch_function(
             "  {path_decl} pathname = __pathStart === -1 ? \"/\" : ((__q = __url.indexOf(\"?\", __pathStart)) === -1 ? __url.slice(__pathStart) : __url.slice(__pathStart, __q));\n"
         ));
     }
+    let query_hdr_end = out.len();
 
     if !app.strict {
         out.push_str(
@@ -6557,6 +6559,17 @@ pub(super) fn emit_fetch_function(
         out.push_str("  }\n");
     }
     out.push_str("}\n");
+
+    // Post-codegen soundness check: if any merged/fused route or custom middleware
+    // emitted a `__queryStart` reference (e.g. merged same-path `next()` chains),
+    // upgrade the `let __q;` header to `const __queryStart = ...;` so it can never
+    // throw `ReferenceError: __queryStart is not defined`.
+    if !emitted_query_start && out[query_hdr_end..].contains("__queryStart") {
+        let replacement = format!(
+            "  const __queryStart = __pathStart === -1 ? -1 : __url.indexOf(\"?\", __pathStart);\n  {path_decl} pathname = __pathStart === -1 ? \"/\" : (__queryStart === -1 ? __url.slice(__pathStart) : __url.slice(__pathStart, __queryStart));\n"
+        );
+        out.replace_range(query_hdr_start..query_hdr_end, &replacement);
+    }
 
     // Round 57: Hoist pure single-return custom Zero-Context onError into const __pyris_err = (err) => ...
     // when the identical catch statement appears at 2+ catch sites (outer catch + async route catches).

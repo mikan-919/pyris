@@ -6098,4 +6098,57 @@ export default app;
             extra_out.code
         );
     }
+
+    #[test]
+    fn round114_dogfood_shop_query_start_and_set_res_parity() {
+        // 1. Merged same-path `next()` route whose first handler reads `c.req.query(...)`
+        //    must declare `const __queryStart = ...` (never `ReferenceError: __queryStart is not defined`).
+        let src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/api/ab", async (c, next) => {
+  c.set("abGroup", c.req.query("force") ?? "B");
+  c.header("x-ab-middleware", "1");
+  await next();
+});
+app.get("/api/ab", (c) => c.json({ group: c.get("abGroup") }));
+export default app;
+"#;
+        let out = compile_source(src, "ab.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out.code.contains("__queryStart"),
+            "expected fused query helper using __queryStart:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("const __queryStart ="),
+            "expected `const __queryStart =` declaration whenever __queryStart is referenced:\n{}",
+            out.code
+        );
+
+        // 2. `set res(val)` must match Hono v5 (`context.ts`): merge only existing `this._res.headers`,
+        //    NOT `this._headers` (so `onError` returning `err.getResponse()` matches Hono v5).
+        let err_src = r#"
+import { Hono } from "hono";
+import { requestId } from "hono/request-id";
+import { timeout } from "hono/timeout";
+import { HTTPException } from "hono/http-exception";
+const app = new Hono();
+app.use("*", requestId());
+app.use("/slow/*", timeout(40));
+app.get("/slow/report", async (c) => c.json({ ok: true }));
+app.onError((err, c) => err instanceof HTTPException ? err.getResponse() : c.text("err", 500));
+export default app;
+"#;
+        let err_out = compile_source(err_src, "err.ts", &CompileOptions::default()).unwrap();
+        let set_res_start = err_out
+            .code
+            .find("set res(val)")
+            .expect("expected `set res(val)` in fallback runtime");
+        let set_res_body = &err_out.code[set_res_start..set_res_start + 260];
+        assert!(
+            !set_res_body.contains("this._headers"),
+            "`set res(val)` should not merge `this._headers` (Hono v5 parity):\n{set_res_body}"
+        );
+    }
 }

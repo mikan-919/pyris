@@ -1828,11 +1828,7 @@ function __pyris_cookies_obj(req) {
   set res(val) {
 "#);
         if f.ctx_header_merge {
-            out.push_str(r#"    if (this._headers !== null && val instanceof Response) {
-      val = this._mergeHeadersObj(this._headers, val);
-      this._headers = null;
-    }
-    if (this._res !== null && this._res !== val && val instanceof Response) {
+            out.push_str(r#"    if (this._res !== null && this._res !== val && val instanceof Response) {
       val = this._mergeHeadersObj(this._res.headers, val);
     }
 "#);

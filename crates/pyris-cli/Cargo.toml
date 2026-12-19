@@ -15,4 +15,4 @@ name = "pyris"
 path = "src/main.rs"
 
 [dependencies]
-pyris-compiler = { version = "1.0.4", path = "../pyris-compiler" }
+pyris-compiler = { version = "1.0.5", path = "../pyris-compiler" }
