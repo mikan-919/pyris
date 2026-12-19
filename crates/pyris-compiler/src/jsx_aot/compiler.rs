@@ -101,7 +101,7 @@ fn compile_html_tagged_template(
     inlined_components: &mut HashSet<String>,
     chunks: &mut Vec<HtmlChunk>,
 ) -> Option<()> {
-    if depth > 6 {
+    if depth > 24 {
         return None;
     }
     let tpl = &tt.quasi;
@@ -152,7 +152,7 @@ fn compile_jsx_call(
     inlined_components: &mut HashSet<String>,
     chunks: &mut Vec<HtmlChunk>,
 ) -> Option<()> {
-    if depth > 6 {
+    if depth > 24 {
         return None;
     }
     if call.arguments.len() < 2 || call.arguments.len() > 3 {
@@ -1031,6 +1031,16 @@ fn compile_child_expr(
         }
         // Round 9: List rendering `arr.map((item, idx?) => <JSX/>)` -> `__pyris_hmap(arr, ...)`
         Expression::CallExpression(call) => {
+            if is_raw_call(call, &ctx.raw_fn_ids) {
+                let arg = unwrap_parens(call.arguments[0].as_expression()?);
+                if let Expression::StringLiteral(s) = arg {
+                    chunks.push(HtmlChunk::Static(s.value.as_str()?.to_string()));
+                } else {
+                    let resolved = resolve_expr_with_env(arg, src, env)?;
+                    chunks.push(HtmlChunk::DynamicRaw(resolved));
+                }
+                return Some(());
+            }
             if let Some(hmap_expr) = try_compile_jsx_map_call(
                 call,
                 src,

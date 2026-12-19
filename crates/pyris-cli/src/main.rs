@@ -428,7 +428,21 @@ fn build_once(
                     }
                     final_code.push_str(&format!("\n//# sourceMappingURL={map_filename}\n"));
                 }
-                if let Err(err) = fs::write(out, &final_code) {
+                let tmp_filename = format!(
+                    ".{}.tmp",
+                    out.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("index.js")
+                );
+                let tmp_path = out.with_file_name(tmp_filename);
+                let write_res = fs::write(&tmp_path, &final_code).and_then(|()| {
+                    fs::rename(&tmp_path, out).or_else(|_| {
+                        let res = fs::write(out, &final_code);
+                        let _ = fs::remove_file(&tmp_path);
+                        res
+                    })
+                });
+                if let Err(err) = write_res {
                     eprintln!("error: failed to write `{}`: {err}", out.display());
                     return None;
                 }
@@ -635,6 +649,7 @@ async function handleFetch(req) {{
 if (typeof process !== "undefined" && process.stdin) {{
   process.stdin.setEncoding("utf8");
   let buf = "";
+  let latestGen = 0;
   process.stdin.on("data", async (chunk) => {{
     buf += chunk;
     let idx;
@@ -643,9 +658,12 @@ if (typeof process !== "undefined" && process.stdin) {{
       buf = buf.slice(idx + 1);
       if (line.startsWith("reload ")) {{
         const gen = line.slice(7).trim();
+        const genNum = Number(gen);
         const t0 = performance.now();
         try {{
           const mod = await import(`./dev-app.mjs?v=${{gen}}`);
+          if (!Number.isNaN(genNum) && genNum < latestGen) continue;
+          if (!Number.isNaN(genNum)) latestGen = genNum;
           currentApp = mod.default;
           const ms = (performance.now() - t0).toFixed(1);
           console.log(`pyris dev: hot-reloaded v${{gen}} in ${{ms}}ms (zero-downtime)`);
@@ -675,8 +693,14 @@ if (typeof Bun !== "undefined") {{
     const setCookies = typeof webRes.headers.getSetCookie === "function" ? webRes.headers.getSetCookie() : [];
     webRes.headers.forEach((v, k) => {{ if (k.toLowerCase() !== "set-cookie") res.setHeader(k, v); }});
     if (setCookies.length > 0) res.setHeader("set-cookie", setCookies);
-    const outBuf = Buffer.from(await webRes.arrayBuffer());
-    res.end(outBuf);
+    if (webRes.body && req.method !== "HEAD") {{
+      for await (const chunk of webRes.body) {{
+        res.write(chunk);
+      }}
+      res.end();
+    }} else {{
+      res.end();
+    }}
   }});
   server.listen(port, host, () => console.log(`pyris dev: listening on http://${{host}}:${{port}} (Node.js, hot-reload enabled)`));
 }}
@@ -807,6 +831,7 @@ fn run_dev(args: &[String]) {
     }
 
     let dotenv_path = PathBuf::from(".env");
+    let entry_dotenv_path = watch_root.join(".env");
     let mut prev = snapshot_dev_mtimes(&watch_root, &tracked_deps);
     loop {
         thread::sleep(Duration::from_millis(150));
@@ -821,14 +846,26 @@ fn run_dev(args: &[String]) {
                 }
                 next = settled;
             }
-            let env_changed = prev.get(&dotenv_path) != next.get(&dotenv_path);
+            let env_changed = prev.get(&dotenv_path) != next.get(&dotenv_path)
+                || prev.get(&entry_dotenv_path) != next.get(&entry_dotenv_path);
             let t0 = Instant::now();
             println!("pyris dev: change detected, rebuilding...");
             if let Some(new_deps) = build_once(&entry_path, Some(&out_js), &options, false, false, false, false, false) {
                 tracked_deps = new_deps;
                 let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 reload_gen += 1;
-                let hot_reloaded = if !env_changed {
+                // If compiled `dev-app.mjs` retains un-inlined relative passthrough imports
+                // (`from "./..."` or `from "../..."`), respawn the child worker so Bun/Node's
+                // ESM module cache cannot serve stale transitive helper modules.
+                let has_rel_passthrough = fs::read_to_string(&out_js)
+                    .map(|code| {
+                        code.contains("from \"./")
+                            || code.contains("from \"../")
+                            || code.contains("from './")
+                            || code.contains("from '../")
+                    })
+                    .unwrap_or(false);
+                let hot_reloaded = if !env_changed && !has_rel_passthrough {
                     if let Some(ref mut c) = child {
                         if let Some(ref mut stdin) = c.stdin {
                             writeln!(stdin, "reload {reload_gen}").is_ok()
@@ -860,10 +897,11 @@ fn run_dev(args: &[String]) {
 
 fn snapshot_dev_mtimes(watch_root: &Path, deps: &[PathBuf]) -> HashMap<PathBuf, SystemTime> {
     let mut map = snapshot_mtimes_with_deps(watch_root, deps);
-    let dotenv = Path::new(".env");
-    if let Ok(meta) = fs::metadata(dotenv) {
-        if let Ok(mtime) = meta.modified() {
-            map.insert(dotenv.to_path_buf(), mtime);
+    for dotenv in [PathBuf::from(".env"), watch_root.join(".env")] {
+        if let Ok(meta) = fs::metadata(&dotenv) {
+            if let Ok(mtime) = meta.modified() {
+                map.insert(dotenv, mtime);
+            }
         }
     }
     map

@@ -6,7 +6,10 @@ use crate::ir::{AppIR, HttpMethod, RouteEntry};
 use crate::jsx_aot::{self, JsxContext, JsxRendererMw};
 use crate::trie::{TrieNode, TrieParam, TrieRoute, emit_trie};
 
-use super::{ChainPool, FusedHeaderPool, build_route_chain};
+use super::{
+    ChainPool, FusedHeaderPool, build_route_chain, group_same_pattern_dynamic,
+    normalized_static_key,
+};
 use super::analysis::{
     RuntimeFeatures, can_fuse_404_middlewares, can_inline_not_found, can_inline_not_found_body,
     can_inline_not_found_for_explicit_call, can_inline_on_error, find_disjoint_fusable_404_mws,
@@ -661,11 +664,11 @@ fn emit_trailing_slash_guard_js(
     let (path_cond, loc_expr) = match ts.kind {
         TrailingSlashKind::Trim => (
             "pathname.length > 1 && pathname.charCodeAt(pathname.length - 1) === 47",
-            "__url.slice(0, __pathStart + pathname.length - 1) + __url.slice(__pathStart + pathname.length)",
+            "(__queryStart === -1 ? __url.slice(0, -1) : __url.slice(0, __queryStart - 1) + __url.slice(__queryStart))",
         ),
         TrailingSlashKind::Append => (
             "pathname.charCodeAt(pathname.length - 1) !== 47",
-            "__url.slice(0, __pathStart + pathname.length) + \"/\" + __url.slice(__pathStart + pathname.length)",
+            "(__queryStart === -1 ? __url + \"/\" : __url.slice(0, __queryStart) + \"/\" + __url.slice(__queryStart))",
         ),
     };
     let mut h = BTreeMap::new();
@@ -846,7 +849,7 @@ fn emit_mount_guard_js(mt: &MountMw, strip_len: usize, uid: &str) -> String {
     let h = &mt.handler_expr;
     if mt.replace_request {
         format!(
-            "const __mreq_{uid} = __pyris_mount_req(request, __url, __pathStart, __q, pathname, {strip_len}); if (__mreq_{uid} instanceof Response) return __mreq_{uid}; const __mr_{uid} = await ({h})(__mreq_{uid}, env, executionCtx); if (__mr_{uid}) return __mr_{uid};"
+            "const __mreq_{uid} = __pyris_mount_req(request, __url, __pathStart, __queryStart, pathname, {strip_len}); if (__mreq_{uid} instanceof Response) return __mreq_{uid}; const __mr_{uid} = await ({h})(__mreq_{uid}, env, executionCtx); if (__mr_{uid}) return __mr_{uid};"
         )
     } else {
         format!(
@@ -1225,7 +1228,7 @@ fn emit_language_detect_call(ld: &LanguageDetectorMw) -> String {
         "null".to_string()
     };
     format!(
-        "__pyris_detect_lang(request, __url, __q, pathname, {:?}, {sup_js}, {comp_js}, {}, {:?}, {:?}, {:?}, {})",
+        "__pyris_detect_lang(request, __url, __queryStart, pathname, {:?}, {sup_js}, {comp_js}, {}, {:?}, {:?}, {:?}, {})",
         ld.order,
         ld.ignore_case,
         ld.lookup_query,
@@ -1885,10 +1888,14 @@ pub(super) fn try_inline_chain(
         let mut mw_known_strings: HashSet<String> = HashSet::new();
         let mut mw_const_strings: HashMap<String, String> = HashMap::new();
         let mut mw_local_consts: HashSet<String> = HashSet::new();
+        for (_, expr) in &mut mw.pre_dyn {
+            *expr = resolve_mw_var_placeholders(expr, &promoted_vars, params)
+                .replace("__PYRIS_MW_", &mw_prefix);
+        }
         for step in &mut mw.custom_steps {
             match step {
                 CustomMwStep::LocalConst { ident, expr } => {
-                    *expr = resolve_mw_var_placeholders(expr, &promoted_vars);
+                    *expr = resolve_mw_var_placeholders(expr, &promoted_vars, params);
                     mw_local_consts.insert(ident.clone());
                     if let Some(lit) = super::json_aot::extract_js_string_literal(expr) {
                         mw_const_strings.insert(ident.clone(), lit);
@@ -1898,15 +1905,15 @@ pub(super) fn try_inline_chain(
                     }
                 }
                 CustomMwStep::Guard { cond, res, .. } => {
-                    *cond = resolve_mw_var_placeholders(cond, &promoted_vars);
-                    resolve_mw_var_placeholders_in_response(res, &promoted_vars);
+                    *cond = resolve_mw_var_placeholders(cond, &promoted_vars, params);
+                    resolve_mw_var_placeholders_in_response(res, &promoted_vars, params);
                     if let Some((id, lit)) = super::json_aot::extract_guarded_string_eq(cond) {
                         mw_const_strings.insert(id.clone(), lit);
                         mw_known_strings.insert(id);
                     }
                 }
                 CustomMwStep::SetVar { key, expr } => {
-                    *expr = resolve_mw_var_placeholders(expr, &promoted_vars);
+                    *expr = resolve_mw_var_placeholders(expr, &promoted_vars, params);
                     let trimmed = expr.trim();
                     if let Some(lit) = mw_const_strings
                         .get(trimmed)
@@ -1932,7 +1939,7 @@ pub(super) fn try_inline_chain(
                     }
                 }
                 CustomMwStep::Stmt(s) => {
-                    *s = resolve_mw_var_placeholders(s, &promoted_vars);
+                    *s = resolve_mw_var_placeholders(s, &promoted_vars, params);
                 }
             }
         }
@@ -1949,23 +1956,15 @@ pub(super) fn try_inline_chain(
         return None;
     }
     let total_etags: usize = static_mws.iter().map(|m| m.etags.len()).sum();
-    if total_etags > 1 || (total_etags > 0 && (total_loggers > 0 || total_timings > 0)) {
+    if total_etags > 1 {
         return None;
     }
     let total_compresses: usize = static_mws.iter().map(|m| m.compresses.len()).sum();
-    if total_compresses > 1
-        || (total_compresses > 0 && (total_loggers > 0 || total_timings > 0 || total_etags > 0))
-    {
+    if total_compresses > 1 {
         return None;
     }
     let total_pretty_jsons: usize = static_mws.iter().map(|m| m.pretty_jsons.len()).sum();
-    if total_pretty_jsons > 1
-        || (total_pretty_jsons > 0
-            && (total_loggers > 0
-                || total_timings > 0
-                || total_etags > 0
-                || total_compresses > 0))
-    {
+    if total_pretty_jsons > 1 {
         return None;
     }
     let total_caches: usize = static_mws.iter().map(|m| m.caches.len()).sum();
@@ -2035,12 +2034,13 @@ pub(super) fn try_inline_chain(
             return None;
         }
     }
-    if let (Some(lg_idx), Some(tm_idx)) = (lg_pos, tm_pos) {
-        let (lo, hi) = if lg_idx < tm_idx {
-            (lg_idx, tm_idx)
-        } else {
-            (tm_idx, lg_idx)
-        };
+    let post_positions: Vec<usize> = [lg_pos, tm_pos, et_pos, cp_pos, pj_pos, ca_pos]
+        .into_iter()
+        .flatten()
+        .collect();
+    if post_positions.len() >= 2 {
+        let lo = *post_positions.iter().min().unwrap();
+        let hi = *post_positions.iter().max().unwrap();
         if static_mws[lo + 1..hi].iter().any(|m| {
             m.cors.is_some()
                 || !m.bearer_tokens.is_empty()
@@ -2052,6 +2052,10 @@ pub(super) fn try_inline_chain(
                 || !m.trailing_slashes.is_empty()
                 || !m.custom_steps.is_empty()
                 || !m.hono_validators.is_empty()
+                || !m.z_validators.is_empty()
+                || !m.body_limits.is_empty()
+                || !m.jwt_auths.is_empty()
+                || !m.mounts.is_empty()
         }) {
             return None;
         }
@@ -2121,6 +2125,53 @@ pub(super) fn try_inline_chain(
         });
         if has_dyn_hdr_mw || (has_static_hdr_mw && inlined_on_error.is_none()) {
             return None;
+        }
+    }
+    if static_mws.iter().any(|m| !m.pre_dyn.is_empty()) {
+        if matches!(
+            inlined.kind,
+            InlineKind::RedirectDynamic | InlineKind::RawResponse | InlineKind::Throw
+        ) || super::inliner::contains_throw(&inlined)
+            || !inlined
+                .steps
+                .iter()
+                .all(|st| matches!(st, InlinedStep::Stmt(_)))
+        {
+            return None;
+        }
+        let mut combined_pre_dyn: Vec<(String, String, bool)> = Vec::new();
+        for (mw_i, mw) in static_mws.iter().enumerate() {
+            for (k, v_expr) in &mw.pre_dyn {
+                // Skip if a later middleware sets a static `pre` or `post`/`post_delete` for the same non-Set-Cookie key
+                if k != "set-cookie" {
+                    let overridden_by_later_mw = static_mws[mw_i + 1..].iter().any(|later| {
+                        later.pre.iter().any(|(pk, _)| pk.eq_ignore_ascii_case(k))
+                            || later.pre_dyn.iter().any(|(dk, _)| dk == k)
+                    }) || static_mws.iter().any(|any_mw| {
+                        any_mw.post.iter().any(|(pk, _)| pk.eq_ignore_ascii_case(k))
+                            || any_mw.post_delete.iter().any(|dk| dk.eq_ignore_ascii_case(k))
+                    });
+                    if overridden_by_later_mw {
+                        continue;
+                    }
+                    let overridden_by_handler = inlined
+                        .extra_headers
+                        .iter()
+                        .any(|(ek, _)| ek.eq_ignore_ascii_case(k))
+                        || inlined
+                            .dyn_headers
+                            .iter()
+                            .any(|(dk, _, app)| !*app && dk == k);
+                    if overridden_by_handler {
+                        continue;
+                    }
+                }
+                combined_pre_dyn.push((k.clone(), v_expr.clone(), k == "set-cookie"));
+            }
+        }
+        if !combined_pre_dyn.is_empty() {
+            combined_pre_dyn.append(&mut inlined.dyn_headers);
+            inlined.dyn_headers = combined_pre_dyn;
         }
     }
     if static_mws.iter().any(|m| {
@@ -3052,15 +3103,18 @@ fn emit_inlined_response_with_mws(
             };
             match step {
                 CustomMwStep::LocalConst { ident, expr } => {
-                    if let Some(bare_hdr) = strip_header_nullish_undef(expr) {
-                        if can_inline_header_const_into_next_guard(
-                            &mw.custom_steps,
-                            step_idx,
-                            ident,
-                            &folded_setvars,
-                        ) {
-                            pending_inline_header = Some((ident.clone(), bare_hdr.to_string()));
-                            continue;
+                    if mw.pre_dyn.is_empty() {
+                        if let Some(bare_hdr) = strip_header_nullish_undef(expr) {
+                            if can_inline_header_const_into_next_guard(
+                                &mw.custom_steps,
+                                step_idx,
+                                ident,
+                                &folded_setvars,
+                            ) {
+                                pending_inline_header =
+                                    Some((ident.clone(), bare_hdr.to_string()));
+                                continue;
+                            }
                         }
                     }
                     let local_id = ident.replace("__PYRIS_MW_", &mw_prefix);
@@ -3851,6 +3905,11 @@ fn emit_inlined_response_with_mws(
     ];
     if let Some((et_idx, et_split, et)) = etag_info {
         if !inlined.is_async
+            && logger_info.is_none()
+            && timing_info.is_none()
+            && compress_info.is_none()
+            && pretty_json_info.is_none()
+            && cache_info.is_none()
             && matches!(
                 effective_inlined.kind,
                 InlineKind::Text | InlineKind::Json | InlineKind::Html | InlineKind::Body
@@ -4046,16 +4105,29 @@ fn emit_inlined_response_with_mws(
         .map(|(_, _, tm)| emit_timing_setup_and_finish(tm, uses_metrics, "__tr"))
         .unwrap_or((None, None));
 
-    if inlined.is_async || !async_guards.is_empty() {
+    let active_post_count = usize::from(logger_info.is_some())
+        + usize::from(timing_info.is_some())
+        + usize::from(etag_info.is_some())
+        + usize::from(compress_info.is_some())
+        + usize::from(cache_info.is_some())
+        + usize::from(pretty_json_info.is_some());
+    let multi_post_async = active_post_count >= 2
+        && !(active_post_count == 2 && logger_info.is_some() && timing_info.is_some());
+
+    if inlined.is_async || !async_guards.is_empty() || multi_post_async {
         let mut pre_guards = auth_guards;
         let mut post_guards = Vec::new();
-        if let Some(split_idx) = logger_info
-            .map(|(_, s, _)| s)
-            .or_else(|| timing_info.map(|(_, s, _)| s))
-            .or_else(|| etag_info.map(|(_, s, _)| s))
-            .or_else(|| compress_info.map(|(_, s, _)| s))
-            .or_else(|| cache_info.map(|(_, s, _)| s))
-            .or_else(|| pretty_json_info.map(|(_, s, _)| s))
+        if let Some(split_idx) = [
+            logger_info.map(|(_, s, _)| s),
+            timing_info.map(|(_, s, _)| s),
+            etag_info.map(|(_, s, _)| s),
+            compress_info.map(|(_, s, _)| s),
+            cache_info.map(|(_, s, _)| s),
+            pretty_json_info.map(|(_, s, _)| s),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
         {
             post_guards = pre_guards.split_off(split_idx);
         }
@@ -4152,7 +4224,7 @@ fn emit_inlined_response_with_mws(
                         );
                     } else {
                         promise_expr = format!(
-                            "(__q > 0 && __pyris_query(__url, __q, {query:?}) !== undefined ? {promise_expr}.then((__pr) => __pyris_pretty_json(__pr, {space})) : {promise_expr})"
+                            "{promise_expr}.then((__pr) => (__queryStart > 0 && __pyris_query(__url, __queryStart, {query:?}) !== undefined ? __pyris_pretty_json(__pr, {space}) : __pr))"
                         );
                     }
                 }
@@ -4267,7 +4339,7 @@ fn emit_inlined_response_with_mws(
                 format!("return __pyris_pretty_json({expr}, {space});")
             } else {
                 format!(
-                    "const __pr = {expr}; return (__q > 0 && __pyris_query(__url, __q, {query:?}) !== undefined) ? __pyris_pretty_json(__pr, {space}) : __pr;"
+                    "const __pr = {expr}; return (__queryStart > 0 && __pyris_query(__url, __queryStart, {query:?}) !== undefined) ? __pyris_pretty_json(__pr, {space}) : __pr;"
                 )
             }
         };
@@ -4348,10 +4420,14 @@ fn emit_inlined_response_with_mws(
             out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
         }
     } else if logger_info.is_some() || (timing_info.is_some() && (tm_setup.is_some() || tm_finish.is_some())) {
-        let split_idx = logger_info
-            .map(|(_, s, _)| s)
-            .or_else(|| timing_info.map(|(_, s, _)| s))
-            .unwrap();
+        let split_idx = [
+            logger_info.map(|(_, s, _)| s),
+            timing_info.map(|(_, s, _)| s),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap();
         let mut pre_guards = auth_guards;
         let post_guards = pre_guards.split_off(split_idx);
         let mut pre_stmts: Vec<(usize, String)> = Vec::new();
@@ -4571,7 +4647,18 @@ pub(super) fn emit_fetch_function(
     out.push_str("function __pyris_fetch(request, env, executionCtx) {\n");
     out.push_str("  const __url = request.url;\n");
     out.push_str("  const __pathStart = __url.charCodeAt(4) === 58 || __url.charCodeAt(5) === 58 ? __url.indexOf(\"/\", 8) : __url.indexOf(\"/\", __url.indexOf(\"://\") + 3);\n");
-    let path_decl = if app.strict { "const" } else { "let" };
+    let needs_path_decode = features.needs_context
+        || !app.middlewares.is_empty()
+        || !app.dynamic_stmts.is_empty()
+        || app
+            .routes
+            .iter()
+            .any(|r| !r.path.is_static() || !r.path.raw.is_ascii());
+    let path_decl = if !app.strict || needs_path_decode {
+        "let"
+    } else {
+        "const"
+    };
     let query_hdr_start = out.len();
     let emitted_query_start = features.needs_query_helper
         || features.needs_query_obj_helper
@@ -4592,6 +4679,10 @@ pub(super) fn emit_fetch_function(
     }
     let query_hdr_end = out.len();
 
+    if needs_path_decode {
+        out.push_str("  if (pathname.indexOf(\"%\") !== -1) pathname = __pyris_dec_path(pathname);\n");
+    }
+
     if !app.strict {
         out.push_str(
             "  if (pathname.length > 1 && pathname.charCodeAt(pathname.length - 1) === 47) pathname = pathname.slice(0, -1);\n",
@@ -4611,11 +4702,7 @@ pub(super) fn emit_fetch_function(
     let mut all_dynamic: Vec<&RouteEntry> = Vec::new();
 
     for route in &app.routes {
-        let key = if !app.strict && route.path.raw.len() > 1 && route.path.raw.ends_with('/') {
-            route.path.raw.trim_end_matches('/').to_string()
-        } else {
-            route.path.raw.clone()
-        };
+        let key = normalized_static_key(app, &route.path.raw);
 
         if route.method == HttpMethod::All {
             if route.path.is_static() {
@@ -4830,15 +4917,16 @@ pub(super) fn emit_fetch_function(
 
             if !merged_dyn.is_empty() {
                 let mut root = TrieNode::default();
-                for route in &merged_dyn {
-                    let chain = build_route_chain(app, &[route]);
+                for group in group_same_pattern_dynamic(app, &merged_dyn) {
+                    let first = group[0];
+                    let chain = build_route_chain(app, &group);
                     root.insert(
-                        &route.path.segments,
+                        &first.path.segments,
                         TrieRoute {
-                            order: route.order,
+                            order: first.order,
                             chain,
                             head_aware,
-                            route_path: Some(route.path.raw.clone()),
+                            route_path: Some(first.path.raw.clone()),
                         },
                         regex_map,
                     );
@@ -4922,15 +5010,16 @@ pub(super) fn emit_fetch_function(
                 let mut all_root = TrieNode::default();
                 let mut sorted_all = all_dynamic.clone();
                 sorted_all.sort_by_key(|r| r.order);
-                for route in &sorted_all {
-                    let chain = build_route_chain(app, &[route]);
+                for group in group_same_pattern_dynamic(app, &sorted_all) {
+                    let first = group[0];
+                    let chain = build_route_chain(app, &group);
                     all_root.insert(
-                        &route.path.segments,
+                        &first.path.segments,
                         TrieRoute {
-                            order: route.order,
+                            order: first.order,
                             chain,
                             head_aware: false,
-                            route_path: Some(route.path.raw.clone()),
+                            route_path: Some(first.path.raw.clone()),
                         },
                         regex_map,
                     );
@@ -4989,7 +5078,15 @@ pub(super) fn emit_fetch_function(
     }
 
     let fuse_404_mw = can_fuse_404_middlewares(app, handler_code_map, &official_mw, jsx_ctx);
-    let nf_head_suffix = if features.needs_head_helper { ", false" } else { "" };
+    let nf_head_suffix = if features.needs_head_helper {
+        if has_get && !has_head {
+            ", __isHead"
+        } else {
+            ", method === \"HEAD\""
+        }
+    } else {
+        ""
+    };
     if global_mw_ids.is_empty() && app.middlewares.is_empty() {
         if app.not_found.is_none() {
             out.push_str("    return new Response(\"404 Not Found\", __NOT_FOUND_404);\n");

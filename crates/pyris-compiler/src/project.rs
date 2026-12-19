@@ -85,6 +85,7 @@ impl ProjectResolver {
         let (jsx_mods, jsx_deps) = collect_imported_jsx_modules(base_dir, &app.passthrough_imports);
         app.imported_jsx_modules.extend(jsx_mods);
         self.dependencies.extend(jsx_deps);
+        collect_relative_passthrough_deps(base_dir, &app.passthrough_imports, &mut self.dependencies);
 
         let pending = std::mem::take(&mut app.pending_route_imports);
 
@@ -463,6 +464,75 @@ fn collect_imported_jsx_modules(
         load_jsx_module_recursive(base_dir, &src, bindings, true, &mut visited, &mut out);
     }
     (out, visited)
+}
+
+/// Record resolved canonical paths of all relative (`./...` / `../...`) passthrough modules
+/// and their transitive relative imports/re-exports so `pyris dev` and Vite/Bun plugins
+/// watch non-JSX TypeScript/JavaScript helper modules as well.
+fn collect_relative_passthrough_deps(
+    base_dir: &Path,
+    passthrough_imports: &[String],
+    visited: &mut HashSet<PathBuf>,
+) {
+    for imp in passthrough_imports {
+        if let Some(spec) = extract_relative_import_specifier(imp) {
+            visit_relative_dep_recursive(base_dir, &spec, visited);
+        }
+    }
+}
+
+fn extract_relative_import_specifier(imp: &str) -> Option<String> {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, imp, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return None;
+    }
+    let Statement::ImportDeclaration(decl) = &parsed.program.body[0] else {
+        return None;
+    };
+    let src = decl.source.value.as_str()?;
+    if src.starts_with("./") || src.starts_with("../") {
+        Some(src.to_string())
+    } else {
+        None
+    }
+}
+
+fn visit_relative_dep_recursive(base_dir: &Path, specifier: &str, visited: &mut HashSet<PathBuf>) {
+    let Some(resolved) = resolve_module_path(base_dir, specifier) else {
+        return;
+    };
+    let canonical = fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+    if !visited.insert(canonical) {
+        return;
+    }
+    let Ok(source) = fs::read_to_string(&resolved) else {
+        return;
+    };
+    let child_dir = resolved
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let source_type = SourceType::from_path(&resolved).unwrap_or_else(|_| SourceType::tsx());
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &source, source_type).parse();
+    let mut child_specs: Vec<String> = Vec::new();
+    for stmt in &parsed.program.body {
+        let src_opt = match stmt {
+            Statement::ImportDeclaration(decl) => decl.source.value.as_str(),
+            Statement::ExportFromDeclaration(ef) => ef.source.value.as_str(),
+            Statement::ExportAllDeclaration(decl) => decl.source.value.as_str(),
+            _ => None,
+        };
+        if let Some(s) = src_opt {
+            if s.starts_with("./") || s.starts_with("../") {
+                child_specs.push(s.to_string());
+            }
+        }
+    }
+    for child in child_specs {
+        visit_relative_dep_recursive(child_dir, &child, visited);
+    }
 }
 
 fn parse_relative_component_import(imp: &str) -> Option<(String, Vec<(String, String)>)> {

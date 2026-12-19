@@ -4211,7 +4211,7 @@ export default app;
             !out.code.contains("hono/pretty-json")
                 && !out.code.contains("__PyrisContext")
                 && out.code.contains("async function __pyris_pretty_json(")
-                && out.code.contains("__pyris_query(__url, __q, \"pretty\") !== undefined")
+                && out.code.contains("__pyris_query(__url, __queryStart, \"pretty\") !== undefined")
                 && out.code.contains("__pyris_pretty_json(__pr, 2)")
                 && out.code.contains("__pyris_pretty_json(")
                 && out.code.contains(", 4)")
@@ -6027,17 +6027,36 @@ export default app;
             "expected parameterized 404 middleware to extract tenantId into __nfParams:\n{}",
             out.code
         );
-        // `--explain` must diagnose `timing` + `prettyJSON` as middleware combination conflict, not handler error.
+        // `timing()` + `prettyJSON()` now fuses Zero-Context with onion post-phase composition.
         let health = out
             .report
             .routes
             .iter()
             .find(|r| r.path == "/v2/health")
             .unwrap();
+        assert!(
+            health.zero_context && health.fallback_reason.is_none(),
+            "expected `/v2/health` with timing + prettyJSON to fuse Zero-Context: {health:?}"
+        );
+
+        // Excluded post-response combination (`cache` + `prettyJSON`) must still report clear conflict reason.
+        let conflict_src = r#"
+import { Hono } from "hono";
+import { cache } from "hono/cache";
+import { prettyJSON } from "hono/pretty-json";
+const app = new Hono();
+app.use("*", cache({ cacheName: "c1" }));
+app.use("*", prettyJSON());
+app.get("/cached", (c) => c.json({ ok: true }));
+export default app;
+"#;
+        let conflict_out =
+            compile_source(conflict_src, "conflict.ts", &CompileOptions::default()).unwrap();
         assert_eq!(
-            health.fallback_reason.as_deref(),
+            conflict_out.report.routes[0].fallback_reason.as_deref(),
             Some("middleware combination requires runtime Context composition"),
-            "unexpected fallback_reason: {health:?}"
+            "unexpected conflict fallback_reason: {:?}",
+            conflict_out.report.routes[0]
         );
 
         // 2. Chained `factory.createApp().basePath("/v3")` + RPC client generation
@@ -6149,6 +6168,205 @@ export default app;
         assert!(
             !set_res_body.contains("this._headers"),
             "`set res(val)` should not merge `this._headers` (Hono v5 parity):\n{set_res_body}"
+        );
+    }
+
+    #[test]
+    fn round115_explain_same_path_fallthrough_post_mw_fusion_and_rel_deps() {
+        // 1. Static & dynamic same-path `next()` fallthrough routes must report `[ZERO-CTX]`,
+        //    prune fused handlers (and unreachable trailing handlers), and eliminate `__PyrisContext`.
+        let fallthrough_src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/api/ab", async (c, next) => {
+  c.set("abGroup", c.req.query("force") ?? "B");
+  c.header("x-ab-mw", "1");
+  await next();
+});
+app.get("/api/ab", (c) => c.json({ group: c.get("abGroup") }));
+app.get("/api/ab", (c) => c.json({ dead: true }));
+
+app.get("/items/:id", async (c, next) => {
+  c.set("itemTag", "tag-" + c.req.param("id"));
+  await next();
+});
+app.get("/items/:id", (c) => c.json({ id: c.req.param("id"), tag: c.get("itemTag") }));
+export default app;
+"#;
+        let ft_out =
+            compile_source(fallthrough_src, "fallthrough.ts", &CompileOptions::default()).unwrap();
+        assert_eq!(ft_out.report.context_fallback_routes, 0);
+        assert_eq!(ft_out.report.zero_context_routes, ft_out.report.total_routes);
+        assert!(
+            ft_out.report.context_eliminated,
+            "expected context_eliminated=true when all same-path fallthrough routes fuse:\n{}",
+            ft_out.code
+        );
+        assert!(
+            !ft_out.code.contains("class __PyrisContext"),
+            "expected __PyrisContext to be eliminated:\n{}",
+            ft_out.code
+        );
+        assert!(
+            !ft_out.code.contains("const __h_"),
+            "expected all fused/dead same-path handlers to be pruned:\n{}",
+            ft_out.code
+        );
+        assert!(
+            ft_out.report.routes.iter().all(|r| r.zero_context && r.fallback_reason.is_none()),
+            "expected every RouteReport entry to be zero_context=true: {:?}",
+            ft_out.report.routes
+        );
+
+        // 2. `app.all("/x", mw)` + `app.get("/x", h)` must report `GET /x` as zero_context=true
+        //    while keeping `ALL /x` as fallback (because non-GET `default:` falls back to `mw`).
+        let all_src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.all("/x", async (c, next) => {
+  c.header("x-all", "1");
+  await next();
+});
+app.get("/x", (c) => c.text("ok"));
+export default app;
+"#;
+        let all_out = compile_source(all_src, "all.ts", &CompileOptions::default()).unwrap();
+        let all_route = all_out
+            .report
+            .routes
+            .iter()
+            .find(|r| r.method == "ALL")
+            .expect("missing ALL /x route report");
+        let get_route = all_out
+            .report
+            .routes
+            .iter()
+            .find(|r| r.method == "GET")
+            .expect("missing GET /x route report");
+        assert!(get_route.zero_context, "expected GET /x to fuse zero-context: {get_route:?}");
+        assert!(
+            !all_route.zero_context,
+            "expected ALL /x to stay fallback for non-GET methods: {all_route:?}"
+        );
+        assert!(
+            all_out.code.contains("const __h_0"),
+            "expected ALL /x handler to be retained for non-GET default branch:\n{}",
+            all_out.code
+        );
+
+        // 3. Post-response middleware combinations (`timing + prettyJSON`, `logger + etag`,
+        //    `prettyJSON + etag`, `compress + etag`) fuse Zero-Context without `__q` undefined bugs.
+        let combo_src = r#"
+import { Hono } from "hono";
+import { timing } from "hono/timing";
+import { prettyJSON } from "hono/pretty-json";
+import { logger } from "hono/logger";
+import { etag } from "hono/etag";
+import { compress } from "hono/compress";
+
+const app = new Hono();
+app.use("/tp/*", timing());
+app.use("/tp/*", prettyJSON());
+app.get("/tp/data", (c) => c.json({ a: 1, q: c.req.query("filter") ?? "none" }));
+
+app.use("/le/*", logger());
+app.use("/le/*", etag());
+app.get("/le/item", (c) => c.json({ id: 42 }));
+
+app.use("/pe/*", prettyJSON());
+app.use("/pe/*", etag());
+app.get("/pe/doc", (c) => c.json({ ok: true }));
+
+app.use("/ce/*", compress());
+app.use("/ce/*", etag());
+app.get("/ce/payload", (c) => c.text("hello".repeat(300)));
+
+export default app;
+"#;
+        let combo_out = compile_source(combo_src, "combo.ts", &CompileOptions::default()).unwrap();
+        assert_eq!(
+            combo_out.report.context_fallback_routes, 0,
+            "expected all post-response middleware combinations to fuse Zero-Context: {:?}",
+            combo_out.report.routes
+        );
+        assert_eq!(combo_out.report.zero_context_routes, 4);
+        assert!(combo_out.code.contains("const __queryStart ="));
+        assert!(
+            !combo_out.code.contains("__q !=="),
+            "must never emit undeclared `__q` when `__queryStart` is active:\n{}",
+            combo_out.code
+        );
+
+        let pe_only_src = r#"
+import { Hono } from "hono";
+import { prettyJSON } from "hono/pretty-json";
+import { etag } from "hono/etag";
+const app = new Hono();
+app.use("*", prettyJSON());
+app.use("*", etag());
+app.get("/doc", (c) => c.json({ ok: true, q: c.req.query("x") ?? "" }));
+export default app;
+"#;
+        let pe_only_out =
+            compile_source(pe_only_src, "pe_only.ts", &CompileOptions::default()).unwrap();
+        assert!(pe_only_out.report.context_eliminated);
+        assert!(!pe_only_out.code.contains("class __PyrisContext"));
+
+        // Interleaved guard (`logger -> bearerAuth -> etag`) must reject Zero-Context fusion
+        // so unauthorized requests are still logged as 401 by outer `logger()`.
+        let interleaved_src = r#"
+import { Hono } from "hono";
+import { logger } from "hono/logger";
+import { bearerAuth } from "hono/bearer-auth";
+import { etag } from "hono/etag";
+const app = new Hono();
+app.use("*", logger());
+app.use("*", bearerAuth({ token: "secret" }));
+app.use("*", etag());
+app.get("/sec", (c) => c.json({ ok: true }));
+export default app;
+"#;
+        let interleaved_out =
+            compile_source(interleaved_src, "interleaved.ts", &CompileOptions::default()).unwrap();
+        assert_eq!(
+            interleaved_out.report.routes[0].fallback_reason.as_deref(),
+            Some("middleware combination requires runtime Context composition")
+        );
+
+        // 4. Transitive non-inlined relative TS utility imports & re-exports are tracked in `dependencies`.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "pyris_round115_deps_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(tmp_dir.join("lib")).unwrap();
+        std::fs::write(
+            tmp_dir.join("lib/constants.ts"),
+            "export const BANNER = 'pyris-v1';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_dir.join("lib/helper.ts"),
+            "export { BANNER } from './constants';\nexport function formatBanner(x: string) { return x; }\n",
+        )
+        .unwrap();
+        let entry_file = tmp_dir.join("index.ts");
+        std::fs::write(
+            &entry_file,
+            "import { Hono } from 'hono';\nimport { BANNER, formatBanner } from './lib/helper';\nconst app = new Hono();\napp.get('/', (c) => c.text(formatBanner(BANNER)));\nexport default app;\n",
+        )
+        .unwrap();
+        let proj_out = compile_file(&entry_file, &CompileOptions::default()).unwrap();
+        let dep_names: Vec<String> = proj_out
+            .dependencies
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()))
+            .collect();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(
+            dep_names.iter().any(|n| n == "helper.ts")
+                && dep_names.iter().any(|n| n == "constants.ts"),
+            "expected transitive passthrough TS files in dependencies, got: {dep_names:?}"
         );
     }
 }

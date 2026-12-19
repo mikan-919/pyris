@@ -29,20 +29,30 @@ struct InlineCtx<'a> {
 }
 
 const MW_VAR_PLACEHOLDER_PREFIX: &str = "__PYRIS_MW_GET_";
+const MW_PARAM_PLACEHOLDER_PREFIX: &str = "__PYRIS_MW_PARAM_";
+const MW_ALL_PARAMS_PLACEHOLDER: &str = "__PYRIS_MW_ALL_PARAMS__";
 const MW_VAR_PLACEHOLDER_SUFFIX: &str = "__";
 
-pub(super) fn encode_mw_var_placeholder(key: &str) -> String {
+fn encode_hex_placeholder(prefix: &str, key: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(
-        MW_VAR_PLACEHOLDER_PREFIX.len() + key.len() * 2 + MW_VAR_PLACEHOLDER_SUFFIX.len(),
+        prefix.len() + key.len() * 2 + MW_VAR_PLACEHOLDER_SUFFIX.len(),
     );
-    out.push_str(MW_VAR_PLACEHOLDER_PREFIX);
+    out.push_str(prefix);
     for &b in key.as_bytes() {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out.push_str(MW_VAR_PLACEHOLDER_SUFFIX);
     out
+}
+
+pub(super) fn encode_mw_var_placeholder(key: &str) -> String {
+    encode_hex_placeholder(MW_VAR_PLACEHOLDER_PREFIX, key)
+}
+
+pub(super) fn encode_mw_param_placeholder(key: &str) -> String {
+    encode_hex_placeholder(MW_PARAM_PLACEHOLDER_PREFIX, key)
 }
 
 fn decode_hex_key(hex: &str) -> Option<String> {
@@ -62,20 +72,71 @@ fn decode_hex_key(hex: &str) -> Option<String> {
 pub(super) fn resolve_mw_var_placeholders(
     code: &str,
     promoted_vars: &[(String, String)],
+    params: &[TrieParam],
 ) -> String {
-    if !code.contains(MW_VAR_PLACEHOLDER_PREFIX) {
-        return code.to_string();
+    let mut stage = if !code.contains(MW_VAR_PLACEHOLDER_PREFIX) {
+        code.to_string()
+    } else {
+        let mut out = String::with_capacity(code.len());
+        let mut rest = code;
+        while let Some(pos) = rest.find(MW_VAR_PLACEHOLDER_PREFIX) {
+            out.push_str(&rest[..pos]);
+            let after_prefix = &rest[pos + MW_VAR_PLACEHOLDER_PREFIX.len()..];
+            if let Some(end) = after_prefix.find(MW_VAR_PLACEHOLDER_SUFFIX) {
+                let hex = &after_prefix[..end];
+                if let Some(key) = decode_hex_key(hex) {
+                    if let Some((_, var_expr)) = promoted_vars.iter().rev().find(|(k, _)| k == &key) {
+                        out.push_str(var_expr);
+                    } else {
+                        out.push_str("undefined");
+                    }
+                    rest = &after_prefix[end + MW_VAR_PLACEHOLDER_SUFFIX.len()..];
+                    continue;
+                }
+            }
+            out.push_str(MW_VAR_PLACEHOLDER_PREFIX);
+            rest = after_prefix;
+        }
+        out.push_str(rest);
+        out
+    };
+
+    if stage.contains(MW_ALL_PARAMS_PLACEHOLDER) {
+        let mut seen = HashSet::<&str>::new();
+        let mut fields: Vec<String> = Vec::new();
+        for p in params.iter().rev() {
+            if seen.insert(p.name.as_str()) {
+                let val = if p.safe_raw {
+                    p.expr.clone()
+                } else {
+                    inline_fast_decode_calls(&format!("__pyris_decode({})", p.expr))
+                };
+                fields.push(format!("{:?}: {val}", p.name));
+            }
+        }
+        fields.reverse();
+        let all_obj = format!("({{ {} }})", fields.join(", "));
+        stage = stage.replace(MW_ALL_PARAMS_PLACEHOLDER, &all_obj);
     }
-    let mut out = String::with_capacity(code.len());
-    let mut rest = code;
-    while let Some(pos) = rest.find(MW_VAR_PLACEHOLDER_PREFIX) {
+
+    if !stage.contains(MW_PARAM_PLACEHOLDER_PREFIX) {
+        return stage;
+    }
+    let mut out = String::with_capacity(stage.len());
+    let mut rest = stage.as_str();
+    while let Some(pos) = rest.find(MW_PARAM_PLACEHOLDER_PREFIX) {
         out.push_str(&rest[..pos]);
-        let after_prefix = &rest[pos + MW_VAR_PLACEHOLDER_PREFIX.len()..];
+        let after_prefix = &rest[pos + MW_PARAM_PLACEHOLDER_PREFIX.len()..];
         if let Some(end) = after_prefix.find(MW_VAR_PLACEHOLDER_SUFFIX) {
             let hex = &after_prefix[..end];
             if let Some(key) = decode_hex_key(hex) {
-                if let Some((_, var_expr)) = promoted_vars.iter().rev().find(|(k, _)| k == &key) {
-                    out.push_str(var_expr);
+                if let Some(p) = params.iter().rev().find(|p| p.name == key) {
+                    let val = if p.safe_raw {
+                        p.expr.clone()
+                    } else {
+                        inline_fast_decode_calls(&format!("__pyris_decode({})", p.expr))
+                    };
+                    out.push_str(&val);
                 } else {
                     out.push_str("undefined");
                 }
@@ -83,7 +144,7 @@ pub(super) fn resolve_mw_var_placeholders(
                 continue;
             }
         }
-        out.push_str(MW_VAR_PLACEHOLDER_PREFIX);
+        out.push_str(MW_PARAM_PLACEHOLDER_PREFIX);
         rest = after_prefix;
     }
     out.push_str(rest);
@@ -93,33 +154,34 @@ pub(super) fn resolve_mw_var_placeholders(
 pub(super) fn resolve_mw_var_placeholders_in_response(
     res: &mut InlineResponse,
     promoted_vars: &[(String, String)],
+    params: &[TrieParam],
 ) {
-    res.body_expr = resolve_mw_var_placeholders(&res.body_expr, promoted_vars);
+    res.body_expr = resolve_mw_var_placeholders(&res.body_expr, promoted_vars, params);
     if let Some(se) = &mut res.status_expr {
-        *se = resolve_mw_var_placeholders(se, promoted_vars);
+        *se = resolve_mw_var_placeholders(se, promoted_vars, params);
     }
     for dh in &mut res.dyn_headers {
-        dh.0 = resolve_mw_var_placeholders(&dh.0, promoted_vars);
-        dh.1 = resolve_mw_var_placeholders(&dh.1, promoted_vars);
+        dh.0 = resolve_mw_var_placeholders(&dh.0, promoted_vars, params);
+        dh.1 = resolve_mw_var_placeholders(&dh.1, promoted_vars, params);
     }
     for p in &mut res.preamble {
-        *p = resolve_mw_var_placeholders(p, promoted_vars);
+        *p = resolve_mw_var_placeholders(p, promoted_vars, params);
     }
     for st in &mut res.steps {
         match st {
-            InlinedStep::Stmt(s) => *s = resolve_mw_var_placeholders(s, promoted_vars),
+            InlinedStep::Stmt(s) => *s = resolve_mw_var_placeholders(s, promoted_vars, params),
             InlinedStep::EarlyReturn(er) => {
-                er.cond = resolve_mw_var_placeholders(&er.cond, promoted_vars);
+                er.cond = resolve_mw_var_placeholders(&er.cond, promoted_vars, params);
                 for ps in &mut er.stmts {
-                    *ps = resolve_mw_var_placeholders(ps, promoted_vars);
+                    *ps = resolve_mw_var_placeholders(ps, promoted_vars, params);
                 }
-                resolve_mw_var_placeholders_in_response(&mut er.res, promoted_vars);
+                resolve_mw_var_placeholders_in_response(&mut er.res, promoted_vars, params);
             }
             InlinedStep::TryReturn { stmts, res, .. } => {
                 for ps in stmts {
-                    *ps = resolve_mw_var_placeholders(ps, promoted_vars);
+                    *ps = resolve_mw_var_placeholders(ps, promoted_vars, params);
                 }
-                resolve_mw_var_placeholders_in_response(res, promoted_vars);
+                resolve_mw_var_placeholders_in_response(res, promoted_vars, params);
             }
             InlinedStep::TryCatchReturn {
                 stmts,
@@ -128,12 +190,12 @@ pub(super) fn resolve_mw_var_placeholders_in_response(
                 ..
             } => {
                 for ps in stmts {
-                    *ps = resolve_mw_var_placeholders(ps, promoted_vars);
+                    *ps = resolve_mw_var_placeholders(ps, promoted_vars, params);
                 }
                 for ps in catch_stmts {
-                    *ps = resolve_mw_var_placeholders(ps, promoted_vars);
+                    *ps = resolve_mw_var_placeholders(ps, promoted_vars, params);
                 }
-                resolve_mw_var_placeholders_in_response(res, promoted_vars);
+                resolve_mw_var_placeholders_in_response(res, promoted_vars, params);
             }
         }
     }
@@ -338,6 +400,60 @@ pub(super) fn rewrite_safe_ctx_expr<'a>(
         reps,
     )?));
     Some((rewritten, has_user_call, used_await))
+}
+
+fn collect_proxy_init_replacements(
+    arg1: &oxc_ast::ast::Expression<'_>,
+    ctx: InlineCtx<'_>,
+    out: &mut Vec<(usize, usize, String)>,
+    has_user_call: &mut bool,
+) -> bool {
+    use oxc_ast::ast::{Expression, ObjectPropertyKind, PropertyKey};
+    let is_c_req = |e: &Expression<'_>| {
+        matches!(
+            e,
+            Expression::StaticMemberExpression(m)
+                if matches!(&m.object, Expression::Identifier(id) if id.name.as_str() == ctx.c_name)
+                    && m.property.name.as_str() == "req"
+        )
+    };
+    if is_c_req(arg1) {
+        let sp = arg1.span();
+        out.push((sp.start as usize, sp.end as usize, "request".to_string()));
+        return true;
+    }
+    if let Expression::ObjectExpression(obj) = arg1 {
+        for prop in &obj.properties {
+            match prop {
+                ObjectPropertyKind::SpreadProperty(sp) if is_c_req(&sp.argument) => {
+                    let span = sp.span();
+                    out.push((span.start as usize, span.end as usize, "raw: request".to_string()));
+                }
+                ObjectPropertyKind::SpreadProperty(sp) => {
+                    if !collect_ctx_replacements(&sp.argument, ctx, out, has_user_call) {
+                        return false;
+                    }
+                }
+                ObjectPropertyKind::ObjectProperty(p) => {
+                    let key_ok = match &p.key {
+                        PropertyKey::StaticIdentifier(_)
+                        | PropertyKey::StaticStringLiteral(_)
+                        | PropertyKey::StringLiteral(_)
+                        | PropertyKey::NumericLiteral(_) => true,
+                        other => other
+                            .as_expression()
+                            .is_some_and(|e| collect_ctx_replacements(e, ctx, out, has_user_call)),
+                    };
+                    if !key_ok || !collect_ctx_replacements(&p.value, ctx, out, has_user_call) {
+                        return false;
+                    }
+                }
+                ObjectPropertyKind::MethodProperty(_) => return false,
+            }
+        }
+        return true;
+    }
+    collect_ctx_replacements(arg1, ctx, out, has_user_call)
 }
 
 fn expr_has_await(expr: &oxc_ast::ast::Expression<'_>) -> bool {
@@ -1335,15 +1451,7 @@ fn parse_inline_return_expr<'a>(
             }
             if call.arguments.len() == 2 {
                 let arg1 = call.arguments[1].as_expression()?;
-                if matches!(
-                    arg1,
-                    Expression::StaticMemberExpression(m)
-                        if matches!(&m.object, Expression::Identifier(id) if id.name.as_str() == c_name)
-                            && m.property.name.as_str() == "req"
-                ) {
-                    let sp = arg1.span();
-                    replacements.push((sp.start as usize, sp.end as usize, "request".to_string()));
-                } else if !collect_ctx_replacements(arg1, ctx, &mut replacements, has_user_call) {
+                if !collect_proxy_init_replacements(arg1, ctx, &mut replacements, has_user_call) {
                     return None;
                 }
             }
@@ -1887,7 +1995,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                     return Some(InlineResponse {
                         kind: InlineKind::RawResponse,
                         body_expr: format!(
-                            "({handler_src})(new Request(__url.slice(0, __pathStart) + (pathname.length === {strip_len} ? (__q === -1 ? \"/\" : \"/\" + __url.slice(__q)) : __url.slice(__pathStart + {strip_len})), request), env, executionCtx)"
+                            "({handler_src})(new Request(__url.slice(0, __pathStart) + (pathname.length === {strip_len} ? (__queryStart === -1 ? \"/\" : \"/\" + __url.slice(__queryStart)) : __url.slice(__pathStart + {strip_len})), request), env, executionCtx)"
                         ),
                         status: 200,
                         status_expr: None,
@@ -4964,7 +5072,10 @@ fn collect_ctx_replacements(
                     // Optimization 36: Inline `c.env` and `c.executionCtx` directly to Worker args
                     let replacement = match mem.property.name.as_str() {
                         "env" => Some("env"),
-                        "executionCtx" => Some("executionCtx"),
+                        "executionCtx" => {
+                            *has_user_call = true;
+                            Some("(executionCtx || __pyris_no_ectx())")
+                        }
                         _ => None,
                     };
                     if let Some(rep) = replacement {
@@ -4982,6 +5093,44 @@ fn collect_ctx_replacements(
                 && collect_ctx_replacements(&mem.expression, ctx, out, has_user_call)
         }
         Expression::CallExpression(call) => {
+            if let Expression::StaticMemberExpression(mem) = &call.callee {
+                if matches!(
+                    mem.property.name.as_str(),
+                    "waitUntil" | "passThroughOnException"
+                ) {
+                    if let Expression::StaticMemberExpression(inner) = &mem.object {
+                        if inner.property.name.as_str() == "executionCtx"
+                            && matches!(&inner.object, Expression::Identifier(id) if id.name.as_str() == c_name)
+                        {
+                            *has_user_call = true;
+                            let call_sp = call.span();
+                            let callee_sp = mem.span();
+                            out.push((
+                                call_sp.start as usize,
+                                callee_sp.end as usize,
+                                format!(
+                                    "(!executionCtx && __pyris_no_ectx(), executionCtx.{}",
+                                    mem.property.name
+                                ),
+                            ));
+                            for arg in &call.arguments {
+                                let Some(e) = arg.as_expression() else {
+                                    return false;
+                                };
+                                if !collect_ctx_replacements(e, ctx, out, has_user_call) {
+                                    return false;
+                                };
+                            }
+                            out.push((
+                                call_sp.end as usize,
+                                call_sp.end as usize,
+                                ")".to_string(),
+                            ));
+                            return true;
+                        }
+                    }
+                }
+            }
             // Round 16: Zero-context `getCookie(c, "name", prefix?)`
             if let Expression::Identifier(fn_id) = &call.callee {
                 if ctx
@@ -5214,17 +5363,7 @@ fn collect_ctx_replacements(
                             let Some(arg1) = call.arguments[1].as_expression() else {
                                 return false;
                             };
-                            if matches!(
-                                arg1,
-                                Expression::StaticMemberExpression(m)
-                                    if matches!(&m.object, Expression::Identifier(id) if id.name.as_str() == c_name)
-                                        && m.property.name.as_str() == "req"
-                            ) {
-                                let sp = arg1.span();
-                                out.push((sp.start as usize, sp.end as usize, "request".to_string()));
-                                return true;
-                            }
-                            return collect_ctx_replacements(arg1, ctx, out, has_user_call);
+                            return collect_proxy_init_replacements(arg1, ctx, out, has_user_call);
                         }
                         return true;
                     }
@@ -5454,6 +5593,15 @@ fn collect_ctx_replacements(
                     };
                     if is_c_param {
                         if call.arguments.is_empty() {
+                            if ctx.allow_mw_var_placeholders && params.is_empty() {
+                                let sp = call.span();
+                                out.push((
+                                    sp.start as usize,
+                                    sp.end as usize,
+                                    MW_ALL_PARAMS_PLACEHOLDER.to_string(),
+                                ));
+                                return true;
+                            }
                             // Optimization 17: Zero-context `c.req.param()` (all params object)
                             let mut seen = HashSet::<&str>::new();
                             let mut fields: Vec<String> = Vec::new();
@@ -5476,6 +5624,15 @@ fn collect_ctx_replacements(
                         if let Some(Expression::StringLiteral(lit)) = call.arguments[0].as_expression()
                         {
                             if let Some(key) = lit.value.as_str() {
+                                if ctx.allow_mw_var_placeholders && params.is_empty() && !key.is_empty() {
+                                    let sp = call.span();
+                                    out.push((
+                                        sp.start as usize,
+                                        sp.end as usize,
+                                        encode_mw_param_placeholder(key),
+                                    ));
+                                    return true;
+                                }
                                 let rep = if let Some(p) =
                                     params.iter().rev().find(|p| p.name == key)
                                 {

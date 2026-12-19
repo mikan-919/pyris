@@ -266,112 +266,121 @@ pub fn generate_esm_with_report(app: &AppIR) -> (String, crate::OptimizationRepo
     }
 
     let has_dyn_fallback = !app.dynamic_stmts.is_empty();
-    features.needs_single = has_dyn_fallback || fetch_buf.contains("__pyris_single(");
-    features.needs_compose2 = fetch_buf.contains("__pyris_compose2(");
-    features.needs_compose = has_dyn_fallback || fetch_buf.contains("__pyris_compose_head(");
-    if fetch_buf.contains("__pyris_jstr_n(") {
+    let code_scan: std::borrow::Cow<'_, str> = match &custom_err_expr {
+        Some(expr) if fetch_buf.contains("__pyris_err(") => {
+            std::borrow::Cow::Owned(format!("{fetch_buf}\n{expr}"))
+        }
+        _ => std::borrow::Cow::Borrowed(fetch_buf.as_str()),
+    };
+    let scan = code_scan.as_ref();
+    features.needs_single = has_dyn_fallback || scan.contains("__pyris_single(");
+    features.needs_compose2 = scan.contains("__pyris_compose2(");
+    features.needs_compose = has_dyn_fallback || scan.contains("__pyris_compose_head(");
+    if scan.contains("__pyris_jstr_n(") {
         features.needs_jstr_n = true;
         features.needs_jstr = true;
     }
-    if fetch_buf.contains("__pyris_jkv_t(") {
+    if scan.contains("__pyris_jkv_t(") {
         features.needs_jkv_t = true;
         features.needs_jkv = true;
         features.needs_jstr = true;
     }
-    if fetch_buf.contains("__pyris_jcat(") {
+    if scan.contains("__pyris_jcat(") {
         features.needs_jcat = true;
         features.needs_jkv = true;
         features.needs_jstr = true;
     }
-    if fetch_buf.contains("__JSON_200") {
+    if scan.contains("__JSON_200") {
         features.needs_json_const = true;
     }
-    if fetch_buf.contains("__HTML_200") {
+    if scan.contains("__HTML_200") {
         features.needs_html_const = true;
     }
-    features.needs_query_val_helper = fetch_buf.contains("__pyris_query_val(");
+    features.needs_query_val_helper = scan.contains("__pyris_query_val(");
     features.needs_query_obj_helper =
-        has_dyn_fallback || fetch_buf.contains("__pyris_query_obj(");
+        has_dyn_fallback || scan.contains("__pyris_query_obj(");
     let req_emitted = features.needs_context && features.needs_request;
-    features.needs_hdr_dyn_helper = fetch_buf.contains("__pyris_hdr(");
-    features.needs_query_dyn_helper = fetch_buf.contains("__pyris_q_dyn(");
-    features.needs_queries_dyn_helper = fetch_buf.contains("__pyris_qs_dyn(");
-    features.needs_cookie_dyn_helper = fetch_buf.contains("__pyris_cookie_dyn(");
-    features.needs_query_helper = fetch_buf.contains("__pyris_query(")
+    features.needs_hdr_dyn_helper = scan.contains("__pyris_hdr(");
+    features.needs_query_dyn_helper = scan.contains("__pyris_q_dyn(");
+    features.needs_queries_dyn_helper = scan.contains("__pyris_qs_dyn(");
+    features.needs_cookie_dyn_helper = scan.contains("__pyris_cookie_dyn(");
+    features.needs_query_helper = scan.contains("__pyris_query(")
         || features.needs_query_dyn_helper
         || (req_emitted && features.req_query);
-    features.needs_queries_helper = fetch_buf.contains("__pyris_queries(")
+    features.needs_queries_helper = scan.contains("__pyris_queries(")
         || features.needs_queries_dyn_helper
         || (req_emitted && features.req_queries);
-    features.needs_query_all_helper = fetch_buf.contains("__pyris_query_all(")
+    features.needs_query_all_helper = scan.contains("__pyris_query_all(")
         || features.needs_query_dyn_helper
         || (req_emitted && features.req_query);
-    features.needs_queries_all_helper = fetch_buf.contains("__pyris_queries_all(")
+    features.needs_queries_all_helper = scan.contains("__pyris_queries_all(")
         || features.needs_queries_dyn_helper
         || (req_emitted && features.req_queries);
-    features.needs_parse_body_helper = fetch_buf.contains("__pyris_parse_body(");
+    features.needs_parse_body_helper = scan.contains("__pyris_parse_body(");
     features.needs_cookie_helper =
-        fetch_buf.contains("__pyris_get_cookie(") || features.needs_cookie_dyn_helper;
+        scan.contains("__pyris_get_cookie(") || features.needs_cookie_dyn_helper;
     features.needs_cookie_obj_helper =
-        fetch_buf.contains("__pyris_cookies_obj(") || features.needs_cookie_dyn_helper;
-    features.needs_signed_cookie_helper = fetch_buf.contains("__pyris_sign_cookie(")
-        || fetch_buf.contains("__pyris_get_signed_cookie(")
-        || fetch_buf.contains("__pyris_get_signed_cookies(");
+        scan.contains("__pyris_cookies_obj(") || features.needs_cookie_dyn_helper;
+    features.needs_signed_cookie_helper = scan.contains("__pyris_sign_cookie(")
+        || scan.contains("__pyris_get_signed_cookie(")
+        || scan.contains("__pyris_get_signed_cookies(");
     if features.needs_signed_cookie_helper {
-        if fetch_buf.contains("__pyris_get_signed_cookie(") {
+        if scan.contains("__pyris_get_signed_cookie(") {
             features.needs_cookie_helper = true;
         }
-        if fetch_buf.contains("__pyris_get_signed_cookies(") {
+        if scan.contains("__pyris_get_signed_cookies(") {
             features.needs_cookie_obj_helper = true;
         }
     }
-    features.needs_sse_stream_helper = fetch_buf.contains("__pyris_stream_sse(");
+    features.needs_sse_stream_helper = scan.contains("__pyris_stream_sse(");
     features.needs_stream_helper =
-        fetch_buf.contains("__pyris_stream(") || features.needs_sse_stream_helper;
-    features.needs_env_helper = fetch_buf.contains("__pyris_env(");
+        scan.contains("__pyris_stream(") || features.needs_sse_stream_helper;
+    features.needs_env_helper = scan.contains("__pyris_env(");
     features.needs_runtime_key_helper =
-        fetch_buf.contains("__PYRIS_RUNTIME_KEY") || features.needs_env_helper;
-    features.needs_proxy_helper = fetch_buf.contains("__pyris_proxy(");
-    features.needs_accepts_helper = fetch_buf.contains("__pyris_accepts(");
-    features.needs_body_limit_helper = fetch_buf.contains("__pyris_body_limit(");
-    features.needs_logger_helper = fetch_buf.contains("__pyris_log_end(");
-    features.needs_timeout_helper = fetch_buf.contains("__pyris_timeout(");
-    features.needs_timing_simple_helper = fetch_buf.contains("__pyris_timing_end(");
-    features.needs_timing_metrics_helper = fetch_buf.contains("__pyris_timing_finish(");
-    features.needs_etag_match_helper = fetch_buf.contains("__pyris_etag_match(");
-    features.needs_etag_helper = fetch_buf.contains("__pyris_etag(");
-    features.needs_compress_helper = fetch_buf.contains("__pyris_compress(");
-    features.needs_cache_warn = fetch_buf.contains("__pyris_cache_w(");
+        scan.contains("__PYRIS_RUNTIME_KEY") || features.needs_env_helper;
+    features.needs_proxy_helper = scan.contains("__pyris_proxy(");
+    features.needs_accepts_helper = scan.contains("__pyris_accepts(");
+    features.needs_body_limit_helper = scan.contains("__pyris_body_limit(");
+    features.needs_logger_helper = scan.contains("__pyris_log_end(");
+    features.needs_timeout_helper = scan.contains("__pyris_timeout(");
+    features.needs_timing_simple_helper = scan.contains("__pyris_timing_end(");
+    features.needs_timing_metrics_helper = scan.contains("__pyris_timing_finish(");
+    features.needs_etag_match_helper = scan.contains("__pyris_etag_match(");
+    features.needs_etag_helper = scan.contains("__pyris_etag(");
+    features.needs_compress_helper = scan.contains("__pyris_compress(");
+    features.needs_cache_warn = scan.contains("__pyris_cache_w(");
     features.needs_cache_helper =
-        features.needs_cache_warn || fetch_buf.contains("__pyris_cache(");
-    features.needs_mount_helper = fetch_buf.contains("__pyris_mount_req(");
-    features.needs_jwk_helper = fetch_buf.contains("__pyris_jwk_verify(");
-    features.needs_jwt_helper = fetch_buf.contains("__pyris_jwt_verify(")
-        || fetch_buf.contains("__pyris_jwt_401(")
+        features.needs_cache_warn || scan.contains("__pyris_cache(");
+    features.needs_mount_helper = scan.contains("__pyris_mount_req(");
+    features.needs_jwk_helper = scan.contains("__pyris_jwk_verify(");
+    features.needs_jwt_helper = scan.contains("__pyris_jwt_verify(")
+        || scan.contains("__pyris_jwt_401(")
         || features.needs_jwk_helper;
-    features.needs_pretty_json_helper = fetch_buf.contains("__pyris_pretty_json(");
-    features.needs_language_helper = fetch_buf.contains("__pyris_detect_lang(");
-    features.needs_ip4_helper = fetch_buf.contains("__pyris_ip4(");
+    features.needs_pretty_json_helper = scan.contains("__pyris_pretty_json(");
+    features.needs_language_helper = scan.contains("__pyris_detect_lang(");
+    features.needs_ip4_helper = scan.contains("__pyris_ip4(");
+    features.needs_no_ectx_helper = scan.contains("__pyris_no_ectx(");
+    features.needs_dec_path = scan.contains("__pyris_dec_path(");
     if features.needs_language_helper {
         features.needs_query_helper = true;
         features.needs_cookie_helper = true;
     }
-    features.needs_jstr_dec = fetch_buf.contains("__pyris_jstr_dec(");
-    features.needs_jnum = fetch_buf.contains("__pyris_jnum(");
+    features.needs_jstr_dec = scan.contains("__pyris_jstr_dec(");
+    features.needs_jnum = scan.contains("__pyris_jnum(");
     features.needs_jkv =
-        fetch_buf.contains("__pyris_jkv(") || features.needs_jkv_t || features.needs_jcat;
+        scan.contains("__pyris_jkv(") || features.needs_jkv_t || features.needs_jcat;
     features.needs_jstr =
-        fetch_buf.contains("__pyris_jstr(") || features.needs_jstr_n || features.needs_jkv;
-    features.needs_hesc_dec = fetch_buf.contains("__pyris_hesc_dec(");
-    features.needs_hchild = fetch_buf.contains("__pyris_hchild(");
-    features.needs_hattr = fetch_buf.contains("__pyris_hattr(");
-    features.needs_hmap = fetch_buf.contains("__pyris_hmap(");
-    features.needs_hesc = fetch_buf.contains("__pyris_hesc(")
+        scan.contains("__pyris_jstr(") || features.needs_jstr_n || features.needs_jkv;
+    features.needs_hesc_dec = scan.contains("__pyris_hesc_dec(");
+    features.needs_hchild = scan.contains("__pyris_hchild(");
+    features.needs_hattr = scan.contains("__pyris_hattr(");
+    features.needs_hmap = scan.contains("__pyris_hmap(");
+    features.needs_hesc = scan.contains("__pyris_hesc(")
         || features.needs_hesc_dec
         || features.needs_hchild
         || features.needs_hattr;
     if !features.needs_request {
-        features.req_param = fetch_buf.contains("__pyris_decode(");
+        features.req_param = scan.contains("__pyris_decode(");
     }
 
     // 6. Tree-shaken minimal Hono-compatible runtime helpers
@@ -399,6 +408,7 @@ pub fn generate_esm_with_report(app: &AppIR) -> (String, crate::OptimizationRepo
         let needs_oe_fn = features.needs_single
             || features.needs_compose
             || features.needs_compose2
+            || fetch_buf.contains("__pyris_on_error")
             || (features.needs_fetch_try
                 && app.on_error.is_some()
                 && can_inline_on_error(app, &jsx_ctx).is_none());
@@ -562,6 +572,36 @@ pub(super) fn build_route_chain(app: &AppIR, routes: &[&RouteEntry]) -> Vec<Stri
         }
     }
     chain
+}
+
+pub(super) fn normalized_static_key(app: &AppIR, raw: &str) -> String {
+    if !app.strict && raw.len() > 1 && raw.ends_with('/') {
+        raw.trim_end_matches('/').to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Group identical-pattern dynamic routes (preserving first registration order) so same-path
+/// `await next()` fallthrough on parameterized/wildcard routes merges into a single route chain.
+pub(super) fn group_same_pattern_dynamic<'a>(
+    app: &AppIR,
+    routes: &[&'a RouteEntry],
+) -> Vec<Vec<&'a RouteEntry>> {
+    let mut groups: Vec<Vec<&'a RouteEntry>> = Vec::new();
+    for &r in routes {
+        let r_slash = app.strict && r.path.has_trailing_slash;
+        if let Some(existing) = groups.iter_mut().find(|g| {
+            let first = g[0];
+            first.path.segments == r.path.segments
+                && (app.strict && first.path.has_trailing_slash) == r_slash
+        }) {
+            existing.push(r);
+        } else {
+            groups.push(vec![r]);
+        }
+    }
+    groups
 }
 
 #[derive(Default)]

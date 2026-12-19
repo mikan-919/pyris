@@ -11,7 +11,7 @@ use crate::jsx_aot::{self, JsxContext};
 use crate::path::PathSegment;
 use crate::trie::{InlineCharClass, TrieParam, is_safe_raw_regex, match_inline_char_class};
 
-use super::build_route_chain;
+use super::{build_route_chain, normalized_static_key};
 use super::dispatch::try_inline_chain;
 use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_with_jsx};
 use super::middleware_fusion::{
@@ -93,6 +93,8 @@ pub(super) struct RuntimeFeatures {
     pub(super) needs_pretty_json_helper: bool,
     pub(super) needs_language_helper: bool,
     pub(super) needs_ip4_helper: bool,
+    pub(super) needs_no_ectx_helper: bool,
+    pub(super) needs_dec_path: bool,
     pub(super) needs_compose: bool,
     pub(super) needs_compose2: bool,
     pub(super) needs_single: bool,
@@ -174,6 +176,8 @@ impl RuntimeFeatures {
         needs_pretty_json_helper: false,
         needs_language_helper: false,
         needs_ip4_helper: false,
+        needs_no_ectx_helper: false,
+        needs_dec_path: false,
             needs_compose: true,
             needs_compose2: true,
             needs_single: true,
@@ -966,7 +970,8 @@ pub(super) fn analyze_runtime_features(
 ) -> RuntimeFeatures {
     let has_get = app.routes.iter().any(|r| r.method == HttpMethod::Get);
     let has_head = app.routes.iter().any(|r| r.method == HttpMethod::Head);
-    let has_head_auto = has_get && !has_head;
+    let has_head_auto =
+        (has_get || (!app.middlewares.is_empty() && app.dynamic_stmts.is_empty())) && !has_head;
 
     let mut inline_char_classes = HashSet::new();
     for route in &app.routes {
@@ -1090,72 +1095,49 @@ pub(super) fn analyze_runtime_features(
 
     let inlined_oe_for_throw = can_inline_on_error(app, jsx_ctx).filter(|oe| oe.steps.is_empty());
     let inlined_nf_for_call = can_inline_not_found_for_explicit_call(app, jsx_ctx);
-    for route in &app.routes {
+    let dispatch_branches = resolve_route_dispatch_branches(app);
+    for (route, branches) in app.routes.iter().zip(dispatch_branches.iter()) {
         if !route.path.is_static() {
             has_dynamic_route = true;
         }
-        let chain = build_route_chain(app, &[route]);
         let dummy_params = route_dummy_params(route);
-        let allow_non_options =
-            route.method != HttpMethod::Options && route.method != HttpMethod::All;
-        let inline_parts = try_inline_chain(
-            &chain,
-            &dummy_params,
-            allow_non_options,
-            handler_code_map,
-            &official_mw,
-            jsx_ctx,
-            Some(route.path.raw.as_str()),
-            inlined_oe_for_throw.as_ref(),
-            inlined_nf_for_call.as_ref(),
-        );
+        for branch in branches {
+            let chain = &branch.chain;
+            let inline_parts = try_inline_chain(
+                chain,
+                &dummy_params,
+                branch.allow_non_options,
+                handler_code_map,
+                &official_mw,
+                jsx_ctx,
+                Some(route.path.raw.as_str()),
+                inlined_oe_for_throw.as_ref(),
+                inlined_nf_for_call.as_ref(),
+            );
 
-        if let Some((inlined, static_mws)) = inline_parts {
-            if inlined.has_user_call && !inlined.is_async {
-                has_user_call = true;
-            }
-            if static_mws.is_empty() && inlined.status == 200 && inlined.extra_headers.is_empty() {
-                match inlined.kind {
-                    InlineKind::Json => needs_json_const = true,
-                    InlineKind::Html => needs_html_const = true,
-                    _ => {}
-                }
-            }
-            let mut all_expr = format!("{} {}", inlined.preamble.join(" "), inlined.body_expr);
-            for (mw_idx, mw) in static_mws.iter().enumerate() {
-                if (mw.custom_steps_has_user_call || !mw.loggers.is_empty()) && !inlined.is_async {
+            if let Some((inlined, static_mws)) = inline_parts {
+                if inlined.has_user_call && !inlined.is_async {
                     has_user_call = true;
                 }
-                for step in &mw.custom_steps {
-                    match step {
-                        CustomMwStep::LocalConst { expr, .. }
-                        | CustomMwStep::SetVar { expr, .. }
-                        | CustomMwStep::Stmt(expr) => {
-                            all_expr.push(' ');
-                            all_expr.push_str(expr);
-                        }
-                        CustomMwStep::Guard { cond, res, .. } => {
-                            if mw_idx == 0 && res.status == 200 && res.extra_headers.is_empty() {
-                                match res.kind {
-                                    InlineKind::Json => needs_json_const = true,
-                                    InlineKind::Html => needs_html_const = true,
-                                    _ => {}
-                                }
-                            }
-                            all_expr.push(' ');
-                            all_expr.push_str(cond);
-                            all_expr.push(' ');
-                            all_expr.push_str(&res.body_expr);
-                        }
+                if static_mws.is_empty() && inlined.status == 200 && inlined.extra_headers.is_empty() {
+                    match inlined.kind {
+                        InlineKind::Json => needs_json_const = true,
+                        InlineKind::Html => needs_html_const = true,
+                        _ => {}
                     }
                 }
-                for hv in &mw.hono_validators {
-                    if hv.has_user_call && !inlined.is_async {
+                let mut all_expr = format!("{} {}", inlined.preamble.join(" "), inlined.body_expr);
+                for (dk, dv, _) in &inlined.dyn_headers {
+                    all_expr.push(' ');
+                    all_expr.push_str(dk);
+                    all_expr.push(' ');
+                    all_expr.push_str(dv);
+                }
+                for (mw_idx, mw) in static_mws.iter().enumerate() {
+                    if (mw.custom_steps_has_user_call || !mw.loggers.is_empty()) && !inlined.is_async {
                         has_user_call = true;
                     }
-                    all_expr.push(' ');
-                    all_expr.push_str(&hv.return_expr);
-                    for step in &hv.steps {
+                    for step in &mw.custom_steps {
                         match step {
                             CustomMwStep::LocalConst { expr, .. }
                             | CustomMwStep::SetVar { expr, .. }
@@ -1178,172 +1160,202 @@ pub(super) fn analyze_runtime_features(
                             }
                         }
                     }
-                }
-            }
-            for step in &inlined.steps {
-                match step {
-                    InlinedStep::Stmt(s) => {
+                    for hv in &mw.hono_validators {
+                        if hv.has_user_call && !inlined.is_async {
+                            has_user_call = true;
+                        }
                         all_expr.push(' ');
-                        all_expr.push_str(s);
-                    }
-                    InlinedStep::EarlyReturn(er) => {
-                        if static_mws.is_empty()
-                            && er.res.status == 200
-                            && er.res.extra_headers.is_empty()
-                        {
-                            match er.res.kind {
-                                InlineKind::Json => needs_json_const = true,
-                                InlineKind::Html => needs_html_const = true,
-                                _ => {}
+                        all_expr.push_str(&hv.return_expr);
+                        for step in &hv.steps {
+                            match step {
+                                CustomMwStep::LocalConst { expr, .. }
+                                | CustomMwStep::SetVar { expr, .. }
+                                | CustomMwStep::Stmt(expr) => {
+                                    all_expr.push(' ');
+                                    all_expr.push_str(expr);
+                                }
+                                CustomMwStep::Guard { cond, res, .. } => {
+                                    if mw_idx == 0 && res.status == 200 && res.extra_headers.is_empty() {
+                                        match res.kind {
+                                            InlineKind::Json => needs_json_const = true,
+                                            InlineKind::Html => needs_html_const = true,
+                                            _ => {}
+                                        }
+                                    }
+                                    all_expr.push(' ');
+                                    all_expr.push_str(cond);
+                                    all_expr.push(' ');
+                                    all_expr.push_str(&res.body_expr);
+                                }
                             }
                         }
-                        all_expr.push(' ');
-                        all_expr.push_str(&er.cond);
-                        for s in &er.stmts {
-                            all_expr.push(' ');
-                            all_expr.push_str(s);
-                        }
-                        all_expr.push(' ');
-                        all_expr.push_str(&er.res.body_expr);
-                    }
-                    InlinedStep::TryReturn { stmts, res, .. } => {
-                        if static_mws.is_empty()
-                            && res.status == 200
-                            && res.extra_headers.is_empty()
-                        {
-                            match res.kind {
-                                InlineKind::Json => needs_json_const = true,
-                                InlineKind::Html => needs_html_const = true,
-                                _ => {}
-                            }
-                        }
-                        for s in stmts {
-                            all_expr.push(' ');
-                            all_expr.push_str(s);
-                        }
-                        all_expr.push(' ');
-                        all_expr.push_str(&res.body_expr);
-                    }
-                    InlinedStep::TryCatchReturn {
-                        stmts,
-                        catch_stmts,
-                        res,
-                        ..
-                    } => {
-                        if static_mws.is_empty()
-                            && res.status == 200
-                            && res.extra_headers.is_empty()
-                        {
-                            match res.kind {
-                                InlineKind::Json => needs_json_const = true,
-                                InlineKind::Html => needs_html_const = true,
-                                _ => {}
-                            }
-                        }
-                        for s in stmts {
-                            all_expr.push(' ');
-                            all_expr.push_str(s);
-                        }
-                        for s in catch_stmts {
-                            all_expr.push(' ');
-                            all_expr.push_str(s);
-                        }
-                        all_expr.push(' ');
-                        all_expr.push_str(&res.body_expr);
                     }
                 }
-            }
-            if all_expr.contains("__pyris_decode(") {
-                needs_decode_inline = true;
-            }
-            if all_expr.contains("__pyris_jstr(") {
-                needs_jstr = true;
-            }
-            if all_expr.contains("__pyris_jstr_dec(") {
-                needs_jstr_dec = true;
-            }
-            if all_expr.contains("__pyris_jnum(") {
-                needs_jnum = true;
-            }
-            if all_expr.contains("__pyris_jkv(") {
-                needs_jkv = true;
-                needs_jstr = true;
-            }
-            if all_expr.contains("__pyris_hesc(") {
-                needs_hesc = true;
-            }
-            if all_expr.contains("__pyris_hesc_dec(") {
-                needs_hesc_dec = true;
-                needs_hesc = true;
-            }
-            if all_expr.contains("__pyris_hchild(") {
-                needs_hchild = true;
-                needs_hesc = true;
-            }
-            if all_expr.contains("__pyris_hmap(") {
-                needs_hmap = true;
-            }
-            if all_expr.contains("__pyris_query(") {
-                needs_query_helper = true;
-            }
-            if all_expr.contains("__pyris_queries(") {
-                needs_queries_helper = true;
-            }
-            if all_expr.contains("__pyris_query_all(") {
-                needs_query_all_helper = true;
-            }
-            if all_expr.contains("__pyris_queries_all(") {
-                needs_queries_all_helper = true;
-            }
-            if all_expr.contains("__pyris_parse_body(") {
-                needs_parse_body_helper = true;
-            }
-            if all_expr.contains("__pyris_get_cookie(") {
-                needs_cookie_helper = true;
-            }
-            if all_expr.contains("__pyris_cookies_obj(") {
-                needs_cookie_obj_helper = true;
-            }
-            if static_mws.iter().any(|m| {
-                m.z_validators.iter().any(|z| z.target == "query")
-                    || m.hono_validators.iter().any(|hv| hv.target == "query")
-            }) {
-                needs_query_obj_helper = true;
-            }
-            if static_mws.iter().any(|m| {
-                m.z_validators.iter().any(|z| z.target == "cookie")
-                    || m.hono_validators.iter().any(|hv| {
-                        hv.target == "cookie" && hono_validator_needs_cookie_obj(hv)
+                for step in &inlined.steps {
+                    match step {
+                        InlinedStep::Stmt(s) => {
+                            all_expr.push(' ');
+                            all_expr.push_str(s);
+                        }
+                        InlinedStep::EarlyReturn(er) => {
+                            if static_mws.is_empty()
+                                && er.res.status == 200
+                                && er.res.extra_headers.is_empty()
+                            {
+                                match er.res.kind {
+                                    InlineKind::Json => needs_json_const = true,
+                                    InlineKind::Html => needs_html_const = true,
+                                    _ => {}
+                                }
+                            }
+                            all_expr.push(' ');
+                            all_expr.push_str(&er.cond);
+                            for s in &er.stmts {
+                                all_expr.push(' ');
+                                all_expr.push_str(s);
+                            }
+                            all_expr.push(' ');
+                            all_expr.push_str(&er.res.body_expr);
+                        }
+                        InlinedStep::TryReturn { stmts, res, .. } => {
+                            if static_mws.is_empty()
+                                && res.status == 200
+                                && res.extra_headers.is_empty()
+                            {
+                                match res.kind {
+                                    InlineKind::Json => needs_json_const = true,
+                                    InlineKind::Html => needs_html_const = true,
+                                    _ => {}
+                                }
+                            }
+                            for s in stmts {
+                                all_expr.push(' ');
+                                all_expr.push_str(s);
+                            }
+                            all_expr.push(' ');
+                            all_expr.push_str(&res.body_expr);
+                        }
+                        InlinedStep::TryCatchReturn {
+                            stmts,
+                            catch_stmts,
+                            res,
+                            ..
+                        } => {
+                            if static_mws.is_empty()
+                                && res.status == 200
+                                && res.extra_headers.is_empty()
+                            {
+                                match res.kind {
+                                    InlineKind::Json => needs_json_const = true,
+                                    InlineKind::Html => needs_html_const = true,
+                                    _ => {}
+                                }
+                            }
+                            for s in stmts {
+                                all_expr.push(' ');
+                                all_expr.push_str(s);
+                            }
+                            for s in catch_stmts {
+                                all_expr.push(' ');
+                                all_expr.push_str(s);
+                            }
+                            all_expr.push(' ');
+                            all_expr.push_str(&res.body_expr);
+                        }
+                    }
+                }
+                if all_expr.contains("__pyris_decode(") {
+                    needs_decode_inline = true;
+                }
+                if all_expr.contains("__pyris_jstr(") {
+                    needs_jstr = true;
+                }
+                if all_expr.contains("__pyris_jstr_dec(") {
+                    needs_jstr_dec = true;
+                }
+                if all_expr.contains("__pyris_jnum(") {
+                    needs_jnum = true;
+                }
+                if all_expr.contains("__pyris_jkv(") {
+                    needs_jkv = true;
+                    needs_jstr = true;
+                }
+                if all_expr.contains("__pyris_hesc(") {
+                    needs_hesc = true;
+                }
+                if all_expr.contains("__pyris_hesc_dec(") {
+                    needs_hesc_dec = true;
+                    needs_hesc = true;
+                }
+                if all_expr.contains("__pyris_hchild(") {
+                    needs_hchild = true;
+                    needs_hesc = true;
+                }
+                if all_expr.contains("__pyris_hmap(") {
+                    needs_hmap = true;
+                }
+                if all_expr.contains("__pyris_query(") {
+                    needs_query_helper = true;
+                }
+                if all_expr.contains("__pyris_queries(") {
+                    needs_queries_helper = true;
+                }
+                if all_expr.contains("__pyris_query_all(") {
+                    needs_query_all_helper = true;
+                }
+                if all_expr.contains("__pyris_queries_all(") {
+                    needs_queries_all_helper = true;
+                }
+                if all_expr.contains("__pyris_parse_body(") {
+                    needs_parse_body_helper = true;
+                }
+                if all_expr.contains("__pyris_get_cookie(") {
+                    needs_cookie_helper = true;
+                }
+                if all_expr.contains("__pyris_cookies_obj(") {
+                    needs_cookie_obj_helper = true;
+                }
+                if static_mws.iter().any(|m| {
+                    m.z_validators.iter().any(|z| z.target == "query")
+                        || m.hono_validators.iter().any(|hv| hv.target == "query")
+                }) {
+                    needs_query_obj_helper = true;
+                }
+                if static_mws.iter().any(|m| {
+                    m.z_validators.iter().any(|z| z.target == "cookie")
+                        || m.hono_validators.iter().any(|hv| {
+                            hv.target == "cookie" && hono_validator_needs_cookie_obj(hv)
+                        })
+                }) {
+                    needs_cookie_obj_helper = true;
+                }
+                if static_mws.iter().any(|m| {
+                    m.hono_validators.iter().any(|hv| {
+                        hv.target == "cookie" && !hono_validator_needs_cookie_obj(hv)
                     })
-            }) {
-                needs_cookie_obj_helper = true;
-            }
-            if static_mws.iter().any(|m| {
-                m.hono_validators.iter().any(|hv| {
-                    hv.target == "cookie" && !hono_validator_needs_cookie_obj(hv)
-                })
-            }) {
-                needs_cookie_helper = true;
-            }
-            if static_mws.iter().any(|m| {
-                m.z_validators.iter().any(|z| z.target == "param")
-                    || m.hono_validators.iter().any(|hv| hv.target == "param")
-            }) && dummy_params.iter().any(|p| !p.safe_raw)
-            {
-                needs_decode_inline = true;
-            }
-        } else {
-            has_non_inlined_route = true;
-            if chain.len() == 2 {
-                needs_compose2 = true;
-            } else if chain.len() > 2 {
-                needs_compose = true;
+                }) {
+                    needs_cookie_helper = true;
+                }
+                if static_mws.iter().any(|m| {
+                    m.z_validators.iter().any(|z| z.target == "param")
+                        || m.hono_validators.iter().any(|hv| hv.target == "param")
+                }) && dummy_params.iter().any(|p| !p.safe_raw)
+                {
+                    needs_decode_inline = true;
+                }
             } else {
-                needs_single = true;
-            }
-            for h in &route.handlers {
-                all_non_inlined_code.push_str(&h.js_code);
-                all_non_inlined_code.push('\n');
+                has_non_inlined_route = true;
+                if chain.len() == 2 {
+                    needs_compose2 = true;
+                } else if chain.len() > 2 {
+                    needs_compose = true;
+                } else {
+                    needs_single = true;
+                }
+                for h in &route.handlers {
+                    all_non_inlined_code.push_str(&h.js_code);
+                    all_non_inlined_code.push('\n');
+                }
             }
         }
     }
@@ -1521,6 +1533,8 @@ pub(super) fn analyze_runtime_features(
         needs_pretty_json_helper: false,
         needs_language_helper: false,
         needs_ip4_helper: false,
+        needs_no_ectx_helper: false,
+        needs_dec_path: false,
             needs_compose: false,
             needs_compose2: false,
             needs_single: false,
@@ -1686,6 +1700,8 @@ pub(super) fn analyze_runtime_features(
         needs_pretty_json_helper: false,
         needs_language_helper: false,
         needs_ip4_helper: false,
+        needs_no_ectx_helper: false,
+        needs_dec_path: false,
         needs_compose,
         needs_compose2,
         needs_single,
@@ -1830,6 +1846,39 @@ fn diagnose_route_fallback(
             mws.iter().map(|m| m.language_detectors.len()).sum();
         let total_method_not_alloweds =
             mws.iter().filter(|m| m.has_method_not_allowed).count();
+        let post_positions: Vec<usize> = [
+            mws.iter().position(|m| !m.loggers.is_empty()),
+            mws.iter().position(|m| !m.timings.is_empty()),
+            mws.iter().position(|m| !m.etags.is_empty()),
+            mws.iter().position(|m| !m.compresses.is_empty()),
+            mws.iter().position(|m| !m.pretty_jsons.is_empty()),
+            mws.iter().position(|m| !m.caches.is_empty()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let has_interleaved_guard = if post_positions.len() >= 2 {
+            let lo = *post_positions.iter().min().unwrap();
+            let hi = *post_positions.iter().max().unwrap();
+            mws[lo + 1..hi].iter().any(|m| {
+                m.cors.is_some()
+                    || !m.bearer_tokens.is_empty()
+                    || !m.basic_auths.is_empty()
+                    || !m.csrf_guards.is_empty()
+                    || !m.ip_restrictions.is_empty()
+                    || !m.some_guards.is_empty()
+                    || !m.method_overrides.is_empty()
+                    || !m.trailing_slashes.is_empty()
+                    || !m.custom_steps.is_empty()
+                    || !m.hono_validators.is_empty()
+                    || !m.z_validators.is_empty()
+                    || !m.body_limits.is_empty()
+                    || !m.jwt_auths.is_empty()
+                    || !m.mounts.is_empty()
+            })
+        } else {
+            false
+        };
         let has_conflict = total_request_ids > 1
             || total_loggers > 1
             || total_timings > 1
@@ -1839,14 +1888,7 @@ fn diagnose_route_fallback(
             || total_caches > 1
             || total_language_detectors > 1
             || total_method_not_alloweds > 1
-            || (total_etags > 0 && (total_loggers > 0 || total_timings > 0))
-            || (total_compresses > 0
-                && (total_loggers > 0 || total_timings > 0 || total_etags > 0))
-            || (total_pretty_jsons > 0
-                && (total_loggers > 0
-                    || total_timings > 0
-                    || total_etags > 0
-                    || total_compresses > 0))
+            || has_interleaved_guard
             || (total_caches > 0
                 && (total_loggers > 0
                     || total_timings > 0
@@ -1859,6 +1901,147 @@ fn diagnose_route_fallback(
         }
     }
     diagnose_handler_fallback(last_code, last_id)
+}
+
+struct RouteDispatchBranch {
+    chain: Vec<String>,
+    allow_non_options: bool,
+    route_handler_ids: HashSet<String>,
+}
+
+fn resolve_route_dispatch_branches(app: &AppIR) -> Vec<Vec<RouteDispatchBranch>> {
+    use std::collections::BTreeMap;
+
+    let mut static_by_method: BTreeMap<&str, BTreeMap<String, Vec<&RouteEntry>>> = BTreeMap::new();
+    let mut dynamic_by_method: BTreeMap<&str, Vec<&RouteEntry>> = BTreeMap::new();
+    let mut all_static: BTreeMap<String, Vec<&RouteEntry>> = BTreeMap::new();
+    let mut all_dynamic: Vec<&RouteEntry> = Vec::new();
+
+    for route in &app.routes {
+        if route.method == HttpMethod::All {
+            if route.path.is_static() {
+                let key = normalized_static_key(app, &route.path.raw);
+                all_static.entry(key).or_default().push(route);
+            } else {
+                all_dynamic.push(route);
+            }
+        } else {
+            let m = route.method.as_str();
+            if route.path.is_static() {
+                let key = normalized_static_key(app, &route.path.raw);
+                static_by_method
+                    .entry(m)
+                    .or_default()
+                    .entry(key)
+                    .or_default()
+                    .push(route);
+            } else {
+                dynamic_by_method.entry(m).or_default().push(route);
+            }
+        }
+    }
+
+    let mut methods: Vec<&str> = static_by_method
+        .keys()
+        .chain(dynamic_by_method.keys())
+        .copied()
+        .collect();
+    methods.sort_unstable();
+    methods.dedup();
+
+    let make_branch = |entries: &[&RouteEntry], allow_non_options: bool| -> RouteDispatchBranch {
+        let chain = build_route_chain(app, entries);
+        let route_handler_ids = entries
+            .iter()
+            .flat_map(|r| r.handlers.iter().map(|h| h.id.clone()))
+            .collect();
+        RouteDispatchBranch {
+            chain,
+            allow_non_options,
+            route_handler_ids,
+        }
+    };
+
+    let mut per_route = Vec::with_capacity(app.routes.len());
+    for route in &app.routes {
+        let mut branches = Vec::new();
+        if route.method != HttpMethod::All {
+            let m = route.method.as_str();
+            let allow_non_options = route.method != HttpMethod::Options;
+            if route.path.is_static() {
+                let key = normalized_static_key(app, &route.path.raw);
+                let mut entries: Vec<&RouteEntry> = Vec::new();
+                if let Some(list) = static_by_method.get(m).and_then(|map| map.get(&key)) {
+                    entries.extend(list.iter().copied());
+                }
+                if let Some(list) = all_static.get(&key) {
+                    entries.extend(list.iter().copied());
+                }
+                branches.push(make_branch(&entries, allow_non_options));
+            } else {
+                let mut merged_dyn: Vec<&RouteEntry> = Vec::new();
+                if let Some(list) = dynamic_by_method.get(m) {
+                    merged_dyn.extend(list.iter().copied());
+                }
+                merged_dyn.extend(all_dynamic.iter().copied());
+                merged_dyn.sort_by_key(|r| r.order);
+                let target_slash = app.strict && route.path.has_trailing_slash;
+                let entries: Vec<&RouteEntry> = merged_dyn
+                    .into_iter()
+                    .filter(|r| {
+                        r.path.segments == route.path.segments
+                            && (app.strict && r.path.has_trailing_slash) == target_slash
+                    })
+                    .collect();
+                branches.push(make_branch(&entries, allow_non_options));
+            }
+        } else if route.path.is_static() {
+            let key = normalized_static_key(app, &route.path.raw);
+            if let Some(def_entries) = all_static.get(&key) {
+                branches.push(make_branch(def_entries, false));
+            }
+            for &m in &methods {
+                let mut entries: Vec<&RouteEntry> = Vec::new();
+                if let Some(list) = static_by_method.get(m).and_then(|map| map.get(&key)) {
+                    entries.extend(list.iter().copied());
+                }
+                if let Some(list) = all_static.get(&key) {
+                    entries.extend(list.iter().copied());
+                }
+                branches.push(make_branch(&entries, m != "OPTIONS"));
+            }
+        } else {
+            let mut sorted_all = all_dynamic.clone();
+            sorted_all.sort_by_key(|r| r.order);
+            let target_slash = app.strict && route.path.has_trailing_slash;
+            let def_entries: Vec<&RouteEntry> = sorted_all
+                .into_iter()
+                .filter(|r| {
+                    r.path.segments == route.path.segments
+                        && (app.strict && r.path.has_trailing_slash) == target_slash
+                })
+                .collect();
+            branches.push(make_branch(&def_entries, false));
+            for &m in &methods {
+                let mut merged_dyn: Vec<&RouteEntry> = Vec::new();
+                if let Some(list) = dynamic_by_method.get(m) {
+                    merged_dyn.extend(list.iter().copied());
+                }
+                merged_dyn.extend(all_dynamic.iter().copied());
+                merged_dyn.sort_by_key(|r| r.order);
+                let entries: Vec<&RouteEntry> = merged_dyn
+                    .into_iter()
+                    .filter(|r| {
+                        r.path.segments == route.path.segments
+                            && (app.strict && r.path.has_trailing_slash) == target_slash
+                    })
+                    .collect();
+                branches.push(make_branch(&entries, m != "OPTIONS"));
+            }
+        }
+        per_route.push(branches);
+    }
+    per_route
 }
 
 /// Collect handler IDs that are ONLY used in Zero-Context inlined / fused routes,
@@ -1925,24 +2108,60 @@ pub(super) fn analyze_inlined_handlers_and_report(
     let mut has_non_inlined_route = false;
     let mut route_reports = Vec::with_capacity(app.routes.len());
     let mut zero_ctx_routes = 0usize;
-    for route in &app.routes {
-        let chain = build_route_chain(app, &[route]);
+    let dispatch_branches = resolve_route_dispatch_branches(app);
+    for (route, branches) in app.routes.iter().zip(dispatch_branches.iter()) {
         let dummy_params = route_dummy_params(route);
-        let allow_non_options =
-            route.method != HttpMethod::Options && route.method != HttpMethod::All;
-        let inlined_opt = try_inline_chain(
-            &chain,
-            &dummy_params,
-            allow_non_options,
-            handler_code_map,
-            &official_mw,
-            jsx_ctx,
-            Some(route.path.raw.as_str()),
-            inlined_oe_for_throw,
-            inlined_nf_for_call.as_ref(),
-        );
-        let mw_count = chain.len().saturating_sub(route.handlers.len());
-        if let Some((inlined, _mws)) = inlined_opt {
+        let mut all_branches_inlined = !branches.is_empty();
+        let mut any_async = false;
+        let mut primary_mw_count = 0usize;
+        let mut first_fail_reason: Option<String> = None;
+
+        for (b_idx, branch) in branches.iter().enumerate() {
+            let inlined_opt = try_inline_chain(
+                &branch.chain,
+                &dummy_params,
+                branch.allow_non_options,
+                handler_code_map,
+                &official_mw,
+                jsx_ctx,
+                Some(route.path.raw.as_str()),
+                inlined_oe_for_throw,
+                inlined_nf_for_call.as_ref(),
+            );
+            if let Some((inlined, _mws)) = inlined_opt {
+                if b_idx == 0 {
+                    primary_mw_count = branch
+                        .chain
+                        .iter()
+                        .filter(|id| !branch.route_handler_ids.contains(id.as_str()))
+                        .count();
+                }
+                if inlined.is_async {
+                    any_async = true;
+                }
+                for id in &branch.chain {
+                    inlined_ids.insert(id.clone());
+                }
+            } else {
+                all_branches_inlined = false;
+                if first_fail_reason.is_none() {
+                    first_fail_reason = Some(diagnose_route_fallback(
+                        &branch.chain,
+                        handler_code_map,
+                        &official_mw,
+                        jsx_ctx,
+                    ));
+                }
+                for id in &branch.chain {
+                    used_directly.insert(id.clone());
+                }
+            }
+        }
+
+        if all_branches_inlined {
+            for h in &route.handlers {
+                inlined_ids.insert(h.id.clone());
+            }
             zero_ctx_routes += 1;
             route_reports.push(crate::RouteReport {
                 order: route.order,
@@ -1950,16 +2169,12 @@ pub(super) fn analyze_inlined_handlers_and_report(
                 path: route.path.raw.clone(),
                 is_static: route.path.is_static(),
                 zero_context: true,
-                is_async: inlined.is_async,
-                fused_middlewares: mw_count,
+                is_async: any_async,
+                fused_middlewares: primary_mw_count,
                 fallback_reason: None,
             });
-            for id in chain {
-                inlined_ids.insert(id);
-            }
         } else {
             has_non_inlined_route = true;
-            let reason = diagnose_route_fallback(&chain, handler_code_map, &official_mw, jsx_ctx);
             route_reports.push(crate::RouteReport {
                 order: route.order,
                 method: route.method.as_str().to_string(),
@@ -1968,11 +2183,10 @@ pub(super) fn analyze_inlined_handlers_and_report(
                 zero_context: false,
                 is_async: false,
                 fused_middlewares: 0,
-                fallback_reason: Some(reason),
+                fallback_reason: Some(
+                    first_fail_reason.unwrap_or_else(|| "empty handler chain".to_string()),
+                ),
             });
-            for id in chain {
-                used_directly.insert(id);
-            }
         }
     }
 

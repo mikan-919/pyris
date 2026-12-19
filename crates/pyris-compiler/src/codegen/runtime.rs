@@ -5,6 +5,13 @@ use crate::trie::InlineCharClass;
 use super::analysis::RuntimeFeatures;
 
 pub(super) fn emit_runtime(out: &mut String, f: &RuntimeFeatures) {
+    if f.needs_dec_path {
+        out.push_str(r#"function __pyris_dec_path(p) {
+  const f = (v) => decodeURI(v.indexOf("%25") === -1 ? v : v.replace(/%25/g, "%2525"));
+  try { return f(p); } catch { return p.replace(/(?:%[0-9A-Fa-f]{2})+/g, (m) => { try { return f(m); } catch { return m; } }); }
+}
+"#);
+    }
     if f.needs_single {
         out.push_str("const __pyris_noop_next = () => {};\n");
     }
@@ -140,9 +147,18 @@ function __pyris_hchild(v) {
     for (let i = 0; i < v.length; i++) r += __pyris_hchild(v[i]);
     return r;
   }
-  return String(v);
+  if (typeof v === "object") {
+    if (v.isEscaped) return "" + v;
+    return "";
+  }
+  return __pyris_hesc(String(v));
 }
 "#);
+    }
+    if f.needs_no_ectx_helper {
+        out.push_str(
+            "\nfunction __pyris_no_ectx() { throw new Error(\"This context has no ExecutionContext\"); }\n",
+        );
     }
     if f.needs_hattr {
         out.push_str(r#"
@@ -1393,9 +1409,9 @@ function __pyris_jwt_401(req, realm, err, desc, base) {
   if (base) {
     const h = new Headers(base.headers);
     h.set("WWW-Authenticate", wa);
-    return new Response("Unauthorized", { status: 401, statusText: err === "invalid_token" ? "Unauthorized" : undefined, headers: h });
+    return new Response("Unauthorized", { status: 401, headers: h });
   }
-  return new Response("Unauthorized", { status: 401, statusText: err === "invalid_token" ? "Unauthorized" : undefined, headers: { "WWW-Authenticate": wa } });
+  return new Response("Unauthorized", { status: 401, headers: { "WWW-Authenticate": wa } });
 }
 async function __pyris_jwt_verify(token, secret, alg, opts) {
   const parts = token.split(".");
@@ -1411,7 +1427,7 @@ async function __pyris_jwt_verify(token, secret, alg, opts) {
   if (typ === undefined) {
     if ("typ" in header && (typeof header.typ !== "string" || header.typ.toLowerCase().replace(/^application\//, "") !== "jwt")) return null;
   } else {
-    if (typeof header.typ !== "string" || header.typ.toLowerCase().replace(/^application\//, "") !== typ) return null;
+    if (typeof header.typ !== "string" || header.typ.toLowerCase().replace(/^application\//, "") !== typ.toLowerCase().replace(/^application\//, "")) return null;
   }
   const now = Math.floor(Date.now() / 1e3);
   if ((!opts || opts.nbf !== false) && payload.nbf !== undefined && (typeof payload.nbf !== "number" || !Number.isFinite(payload.nbf) || payload.nbf > now)) return null;
@@ -1471,7 +1487,7 @@ async function __pyris_jwk_verify(token, keys, jwksUri, allowedAlgs, opts) {
   if (typ === undefined) {
     if ("typ" in header && (typeof header.typ !== "string" || header.typ.toLowerCase().replace(/^application\//, "") !== "jwt")) return null;
   } else {
-    if (typeof header.typ !== "string" || header.typ.toLowerCase().replace(/^application\//, "") !== typ) return null;
+    if (typeof header.typ !== "string" || header.typ.toLowerCase().replace(/^application\//, "") !== typ.toLowerCase().replace(/^application\//, "")) return null;
   }
   if (!header.kid) return null;
   const alg = header.alg;
@@ -1800,11 +1816,16 @@ function __pyris_cookies_obj(req) {
         if f.needs_request {
             out.push_str("    this._req = null;\n");
         }
-        out.push_str("    this.env = env;\n    this.executionCtx = executionCtx;\n    this.finalized = false;\n    this._status = 200;\n    this._headers = null;\n    this._res = null;\n");
+        out.push_str("    this.env = env;\n    this._executionCtx = executionCtx;\n    this.finalized = false;\n    this._status = 200;\n    this._headers = null;\n    this._res = null;\n");
         if f.ctx_var {
             out.push_str("    this._var = null;\n");
         }
         out.push_str("  }\n");
+        out.push_str(r#"  get executionCtx() {
+    if (this._executionCtx) return this._executionCtx;
+    throw new Error("This context has no ExecutionContext");
+  }
+"#);
         if f.needs_request {
             out.push_str(r#"  get req() {
     if (this._req === null) {
@@ -1898,13 +1919,23 @@ function __pyris_cookies_obj(req) {
         if f.ctx_new_response {
             out.push_str(r#"  newResponse(data, arg, headers) {
     const status = typeof arg === "number" ? arg : (arg && arg.status) ?? this._status;
-    const extra = typeof arg === "object" && arg !== null && "headers" in arg ? arg.headers : headers;
+    const argHeaders = typeof arg === "object" && arg !== null && "headers" in arg ? arg.headers : undefined;
     const h = this._headers || new Headers();
     this._headers = null;
-    if (extra) {
-      if (extra instanceof Headers) extra.forEach((v, k) => h.set(k, v));
-      else if (Array.isArray(extra)) for (let i = 0; i < extra.length; i++) h.set(extra[i][0], extra[i][1]);
-      else for (const k in extra) h.set(k, extra[k]);
+    if (argHeaders) {
+      const src = argHeaders instanceof Headers ? argHeaders : new Headers(argHeaders);
+      src.forEach((v, k) => k === "set-cookie" ? h.append(k, v) : h.set(k, v));
+    }
+    if (headers) {
+      for (const k in headers) {
+        const v = headers[k];
+        if (Array.isArray(v)) {
+          h.delete(k);
+          for (let i = 0; i < v.length; i++) h.append(k, v[i]);
+        } else if (v !== undefined) {
+          h.set(k, v);
+        }
+      }
     }
     let res = new Response(data, { status, headers: h });
 "#);
@@ -1928,14 +1959,40 @@ function __pyris_cookies_obj(req) {
 "#);
         }
 
-        out.push_str(r#"  _buildHeaders(contentType, extra) {
+        out.push_str(r#"  _buildHeaders(contentType, arg, extra) {
     const h = this._headers || new Headers();
     this._headers = null;
+    if (arg && typeof arg === "object" && arg.headers) {
+      const src = arg.headers instanceof Headers ? arg.headers : new Headers(arg.headers);
+      src.forEach((v, k) => k === "set-cookie" ? h.append(k, v) : h.set(k, v));
+    }
     if (contentType && !h.has("content-type")) h.set("content-type", contentType);
     if (extra) {
-      for (const k in extra) h.set(k, extra[k]);
+      let hasSpecial = false;
+      for (const k in extra) {
+        if (Array.isArray(extra[k]) || extra[k] === undefined) { hasSpecial = true; break; }
+      }
+      if (!hasSpecial) {
+        for (const k in extra) h.set(k, extra[k]);
+      } else {
+        for (const k in extra) {
+          const v = extra[k];
+          if (Array.isArray(v)) {
+            h.delete(k);
+            for (let i = 0; i < v.length; i++) h.append(k, v[i]);
+          } else if (v !== undefined) {
+            h.set(k, v);
+          }
+        }
+      }
     }
     return h;
+  }
+  _buildInit(contentType, status, extra) {
+    const isObj = status !== null && typeof status === "object";
+    const st = typeof status === "number" ? status : (isObj && status.status !== undefined ? status.status : this._status);
+    const headers = this._buildHeaders(contentType, status, extra);
+    return { status: st, headers };
   }
   _finalize(res) {
 "#);
@@ -1946,49 +2003,48 @@ function __pyris_cookies_obj(req) {
 
         if f.ctx_body {
             out.push_str(r#"  body(data, status, headers) {
-    const st = status ?? this._status;
-    const res = this._headers === null && headers === undefined
-      ? new Response(data, { status: st })
-      : new Response(data, { status: st, headers: this._buildHeaders(null, headers) });
-    return this._finalize(res);
+    if (this._headers === null && headers === undefined && (status === undefined || typeof status === "number")) {
+      const st = status ?? this._status;
+      return this._finalize(new Response(data, { status: st }));
+    }
+    return this._finalize(new Response(data, this._buildInit(null, status, headers)));
   }
 "#);
         }
         if f.ctx_text {
             out.push_str(r#"  text(data, status, headers) {
-    const st = status ?? this._status;
-    const res = this._headers === null && headers === undefined
-      ? (st === 200 ? new Response(data) : new Response(data, { status: st }))
-      : new Response(data, { status: st, headers: this._buildHeaders("text/plain; charset=UTF-8", headers) });
-    return this._finalize(res);
+    if (this._headers === null && headers === undefined && status === undefined && this._status === 200) {
+      return this._finalize(new Response(data));
+    }
+    return this._finalize(new Response(data, this._buildInit("text/plain; charset=UTF-8", status, headers)));
   }
 "#);
         }
         if f.ctx_json {
             out.push_str(r#"  json(data, status, headers) {
-    const st = status ?? this._status;
     const body = JSON.stringify(data);
-    const res = this._headers === null && headers === undefined
-      ? (st === 200 ? new Response(body, __JSON_200) : new Response(body, { status: st, headers: __JSON_200.headers }))
-      : new Response(body, { status: st, headers: this._buildHeaders("application/json; charset=UTF-8", headers) });
-    return this._finalize(res);
+    if (body === undefined) throw new TypeError("Value is not JSON serializable");
+    if (this._headers === null && headers === undefined && (status === undefined || typeof status === "number")) {
+      const st = status ?? this._status;
+      return this._finalize(st === 200 ? new Response(body, __JSON_200) : new Response(body, { status: st, headers: __JSON_200.headers }));
+    }
+    return this._finalize(new Response(body, this._buildInit("application/json; charset=UTF-8", status, headers)));
   }
 "#);
         }
         if f.ctx_html {
-            out.push_str(r#"  html(data, status, headers) {
-    if (data && typeof data === "object" && typeof data.then === "function") {
-      return data.then((resolved) => this.html(resolved, status, headers));
+            out.push_str(r#"  _htmlSync(body, status, headers) {
+    if (this._headers === null && headers === undefined && (status === undefined || typeof status === "number")) {
+      const st = status ?? this._status;
+      return this._finalize(st === 200 ? new Response(body, __HTML_200) : new Response(body, { status: st, headers: __HTML_200.headers }));
     }
-    const body = typeof data === "string" ? data : (data == null ? "" : data.toString());
-    if (body && typeof body === "object" && typeof body.then === "function") {
-      return body.then((resolved) => this.html(resolved, status, headers));
+    return this._finalize(new Response(body, this._buildInit("text/html; charset=UTF-8", status, headers)));
+  }
+  html(data, status, headers) {
+    if (data && typeof data === "object") {
+      return __pyris_resolve_html(data, {}).then((resolved) => this._htmlSync(resolved, status, headers));
     }
-    const st = status ?? this._status;
-    const res = this._headers === null && headers === undefined
-      ? (st === 200 ? new Response(body, __HTML_200) : new Response(body, { status: st, headers: __HTML_200.headers }))
-      : new Response(body, { status: st, headers: this._buildHeaders("text/html; charset=UTF-8", headers) });
-    return this._finalize(res);
+    return this._htmlSync(data == null ? "" : String(data), status, headers);
   }
 "#);
         }
@@ -2021,6 +2077,25 @@ function __pyris_cookies_obj(req) {
             out.push_str("  notFound() {\n    return __pyris_not_found(this);\n  }\n");
         }
         out.push_str("}\n");
+        if f.ctx_html {
+            out.push_str(r#"
+function __pyris_resolve_html(str, ctx, buf) {
+  if (str && typeof str === "object" && !(str instanceof String)) {
+    if (typeof str.then !== "function") str = str.toString();
+    if (str && typeof str === "object" && typeof str.then === "function") {
+      return str.then((r) => __pyris_resolve_html(r, ctx, buf));
+    }
+  }
+  const cbs = str && str.callbacks;
+  if (!cbs || !cbs.length) return Promise.resolve(str == null ? "" : String(str));
+  if (buf) buf[0] += str;
+  else buf = [String(str)];
+  return Promise.all(cbs.map((cb) => cb({ phase: 1, buffer: buf, context: ctx }))).then((res) =>
+    Promise.all(res.filter(Boolean).map((s) => __pyris_resolve_html(s, ctx, buf))).then(() => buf[0])
+  );
+}
+"#);
+        }
     }
 
     if f.needs_head_helper {

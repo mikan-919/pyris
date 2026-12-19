@@ -105,12 +105,14 @@ export async function ensurePyrisBinary(): Promise<string> {
       }
       chmodSync(binPath, 0o755);
     } else {
+      const psArchive = archivePath.replace(/'/g, "''");
+      const psCache = cacheDir.replace(/'/g, "''");
       const ext = spawnSync(
         "powershell",
         [
           "-NoProfile",
           "-Command",
-          `Expand-Archive -Force -Path '${archivePath}' -DestinationPath '${cacheDir}'`,
+          `Expand-Archive -Force -Path '${psArchive}' -DestinationPath '${psCache}'`,
         ],
         { stdio: "inherit" },
       );

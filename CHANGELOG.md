@@ -2,6 +2,21 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.0.6] - 2026-12-20
+
+### Fixed
+- **`--explain` & `RuntimeFeatures` parity on same-path `next()` fallthrough routes**: Fuse both static and dynamic same-pattern `next()` fallthrough routes (e.g. guard + terminal handler registered separately on `/api/ab` or `/items/:id`) consistently across dispatch emission, `OptimizationReport` (`[ZERO-CTX]` & `--fail-on-fallback`), `context_eliminated`, and unused handler pruning.
+- **Custom `(c, next)` middleware `c.req.param()` resolution**: Defer `c.req.param(...)` lookup inside custom middlewares via route-parameter placeholders instead of prematurely evaluating against an empty parameter slice (`"undefined"`), and support Zero-Context pre-`next()` dynamic `c.header("x-name", expr)`.
+- **Post-codegen helper pruning for inlined `app.onError`**: Scan hoisted `const __pyris_err` expressions alongside `fetch()` when tree-shaking JSON/HTML runtime helpers so helpers used exclusively by an inlined `app.onError` handler (such as `__pyris_jkv`) are never pruned.
+- **Cloudflare Workers `ExecutionContext` error parity**: Throw `Error("This context has no ExecutionContext")` matching Hono v5 (`context.ts`) when `c.executionCtx` is accessed without an `ExecutionContext` in both Zero-Context and `__PyrisContext` fallback modes.
+- **JSX child `{raw(...)}`, plain-object child escaping, and `<Suspense>` in `c.html()`**: Inline `{raw(...)}` JSX child expressions AOT without double-escaping, align non-`HtmlEscapedString` plain-object children with Hono v5 (`""`), raise the JSX AOT recursion depth cap from `6` to `24`, and resolve single & nested `<Suspense>` boundaries in `c.html()` as well as `renderToReadableStream()`.
+- **`__PyrisContext` `ResponseInit` object, `HEAD` fallback middleware, `hono/jwk`, and `%25`-preserving URI path decoding**: Support `{ status, headers }` as the 2nd argument on `c.body()`/`text()`/`json()`/`html()`, preserve multi-`Set-Cookie` headers in `newResponse()`, strip response bodies on `HEAD` requests handled by 404 fallback middlewares (such as `serveStatic`), normalize `verification.typ` and empty `401` `statusText` in `hono/jwk`, and align `pathname` / `c.req.path` percent-decoding (`__pyris_dec_path`) with Hono v5's `getPath`.
+- **`pyris dev` & Vite/Bun plugin transitive relative TS dependency tracking**: Track non-inlined relative TypeScript/JavaScript helper modules transitively in `CompileOutput::dependencies`, write `dev-app.mjs` atomically with generation guarding, and respawn the dev worker when passthrough relative imports change so Bun/Node ESM module caches never serve stale code.
+
+### Improved
+- **Zero-Context post-response middleware combination fusion**: Fuse distinct combinations of `timing()`, `logger()`, `prettyJSON()`, `etag()`, and `compress()` Zero-Context in exact Hono v5 onion post-`next()` order (innermost to outermost) instead of falling back to runtime `Context` composition.
+- **Zero-Context `hono/proxy` `{ ...c.req, headers: ... }` spread**: Rewrite `...c.req` inside `proxy()` option objects to `raw: request`, allowing the canonical Hono `proxy()` header-forwarding pattern to compile 100% Zero-Context.
+
 ## [1.0.5] - 2026-12-19
 
 ### Fixed

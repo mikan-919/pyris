@@ -321,6 +321,7 @@ pub(super) struct CacheMw {
 #[derive(Default)]
 pub(super) struct StaticHeaderMw {
     pub(super) pre: Vec<(String, String)>,
+    pub(super) pre_dyn: Vec<(String, String)>,
     pub(super) post: Vec<(String, String)>,
     pub(super) post_delete: Vec<String>,
     pub(super) cors: Option<CorsMw>,
@@ -359,14 +360,25 @@ impl StaticHeaderMw {
     /// Returns `true` if any non-`SetVar` custom middleware step (`LocalConst`, `Stmt`, `Guard`)
     /// references a deferred cross-middleware `c.get()` / `c.var` placeholder.
     pub(super) fn custom_steps_use_var_placeholders(&self) -> bool {
+        if !self.pre_dyn.is_empty() {
+            return true;
+        }
+        let has_param_ph = |s: &str| {
+            s.contains("__PYRIS_MW_PARAM_") || s.contains("__PYRIS_MW_ALL_PARAMS__")
+        };
         self.custom_steps.iter().any(|s| match s {
-            CustomMwStep::LocalConst { expr, .. } => expr.contains("__PYRIS_MW_GET_"),
-            CustomMwStep::Stmt(st) => st.contains("__PYRIS_MW_GET_"),
+            CustomMwStep::LocalConst { expr, .. } => {
+                expr.contains("__PYRIS_MW_GET_") || has_param_ph(expr)
+            }
+            CustomMwStep::Stmt(st) => st.contains("__PYRIS_MW_GET_") || has_param_ph(st),
             CustomMwStep::Guard { cond, res, .. } => {
                 cond.contains("__PYRIS_MW_GET_")
+                    || has_param_ph(cond)
                     || super::inliner::inline_response_contains_token(res, "__PYRIS_MW_GET_")
+                    || super::inliner::inline_response_contains_token(res, "__PYRIS_MW_PARAM_")
+                    || super::inliner::inline_response_contains_token(res, "__PYRIS_MW_ALL_PARAMS__")
             }
-            CustomMwStep::SetVar { .. } => false,
+            CustomMwStep::SetVar { expr, .. } => has_param_ph(expr),
         })
     }
 }
@@ -877,6 +889,7 @@ pub(super) fn extract_static_header_middleware(
                 if call.arguments.is_empty() {
                     return Some(StaticHeaderMw {
                         pre: Vec::new(),
+                        pre_dyn: Vec::new(),
                         post: vec![("x-powered-by".to_string(), "Hono".to_string())],
                         post_delete: Vec::new(),
                         cors: None,
@@ -942,6 +955,7 @@ pub(super) fn extract_static_header_middleware(
                         if valid {
                             return Some(StaticHeaderMw {
                                 pre: Vec::new(),
+                                pre_dyn: Vec::new(),
                                 post: vec![(
                                     "x-powered-by".to_string(),
                                     server_name.unwrap_or_else(|| "Hono".to_string()),
@@ -1113,6 +1127,7 @@ pub(super) fn extract_static_header_middleware(
                     }
                     return Some(StaticHeaderMw {
                         pre: Vec::new(),
+                        pre_dyn: Vec::new(),
                         post,
                         post_delete: if remove_powered_by {
                             vec!["x-powered-by".into()]
@@ -1365,6 +1380,7 @@ pub(super) fn extract_static_header_middleware(
                                     if let Some(tok) = s.value.as_str() {
                                         return Some(StaticHeaderMw {
                                             pre: Vec::new(),
+                                            pre_dyn: Vec::new(),
                                             post: Vec::new(),
                                             post_delete: Vec::new(),
                                             cors: None,
@@ -1450,6 +1466,7 @@ pub(super) fn extract_static_header_middleware(
                             let expected_b64 = encode_base64(format!("{u}:{p}").as_bytes());
                             return Some(StaticHeaderMw {
                                 pre: Vec::new(),
+                                pre_dyn: Vec::new(),
                                 post: Vec::new(),
                                 post_delete: Vec::new(),
                                 cors: None,
@@ -3003,6 +3020,7 @@ pub(super) fn extract_static_header_middleware(
     };
 
     let mut pre = Vec::new();
+    let mut pre_dyn: Vec<(String, String)> = Vec::new();
     let mut post = Vec::new();
     let mut custom_steps = Vec::new();
     let mut custom_steps_has_user_call = false;
@@ -3140,17 +3158,45 @@ pub(super) fn extract_static_header_middleware(
                             else {
                                 return None;
                             };
-                            let Some(Expression::StringLiteral(v)) =
+                            let key_str = k.value.as_str()?.to_string();
+                            let low_key = key_str.to_ascii_lowercase();
+                            if let Some(Expression::StringLiteral(v)) =
                                 call.arguments[1].as_expression()
-                            else {
-                                return None;
-                            };
-                            let pair =
-                                (k.value.as_str()?.to_string(), v.value.as_str()?.to_string());
-                            if seen_next {
-                                post.push(pair);
+                            {
+                                let val_str = v.value.as_str()?.to_string();
+                                if seen_next {
+                                    post.push((key_str, val_str));
+                                } else {
+                                    if low_key != "set-cookie" {
+                                        pre_dyn.retain(|(dk, _)| dk != &low_key);
+                                    }
+                                    pre.push((key_str, val_str));
+                                }
+                            } else if !seen_next {
+                                let val_expr = call.arguments[1].as_expression()?;
+                                let (rewritten, used_call, used_await) =
+                                    super::inliner::rewrite_safe_ctx_expr(
+                                        val_expr,
+                                        c_name,
+                                        &local_renames,
+                                        is_async_fn,
+                                        Some(official),
+                                        &wrapped,
+                                    )?;
+                                if (used_await || (is_async_fn && used_call))
+                                    && custom_steps_first_async_idx.is_none()
+                                {
+                                    custom_steps_first_async_idx = Some(custom_steps.len());
+                                }
+                                custom_steps_has_user_call |= used_call;
+                                custom_steps_is_async |= used_await;
+                                if low_key != "set-cookie" {
+                                    pre.retain(|(pk, _)| !pk.eq_ignore_ascii_case(&low_key));
+                                    pre_dyn.retain(|(dk, _)| dk != &low_key);
+                                }
+                                pre_dyn.push((low_key, rewritten));
                             } else {
-                                pre.push(pair);
+                                return None;
                             }
                         }
                         // Round 23 & 26: Zero-Context `c.set("key", <safe_expr>)` before `await next()`
@@ -3200,6 +3246,7 @@ pub(super) fn extract_static_header_middleware(
     }
     Some(StaticHeaderMw {
         pre,
+        pre_dyn,
         post,
         custom_steps,
         custom_steps_has_user_call,
