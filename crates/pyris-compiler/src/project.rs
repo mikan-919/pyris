@@ -75,10 +75,20 @@ impl ProjectResolver {
         self.diagnostics.extend(analyzed.diagnostics);
 
         let mut app = analyzed.app;
+        let base_dir = file_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        // Round 12 + Round 15: Load relative `.tsx`/`.jsx` component modules referenced by
+        // this file's own passthrough imports BEFORE merging rewritten sub-app imports.
+        let (jsx_mods, jsx_deps) = collect_imported_jsx_modules(base_dir, &app.passthrough_imports);
+        app.imported_jsx_modules.extend(jsx_mods);
+        self.dependencies.extend(jsx_deps);
+
         let pending = std::mem::take(&mut app.pending_route_imports);
 
         if !pending.is_empty() {
-            let base_dir = file_path.parent().unwrap_or_else(|| Path::new("."));
 
             // Track items with composite (major_order, minor_order) so sub-app routes/middlewares
             // are inserted at the exact `app.route()` registration point.
@@ -117,10 +127,16 @@ impl ProjectResolver {
                     Some(&req.imported_name),
                 )?;
 
-                // Merge passthrough imports from sub-app (deduplicated)
+                // Merge passthrough imports from sub-app (rewriting relative specifiers from
+                // the sub-app's directory to this parent file's directory, then deduplicating).
+                let sub_base_dir = resolved_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
                 for imp in sub_app.passthrough_imports.drain(..) {
-                    if !app.passthrough_imports.contains(&imp) {
-                        app.passthrough_imports.push(imp);
+                    let rewritten = rewrite_relative_import_specifier(&imp, sub_base_dir, base_dir);
+                    if !app.passthrough_imports.contains(&rewritten) {
+                        app.passthrough_imports.push(rewritten);
                     }
                 }
 
@@ -262,15 +278,138 @@ impl ProjectResolver {
             }
         }
 
-        // Round 12 + Round 15: Load relative `.tsx`/`.jsx` component modules referenced by
-        // passthrough imports and record their canonical paths for bundler watch tracking.
-        let base_dir = file_path.parent().unwrap_or_else(|| Path::new("."));
-        let (jsx_mods, jsx_deps) = collect_imported_jsx_modules(base_dir, &app.passthrough_imports);
-        app.imported_jsx_modules.extend(jsx_mods);
-        self.dependencies.extend(jsx_deps);
-
         self.visiting.pop();
         Ok(app)
+    }
+}
+
+/// Rewrite a relative ESM import specifier (`./...` or `../...`) inside a single import statement
+/// so that it resolves to the same target when emitted from `to_dir` instead of `from_dir`.
+pub(crate) fn rewrite_relative_import_specifier(
+    import_stmt: &str,
+    from_dir: &Path,
+    to_dir: &Path,
+) -> String {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, import_stmt, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return import_stmt.to_string();
+    }
+    let Statement::ImportDeclaration(decl) = &parsed.program.body[0] else {
+        return import_stmt.to_string();
+    };
+    let Some(src) = decl.source.value.as_str() else {
+        return import_stmt.to_string();
+    };
+    if !src.starts_with("./") && !src.starts_with("../") {
+        return import_stmt.to_string();
+    }
+
+    let from_norm = normalize_dir_for_rel(from_dir, to_dir);
+    let to_norm = normalize_dir_for_rel(to_dir, from_dir);
+    if from_norm == to_norm {
+        return import_stmt.to_string();
+    }
+
+    let target = normalize_lexical_path(&from_norm.join(src));
+    let Some(rel) = relative_path_between(&to_norm, &target) else {
+        return import_stmt.to_string();
+    };
+    let mut new_spec = rel.to_string_lossy().replace('\\', "/");
+    if !new_spec.starts_with("./") && !new_spec.starts_with("../") {
+        new_spec = format!("./{new_spec}");
+    }
+
+    let sp = decl.source.span;
+    let mut out = String::with_capacity(import_stmt.len() + new_spec.len());
+    out.push_str(&import_stmt[..sp.start as usize]);
+    out.push_str(&format!("{new_spec:?}"));
+    out.push_str(&import_stmt[sp.end as usize..]);
+    out
+}
+
+fn normalize_dir_for_rel(dir: &Path, other: &Path) -> PathBuf {
+    let d = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let o = if other.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        other
+    };
+    if d.is_absolute() != o.is_absolute() {
+        if !d.is_absolute() {
+            if let Ok(cwd) = std::env::current_dir() {
+                return normalize_lexical_path(&cwd.join(d));
+            }
+        }
+    }
+    normalize_lexical_path(d)
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(comp.as_os_str()),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn relative_path_between(from_dir: &Path, target: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let from_comps: Vec<Component<'_>> = from_dir
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    let target_comps: Vec<Component<'_>> = target
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+
+    let mut common = 0usize;
+    while common < from_comps.len()
+        && common < target_comps.len()
+        && from_comps[common] == target_comps[common]
+    {
+        common += 1;
+    }
+
+    // Cannot compute relative path across different prefixes/roots
+    if from_comps[common..]
+        .iter()
+        .any(|c| matches!(c, Component::RootDir | Component::Prefix(_) | Component::ParentDir))
+    {
+        return None;
+    }
+
+    let mut rel = PathBuf::new();
+    for _ in &from_comps[common..] {
+        rel.push("..");
+    }
+    for c in &target_comps[common..] {
+        rel.push(c.as_os_str());
+    }
+    if rel.as_os_str().is_empty() {
+        Some(PathBuf::from("."))
+    } else {
+        Some(rel)
     }
 }
 

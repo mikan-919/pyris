@@ -28,6 +28,9 @@ pub struct CompileOptions {
     pub minify: bool,
     /// Emit a Source Map v3 JSON string mapping generated JS lines back to the entry source.
     pub sourcemap: bool,
+    /// Optional output directory used to rewrite relative passthrough imports when the
+    /// compiled bundle is written to a different directory than the entry source file.
+    pub out_dir: Option<PathBuf>,
 }
 
 /// Per-route AOT optimization & Zero-Context diagnostic entry.
@@ -127,7 +130,7 @@ pub fn compile_file(
     entry_path: &Path,
     options: &CompileOptions,
 ) -> Result<CompileOutput, Vec<Diagnostic>> {
-    let analyzed = project::analyze_project(entry_path)?;
+    let mut analyzed = project::analyze_project(entry_path)?;
 
     let has_errors = analyzed
         .diagnostics
@@ -135,6 +138,21 @@ pub fn compile_file(
         .any(|d| d.severity == Severity::Error || (options.strict && d.severity == Severity::Warning));
     if has_errors {
         return Err(analyzed.diagnostics);
+    }
+
+    if let Some(out_dir) = &options.out_dir {
+        let entry_dir = entry_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let target_dir = if out_dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            out_dir.as_path()
+        };
+        for imp in &mut analyzed.app.passthrough_imports {
+            *imp = project::rewrite_relative_import_specifier(imp, entry_dir, target_dir);
+        }
     }
 
     let (mut code, mut report) = codegen::generate_esm_with_report(&analyzed.app);
@@ -5840,6 +5858,127 @@ export default app;
                 }
             }
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn round112_dogfood_admin_dashboard_fixes() {
+        let base = std::env::temp_dir().join("pyris_round112_admin_dogfood");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("src/routes/admin")).unwrap();
+        std::fs::create_dir_all(base.join("src/components")).unwrap();
+        std::fs::create_dir_all(base.join("src/lib")).unwrap();
+        std::fs::create_dir_all(base.join("dist")).unwrap();
+
+        std::fs::write(
+            base.join("src/lib/money.ts"),
+            "export const formatYen = (n: number) => `¥${n}`;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("src/components/ui.tsx"),
+            r#"import type { FC } from "hono/jsx";
+export const Sidebar: FC<{ active: string }> = ({ active }) => {
+  const links = [
+    { key: "overview", href: "/admin", label: "Overview" },
+    { key: "settings", href: "/admin/settings", label: "Settings" },
+  ];
+  return (
+    <nav>
+      <ul>
+        {links.map((l) => (
+          <li class={l.key === active ? "active" : ""}>
+            <a href={l.href}>{l.label}</a>
+          </li>
+        ))}
+      </ul>
+    </nav>
+  );
+};
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("src/components/index.ts"),
+            "export { Sidebar } from \"./ui\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("src/routes/admin/index.tsx"),
+            r#"import { Hono } from "hono";
+import { jsxRenderer } from "hono/jsx-renderer";
+import { setCookie } from "hono/cookie";
+import { Sidebar } from "../../components";
+import { formatYen } from "../../lib/money";
+const admin = new Hono();
+admin.use("*", jsxRenderer(({ children }) => <html><body>{children}</body></html>));
+admin.get("/", (c) => c.render(<Sidebar active="overview" />));
+admin.get("/revenue", (c) => c.text(formatYen(9900)));
+admin.post("/settings", async (c) => {
+  const body = await c.req.parseBody();
+  const theme = typeof body.theme === "string" ? body.theme : "light";
+  setCookie(c, "admin_theme", theme, { path: "/admin", httpOnly: true });
+  setCookie(c, "admin_updated", "1", { path: "/admin" });
+  return c.redirect("/admin/settings", 303);
+});
+export default admin;
+"#,
+        )
+        .unwrap();
+        let entry = base.join("src/index.ts");
+        std::fs::write(
+            &entry,
+            r#"import { Hono } from "hono";
+import admin from "./routes/admin";
+const app = new Hono();
+app.route("/admin", admin);
+export default app;
+"#,
+        )
+        .unwrap();
+
+        let opts = CompileOptions {
+            out_dir: Some(base.join("dist")),
+            ..Default::default()
+        };
+        let out = compile_file(&entry, &opts).expect("compile failed");
+
+        // 1. Dynamic JSX attribute (`href={l.href}`) in barrel component compiles to Zero-Context via `__pyris_hattr`
+        //    and prunes the `../../components` import completely.
+        let admin_get = out
+            .report
+            .routes
+            .iter()
+            .find(|r| r.method == "GET" && r.path == "/admin")
+            .expect("missing GET /admin");
+        assert!(admin_get.zero_context, "expected GET /admin to be Zero-Context: {admin_get:?}");
+        assert!(out.code.contains("function __pyris_hattr("), "expected __pyris_hattr helper:\n{}", out.code);
+        assert!(!out.code.contains("components"), "expected pruned components import:\n{}", out.code);
+
+        // 2. Non-JSX relative passthrough import from nested sub-app is rewritten relative to `out_dir` (`../src/lib/money`).
+        assert!(
+            out.code.contains("from \"../src/lib/money\""),
+            "expected rewritten relative import `../src/lib/money`:\n{}",
+            out.code
+        );
+
+        // 3. `POST /admin/settings` (parseBody + dynamic & static setCookie + static redirect) is Zero-Context
+        //    and preserves exact source-order of Set-Cookie headers (`admin_theme` before `admin_updated`).
+        let admin_post = out
+            .report
+            .routes
+            .iter()
+            .find(|r| r.method == "POST" && r.path == "/admin/settings")
+            .expect("missing POST /admin/settings");
+        assert!(admin_post.zero_context, "expected POST /admin/settings to be Zero-Context: {admin_post:?}");
+        let idx_theme = out.code.find("admin_theme").expect("missing admin_theme cookie");
+        let idx_updated = out.code.find("admin_updated").expect("missing admin_updated cookie");
+        assert!(
+            idx_theme < idx_updated,
+            "expected `admin_theme` Set-Cookie to be emitted before `admin_updated`:\n{}",
+            out.code
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

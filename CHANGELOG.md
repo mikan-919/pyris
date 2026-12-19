@@ -2,6 +2,18 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.0.3] - 2026-12-19
+
+### Fixed
+- **Relative passthrough import rewriting**: Rewrite relative import specifiers (`./...`, `../...`) when merging nested `app.route()` sub-apps and when writing compiled output to a different directory (`CompileOptions::out_dir` in `pyris build` and `pyris dev`), preventing `Cannot find module` crashes in multi-level projects.
+- **Hono v5 onion error-handling parity (`__pyris_compose_head` / `__pyris_compose2`)**: Catch thrown errors (`HTTPException` / runtime errors) at each middleware dispatch level and invoke `onError(err, c)` into `c.res` without aborting outer middleware post-`next()` phases, preserving outer headers such as `secureHeaders()` and `requestId()` on 401/413/500 responses.
+- **Prepared-header preservation on `c.res` and `c.newResponse()`**: Preserve headers set via `c.header()` prior to `c.res` materialization or `c.newResponse()` (fixing missing `X-Request-Id` on `cors()` `OPTIONS` preflights and `streamSSE()` responses).
+- **Multi-`Set-Cookie` source-order preservation**: Preserve exact registration order when mixing dynamic and static `setCookie()` / `deleteCookie()` calls inside Zero-Context handlers.
+
+### Improved
+- **Dynamic JSX attributes in AOT SSR (`__pyris_hattr`)**: Support dynamic non-boolean, non-style JSX attributes (e.g. `<a href={item.href}>`, `<img src={u.avatar}>`) with null/undefined omission and HTML escaping matching `hono/jsx`, unlocking Zero-Context SSR and component import pruning for real-world component libraries.
+- **Zero-Context `c.redirect()` with preamble statements**: Allow static `c.redirect(url, status)` after preamble statements such as `await c.req.parseBody()` and `setCookie()`.
+
 ## [1.0.2] - 2026-12-19
 
 ### Fixed

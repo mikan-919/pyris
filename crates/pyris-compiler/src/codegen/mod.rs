@@ -353,9 +353,12 @@ pub fn generate_esm_with_report(app: &AppIR) -> (String, crate::OptimizationRepo
         fetch_buf.contains("__pyris_jstr(") || features.needs_jstr_n || features.needs_jkv;
     features.needs_hesc_dec = fetch_buf.contains("__pyris_hesc_dec(");
     features.needs_hchild = fetch_buf.contains("__pyris_hchild(");
+    features.needs_hattr = fetch_buf.contains("__pyris_hattr(");
     features.needs_hmap = fetch_buf.contains("__pyris_hmap(");
-    features.needs_hesc =
-        fetch_buf.contains("__pyris_hesc(") || features.needs_hesc_dec || features.needs_hchild;
+    features.needs_hesc = fetch_buf.contains("__pyris_hesc(")
+        || features.needs_hesc_dec
+        || features.needs_hchild
+        || features.needs_hattr;
     if !features.needs_request {
         features.req_param = fetch_buf.contains("__pyris_decode(");
     }

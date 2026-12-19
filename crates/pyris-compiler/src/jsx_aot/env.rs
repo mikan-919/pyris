@@ -497,6 +497,7 @@ fn check_expr_has_user_call(expr: &Expression<'_>) -> bool {
                         "__pyris_hesc"
                             | "__pyris_hesc_dec"
                             | "__pyris_hchild"
+                            | "__pyris_hattr"
                             | "__pyris_decode"
                             | "__pyris_query"
                             | "String"

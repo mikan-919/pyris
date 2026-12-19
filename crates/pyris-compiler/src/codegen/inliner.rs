@@ -1565,9 +1565,10 @@ fn parse_inline_return_expr<'a>(
     let arg_expr = call.arguments[0].as_expression()?;
 
     if method_name == "redirect" {
-        if preamble_items.is_empty() && status_expr.is_none() {
+        if status_expr.is_none() {
             if let Expression::StringLiteral(s) = arg_expr {
                 let loc = s.value.as_str()?.to_string();
+                let preamble = render_preamble_items(preamble_items);
                 return Some(InlineResponse {
                     kind: InlineKind::RedirectStatic(loc),
                     body_expr: "null".to_string(),
@@ -1575,7 +1576,7 @@ fn parse_inline_return_expr<'a>(
                     status_expr: None,
                     extra_headers,
                     dyn_headers: Vec::new(),
-                    preamble: Vec::new(),
+                    preamble,
                     steps: Vec::new(),
                     has_user_call: *has_user_call,
                     is_async: false,
@@ -2225,7 +2226,11 @@ pub(super) fn try_inline_dynamic_parts_full(
                                     call.arguments.get(3),
                                     false,
                                 )?;
-                                extra_headers.push(("set-cookie".to_string(), cookie));
+                                if dyn_headers.iter().any(|(k, _, _)| k == "set-cookie") {
+                                    dyn_headers.push(("set-cookie".to_string(), format!("{cookie:?}"), true));
+                                } else {
+                                    extra_headers.push(("set-cookie".to_string(), cookie));
+                                }
                             } else {
                                 let (final_name, attrs_suffix) = serialize_static_cookie_parts(
                                     n_lit.value.as_str()?,
@@ -2267,7 +2272,11 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 call.arguments.get(2),
                                 true,
                             )?;
-                            extra_headers.push(("set-cookie".to_string(), cookie));
+                            if dyn_headers.iter().any(|(k, _, _)| k == "set-cookie") {
+                                dyn_headers.push(("set-cookie".to_string(), format!("{cookie:?}"), true));
+                            } else {
+                                extra_headers.push(("set-cookie".to_string(), cookie));
+                            }
                             continue;
                         }
                         if is_set || is_del {
@@ -3893,7 +3902,11 @@ fn lift_branch_prefix_stmts(
                                 call.arguments.get(3),
                                 false,
                             )?;
-                            branch_extra_headers.push(("set-cookie".to_string(), cookie));
+                            if branch_dyn_headers.iter().any(|(k, _, _)| k == "set-cookie") {
+                                branch_dyn_headers.push(("set-cookie".to_string(), format!("{cookie:?}"), true));
+                            } else {
+                                branch_extra_headers.push(("set-cookie".to_string(), cookie));
+                            }
                         } else {
                             let (final_name, attrs_suffix) = serialize_static_cookie_parts(
                                 n_lit.value.as_str()?,
@@ -3930,7 +3943,11 @@ fn lift_branch_prefix_stmts(
                             call.arguments.get(2),
                             true,
                         )?;
-                        branch_extra_headers.push(("set-cookie".to_string(), cookie));
+                        if branch_dyn_headers.iter().any(|(k, _, _)| k == "set-cookie") {
+                            branch_dyn_headers.push(("set-cookie".to_string(), format!("{cookie:?}"), true));
+                        } else {
+                            branch_extra_headers.push(("set-cookie".to_string(), cookie));
+                        }
                         continue;
                     } else if is_set || is_del {
                         return None;

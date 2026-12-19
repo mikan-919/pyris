@@ -144,6 +144,16 @@ function __pyris_hchild(v) {
 }
 "#);
     }
+    if f.needs_hattr {
+        out.push_str(r#"
+function __pyris_hattr(k, v) {
+  if (v == null) return "";
+  if (typeof v === "string") return " " + k + "=\"" + __pyris_hesc(v) + "\"";
+  if (typeof v === "number" || (v instanceof String && v.isEscaped)) return " " + k + "=\"" + v + "\"";
+  return " " + k + "=\"" + __pyris_hesc(String(v)) + "\"";
+}
+"#);
+    }
     if f.needs_hesc_dec {
         out.push_str(r#"
 const __PYRIS_HDEC_RE = /[&<>"'%]/;
@@ -1806,31 +1816,40 @@ function __pyris_cookies_obj(req) {
         }
         out.push_str(r#"  get res() {
     if (this._res === null) {
-      this._res = new Response(null, { status: 404 });
+      if (this._headers !== null) {
+        this._res = new Response(null, { status: 404, headers: this._headers });
+        this._headers = null;
+      } else {
+        this._res = new Response(null, { status: 404 });
+      }
     }
     return this._res;
   }
   set res(val) {
 "#);
         if f.ctx_header_merge {
-            out.push_str(r#"    if (this._res !== null && this._res !== val && val instanceof Response) {
-      val = this._mergeExistingHeaders(val);
+            out.push_str(r#"    if (this._headers !== null && val instanceof Response) {
+      val = this._mergeHeadersObj(this._headers, val);
+      this._headers = null;
+    }
+    if (this._res !== null && this._res !== val && val instanceof Response) {
+      val = this._mergeHeadersObj(this._res.headers, val);
     }
 "#);
         }
         out.push_str("    this._res = val;\n    this.finalized = true;\n  }\n");
 
         if f.ctx_header_merge {
-            out.push_str(r#"  _mergeExistingHeaders(val) {
+            out.push_str(r#"  _mergeHeadersObj(srcHeaders, val) {
     const headers = val.headers;
     try {
-      this._res.headers.forEach((v, k) => {
+      srcHeaders.forEach((v, k) => {
         if (!headers.has(k)) headers.set(k, v);
       });
       return val;
     } catch {
       const cloned = new Headers(headers);
-      this._res.headers.forEach((v, k) => {
+      srcHeaders.forEach((v, k) => {
         if (!cloned.has(k)) cloned.set(k, v);
       });
       return new Response(val.body, {
@@ -1891,12 +1910,12 @@ function __pyris_cookies_obj(req) {
       else if (Array.isArray(extra)) for (let i = 0; i < extra.length; i++) h.set(extra[i][0], extra[i][1]);
       else for (const k in extra) h.set(k, extra[k]);
     }
-    const res = new Response(data, { status, headers: h });
-    this._res = res;
-    this.finalized = true;
-    return res;
-  }
+    let res = new Response(data, { status, headers: h });
 "#);
+            if f.ctx_header_merge {
+                out.push_str("    if (this._res !== null) res = this._mergeHeadersObj(this._res.headers, res);\n");
+            }
+            out.push_str("    this._res = res;\n    this.finalized = true;\n    return res;\n  }\n");
         }
 
         if f.ctx_var {
@@ -1925,7 +1944,7 @@ function __pyris_cookies_obj(req) {
   _finalize(res) {
 "#);
         if f.ctx_header_merge {
-            out.push_str("    if (this._res !== null && this._res !== res) res = this._mergeExistingHeaders(res);\n");
+            out.push_str("    if (this._res !== null && this._res !== res) res = this._mergeHeadersObj(this._res.headers, res);\n");
         }
         out.push_str("    this._res = res;\n    this.finalized = true;\n    return res;\n  }\n");
 
@@ -2072,30 +2091,41 @@ function __pyris_single(fn, c) {
         out.push_str(&format!(r#"
 function __pyris_compose2(h0, h1, c{head_param}) {{
   let called = false;
+  const onErr = (err) => {{
+    c.error = err;
+    const er = __pyris_on_error(err, c);
+    if (er && typeof er.then === "function") return er.then((r) => {{ if (r instanceof Response) c.res = r; }});
+    if (er instanceof Response) c.res = er;
+  }};
   const run1 = () => {{
     if (called) throw new Error("next() called multiple times");
     called = true;
-    const r1 = h1(c, () => {{
-      if (!c.finalized) {{
-        const nf = __pyris_not_found(c);
-        if (nf && typeof nf.then === "function") return nf.then((r) => {{ if (r instanceof Response) c.res = r; }});
-        if (nf instanceof Response) c.res = nf;
-      }}
-    }});
-    if (r1 && typeof r1.then === "function") return r1.then((r) => {{ if (r instanceof Response) c.res = r; }});
-    if (r1 instanceof Response) c.res = r1;
+    try {{
+      const r1 = h1(c, () => {{
+        if (!c.finalized) {{
+          const nf = __pyris_not_found(c);
+          if (nf && typeof nf.then === "function") return nf.then((r) => {{ if (r instanceof Response) c.res = r; }});
+          if (nf instanceof Response) c.res = nf;
+        }}
+      }});
+      if (r1 && typeof r1.then === "function") return r1.then((r) => {{ if (r instanceof Response) c.res = r; }}, onErr);
+      if (r1 instanceof Response) c.res = r1;
+    }} catch (err) {{
+      return onErr(err);
+    }}
   }};
   try {{
     const r0 = h0(c, run1);
     if (r0 && typeof r0.then === "function") {{
       return r0.then(
         (r) => {{ if (r instanceof Response) c.res = r; return {finish_expr}; }},
-        (err) => __pyris_on_error(err, c),
+        (err) => {{ c.error = err; return __pyris_on_error(err, c); }},
       );
     }}
     if (r0 instanceof Response) c.res = r0;
     return {finish_expr};
   }} catch (err) {{
+    c.error = err;
     return __pyris_on_error(err, c);
   }}
 }}
@@ -2112,6 +2142,12 @@ function __pyris_compose2(h0, h1, c{head_param}) {{
         out.push_str(&format!(r#"
 function __pyris_compose_head(handlers, c{head_param}) {{
   let index = -1;
+  const onErr = (err) => {{
+    c.error = err;
+    const er = __pyris_on_error(err, c);
+    if (er && typeof er.then === "function") return er.then((r) => {{ if (r instanceof Response) c.res = r; }});
+    if (er instanceof Response) c.res = er;
+  }};
   function dispatch(i) {{
     if (i <= index) throw new Error("next() called multiple times");
     index = i;
@@ -2126,22 +2162,27 @@ function __pyris_compose_head(handlers, c{head_param}) {{
       return;
     }}
     const fn = handlers[i];
-    const res = fn(c, () => dispatch(i + 1));
-    if (res && typeof res.then === "function") {{
-      return res.then((r) => {{ if (r instanceof Response) c.res = r; }});
+    try {{
+      const res = fn(c, () => dispatch(i + 1));
+      if (res && typeof res.then === "function") {{
+        return res.then((r) => {{ if (r instanceof Response) c.res = r; }}, onErr);
+      }}
+      if (res instanceof Response) c.res = res;
+    }} catch (err) {{
+      return onErr(err);
     }}
-    if (res instanceof Response) c.res = res;
   }}
   try {{
     const p = dispatch(0);
     if (p && typeof p.then === "function") {{
       return p.then(
         () => {finish_expr},
-        (err) => __pyris_on_error(err, c),
+        (err) => {{ c.error = err; return __pyris_on_error(err, c); }},
       );
     }}
     return {finish_expr};
   }} catch (err) {{
+    c.error = err;
     return __pyris_on_error(err, c);
   }}
 }}

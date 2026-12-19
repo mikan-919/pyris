@@ -105,7 +105,7 @@ fn run_build(args: &[String]) {
         process::exit(1);
     };
 
-    let options = CompileOptions { strict, minify, sourcemap };
+    let options = CompileOptions { strict, minify, sourcemap, out_dir: None };
     let initial_deps = build_once(
         &entry_path,
         out_path.as_deref(),
@@ -328,7 +328,11 @@ fn build_once(
     fail_on_fallback: bool,
     json_output: bool,
 ) -> Option<Vec<PathBuf>> {
-    match compile_file(entry_path, options) {
+    let mut effective_options = options.clone();
+    if effective_options.out_dir.is_none() {
+        effective_options.out_dir = out_path.and_then(Path::parent).map(Path::to_path_buf);
+    }
+    match compile_file(entry_path, &effective_options) {
         Ok(result) => {
             let fallback_triggered = fail_on_fallback && has_fallback(&result.report);
             if json_output {
@@ -760,6 +764,7 @@ fn run_dev(args: &[String]) {
         strict,
         minify: false,
         sourcemap: true,
+        out_dir: None,
     };
 
     let runner_code = generate_dev_runner_js(&host, port, log_requests);

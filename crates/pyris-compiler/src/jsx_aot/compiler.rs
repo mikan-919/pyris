@@ -830,7 +830,10 @@ fn compile_attr_expr_str(
         chunks.push(HtmlChunk::Static("\"".to_string()));
         Some(())
     } else {
-        None
+        chunks.push(HtmlChunk::DynamicRaw(format!(
+            "__pyris_hattr({attr_name:?}, {expr_src})"
+        )));
+        Some(())
     }
 }
 
