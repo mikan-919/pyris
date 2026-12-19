@@ -97,10 +97,15 @@ Both Hono and Pyris run the exact same TypeScript source with full status/body p
 ## CLI & Integrations
 
 ```bash
-# Install TypeScript types & Bun/Vite plugins
-npm install pyris
+# Scaffold a new 100% Zero-Context Hono v5 + Pyris project (cloudflare | bun | node)
+bunx pyris init my-app
 # or
-bun add pyris
+npx pyris init my-app --template bun
+
+# Install in an existing Hono project (TypeScript types & Bun/Vite plugins)
+npm install -D pyris
+# or
+bun add -d pyris
 
 # Run a live auto-rebuilding local dev server (Bun or Node.js)
 bunx pyris dev src/index.ts --port 3000

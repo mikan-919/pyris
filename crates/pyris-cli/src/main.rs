@@ -13,6 +13,7 @@ fn print_help() {
     println!("pyris {}", env!("CARGO_PKG_VERSION"));
     println!("Ahead-of-time compiler for Hono-compatible applications\n");
     println!("USAGE:");
+    println!("  pyris init [dir] [-t|--template cloudflare|bun|node] [--force]");
     println!("  pyris build <entry> [-o|--out <file>] [--minify] [--sourcemap] [--strict] [--inspect] [--stats] [--explain] [--fail-on-fallback] [--watch] [--json]");
     println!("  pyris client <entry> [-o|--out <file>]");
     println!("  pyris dev <entry> [-p|--port <port>] [--host <host>] [--runtime bun|node] [--strict] [--no-log]");
@@ -29,6 +30,9 @@ fn main() {
         }
         Some("-V") | Some("--version") => {
             println!("pyris {}", env!("CARGO_PKG_VERSION"));
+        }
+        Some("init") => {
+            run_init(&args[1..]);
         }
         Some("build") => {
             run_build(&args[1..]);
@@ -914,6 +918,350 @@ fn spawn_dev_server(runtime: &str, runner_js: &Path) -> Option<Child> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitTemplate {
+    Cloudflare,
+    Bun,
+    Node,
+}
+
+impl InitTemplate {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "cloudflare" | "cf" | "workers" => Ok(Self::Cloudflare),
+            "bun" => Ok(Self::Bun),
+            "node" | "nodejs" => Ok(Self::Node),
+            other => Err(format!(
+                "unknown template `{other}` (expected `cloudflare`, `bun`, or `node`)"
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Cloudflare => "cloudflare",
+            Self::Bun => "bun",
+            Self::Node => "node",
+        }
+    }
+}
+
+fn sanitize_package_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        let c = ch.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        String::from("my-pyris-app")
+    } else {
+        out
+    }
+}
+
+fn derive_project_name(dir: &Path) -> String {
+    if let Some(name) = dir.file_name().and_then(|s| s.to_str()) {
+        if name != "." && name != ".." {
+            return sanitize_package_name(name);
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        if let Some(name) = cwd.file_name().and_then(|s| s.to_str()) {
+            return sanitize_package_name(name);
+        }
+    }
+    String::from("my-pyris-app")
+}
+
+fn build_init_files(project_name: &str, template: InitTemplate) -> Vec<(&'static str, String)> {
+    let pyris_ver = env!("CARGO_PKG_VERSION");
+    let dev_script = match template {
+        InitTemplate::Cloudflare => "pyris dev src/index.ts --port 3000",
+        InitTemplate::Bun => "pyris dev src/index.ts --port 3000 --runtime bun",
+        InitTemplate::Node => "pyris dev src/index.ts --port 3000 --runtime node",
+    };
+
+    let extra_scripts = match template {
+        InitTemplate::Cloudflare => ",\n    \"deploy\": \"npm run build && wrangler deploy\"",
+        InitTemplate::Bun => ",\n    \"start\": \"bun run dist/index.js\"",
+        InitTemplate::Node => ",\n    \"start\": \"node server.mjs\"",
+    };
+
+    let extra_dev_deps = match template {
+        InitTemplate::Cloudflare => ",\n    \"wrangler\": \"^4.0.0\"",
+        InitTemplate::Bun => "",
+        InitTemplate::Node => ",\n    \"@types/node\": \"^22.0.0\"",
+    };
+
+    let package_json = format!(
+        r#"{{
+  "name": "{project_name}",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {{
+    "dev": "{dev_script}",
+    "build": "pyris build src/index.ts -o dist/index.js --minify --sourcemap",
+    "build:explain": "pyris build src/index.ts -o dist/index.js --minify --explain",
+    "check": "pyris build src/index.ts -o dist/index.js --minify --fail-on-fallback"{extra_scripts}
+  }},
+  "dependencies": {{
+    "hono": "^5.0.0"
+  }},
+  "devDependencies": {{
+    "pyris": "^{pyris_ver}",
+    "typescript": "^5.8.0"{extra_dev_deps}
+  }}
+}}
+"#
+    );
+
+    let tsconfig_json = String::from(
+        r#"{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "jsx": "react-jsx",
+    "jsxImportSource": "hono/jsx"
+  },
+  "include": ["src"]
+}
+"#,
+    );
+
+    let gitignore = String::from(
+        r#"node_modules/
+dist/
+.wrangler/
+.env
+"#,
+    );
+
+    let index_ts = match template {
+        InitTemplate::Cloudflare => String::from(
+            r#"import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+import { secureHeaders } from "hono/secure-headers";
+
+type Bindings = {
+  APP_ENV?: string;
+};
+
+const app = new Hono<{ Bindings: Bindings }>();
+
+app.use("*", poweredBy());
+app.use("*", secureHeaders());
+
+app.get("/", (c) => c.json({ ok: true, framework: "pyris", runtime: "cloudflare" }));
+app.get("/health", (c) => c.text("ok"));
+app.get("/hello/:name", (c) => c.json({ message: `Hello, ${c.req.param("name")}!` }));
+app.get("/env", (c) => c.json({ env: c.env?.APP_ENV ?? "development" }));
+
+export default app;
+"#,
+        ),
+        InitTemplate::Bun | InitTemplate::Node => format!(
+            r#"import {{ Hono }} from "hono";
+import {{ poweredBy }} from "hono/powered-by";
+import {{ secureHeaders }} from "hono/secure-headers";
+
+const app = new Hono();
+
+app.use("*", poweredBy());
+app.use("*", secureHeaders());
+
+app.get("/", (c) => c.json({{ ok: true, framework: "pyris", runtime: "{}" }}));
+app.get("/health", (c) => c.text("ok"));
+app.get("/hello/:name", (c) => c.json({{ message: `Hello, ${{c.req.param("name")}}!` }}));
+
+export default app;
+"#,
+            template.as_str()
+        ),
+    };
+
+    let mut files = vec![
+        ("package.json", package_json),
+        ("tsconfig.json", tsconfig_json),
+        (".gitignore", gitignore),
+        ("src/index.ts", index_ts),
+    ];
+
+    match template {
+        InitTemplate::Cloudflare => {
+            let wrangler_toml = format!(
+                r#"name = "{project_name}"
+main = "dist/index.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+APP_ENV = "production"
+"#
+            );
+            files.push(("wrangler.toml", wrangler_toml));
+        }
+        InitTemplate::Node => {
+            let server_mjs = String::from(
+                r#"import http from "node:http";
+import app from "./dist/index.js";
+
+const host = process.env.HOST ?? "127.0.0.1";
+const port = Number(process.env.PORT ?? 3000);
+
+const server = http.createServer(async (req, res) => {
+  const url = `http://${req.headers.host || `${host}:${port}`}${req.url || "/"}`;
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const body =
+    chunks.length > 0 && req.method !== "GET" && req.method !== "HEAD"
+      ? Buffer.concat(chunks)
+      : undefined;
+  const webReq = new Request(url, { method: req.method, headers: req.headers, body });
+  const webRes = await app.fetch(webReq);
+  res.statusCode = webRes.status;
+  webRes.headers.forEach((v, k) => res.setHeader(k, v));
+  res.end(Buffer.from(await webRes.arrayBuffer()));
+});
+
+server.listen(port, host, () => {
+  console.log(`Listening on http://${host}:${port}`);
+});
+"#,
+            );
+            files.push(("server.mjs", server_mjs));
+        }
+        InitTemplate::Bun => {}
+    }
+
+    files
+}
+
+fn init_project(dir: &Path, template: InitTemplate, force: bool) -> Result<Vec<PathBuf>, String> {
+    let project_name = derive_project_name(dir);
+    let files = build_init_files(&project_name, template);
+
+    if !force {
+        let mut existing = Vec::new();
+        for (rel, _) in &files {
+            let full = dir.join(rel);
+            if full.exists() {
+                existing.push(*rel);
+            }
+        }
+        if !existing.is_empty() {
+            return Err(format!(
+                "refusing to overwrite existing file(s): {} (pass `--force` to overwrite)",
+                existing.join(", ")
+            ));
+        }
+    }
+
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create directory `{}`: {e}", dir.display()))?;
+
+    let mut written = Vec::with_capacity(files.len());
+    for (rel, content) in files {
+        let full = dir.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory `{}`: {e}", parent.display()))?;
+        }
+        fs::write(&full, content)
+            .map_err(|e| format!("failed to write `{}`: {e}", full.display()))?;
+        written.push(full);
+    }
+    Ok(written)
+}
+
+fn run_init(args: &[String]) {
+    let mut dir: Option<PathBuf> = None;
+    let mut template = InitTemplate::Cloudflare;
+    let mut force = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-t" | "--template" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: missing value for `--template`");
+                    process::exit(1);
+                };
+                match InitTemplate::parse(val) {
+                    Ok(t) => template = t,
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        process::exit(1);
+                    }
+                }
+            }
+            "-f" | "--force" => force = true,
+            arg if arg.starts_with('-') => {
+                eprintln!("error: unknown option `{arg}`");
+                process::exit(1);
+            }
+            arg => {
+                if dir.is_none() {
+                    dir = Some(PathBuf::from(arg));
+                } else {
+                    eprintln!("error: unexpected positional argument `{arg}`");
+                    process::exit(1);
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let target_dir = dir.unwrap_or_else(|| PathBuf::from("."));
+    match init_project(&target_dir, template, force) {
+        Ok(written) => {
+            println!(
+                "pyris: initialized {} project in `{}` ({} files)",
+                template.as_str(),
+                target_dir.display(),
+                written.len()
+            );
+            for path in &written {
+                println!("  + {}", path.display());
+            }
+            println!("\nNext steps:");
+            if target_dir != Path::new(".") {
+                println!("  cd {}", target_dir.display());
+            }
+            match template {
+                InitTemplate::Bun => {
+                    println!("  bun install");
+                    println!("  bun run dev");
+                    println!("  bun run build:explain");
+                }
+                InitTemplate::Cloudflare | InitTemplate::Node => {
+                    println!("  npm install");
+                    println!("  npm run dev");
+                    println!("  npm run build:explain");
+                }
+            }
+        }
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            process::exit(1);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1052,5 +1400,54 @@ export default app;
             pyris_compiler::compile_source(clean_src, "cli_clean.ts", &CompileOptions::default())
                 .unwrap();
         assert!(!has_fallback(&clean_out.report));
+    }
+
+    #[test]
+    fn init_project_scaffolds_all_templates_with_100_percent_zero_context() {
+        for template in [InitTemplate::Cloudflare, InitTemplate::Bun, InitTemplate::Node] {
+            let base = env::temp_dir().join(format!(
+                "pyris_cli_init_test_{}_{}",
+                template.as_str(),
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&base);
+
+            let written = init_project(&base, template, false).expect("init_project should succeed");
+            assert!(written.iter().any(|p| p.ends_with("package.json")));
+            assert!(written.iter().any(|p| p.ends_with("tsconfig.json")));
+            assert!(written.iter().any(|p| p.ends_with(".gitignore")));
+            assert!(written.iter().any(|p| p.ends_with("src/index.ts")));
+            if template == InitTemplate::Cloudflare {
+                assert!(written.iter().any(|p| p.ends_with("wrangler.toml")));
+            }
+            if template == InitTemplate::Node {
+                assert!(written.iter().any(|p| p.ends_with("server.mjs")));
+            }
+
+            // Re-running without --force must refuse to overwrite
+            let err = init_project(&base, template, false).expect_err("expected overwrite refusal");
+            assert!(err.contains("--force"), "unexpected error: {err}");
+
+            // Re-running with --force must succeed
+            init_project(&base, template, true).expect("init_project with --force should succeed");
+
+            // Generated src/index.ts must compile to 100% Zero-Context with zero fallbacks
+            let entry = base.join("src/index.ts");
+            let compiled = compile_file(&entry, &CompileOptions::default())
+                .expect("scaffolded src/index.ts must compile cleanly");
+            assert!(
+                !has_fallback(&compiled.report),
+                "template `{}` had fallback: {}",
+                template.as_str(),
+                format_optimization_report(&compiled.report, true)
+            );
+            assert!(
+                compiled.report.context_eliminated,
+                "template `{}` did not eliminate __PyrisContext",
+                template.as_str()
+            );
+
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 }

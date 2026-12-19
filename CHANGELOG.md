@@ -2,6 +2,11 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.0.1] - 2026-12-19
+
+### Added
+- `pyris init [dir] [-t|--template cloudflare|bun|node] [--force]` CLI scaffolder for creating ready-to-run 100% Zero-Context Hono v5 + Pyris starter projects (`bunx pyris init my-app` / `npx pyris init my-app`) with `package.json`, `tsconfig.json`, `.gitignore`, `src/index.ts`, plus `wrangler.toml` (`cloudflare`) or `server.mjs` (`node`).
+
 ## [1.0.0] - 2026-12-18
 
 First stable release of **Pyris**, an ahead-of-time (AOT) compiler for Hono v5 applications powered by Rust and `oxc` (`0.162.0`).

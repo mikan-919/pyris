@@ -2,6 +2,8 @@
 
 Pyris is a drop-in ahead-of-time (AOT) compiler for **Hono v5** applications. You keep writing standard Hono TypeScript/JSX (`import { Hono } from "hono"`), and Pyris compiles your routes, middlewares, validators, and JSX SSR templates into a pure Web Standards `fetch(req, env, executionCtx)` module.
 
+> **Starting a new project?** Scaffold a ready-to-run 100% Zero-Context starter directly with `npx pyris init my-app` (supports `--template cloudflare|bun|node`).
+
 ## 1. Install Pyris
 
 ```bash
