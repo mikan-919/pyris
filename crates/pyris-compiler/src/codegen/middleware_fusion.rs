@@ -16,14 +16,7 @@ pub(super) struct BasicAuthGuard {
     pub(super) invalid_message: String,
 }
 
-#[derive(Clone)]
-pub(super) struct ZodValidatorGuard {
-    pub(super) target: String,
-    pub(super) schema_expr: String,
-    /// True when `target == "header"` and the statically resolved `z.object(...)` shape
-    /// uses exclusively lowercase header names (safe to pass `Object.fromEntries(request.headers)` directly).
-    pub(super) header_all_lowercase: bool,
-}
+pub(super) use super::zod_validator::ZodValidatorGuard;
 
 #[derive(Clone)]
 pub(super) struct HonoValidatorGuard {
@@ -1053,130 +1046,6 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
     out
 }
 
-/// Returns `true` if `schema_expr` (inline or top-level `const` reference in `schema_defs`)
-/// statically resolves to a `z.object({ ... })` (optionally chained with `.transform()`, `.pipe()`,
-/// `.refine()`, etc.) whose declared keys are all strictly ASCII lowercase.
-fn is_zod_header_schema_all_lowercase(
-    schema_expr: &str,
-    schema_defs: &std::collections::HashMap<String, String>,
-) -> bool {
-    use oxc_ast::ast::{Expression, ObjectPropertyKind, PropertyKey, Statement};
-
-    fn check_expr(
-        mut expr: &Expression<'_>,
-        schema_defs: &std::collections::HashMap<String, String>,
-        visited: &mut HashSet<String>,
-    ) -> bool {
-        loop {
-            while let Expression::ParenthesizedExpression(p) = expr {
-                expr = &p.expression;
-            }
-            if let Expression::Identifier(id) = expr {
-                let name = id.name.as_str();
-                if !visited.insert(name.to_string()) {
-                    return false;
-                }
-                let Some(def_src) = schema_defs.get(name) else {
-                    return false;
-                };
-                let wrapped = format!("({def_src});");
-                let alloc = Allocator::default();
-                let parsed = Parser::new(&alloc, &wrapped, SourceType::mjs()).parse();
-                if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
-                    return false;
-                }
-                let Statement::ExpressionStatement(es) = &parsed.program.body[0] else {
-                    return false;
-                };
-                return check_expr(&es.expression, schema_defs, visited);
-            }
-            let Expression::CallExpression(call) = expr else {
-                return false;
-            };
-            let mut callee = &call.callee;
-            while let Expression::ParenthesizedExpression(p) = callee {
-                callee = &p.expression;
-            }
-            let Expression::StaticMemberExpression(mem) = callee else {
-                return false;
-            };
-            let method = mem.property.name.as_str();
-            let mut recv = &mem.object;
-            while let Expression::ParenthesizedExpression(p) = recv {
-                recv = &p.expression;
-            }
-            if method == "object"
-                || method == "strictObject"
-                || method == "looseObject"
-            {
-                if !matches!(recv, Expression::Identifier(_)) || call.arguments.len() != 1 {
-                    return false;
-                }
-                let Some(mut arg) = call.arguments[0].as_expression() else {
-                    return false;
-                };
-                while let Expression::ParenthesizedExpression(p) = arg {
-                    arg = &p.expression;
-                };
-                let Expression::ObjectExpression(obj) = arg else {
-                    return false;
-                };
-                for prop in &obj.properties {
-                    let ObjectPropertyKind::ObjectProperty(p) = prop else {
-                        return false;
-                    };
-                    let key = match &p.key {
-                        PropertyKey::StaticIdentifier(id) => id.name.as_str(),
-                        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-                            let Some(v) = s.value.as_str() else {
-                                return false;
-                            };
-                            v
-                        }
-                        _ => return false,
-                    };
-                    if key.bytes().any(|b| b.is_ascii_uppercase()) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-            if matches!(
-                method,
-                "transform"
-                    | "pipe"
-                    | "refine"
-                    | "superRefine"
-                    | "check"
-                    | "overwrite"
-                    | "readonly"
-                    | "describe"
-                    | "meta"
-                    | "brand"
-                    | "strict"
-                    | "passthrough"
-                    | "strip"
-            ) {
-                expr = recv;
-                continue;
-            }
-            return false;
-        }
-    }
-
-    let wrapped = format!("({schema_expr});");
-    let alloc = Allocator::default();
-    let parsed = Parser::new(&alloc, &wrapped, SourceType::mjs()).parse();
-    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
-        return false;
-    }
-    let Statement::ExpressionStatement(es) = &parsed.program.body[0] else {
-        return false;
-    };
-    let mut visited = HashSet::new();
-    check_expr(&es.expression, schema_defs, &mut visited)
-}
-
 /// Detect pure static-header middlewares:
 /// 1. Official `poweredBy()` / `poweredBy({ serverName: "..." })` from `hono/powered-by`
 /// 2. Official `secureHeaders()` (default options) from `hono/secure-headers`
@@ -1701,29 +1570,9 @@ pub(super) fn extract_static_header_middleware(
                 }
                 return None;
             } else if official.zod_validator.contains(name) {
-                if call.arguments.len() != 2 {
-                    return None;
-                }
-                let Some(Expression::StringLiteral(target_lit)) =
-                    call.arguments[0].as_expression()
-                else {
-                    return None;
-                };
-                let target = target_lit.value.as_str()?;
-                if !matches!(target, "json" | "query" | "param" | "header" | "cookie") {
-                    return None;
-                }
-                let schema_arg = call.arguments[1].as_expression()?;
-                let sp = schema_arg.span();
-                let schema_expr = wrapped.get(sp.start as usize..sp.end as usize)?.to_string();
-                let header_all_lowercase = target == "header"
-                    && is_zod_header_schema_all_lowercase(&schema_expr, &official.schema_defs);
+                let guard = super::zod_validator::parse_zod_validator(call, official, &wrapped)?;
                 return Some(StaticHeaderMw {
-                    z_validators: vec![ZodValidatorGuard {
-                        target: target.to_string(),
-                        schema_expr,
-                        header_all_lowercase,
-                    }],
+                    z_validators: vec![guard],
                     ..Default::default()
                 });
             } else if official.hono_validator.contains(name) {

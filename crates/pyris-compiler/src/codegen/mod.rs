@@ -14,6 +14,7 @@ mod inliner;
 mod json_aot;
 mod middleware_fusion;
 mod runtime;
+mod zod_validator;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -408,6 +409,7 @@ pub fn generate_esm_with_report(app: &AppIR) -> (String, crate::OptimizationRepo
     features.needs_basic_creds_helper = scan.contains("__pyris_basic_creds(");
     features.needs_res_hdr_helper = scan.contains("__pyris_res_hdr(");
     features.needs_zval_hdr_helper = scan.contains("__pyris_zval_hdr(");
+    features.needs_zval_form_helper = scan.contains("__pyris_zval_form(");
     features.needs_dec_path = scan.contains("__pyris_dec_path(");
     if features.needs_language_helper {
         features.needs_query_helper = true;

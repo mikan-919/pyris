@@ -249,4 +249,58 @@ app.query("/api/catalog/:category", (c) =>
   })
 );
 
+// Zero-Context @hono/zod-validator `"form"` target & 3rd-argument custom hook parity
+const FormSubmitSchema = z.object({
+  title: z.string().min(2),
+  "tags[]": z.array(z.string()).optional(),
+});
+
+const HookJsonSchema = z.object({
+  email: z.string().includes("@"),
+  age: z.number().int().min(18),
+});
+
+app.post("/api/zval-form", zValidator("form", FormSubmitSchema), (c) => {
+  const form = c.req.valid("form");
+  return c.json({
+    title: form.title,
+    tags: form["tags[]"] ?? [],
+    trace: c.get("traceTag"),
+  });
+});
+
+app.post(
+  "/api/zval-hook",
+  zValidator("json", HookJsonSchema, (result, c) => {
+    if (!result.success) {
+      return c.json(
+        {
+          customError: true,
+          target: result.target,
+          trace: c.get("traceTag"),
+          issues: result.error.issues.length,
+        },
+        422
+      );
+    }
+  }),
+  (c) => {
+    const data = c.req.valid("json");
+    return c.json({ accepted: true, email: data.email, age: data.age });
+  }
+);
+
+app.post(
+  "/api/zval-form-hook",
+  zValidator("form", FormSubmitSchema, (result, c) => {
+    if (!result.success) {
+      return c.text(`bad-form:${result.target}`, 422);
+    }
+  }),
+  (c) => {
+    const form = c.req.valid("form");
+    return c.json({ ok: true, title: form.title });
+  }
+);
+
 export default app;

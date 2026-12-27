@@ -337,4 +337,75 @@ describe("v1.1.0 Zero-Context AOT: callback official middlewares & post-next cus
     });
     expect(wrongMethod.status).toBe(404);
   });
+
+  test("zValidator('form', schema) and 3rd-arg custom hook fuse to Zero-Context and match Hono v5", async () => {
+    // 1. application/x-www-form-urlencoded with tags[] array
+    const urlEncoded = new URLSearchParams();
+    urlEncoded.append("title", "Pyris Form");
+    urlEncoded.append("tags[]", "aot");
+    urlEncoded.append("tags[]", "edge");
+    const okForm = await assertParity("/api/zval-form", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-Trace-Tag": "form-1",
+      },
+      body: urlEncoded.toString(),
+    });
+    expect(okForm.status).toBe(200);
+
+    // 2. multipart/form-data
+    const fd = new FormData();
+    fd.append("title", "Multipart Form");
+    fd.append("tags[]", "mp");
+    const okMp = await assertParity("/api/zval-form", {
+      method: "POST",
+      headers: { "X-Trace-Tag": "form-mp" },
+      body: fd,
+    });
+    expect(okMp.status).toBe(200);
+
+    // 3. Invalid form (too short title -> 400 with outer headers preserved)
+    const badForm = await assertParity("/api/zval-form", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-Trace-Tag": "form-bad",
+      },
+      body: "title=x",
+    });
+    expect(badForm.status).toBe(400);
+
+    // 4. Non-form Content-Type -> empty object {} -> 400 parity
+    const wrongCtForm = await assertParity("/api/zval-form", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "Ignored" }),
+    });
+    expect(wrongCtForm.status).toBe(400);
+
+    // 5. zValidator("json", schema, customHook): valid passes through to handler
+    const okHook = await assertParity("/api/zval-hook", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Trace-Tag": "hk-ok" },
+      body: JSON.stringify({ email: "a@b.dev", age: 25 }),
+    });
+    expect(okHook.status).toBe(200);
+
+    // 6. zValidator("json", schema, customHook): invalid triggers custom 422 response with c.get() & outer headers
+    const badHook = await assertParity("/api/zval-hook", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Trace-Tag": "hk-422" },
+      body: JSON.stringify({ email: "not-an-email", age: 12 }),
+    });
+    expect(badHook.status).toBe(422);
+
+    // 7. zValidator("form", schema, customHook): combined form + custom 422 text hook
+    const badFormHook = await assertParity("/api/zval-form-hook", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: "title=a",
+    });
+    expect(badFormHook.status).toBe(422);
+  });
 });

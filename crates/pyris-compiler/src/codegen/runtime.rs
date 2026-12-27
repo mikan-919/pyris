@@ -236,6 +236,29 @@ function __pyris_zval_hdr(req, schema) {
 }
 "#);
     }
+    if f.needs_zval_form_helper {
+        out.push_str(r#"
+async function __pyris_zval_form(req) {
+  const ct = req.headers.get("content-type");
+  const mt = ct ? ct.split(";")[0].trim().toLowerCase() : "";
+  if (mt !== "multipart/form-data" && mt !== "application/x-www-form-urlencoded") return {};
+  let fd;
+  try {
+    fd = await req.formData();
+  } catch (e) {
+    return { __pyris_form_err: "Malformed FormData request. " + (e instanceof Error ? e.message : String(e)) };
+  }
+  const form = Object.create(null);
+  fd.forEach((v, k) => {
+    if (k.endsWith("[]")) (form[k] ??= []).push(v);
+    else if (Array.isArray(form[k])) form[k].push(v);
+    else if (Object.hasOwn(form, k)) form[k] = [form[k], v];
+    else form[k] = v;
+  });
+  return form;
+}
+"#);
+    }
     if f.needs_hattr {
         out.push_str(r#"
 function __pyris_hattr(k, v) {
