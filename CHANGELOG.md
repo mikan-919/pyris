@@ -2,6 +2,16 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.11] - 2026-12-28
+
+### Added
+- **Zero-Context AOT fusion for Hono v5 `defineHandler` Form 2 combined with inlinable `app.onError` (`codegen/middleware_fusion.rs`, `codegen/define_handler.rs`, `codegen/dispatch.rs`, `codegen/runtime.rs`)**:
+  - Fuse `defineHandler` Form 2 routes (Standard Schema and inline custom validator functions) into Zero-Context AOT dispatch chains even when an inlinable root `app.onError` is registered, while safely falling back to `__PyrisContext` if `app.onError` uses `instanceof` (e.g., `err instanceof HTTPException`) or non-inlinable async/context APIs.
+  - Preserves exact Hono v5.0.0 `onError` routing semantics: Standard Schema input validation failures and malformed JSON/form bodies throw `HTTPException`-compatible 400 errors (`{ status: 400, getResponse() }`), `response` Standard Schema mismatches throw 500 errors via `__pyris_dh_resp(schema, val, 1)`, inline validator throws are caught by `app.onError`, and inline validator `Response` returns (e.g., `c.text(..., 400)`) short-circuit directly without invoking `app.onError`.
+- **AOT typed RPC client inference for `defineHandler` Form 2 inline custom validator functions in `pyris client` (`crates/pyris-compiler/src/client_gen.rs`)**:
+  - Infer strongly typed `param`, `query`, `header`, `form`, `json`, and `body` input types and concrete response types (including `response: (res) => ...` transformer functions and `__pyris_dh_resp` unwrapping) from inline validator functions `(value, c) => ...` with zero external runtime dependencies.
+  - Added compiler integration tests in `crates/pyris-compiler/tests/define_handler_and_relative_imports.rs` and live Differential E2E + `tsc --noEmit` verification in `tests/e2e/rpc-client.test.ts`.
+
 ## [1.1.10] - 2026-12-28
 
 ### Changed
