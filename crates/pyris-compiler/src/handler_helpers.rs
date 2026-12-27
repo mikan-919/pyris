@@ -432,15 +432,252 @@ const DH_FORM2_TARGETS: [&str; 7] = [
 
 /// Extract `(inputs, response)` from a Hono v5 `defineHandler({ param, query, ... })` options object.
 /// Rejects spreads, computed keys, unknown keys, or inline validator functions `(val, c) => ...`
-/// so custom function validators safely fall back to Hono's runtime `defineHandler`.
+fn collect_safe_ctx_response_calls_expr(
+    expr: &Expression<'_>,
+    ctx_name: &str,
+    source: &str,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    match strip_parens(expr) {
+        Expression::CallExpression(call) => {
+            if let Expression::StaticMemberExpression(mem) = strip_parens(&call.callee) {
+                if let Expression::Identifier(obj) = strip_parens(&mem.object) {
+                    if obj.name.as_str() == ctx_name
+                        && (1..=2).contains(&call.arguments.len())
+                        && call.arguments.iter().all(|a| a.as_expression().is_some())
+                    {
+                        let method = mem.property.name.as_str();
+                        let a0_sp = call.arguments[0].as_expression().unwrap().span();
+                        let a0 = source[a0_sp.start as usize..a0_sp.end as usize].trim();
+                        let a1 = call.arguments.get(1).and_then(|a| a.as_expression()).map(|e| {
+                            let sp = e.span();
+                            source[sp.start as usize..sp.end as usize].trim()
+                        });
+                        if !contains_ident(a0, ctx_name)
+                            && a1.is_none_or(|s| !contains_ident(s, ctx_name))
+                        {
+                            let replacement = match method {
+                                "text" => {
+                                    let st = a1.unwrap_or("200");
+                                    Some(format!(
+                                        "new Response(({a0}), {{ status: ({st}), headers: {{ \"content-type\": \"text/plain; charset=UTF-8\" }} }})"
+                                    ))
+                                }
+                                "json" => {
+                                    let st = a1.unwrap_or("200");
+                                    Some(format!(
+                                        "new Response(JSON.stringify({a0}), {{ status: ({st}), headers: {{ \"content-type\": \"application/json; charset=UTF-8\" }} }})"
+                                    ))
+                                }
+                                "html" => {
+                                    let st = a1.unwrap_or("200");
+                                    Some(format!(
+                                        "new Response(({a0}), {{ status: ({st}), headers: {{ \"content-type\": \"text/html; charset=UTF-8\" }} }})"
+                                    ))
+                                }
+                                "body" => {
+                                    let st = a1.unwrap_or("200");
+                                    Some(format!("new Response(({a0}), {{ status: ({st}) }})"))
+                                }
+                                "redirect" => {
+                                    let st = a1.unwrap_or("302");
+                                    Some(format!(
+                                        "new Response(null, {{ status: ({st}), headers: {{ location: ({a0}) }} }})"
+                                    ))
+                                }
+                                _ => None,
+                            };
+                            if let Some(rep) = replacement {
+                                let sp = call.span();
+                                edits.push((sp.start as usize, sp.end as usize, rep));
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            for arg in &call.arguments {
+                if let Some(e) = arg.as_expression() {
+                    collect_safe_ctx_response_calls_expr(e, ctx_name, source, edits);
+                }
+            }
+        }
+        Expression::ConditionalExpression(c) => {
+            collect_safe_ctx_response_calls_expr(&c.consequent, ctx_name, source, edits);
+            collect_safe_ctx_response_calls_expr(&c.alternate, ctx_name, source, edits);
+        }
+        Expression::LogicalExpression(l) => {
+            collect_safe_ctx_response_calls_expr(&l.left, ctx_name, source, edits);
+            collect_safe_ctx_response_calls_expr(&l.right, ctx_name, source, edits);
+        }
+        Expression::SequenceExpression(seq) => {
+            for e in &seq.expressions {
+                collect_safe_ctx_response_calls_expr(e, ctx_name, source, edits);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_safe_ctx_response_calls_stmt(
+    stmt: &Statement<'_>,
+    ctx_name: &str,
+    source: &str,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    match stmt {
+        Statement::BlockStatement(b) => {
+            for s in &b.body {
+                collect_safe_ctx_response_calls_stmt(s, ctx_name, source, edits);
+            }
+        }
+        Statement::IfStatement(i) => {
+            collect_safe_ctx_response_calls_stmt(&i.consequent, ctx_name, source, edits);
+            if let Some(alt) = &i.alternate {
+                collect_safe_ctx_response_calls_stmt(alt, ctx_name, source, edits);
+            }
+        }
+        Statement::ReturnStatement(r) => {
+            if let Some(arg) = &r.argument {
+                collect_safe_ctx_response_calls_expr(arg, ctx_name, source, edits);
+            }
+        }
+        Statement::ExpressionStatement(e) => {
+            collect_safe_ctx_response_calls_expr(&e.expression, ctx_name, source, edits);
+        }
+        Statement::VariableDeclaration(vd) => {
+            for d in &vd.declarations {
+                if let Some(init) = &d.init {
+                    collect_safe_ctx_response_calls_expr(init, ctx_name, source, edits);
+                }
+            }
+        }
+        Statement::TryStatement(t) => {
+            for s in &t.block.body {
+                collect_safe_ctx_response_calls_stmt(s, ctx_name, source, edits);
+            }
+            if let Some(h) = &t.handler {
+                for s in &h.body.body {
+                    collect_safe_ctx_response_calls_stmt(s, ctx_name, source, edits);
+                }
+            }
+            if let Some(f) = &t.finalizer {
+                for s in &f.body {
+                    collect_safe_ctx_response_calls_stmt(s, ctx_name, source, edits);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Adapt an inline Form 2 validator function `(value, c) => ...` into a Zero-Context-safe
+/// 1-arg function expression by rewriting safe `c.text`/`c.json`/`c.html`/`c.body`/`c.redirect`
+/// early-return calls to `new Response(...)`. Returns `None` if `c` is used in any other way
+/// (or if a `response` transformer uses `c` or constructs a `Response`), preserving safe fallback.
+fn adapt_form2_inline_validator_fn(
+    val: &Expression<'_>,
+    source: &str,
+    is_response: bool,
+) -> Option<String> {
+    let (params, body_expr_opt, body_stmts_opt, body_span, fn_span) = match val {
+        Expression::ArrowFunctionExpression(arrow) => {
+            let (be, bs, bsp) = match &arrow.body {
+                ArrowFunctionBody::FunctionBody(fb) => (None, Some(fb.statements.as_slice()), fb.span),
+                other => {
+                    let e = other.as_expression()?;
+                    (Some(e), None, e.span())
+                }
+            };
+            (&arrow.params, be, bs, bsp, arrow.span())
+        }
+        Expression::FunctionExpression(func) => {
+            if func.generator {
+                return None;
+            }
+            let fb = func.body.as_ref()?;
+            (&func.params, None, Some(fb.statements.as_slice()), fb.span, func.span())
+        }
+        _ => return None,
+    };
+
+    if params.rest.is_some() || params.items.len() > 2 {
+        return None;
+    }
+    let c_name = match params.items.get(1) {
+        None => None,
+        Some(p) => match &p.pattern {
+            BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
+            _ => return None,
+        },
+    };
+    if let (Some(cn), Some(p0)) = (c_name, params.items.first()) {
+        let p0_sp = p0.span();
+        if contains_ident(&source[p0_sp.start as usize..p0_sp.end as usize], cn) {
+            return None;
+        }
+    }
+
+    let fn_start = fn_span.start as usize;
+    let fn_end = fn_span.end as usize;
+    let b_start = body_span.start as usize;
+    let b_end = body_span.end as usize;
+    let fn_src = &source[fn_start..fn_end];
+    let body_src = &source[b_start..b_end];
+
+    if is_response {
+        if contains_ident(body_src, "Response") {
+            return None;
+        }
+        if let Some(cn) = c_name {
+            if contains_ident(body_src, cn) {
+                return None;
+            }
+        }
+        return Some(fn_src.trim().to_string());
+    }
+
+    let Some(cn) = c_name else {
+        return Some(fn_src.trim().to_string());
+    };
+    if !contains_ident(body_src, cn) {
+        return Some(fn_src.trim().to_string());
+    }
+
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    if let Some(be) = body_expr_opt {
+        collect_safe_ctx_response_calls_expr(be, cn, source, &mut edits);
+    } else if let Some(stmts) = body_stmts_opt {
+        for s in stmts {
+            collect_safe_ctx_response_calls_stmt(s, cn, source, &mut edits);
+        }
+    }
+    edits.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut patched_body = body_src.to_string();
+    for (s, e, rep) in edits {
+        patched_body.replace_range((s - b_start)..(e - b_start), &rep);
+    }
+    if contains_ident(&patched_body, cn) {
+        return None;
+    }
+
+    let mut patched_fn = fn_src.to_string();
+    patched_fn.replace_range((b_start - fn_start)..(b_end - fn_start), &patched_body);
+    Some(patched_fn.trim().to_string())
+}
+
+/// Extract Form 2 options from `defineHandler({ param, query, header, cookie, form, json, body, response })`.
+/// Accepts both Standard Schema expressions and Zero-Context-safe inline validator functions `(value, c) => ...`;
+/// complex custom validators using unsupported `Context` APIs return `None` to fall back safely.
 pub fn extract_define_handler_form2_options(
     expr: &Expression<'_>,
     source: &str,
-) -> Option<(Vec<(String, String)>, Option<String>)> {
+) -> Option<(Vec<(String, String)>, Vec<String>, Option<String>)> {
     let Expression::ObjectExpression(obj) = strip_parens(expr) else {
         return None;
     };
     let mut raw_inputs: HashMap<String, String> = HashMap::new();
+    let mut fn_target_set: HashSet<String> = HashSet::new();
     let mut response_schema: Option<String> = None;
 
     for prop in &obj.properties {
@@ -455,20 +692,24 @@ pub fn extract_define_handler_form2_options(
             _ => return None,
         };
         let val = strip_parens(&p.value);
-        // Inline functions are custom `(value, c) => ...` validators, not Standard Schemas.
-        if matches!(
+        let is_inline_fn = matches!(
             val,
             Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
-        ) {
-            return None;
-        }
-        let vsp = val.span();
-        let val_src = source[vsp.start as usize..vsp.end as usize]
-            .trim()
-            .to_string();
+        );
+        let val_src = if is_inline_fn {
+            adapt_form2_inline_validator_fn(val, source, key == "response")?
+        } else {
+            let vsp = val.span();
+            source[vsp.start as usize..vsp.end as usize]
+                .trim()
+                .to_string()
+        };
         if key == "response" {
             response_schema = Some(val_src);
         } else if DH_FORM2_TARGETS.contains(&key) {
+            if is_inline_fn {
+                fn_target_set.insert(key.to_string());
+            }
             raw_inputs.insert(key.to_string(), val_src);
         } else {
             return None;
@@ -476,12 +717,16 @@ pub fn extract_define_handler_form2_options(
     }
 
     let mut ordered_inputs = Vec::new();
+    let mut fn_targets = Vec::new();
     for target in DH_FORM2_TARGETS {
         if let Some(schema_src) = raw_inputs.remove(target) {
+            if fn_target_set.contains(target) {
+                fn_targets.push(target.to_string());
+            }
             ordered_inputs.push((target.to_string(), schema_src));
         }
     }
-    Some((ordered_inputs, response_schema))
+    Some((ordered_inputs, fn_targets, response_schema))
 }
 
 fn extract_input_binding_src(pat: &BindingPattern<'_>, ctx_name: &str, source: &str) -> Option<String> {

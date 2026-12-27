@@ -85,7 +85,7 @@ export default app;
         out2.code
     );
 
-    // Form 2 with inline custom validator function `(v, c) => ...` must safely fall back
+    // Form 2 with Zero-Context-safe inline validator function `(v, c) => v` now fuses to Zero-Context AOT
     let form2_fn_src = r#"
 import { Hono } from "hono";
 import { defineHandler } from "hono/handler";
@@ -98,8 +98,13 @@ export default app;
     let out3 = compile_source(form2_fn_src, "form2-fn.ts", &CompileOptions::default())
         .expect("form2 custom validator fn should compile safely");
     assert!(
-        out3.code.contains("defineHandler"),
-        "expected Form 2 with inline validator fn to stay intact:\n{}",
+        out3.report.context_eliminated,
+        "expected Zero-Context-safe inline validator fn to fuse:\n{}",
+        out3.code
+    );
+    assert!(
+        !out3.code.contains("\"hono/handler\""),
+        "expected hono/handler import to be pruned for inline validator fn:\n{}",
         out3.code
     );
 
@@ -352,4 +357,70 @@ export default app;
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn define_handler_form2_inline_fn_tree_shaking_and_safe_fallback() {
+    // 1. Pure inline validator function route tree-shakes __pyris_dh_val (0 B) and eliminates Context
+    let pure_fn_src = r#"
+import { Hono } from "hono";
+import { defineHandler } from "hono/handler";
+
+const app = new Hono();
+app.get(
+  "/pure",
+  defineHandler({
+    query: (v: Record<string, string>, c) => {
+      if (!v.q) return c.text("missing", 400);
+      return { q: v.q.toUpperCase() };
+    },
+  })((_c, { query }) => ({ upper: query.q }))
+);
+export default app;
+"#;
+    let out = compile_source(pure_fn_src, "dh2_inline_pure.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context for safe inline validator:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("function __pyris_dh_val("),
+        "expected __pyris_dh_val to be tree-shaken when all validators are inline functions:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("hono/handler"),
+        "expected hono/handler import to be pruned:\n{}",
+        out.code
+    );
+
+    // 2. Inline validator using unsupported c.req.header(...) or response returning new Response(...) must fall back safely
+    let fallback_src = r#"
+import { Hono } from "hono";
+import { defineHandler } from "hono/handler";
+
+const app = new Hono();
+app.get(
+  "/ctx-hdr",
+  defineHandler({
+    query: (v: Record<string, string>, c) => ({ q: v.q, ua: c.req.header("user-agent") }),
+  })((_c, { query }) => query)
+);
+app.get(
+  "/resp-raw",
+  defineHandler({
+    response: (r: unknown) => new Response(JSON.stringify(r), { status: 201 }),
+  })(() => ({ ok: true }))
+);
+export default app;
+"#;
+    let out_fb = compile_source(fallback_src, "dh2_inline_fb.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        !out_fb.report.context_eliminated,
+        "expected safe fallback when inline validator uses c.req.header or response returns new Response:\n{}",
+        out_fb.code
+    );
 }

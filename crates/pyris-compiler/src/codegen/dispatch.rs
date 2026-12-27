@@ -1076,6 +1076,7 @@ pub(super) fn try_inline_chain(
         static_mws.push(StaticHeaderMw {
             define_handler_form2: Some(super::define_handler::DefineHandlerForm2Guard {
                 inputs: f2.inputs.clone(),
+                fn_targets: f2.fn_targets.clone(),
             }),
             ..Default::default()
         });

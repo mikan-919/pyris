@@ -7,13 +7,113 @@ use crate::trie::TrieParam;
 use super::FusedHeaderPool;
 use super::dispatch::{emit_custom_guard_return, emit_fast_decode};
 use super::inliner::{InlineKind, InlineResponse};
-use super::middleware_fusion::StaticHeaderMw;
+use super::middleware_fusion::{CorsOrigin, StaticHeaderMw};
 
 #[derive(Clone)]
 pub(super) struct DefineHandlerForm2Guard {
     /// Input targets in Hono v5 fixed order:
-    /// `("param" | "query" | "header" | "cookie" | "form" | "json" | "body", schema_js)`
+    /// `("param" | "query" | "header" | "cookie" | "form" | "json" | "body", schema_or_fn_js)`
     pub(super) inputs: Vec<(String, String)>,
+    /// Subset of `inputs` targets whose validator is an adapted inline function `(value) => ...`.
+    pub(super) fn_targets: Vec<String>,
+}
+
+fn emit_dh_response_return(
+    val_var: &str,
+    outer_refs: &[&StaticHeaderMw],
+    head_aware: bool,
+) -> String {
+    let mut ops: Vec<String> = Vec::new();
+    let mut dyn_cors_origin: Option<&CorsOrigin> = None;
+    let mut dyn_req_id_hdr: Option<String> = None;
+    let mut add_vary_origin = false;
+
+    for outer in outer_refs {
+        for (k, v) in &outer.pre {
+            let low = k.to_ascii_lowercase();
+            ops.push(format!("if (!__dh_h.has({low:?})) __dh_h.set({low:?}, {v:?});"));
+        }
+        if let Some(cm) = &outer.cors {
+            if cm.credentials {
+                ops.push("__dh_h.set(\"access-control-allow-credentials\", \"true\");".to_string());
+            }
+            if let Some(exp) = &cm.expose_headers {
+                ops.push(format!("__dh_h.set(\"access-control-expose-headers\", {exp:?});"));
+            }
+            match &cm.origin {
+                CorsOrigin::Any => {
+                    ops.push("__dh_h.set(\"access-control-allow-origin\", \"*\");".to_string());
+                    dyn_cors_origin = None;
+                }
+                CorsOrigin::Single(_) | CorsOrigin::List(_) | CorsOrigin::Dynamic { .. } => {
+                    dyn_cors_origin = Some(&cm.origin);
+                    add_vary_origin = true;
+                }
+            }
+        }
+        for rid in &outer.request_ids {
+            if let Some(hname) = &rid.header_name {
+                dyn_req_id_hdr = Some(hname.to_ascii_lowercase());
+            }
+        }
+    }
+    if let Some(req_id_key) = &dyn_req_id_hdr {
+        ops.push(format!("__dh_h.set({req_id_key:?}, __pyris_req_id);"));
+    }
+    if let Some(cors_origin) = dyn_cors_origin {
+        match cors_origin {
+            CorsOrigin::Dynamic { .. } => {
+                ops.push("if (__pyris_co) __dh_h.set(\"access-control-allow-origin\", __pyris_co);".to_string());
+            }
+            CorsOrigin::Single(s) => {
+                ops.push(format!(
+                    "const __dh_co = request.headers.get(\"origin\"); if (__dh_co === {s:?}) __dh_h.set(\"access-control-allow-origin\", __dh_co);"
+                ));
+            }
+            CorsOrigin::List(list) if !list.is_empty() => {
+                let cond = list
+                    .iter()
+                    .map(|s| format!("__dh_co === {s:?}"))
+                    .collect::<Vec<_>>()
+                    .join(" || ");
+                ops.push(format!(
+                    "const __dh_co = request.headers.get(\"origin\"); if ({cond}) __dh_h.set(\"access-control-allow-origin\", __dh_co);"
+                ));
+            }
+            _ => {}
+        }
+    }
+    if add_vary_origin {
+        ops.push("const __dh_v = __dh_h.get(\"vary\"); if (!__dh_v) __dh_h.set(\"vary\", \"Origin\"); else if (!__dh_v.includes(\"Origin\")) __dh_h.set(\"vary\", __dh_v + \", Origin\");".to_string());
+    }
+    for outer in outer_refs.iter().rev() {
+        for (k, v) in &outer.post {
+            let low = k.to_ascii_lowercase();
+            ops.push(format!("__dh_h.set({low:?}, {v:?});"));
+        }
+        for k in &outer.post_delete {
+            let low = k.to_ascii_lowercase();
+            ops.push(format!("__dh_h.delete({low:?});"));
+        }
+    }
+
+    if ops.is_empty() {
+        if head_aware {
+            format!("return __isHead ? new Response(null, {{ status: {val_var}.status, headers: {val_var}.headers }}) : {val_var};")
+        } else {
+            format!("return {val_var};")
+        }
+    } else if head_aware {
+        format!(
+            "const __dh_h = new Headers({val_var}.headers); {} return new Response(__isHead ? null : {val_var}.body, {{ status: {val_var}.status, headers: __dh_h }});",
+            ops.join(" ")
+        )
+    } else {
+        format!(
+            "const __dh_h = new Headers({val_var}.headers); {} return new Response({val_var}.body, {{ status: {val_var}.status, headers: __dh_h }});",
+            ops.join(" ")
+        )
+    }
 }
 
 fn emit_fallback_400(
@@ -109,11 +209,33 @@ pub(super) fn emit_define_handler_form2_guard(
         }
     }
 
+    let has_schema_input = dh
+        .inputs
+        .iter()
+        .any(|(t, _)| !dh.fn_targets.iter().any(|ft| ft == t));
+
     let mut stmts: Vec<String> = Vec::new();
-    stmts.push("const __pyris_dh_input = {}; const __dh_fail = [];".to_string());
+    if has_schema_input {
+        stmts.push("const __pyris_dh_input = {}; const __dh_fail = [];".to_string());
+    } else {
+        stmts.push("const __pyris_dh_input = {};".to_string());
+    }
 
     for (target, schema) in &dh.inputs {
         let val_var = format!("__dh_v_{target}");
+        let is_fn = dh.fn_targets.iter().any(|ft| ft == target);
+        let emit_validate = |raw_expr: &str| -> String {
+            if is_fn {
+                let ret_resp = emit_dh_response_return(&val_var, &outer_refs, head_aware);
+                format!(
+                    "let {val_var} = ({schema})({raw_expr}); if ({val_var} instanceof Promise) {val_var} = await {val_var}; if ({val_var} instanceof Response) {{ {ret_resp} }}"
+                )
+            } else {
+                format!(
+                    "const {val_var} = await __pyris_dh_val(({schema}), {raw_expr}, {target:?}, __dh_fail);"
+                )
+            }
+        };
         let assign_valid = |read_target: &str, declared: &mut HashSet<String>| -> String {
             if declared.insert(read_target.to_string()) {
                 format!("const __pyris_valid_{read_target} = {val_var};")
@@ -135,27 +257,23 @@ pub(super) fn emit_define_handler_form2_guard(
                 fields.reverse();
                 let param_obj = format!("{{ {} }}", fields.join(", "));
                 let av = assign_valid("param", &mut declared_valid);
-                stmts.push(format!(
-                    "const {val_var} = await __pyris_dh_val(({schema}), {param_obj}, \"param\", __dh_fail); {av} __pyris_dh_input.param = {val_var};"
-                ));
+                let val_stmt = emit_validate(&param_obj);
+                stmts.push(format!("{val_stmt} {av} __pyris_dh_input.param = {val_var};"));
             }
             "query" => {
                 let av = assign_valid("query", &mut declared_valid);
-                stmts.push(format!(
-                    "const {val_var} = await __pyris_dh_val(({schema}), __pyris_query_obj(__url, __queryStart), \"query\", __dh_fail); {av} __pyris_dh_input.query = {val_var};"
-                ));
+                let val_stmt = emit_validate("__pyris_query_obj(__url, __queryStart)");
+                stmts.push(format!("{val_stmt} {av} __pyris_dh_input.query = {val_var};"));
             }
             "header" => {
                 let av = assign_valid("header", &mut declared_valid);
-                stmts.push(format!(
-                    "const {val_var} = await __pyris_dh_val(({schema}), Object.fromEntries(request.headers), \"header\", __dh_fail); {av} __pyris_dh_input.header = {val_var};"
-                ));
+                let val_stmt = emit_validate("Object.fromEntries(request.headers)");
+                stmts.push(format!("{val_stmt} {av} __pyris_dh_input.header = {val_var};"));
             }
             "cookie" => {
                 let av = assign_valid("cookie", &mut declared_valid);
-                stmts.push(format!(
-                    "const {val_var} = await __pyris_dh_val(({schema}), __pyris_cookies_obj(request), \"cookie\", __dh_fail); {av} __pyris_dh_input.cookie = {val_var};"
-                ));
+                let val_stmt = emit_validate("__pyris_cookies_obj(request)");
+                stmts.push(format!("{val_stmt} {av} __pyris_dh_input.cookie = {val_var};"));
             }
             "form" => {
                 let ret_bad_form = emit_400_guard_return(
@@ -169,8 +287,9 @@ pub(super) fn emit_define_handler_form2_guard(
                     header_pool,
                 );
                 let av = assign_valid("form", &mut declared_valid);
+                let val_stmt = emit_validate("__dh_raw_form");
                 stmts.push(format!(
-                    "const __dh_raw_form = await __pyris_zval_form(request); if (__dh_raw_form && \"__pyris_form_err\" in __dh_raw_form) {{ {ret_bad_form} }} const {val_var} = await __pyris_dh_val(({schema}), __dh_raw_form, \"form\", __dh_fail); {av} __pyris_dh_input.form = {val_var};"
+                    "const __dh_raw_form = await __pyris_zval_form(request); if (__dh_raw_form && \"__pyris_form_err\" in __dh_raw_form) {{ {ret_bad_form} }} {val_stmt} {av} __pyris_dh_input.form = {val_var};"
                 ));
             }
             "json" => {
@@ -185,8 +304,9 @@ pub(super) fn emit_define_handler_form2_guard(
                     header_pool,
                 );
                 let av = assign_valid("json", &mut declared_valid);
+                let val_stmt = emit_validate("__dh_raw_json");
                 stmts.push(format!(
-                    "const __dh_ct_j = request.headers.get(\"content-type\"); let __dh_raw_json; if (!__dh_ct_j || !__JSON_CT_RE.test(__dh_ct_j)) {{ __dh_raw_json = {{}}; }} else {{ try {{ __dh_raw_json = await request.json(); }} catch {{ {ret_bad_json} }} }} const {val_var} = await __pyris_dh_val(({schema}), __dh_raw_json, \"json\", __dh_fail); {av} __pyris_dh_input.json = {val_var};"
+                    "const __dh_ct_j = request.headers.get(\"content-type\"); let __dh_raw_json; if (!__dh_ct_j || !__JSON_CT_RE.test(__dh_ct_j)) {{ __dh_raw_json = {{}}; }} else {{ try {{ __dh_raw_json = await request.json(); }} catch {{ {ret_bad_json} }} }} {val_stmt} {av} __pyris_dh_input.json = {val_var};"
                 ));
             }
             "body" => {
@@ -217,25 +337,28 @@ pub(super) fn emit_define_handler_form2_guard(
                 if declared_valid.insert("json".to_string()) {
                     decl_valid_prefix.push_str("let __pyris_valid_json; ");
                 }
+                let val_stmt = emit_validate("__dh_raw_body");
                 stmts.push(format!(
-                    "{decl_valid_prefix}const __dh_ct_b = request.headers.get(\"content-type\"); const __dh_is_form = !!(__dh_ct_b && __FORM_CT_RE.test(__dh_ct_b)); let __dh_raw_body; if (__dh_is_form) {{ __dh_raw_body = await __pyris_zval_form(request); if (__dh_raw_body && \"__pyris_form_err\" in __dh_raw_body) {{ {ret_bad_form} }} }} else if (!__dh_ct_b || !__JSON_CT_RE.test(__dh_ct_b)) {{ __dh_raw_body = {{}}; }} else {{ try {{ __dh_raw_body = await request.json(); }} catch {{ {ret_bad_json} }} }} const {val_var} = await __pyris_dh_val(({schema}), __dh_raw_body, \"body\", __dh_fail); if (__dh_is_form) {{ __pyris_valid_form = {val_var}; }} else {{ __pyris_valid_json = {val_var}; }} __pyris_dh_input.body = {val_var};"
+                    "{decl_valid_prefix}const __dh_ct_b = request.headers.get(\"content-type\"); const __dh_is_form = !!(__dh_ct_b && __FORM_CT_RE.test(__dh_ct_b)); let __dh_raw_body; if (__dh_is_form) {{ __dh_raw_body = await __pyris_zval_form(request); if (__dh_raw_body && \"__pyris_form_err\" in __dh_raw_body) {{ {ret_bad_form} }} }} else if (!__dh_ct_b || !__JSON_CT_RE.test(__dh_ct_b)) {{ __dh_raw_body = {{}}; }} else {{ try {{ __dh_raw_body = await request.json(); }} catch {{ {ret_bad_json} }} }} {val_stmt} if (__dh_is_form) {{ __pyris_valid_form = {val_var}; }} else {{ __pyris_valid_json = {val_var}; }} __pyris_dh_input.body = {val_var};"
                 ));
             }
             _ => return false,
         }
     }
 
-    let ret_400 = emit_400_guard_return(
-        InlineKind::Json,
-        "JSON.stringify({ error: \"Validation failed\", issues: __dh_fail })".to_string(),
-        true,
-        &outer_refs,
-        mws,
-        mw_idx,
-        head_aware,
-        header_pool,
-    );
-    stmts.push(format!("if (__dh_fail.length) {{ {ret_400} }}"));
+    if has_schema_input {
+        let ret_400 = emit_400_guard_return(
+            InlineKind::Json,
+            "JSON.stringify({ error: \"Validation failed\", issues: __dh_fail })".to_string(),
+            true,
+            &outer_refs,
+            mws,
+            mw_idx,
+            head_aware,
+            header_pool,
+        );
+        stmts.push(format!("if (__dh_fail.length) {{ {ret_400} }}"));
+    }
     async_guards.push(stmts.join(" "));
     true
 }

@@ -547,4 +547,61 @@ describe("v1.1.0 Zero-Context AOT: callback official middlewares & post-next cus
     });
     expect(formOk.status).toBe(200);
   });
+
+  test("Hono v5 defineHandler Form 2 inline validator functions (sync, async, c.text/c.json early-return, response transformer) fuse to Zero-Context and match Hono v5", async () => {
+    // 1. Valid request with Standard Schema param + inline query/async json + response transformer
+    const okRes = await assertParity("/api/dh2/inline-fn/42?tag=%20Alpha%20", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://app.example.com",
+        "X-Trace-Tag": "dh2-fn-ok",
+      },
+      body: JSON.stringify({ title: "  Hello World  " }),
+    });
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get("access-control-allow-origin")).toBe("https://app.example.com");
+
+    // 2. Inline query validator early-return c.text(..., 400) short-circuits even if earlier Standard Schema param failed
+    const earlyQuery = await assertParity("/api/dh2/inline-fn/not-a-num", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://app.example.com",
+        "X-Trace-Tag": "dh2-fn-400",
+      },
+      body: JSON.stringify({ title: "ok" }),
+    });
+    expect(earlyQuery.status).toBe(400);
+    expect(earlyQuery.headers.get("access-control-allow-origin")).toBe("https://app.example.com");
+
+    // 3. Async inline json validator early-return c.json(..., 422)
+    const earlyJson = await assertParity("/api/dh2/inline-fn/42?tag=beta", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://app.example.com",
+        "X-Trace-Tag": "dh2-fn-422",
+      },
+      body: JSON.stringify({ title: "   " }),
+    });
+    expect(earlyJson.status).toBe(422);
+
+    // 4. Standard Schema param failure when all inline validators pass -> 400 Validation failed
+    const schemaFail = await assertParity("/api/dh2/inline-fn/bad?tag=beta", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Trace-Tag": "dh2-fn-schema400",
+      },
+      body: JSON.stringify({ title: "ok" }),
+    });
+    expect(schemaFail.status).toBe(400);
+
+    // 5. Pure 1-arg inline validator (no Standard Schema)
+    const pureFn = await assertParity("/api/dh2/inline-fn-only?q=pyris", {
+      headers: { "X-Trace-Tag": "dh2-fn-pure" },
+    });
+    expect(pureFn.status).toBe(200);
+  });
 });

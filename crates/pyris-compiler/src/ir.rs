@@ -68,9 +68,12 @@ impl HttpMethod {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefineHandlerForm2 {
     /// Input targets in Hono v5 fixed order:
-    /// `("param" | "query" | "header" | "cookie" | "form" | "json" | "body", schema_js)`
+    /// `("param" | "query" | "header" | "cookie" | "form" | "json" | "body", schema_or_fn_js)`
     pub inputs: Vec<(String, String)>,
-    /// Optional `response` Standard Schema JS expression.
+    /// Subset of `inputs` targets whose validator expression is an adapted inline function
+    /// `(value) => ...` rather than a Standard Schema.
+    pub fn_targets: Vec<String>,
+    /// Optional `response` Standard Schema or adapted inline transformer JS expression.
     pub response: Option<String>,
     /// Inner middlewares passed before the final handler in `defineHandler(opts)(...mws, final)`.
     pub mws: Vec<String>,

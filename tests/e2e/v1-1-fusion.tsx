@@ -409,4 +409,35 @@ app.post(
   }))
 );
 
+// Hono v5 defineHandler Form 2 with inline custom validator functions (sync, async, c.text/c.json early-return, mixed with Standard Schema, response transformer)
+app.post(
+  "/api/dh2/inline-fn/:id",
+  defineHandler({
+    param: DhParamSchema,
+    query: (v: Record<string, string>, c) => {
+      if (!v.tag) return c.text("missing tag", 400);
+      return { tag: v.tag.trim().toLowerCase() };
+    },
+    json: async (v: Record<string, unknown>, c) => {
+      await Promise.resolve();
+      const title = typeof v.title === "string" ? v.title.trim() : "";
+      if (!title) return c.json({ why: "empty title" }, 422);
+      return { title };
+    },
+    response: (res: Record<string, unknown>) => ({ ...res, transformed: true }),
+  })((c, { param, query, json }) => ({
+    id: param.id,
+    tag: query.tag,
+    title: json.title,
+    trace: c.get("traceTag"),
+  }))
+);
+
+app.get(
+  "/api/dh2/inline-fn-only",
+  defineHandler({
+    query: (v: Record<string, string>) => ({ q: (v.q ?? "none").toUpperCase() }),
+  })((_c, { query }) => ({ upper: query.q }))
+);
+
 export default app;

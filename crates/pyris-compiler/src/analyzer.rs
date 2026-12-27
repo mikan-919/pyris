@@ -585,7 +585,8 @@ impl<'a> Analyzer<'a> {
             return None;
         }
         let opts_expr = inner_call.arguments[0].as_expression()?;
-        let (inputs, response) = extract_define_handler_form2_options(opts_expr, self.source)?;
+        let (inputs, fn_targets, response) =
+            extract_define_handler_form2_options(opts_expr, self.source)?;
 
         let last_idx = outer_call.arguments.len() - 1;
         let final_expr = outer_call.arguments[last_idx].as_expression()?;
@@ -617,6 +618,7 @@ impl<'a> Analyzer<'a> {
 
         Some(DefineHandlerForm2 {
             inputs,
+            fn_targets,
             response,
             mws,
             final_handler_js,
