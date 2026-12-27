@@ -2,6 +2,19 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.6] - 2026-12-28
+
+### Added
+- **Zero-Context AOT fusion for Hono v5 `defineHandler({ param, query, header, cookie, form, json, body, response })` (Form 2 Standard Schema)**:
+  - Statically analyze and fuse `defineHandler(options)(...mws, handler)` and `factory.defineHandler(options)(...mws, handler)` (both inline and `const`-bound) into 100% Zero-Context AOT dispatch chains via the new `crates/pyris-compiler/src/codegen/define_handler.rs` submodule, pruning `hono/handler` imports when eliminated.
+  - Preserves exact Hono v5.0.0 Form 2 semantics: fixed target validation order (`param` → `query` → `header` → `cookie` → `form` → `json` → `body`), multi-target failure accumulation into HTTP 400 `{ error: "Validation failed", issues }` with dot-joined paths, `body` Content-Type dispatch (`form` vs `json`), `(c, input)` parameter destructuring + `c.req.valid(...)` parity, and `response` Standard Schema validation (HTTP 500 `{ error: "Response validation failed" }` on mismatch; explicit `Response` return bypass).
+  - Tree-shaken runtime helpers (`__pyris_dh_val`, `__pyris_dh_resp`) emit 0 B on apps without Form 2 handlers. Inline custom validator functions and apps with `onError` safely fall back to preserve exact Hono v5 behavior.
+  - Added Differential E2E tests in `tests/e2e/v1-1-fusion.{tsx,test.ts}` (`27/27` Zero-Context, `--fail-on-fallback` verified) and compiler integration tests in `crates/pyris-compiler/tests/define_handler_and_relative_imports.rs`.
+
+### Fixed
+- **Dynamic `status_expr` with CORS / `requestId` & early-return preambles (`codegen/dispatch.rs`)**:
+  - Supported dynamic `status_expr` responses alongside dynamic CORS origin / `requestId` headers and emitted `EarlyReturn` / `TryReturn` / `TryCatchReturn` preambles inline, preventing unnecessary fallback on routes returning dynamic-status responses.
+
 ## [1.1.5] - 2026-12-28
 
 ### Changed
