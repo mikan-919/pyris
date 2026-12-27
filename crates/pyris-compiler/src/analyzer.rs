@@ -79,6 +79,7 @@ struct AppState {
     pending_route_imports: Vec<PendingRouteImport>,
     not_found: Option<HandlerExpr>,
     on_error: Option<HandlerExpr>,
+    sub_on_errors: Vec<HandlerExpr>,
 }
 
 impl AppState {
@@ -93,6 +94,7 @@ impl AppState {
             pending_route_imports: Vec::new(),
             not_found: None,
             on_error: None,
+            sub_on_errors: Vec::new(),
         }
     }
 }
@@ -913,7 +915,30 @@ impl<'a> Analyzer<'a> {
                 let combined_prefix = join_paths(prefix, &sub_prefix);
 
                 // Case A: Local sub-app in the same file
-                if let Some(sub_state) = self.apps.get(&sub_name).cloned() {
+                if let Some(mut sub_state) = self.apps.get(&sub_name).cloned() {
+                    let mut sub_errors = sub_state.sub_on_errors;
+                    if let Some(sub_oe) = sub_state.on_error.take() {
+                        let oe_id = sub_oe.id.clone();
+                        sub_errors.push(sub_oe);
+                        for mw in &mut sub_state.middlewares {
+                            let mut wrapped = Vec::with_capacity(mw.handlers.len());
+                            for h in mw.handlers.drain(..) {
+                                let w_code =
+                                    format!("__pyris_wrap_err(({}), {oe_id})", h.js_code);
+                                wrapped.push(self.alloc_handler_js(w_code));
+                            }
+                            mw.handlers = wrapped;
+                        }
+                        for r in &mut sub_state.routes {
+                            let mut wrapped = Vec::with_capacity(r.handlers.len());
+                            for h in r.handlers.drain(..) {
+                                let w_code =
+                                    format!("__pyris_wrap_err(({}), {oe_id})", h.js_code);
+                                wrapped.push(self.alloc_handler_js(w_code));
+                            }
+                            r.handlers = wrapped;
+                        }
+                    }
                     let mut merged_mws = Vec::new();
                     for mw in sub_state.middlewares {
                         let joined = join_paths(&combined_prefix, &mw.path.raw);
@@ -964,6 +989,11 @@ impl<'a> Analyzer<'a> {
                         app.middlewares.extend(merged_mws);
                         app.routes.extend(merged_routes);
                         app.pending_route_imports.extend(merged_pending);
+                        for se in sub_errors {
+                            if !app.sub_on_errors.iter().any(|e| e.id == se.id) {
+                                app.sub_on_errors.push(se);
+                            }
+                        }
                     }
                     return;
                 }
@@ -1240,6 +1270,10 @@ impl<'a> Analyzer<'a> {
                 handler_and_dyn_code.push_str(&oe.js_code);
                 handler_and_dyn_code.push('\n');
             }
+            for se in &state.sub_on_errors {
+                handler_and_dyn_code.push_str(&se.js_code);
+                handler_and_dyn_code.push('\n');
+            }
 
             loop {
                 let mut changed = false;
@@ -1280,6 +1314,7 @@ impl<'a> Analyzer<'a> {
         app.pending_route_imports = state.pending_route_imports;
         app.not_found = state.not_found;
         app.on_error = state.on_error;
+        app.sub_on_errors = state.sub_on_errors;
         app.passthrough_imports = passthrough_imports;
         app.passthrough_stmts = passthrough_stmts;
         app.dynamic_stmts = self.dynamic_stmts;

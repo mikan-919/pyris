@@ -204,6 +204,48 @@ pub fn generate_esm_with_report(app: &AppIR) -> (String, crate::OptimizationRepo
         out.push('\n');
     }
 
+    if !app.sub_on_errors.is_empty() {
+        out.push_str(
+            r#"function __pyris_wrap_err(fn, oe) {
+  return async (c, next) => {
+    const outer = c.errorHandler;
+    c.errorHandler = oe;
+    let inNext = false;
+    try {
+      let res;
+      let isErr = false;
+      try {
+        res = await fn(c, () => {
+          inNext = true;
+          const p = next();
+          if (p && typeof p.then === "function") {
+            return p.then((v) => {
+              inNext = false;
+              return v;
+            });
+          }
+          inNext = false;
+          return p;
+        });
+      } catch (err) {
+        if (inNext) throw err;
+        const e = err instanceof Error ? err : new Error(typeof err === "string" ? err : void 0, { cause: err });
+        c.error = e;
+        res = await oe(e, c);
+        isErr = true;
+      }
+      if (res && (!c.finalized || isErr)) c.res = res;
+      return c.res;
+    } finally {
+      c.errorHandler = outer;
+    }
+  };
+}
+
+"#,
+        );
+    }
+
     // 2.5. Lexically isolated module scopes for imported cross-file sub-apps
     for scope in &app.module_scopes {
         out.push_str(&format!("// Module scope: {}\n", scope.label));
@@ -240,6 +282,9 @@ pub fn generate_esm_with_report(app: &AppIR) -> (String, crate::OptimizationRepo
 
     // 3. Hoisted handler & middleware functions
     let mut emitted_handlers = HashMap::<String, ()>::new();
+    for se in &app.sub_on_errors {
+        emit_handler(&mut out, se, &mut emitted_handlers, &inlined_only);
+    }
     for mw in &app.middlewares {
         for h in &mw.handlers {
             emit_handler(&mut out, h, &mut emitted_handlers, &inlined_only);
@@ -523,7 +568,14 @@ fn is_terminating_handler(js_code: &str) -> bool {
     let Some(oxc_ast::ast::Statement::ExpressionStatement(es)) = parsed.program.body.first() else {
         return false;
     };
-    let expr = es.expression.without_parentheses();
+    let mut expr = es.expression.without_parentheses();
+    if let oxc_ast::ast::Expression::CallExpression(call) = expr
+        && let oxc_ast::ast::Expression::Identifier(callee) = call.callee.without_parentheses()
+        && callee.name.as_str() == "__pyris_wrap_err"
+        && let Some(first_arg) = call.arguments.first().and_then(|a| a.as_expression())
+    {
+        expr = first_arg.without_parentheses();
+    }
     match expr {
         oxc_ast::ast::Expression::ArrowFunctionExpression(f) => {
             f.params.items.len() <= 1 && f.params.rest.is_none()

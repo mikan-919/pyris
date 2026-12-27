@@ -141,6 +141,8 @@ pub struct AppIR {
     pub middlewares: Vec<MiddlewareEntry>,
     pub not_found: Option<HandlerExpr>,
     pub on_error: Option<HandlerExpr>,
+    /// Auxiliary error handlers from nested `subApp.onError(...)` boundaries referenced by `__pyris_wrap_err`.
+    pub sub_on_errors: Vec<HandlerExpr>,
     /// Non-Hono statements (imports, helper functions, constants) preserved in output.
     pub passthrough_imports: Vec<String>,
     pub passthrough_stmts: Vec<String>,
@@ -164,6 +166,7 @@ impl AppIR {
             middlewares: Vec::new(),
             not_found: None,
             on_error: None,
+            sub_on_errors: Vec::new(),
             passthrough_imports: Vec::new(),
             passthrough_stmts: Vec::new(),
             module_scopes: Vec::new(),

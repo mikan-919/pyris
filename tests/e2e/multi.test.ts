@@ -2,9 +2,9 @@ import { describe, expect, test } from "bun:test";
 import honoApp from "./multi/index";
 import app from "./multi/dist/index.js";
 
-async function assertMultiParity(path: string) {
-  const hRes = await honoApp.request(path);
-  const pRes = await app.request(path);
+async function assertMultiParity(path: string, init?: RequestInit) {
+  const hRes = await honoApp.request(path, init);
+  const pRes = await app.request(path, init);
   const hText = await hRes.text();
   const pText = await pRes.text();
   expect(pRes.status).toBe(hRes.status);
@@ -101,5 +101,49 @@ describe("Pyris Phase 2: cross-file route() & extended Hono semantics", () => {
     const hPing = await assertMultiParity("/api/health/ping");
     expect(hPing.status).toBe(200);
     expect(hPing.headers.get("x-api")).toBe("v1");
+  });
+
+  test("sub-router specific onError boundaries across cross-file, 3-level nested, and single-file app.route()", async () => {
+    const okRes = await assertMultiParity("/err-sub/ok");
+    expect(okRes.status).toBe(200);
+
+    const syncBoom = await assertMultiParity("/err-sub/boom");
+    expect(syncBoom.status).toBe(502);
+
+    const asyncBoom = await assertMultiParity("/err-sub/async-boom");
+    expect(asyncBoom.status).toBe(502);
+
+    const preMwBoom = await assertMultiParity("/err-sub/ok", {
+      headers: { "x-sub-pre-throw": "1" },
+    });
+    expect(preMwBoom.status).toBe(502);
+
+    const postMwBoom = await assertMultiParity("/err-sub/ok", {
+      headers: { "x-sub-post-throw": "1" },
+    });
+    expect(postMwBoom.status).toBe(502);
+
+    const escalated = await assertMultiParity("/err-sub/escalate");
+    expect(escalated.status).toBe(500);
+
+    const deepBoom = await assertMultiParity("/err-sub/deep/boom");
+    expect(deepBoom.status).toBe(503);
+
+    const deepToSub = await assertMultiParity("/err-sub/deep/escalate");
+    expect(deepToSub.status).toBe(502);
+
+    const nfPreBoom = await assertMultiParity("/err-sub/missing-404", {
+      headers: { "x-sub-pre-throw": "1" },
+    });
+    expect(nfPreBoom.status).toBe(502);
+
+    const parentFallthrough = await assertMultiParity("/err-sub/parent-fallthrough");
+    expect(parentFallthrough.status).toBe(500);
+
+    const inlineBoom = await assertMultiParity("/inline-err/boom");
+    expect(inlineBoom.status).toBe(502);
+
+    const inlineRethrow = await assertMultiParity("/inline-err/rethrow");
+    expect(inlineRethrow.status).toBe(500);
   });
 });

@@ -192,6 +192,26 @@ impl ProjectResolver {
                             }
                         }
                     }
+                    if let Some(oe) = &mut sub_app.on_error {
+                        let needs_scope = match &local_bindings {
+                            Some(bindings) => references_any_ident(&oe.js_code, bindings),
+                            None => true,
+                        };
+                        if needs_scope && !oe.from_module_scope && seen_ids.insert(oe.id.clone()) {
+                            scope_handlers.push(oe.clone());
+                            oe.from_module_scope = true;
+                        }
+                    }
+                    for se in &mut sub_app.sub_on_errors {
+                        let needs_scope = match &local_bindings {
+                            Some(bindings) => references_any_ident(&se.js_code, bindings),
+                            None => true,
+                        };
+                        if needs_scope && !se.from_module_scope && seen_ids.insert(se.id.clone()) {
+                            scope_handlers.push(se.clone());
+                            se.from_module_scope = true;
+                        }
+                    }
 
                     app.module_scopes.push(ModuleScope {
                         label: actual_path
@@ -201,6 +221,56 @@ impl ProjectResolver {
                         stmts: sub_app.passthrough_stmts,
                         handlers: scope_handlers,
                     });
+                }
+
+                // Preserve sub-router specific `subApp.onError(...)` boundaries (and any nested
+                // sub-router error handlers inside `sub_app`) by wrapping every middleware/route
+                // handler registered on `sub_app` with `__pyris_wrap_err(..., oe_id)`.
+                for se in sub_app.sub_on_errors.drain(..) {
+                    if !app.sub_on_errors.iter().any(|e| e.id == se.id) {
+                        app.sub_on_errors.push(se);
+                    }
+                }
+                if let Some(sub_oe) = sub_app.on_error.take() {
+                    let oe_id = sub_oe.id.clone();
+                    if !app.sub_on_errors.iter().any(|e| e.id == oe_id) {
+                        app.sub_on_errors.push(sub_oe);
+                    }
+                    let mut wrap_counter = 0usize;
+                    for mw in &mut sub_app.middlewares {
+                        let mut wrapped = Vec::with_capacity(mw.handlers.len());
+                        for h in mw.handlers.drain(..) {
+                            let target_expr = if h.from_module_scope {
+                                h.id
+                            } else {
+                                format!("({})", h.js_code)
+                            };
+                            wrapped.push(HandlerExpr {
+                                id: format!("{sub_prefix}__we_{wrap_counter}"),
+                                js_code: format!("__pyris_wrap_err({target_expr}, {oe_id})"),
+                                from_module_scope: false,
+                            });
+                            wrap_counter += 1;
+                        }
+                        mw.handlers = wrapped;
+                    }
+                    for r in &mut sub_app.routes {
+                        let mut wrapped = Vec::with_capacity(r.handlers.len());
+                        for h in r.handlers.drain(..) {
+                            let target_expr = if h.from_module_scope {
+                                h.id
+                            } else {
+                                format!("({})", h.js_code)
+                            };
+                            wrapped.push(HandlerExpr {
+                                id: format!("{sub_prefix}__we_{wrap_counter}"),
+                                js_code: format!("__pyris_wrap_err({target_expr}, {oe_id})"),
+                                from_module_scope: false,
+                            });
+                            wrap_counter += 1;
+                        }
+                        r.handlers = wrapped;
+                    }
                 }
 
                 // Prefix and insert sub-app middlewares & routes at `req.order`

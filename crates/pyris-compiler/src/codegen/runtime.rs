@@ -2197,14 +2197,15 @@ function __pyris_single(fn, c, isHead) {
           const out = resolved instanceof Response ? resolved : (c.finalized ? c.res : __pyris_not_found(c));
           return isHead ? __pyris_to_head(out) : out;
         },
-        (err) => __pyris_on_error(err, c),
-      );
-    }
-    const out = c.finalized ? c.res : __pyris_not_found(c);
-    return isHead ? __pyris_to_head(out) : out;
-  } catch (err) {
-    return __pyris_on_error(err, c);
-  }
+                (err) => { c.error = err instanceof Error ? err : new Error(typeof err === "string" ? err : void 0, { cause: err }); return __pyris_on_error(c.error, c); },
+              );
+            }
+            const out = c.finalized ? c.res : __pyris_not_found(c);
+            return isHead ? __pyris_to_head(out) : out;
+          } catch (err) {
+            c.error = err instanceof Error ? err : new Error(typeof err === "string" ? err : void 0, { cause: err });
+            return __pyris_on_error(c.error, c);
+          }
 }
 "#);
         } else {
@@ -2216,12 +2217,13 @@ function __pyris_single(fn, c) {
     if (r && typeof r.then === "function") {
       return r.then(
         (resolved) => (resolved instanceof Response ? resolved : (c.finalized ? c.res : __pyris_not_found(c))),
-        (err) => __pyris_on_error(err, c),
+        (err) => { c.error = err instanceof Error ? err : new Error(typeof err === "string" ? err : void 0, { cause: err }); return __pyris_on_error(c.error, c); },
       );
     }
     return c.finalized ? c.res : __pyris_not_found(c);
   } catch (err) {
-    return __pyris_on_error(err, c);
+    c.error = err instanceof Error ? err : new Error(typeof err === "string" ? err : void 0, { cause: err });
+    return __pyris_on_error(c.error, c);
   }
 }
 "#);
@@ -2239,8 +2241,8 @@ function __pyris_single(fn, c) {
 function __pyris_compose2(h0, h1, c{head_param}) {{
   let called = false;
   const onErr = (err) => {{
-    c.error = err;
-    const er = __pyris_on_error(err, c);
+    c.error = err instanceof Error ? err : new Error(typeof err === "string" ? err : void 0, {{ cause: err }});
+    const er = __pyris_on_error(c.error, c);
     if (er && typeof er.then === "function") return er.then((r) => {{ if (r instanceof Response) c.res = r; }});
     if (er instanceof Response) c.res = er;
   }};
@@ -2266,14 +2268,14 @@ function __pyris_compose2(h0, h1, c{head_param}) {{
     if (r0 && typeof r0.then === "function") {{
       return r0.then(
         (r) => {{ if (r instanceof Response) c.res = r; return {finish_expr}; }},
-        (err) => {{ c.error = err; return __pyris_on_error(err, c); }},
+        (err) => {{ c.error = err instanceof Error ? err : new Error(typeof err === "string" ? err : void 0, {{ cause: err }}); return __pyris_on_error(c.error, c); }},
       );
     }}
     if (r0 instanceof Response) c.res = r0;
     return {finish_expr};
   }} catch (err) {{
-    c.error = err;
-    return __pyris_on_error(err, c);
+    c.error = err instanceof Error ? err : new Error(typeof err === "string" ? err : void 0, {{ cause: err }});
+    return __pyris_on_error(c.error, c);
   }}
 }}
 "#));
@@ -2290,8 +2292,8 @@ function __pyris_compose2(h0, h1, c{head_param}) {{
 function __pyris_compose_head(handlers, c{head_param}) {{
   let index = -1;
   const onErr = (err) => {{
-    c.error = err;
-    const er = __pyris_on_error(err, c);
+    c.error = err instanceof Error ? err : new Error(typeof err === "string" ? err : void 0, {{ cause: err }});
+    const er = __pyris_on_error(c.error, c);
     if (er && typeof er.then === "function") return er.then((r) => {{ if (r instanceof Response) c.res = r; }});
     if (er instanceof Response) c.res = er;
   }};
@@ -2324,13 +2326,13 @@ function __pyris_compose_head(handlers, c{head_param}) {{
     if (p && typeof p.then === "function") {{
       return p.then(
         () => {finish_expr},
-        (err) => {{ c.error = err; return __pyris_on_error(err, c); }},
+        (err) => {{ c.error = err instanceof Error ? err : new Error(typeof err === "string" ? err : void 0, {{ cause: err }}); return __pyris_on_error(c.error, c); }},
       );
     }}
     return {finish_expr};
   }} catch (err) {{
-    c.error = err;
-    return __pyris_on_error(err, c);
+    c.error = err instanceof Error ? err : new Error(typeof err === "string" ? err : void 0, {{ cause: err }});
+    return __pyris_on_error(c.error, c);
   }}
 }}
 "#));

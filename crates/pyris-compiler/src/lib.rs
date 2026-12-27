@@ -6606,4 +6606,59 @@ export default app;
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn factory_cycle2_subrouter_onerror_boundaries_and_tree_shaking() {
+        // 1. Sub-router without `sub.onError` emits ZERO `__pyris_wrap_err` helper overhead
+        let clean_src = r#"
+import { Hono } from "hono";
+const sub = new Hono().get("/ok", (c) => c.json({ ok: true }));
+const app = new Hono().route("/sub", sub);
+export default app;
+"#;
+        let clean_out = compile_source(clean_src, "clean_sub.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            clean_out.report.context_eliminated && !clean_out.code.contains("__pyris_wrap_err"),
+            "expected zero __pyris_wrap_err overhead when subApp has no onError:\n{}",
+            clean_out.code
+        );
+
+        // 2. Multi-file nested sub-routers with custom `onError` + local ModuleScope bindings
+        let tmp = std::env::temp_dir().join(format!("pyris_suberr_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("sub.ts"),
+            r#"
+import { Hono } from "hono";
+const PREFIX = "sub-scoped";
+const sub = new Hono();
+sub.onError((err, c) => c.json({ layer: PREFIX, msg: err.message }, 502));
+sub.get("/boom", () => { throw new Error("kaboom"); });
+export default sub;
+"#,
+        )
+        .unwrap();
+        let entry = tmp.join("index.ts");
+        std::fs::write(
+            &entry,
+            r#"
+import { Hono } from "hono";
+import sub from "./sub";
+const app = new Hono();
+app.onError((err, c) => c.json({ layer: "root", msg: err.message }, 500));
+app.route("/sub", sub);
+export default app;
+"#,
+        )
+        .unwrap();
+        let compiled = compile_file(&entry, &CompileOptions::default()).unwrap();
+        assert!(
+            compiled.code.contains("function __pyris_wrap_err(")
+                && compiled.code.contains("__pyris_wrap_err("),
+            "expected __pyris_wrap_err wrapper for sub-app with custom onError:\n{}",
+            compiled.code
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

@@ -1544,11 +1544,16 @@ pub(super) fn analyze_runtime_features(
         all_non_inlined_code.push_str(&oe.js_code);
         all_non_inlined_code.push('\n');
     }
+    for se in &app.sub_on_errors {
+        all_non_inlined_code.push_str(&se.js_code);
+        all_non_inlined_code.push('\n');
+    }
 
     let needs_context = has_non_inlined_route
         || (!app.middlewares.is_empty() && !fuse_404_mw)
         || (app.not_found.is_some() && inlined_nf.is_none())
-        || (app.on_error.is_some() && inlined_oe.is_none());
+        || (app.on_error.is_some() && inlined_oe.is_none())
+        || !app.sub_on_errors.is_empty();
 
     if !needs_context && app.dynamic_stmts.is_empty() {
         return RuntimeFeatures {
@@ -2303,6 +2308,9 @@ pub(super) fn analyze_inlined_handlers_and_report(
             used_directly.insert(oe.id.clone());
         }
     }
+    for se in &app.sub_on_errors {
+        used_directly.insert(se.id.clone());
+    }
 
     if let Some(nf) = &app.not_found {
         if !has_non_inlined_route
@@ -2505,6 +2513,10 @@ pub(super) fn compute_jsx_prune_plan(
             active_code.push_str(&oe.js_code);
             active_code.push('\n');
         }
+    }
+    for se in &app.sub_on_errors {
+        active_code.push_str(&se.js_code);
+        active_code.push('\n');
     }
     for s in &app.dynamic_stmts {
         active_code.push_str(s);
