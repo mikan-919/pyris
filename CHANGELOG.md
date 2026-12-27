@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.8] - 2026-12-28
+
+### Added
+- **AOT typed RPC client inference for Hono v5 `defineHandler` (Form 1 & Form 2 Standard Schema) in `pyris client` (`crates/pyris-compiler/src/client_gen.rs`)**:
+  - Infer strongly typed `param`, `query`, `header`, `form`, `json`, and `body` (optional `json` / `form` union) request inputs directly from `defineHandler({ ... })` Standard Schema definitions without external runtime dependencies.
+  - Infer concrete JSON response types from explicit `response` Standard Schemas or by propagating `(c, input)` / `{ query, json, body }` destructuring and object spreads through the adapted Form 2 final handler body.
+  - Added E2E `tsc --noEmit` (with `@ts-expect-error` negative checks) and live `fetch` verification against `--fail-on-fallback` Zero-Context compiled routes in `tests/e2e/rpc-client.test.ts`.
+
 ## [1.1.7] - 2026-12-28
 
 ### Changed
