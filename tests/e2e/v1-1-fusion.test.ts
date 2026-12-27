@@ -285,4 +285,22 @@ describe("v1.1.0 Zero-Context AOT: callback official middlewares & post-next cus
     });
     expect(badTrans.status).toBe(400);
   });
+
+  test("createFactory({ defaultAppOptions, initApp }) fuses to Zero-Context and matches Hono v5 across multiple createApp() instances", async () => {
+    const info = await assertParity("/api/factory/info", {
+      headers: { "X-Region": "us-west-2", "X-Trace-Tag": "fac-1" },
+    });
+    expect(info.status).toBe(200);
+    expect(info.headers.get("x-factory-region")).toBe("us-west-2");
+
+    const infoDefault = await assertParity("/api/factory/info");
+    expect(infoDefault.status).toBe(200);
+    expect(infoDefault.headers.get("x-factory-region")).toBe("ap-northeast-1");
+
+    const strictExact = await assertParity("/api/factory-strict/exact", {
+      headers: { "X-Region": "eu-central-1" },
+    });
+    expect(strictExact.status).toBe(200);
+    expect(strictExact.headers.get("x-factory-region")).toBe("eu-central-1");
+  });
 });

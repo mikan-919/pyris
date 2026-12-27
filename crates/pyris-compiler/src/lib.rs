@@ -4779,22 +4779,49 @@ export default app;
             out_inline.code
         );
 
-        // 3. createFactory({ initApp }) must NOT be compiled as a plain new Hono() (bail out safely)
+        // 3. createFactory({ initApp }) statically replays initApp on every createApp() instance
         let src_init = r#"
 import { createFactory } from "hono/factory";
 
 const f = createFactory({
   initApp(app) {
-    app.use("*", async (c, next) => { await next(); });
+    app.use("*", async (c, next) => {
+      c.set("initFlag", "ok");
+      await next();
+      c.header("X-Init-App", "1");
+    });
+  },
+});
+const app = f.createApp();
+app.get("/check", (c) => c.json({ flag: c.get("initFlag") }));
+export default app;
+"#;
+        let out_init = compile_source(src_init, "r91_init.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out_init.code.contains("\"hono/factory\"")
+                && !out_init.code.contains("__PyrisContext")
+                && out_init.code.contains("x-init-app"),
+            "expected createFactory({{ initApp }}) to fuse to 100% Zero-Context:\n{}",
+            out_init.code
+        );
+
+        // 4. Unsupported dynamic control flow inside createFactory({ initApp }) still bails out cleanly
+        let src_bad_init = r#"
+import { createFactory } from "hono/factory";
+
+const f = createFactory({
+  initApp(app) {
+    for (let i = 0; i < 2; i++) {
+      app.get("/" + i, (c) => c.text("x"));
+    }
   },
 });
 const app = f.createApp();
 export default app;
 "#;
-        let err_init = compile_source(src_init, "r91_init.ts", &CompileOptions::default());
         assert!(
-            err_init.is_err(),
-            "expected createFactory({{ initApp }}) to bail out cleanly instead of silently dropping initApp"
+            compile_source(src_bad_init, "r91_bad_init.ts", &CompileOptions::default()).is_err(),
+            "expected dynamic control-flow initApp to bail out cleanly"
         );
     }
 
@@ -6660,5 +6687,49 @@ export default app;
             compiled.code
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn factory_cycle2_create_factory_init_app_multi_instance_and_forms() {
+        let src = r#"
+import { createFactory, Factory } from "hono/factory";
+
+const arrowExprFactory = createFactory({
+  defaultAppOptions: { strict: false },
+  initApp: (a) => a.use("*", async (c, next) => {
+    c.set("region", "ap-northeast-1");
+    await next();
+    c.header("X-Region", "ap-northeast-1");
+  }),
+});
+
+const fnExprFactory = new Factory({
+  initApp: function (instance) {
+    instance.use("*", async (c, next) => {
+      await next();
+      c.header("X-Fn-Factory", "1");
+    });
+  },
+});
+
+const sub = fnExprFactory.createApp({ strict: true });
+sub.get("/leaf", (c) => c.json({ leaf: true, r: c.get("region") }));
+
+const app = arrowExprFactory.createApp();
+app.route("/sub", sub);
+app.get("/root", (c) => c.json({ root: true, r: c.get("region") }));
+
+export default app;
+"#;
+        let out = compile_source(src, "factory_init.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out.report.context_eliminated
+                && !out.code.contains("\"hono/factory\"")
+                && !out.code.contains("class __PyrisContext")
+                && out.code.contains("x-region")
+                && out.code.contains("x-fn-factory"),
+            "expected 100% Zero-Context fusion across expression-arrow and function-expression initApp:\n{}",
+            out.code
+        );
     }
 }

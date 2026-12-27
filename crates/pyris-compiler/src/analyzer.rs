@@ -5,9 +5,10 @@ use std::path::Path;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, BindingPattern, CallExpression, Declaration, ExportDefaultDeclarationKind,
-    Expression, ImportDeclarationSpecifier, ObjectPropertyKind, PropertyKey, Statement,
-    UnaryOperator, VariableDeclarationKind,
+    Argument, ArrowFunctionBody, BindingPattern, CallExpression, Declaration,
+    ExportDefaultDeclarationKind, Expression, Function, ImportDeclarationSpecifier,
+    ObjectMethodKind, ObjectPropertyKind, PropertyKey, Statement, UnaryOperator,
+    VariableDeclarationKind,
 };
 use oxc_codegen::Codegen;
 use oxc_parser::Parser;
@@ -99,6 +100,18 @@ impl AppState {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FactoryInitFn<'a> {
+    Expr(&'a Expression<'a>),
+    Func(&'a Function<'a>),
+}
+
+#[derive(Clone, Copy)]
+struct FactoryInit<'a> {
+    default_strict: Option<bool>,
+    init_fn: Option<FactoryInitFn<'a>>,
+}
+
 #[derive(Debug, Clone)]
 struct ImportRecord {
     raw_stmt: String,
@@ -111,9 +124,8 @@ struct Analyzer<'a> {
     factory_ctors: Vec<String>,
     factory_class_ctors: Vec<String>,
     mw_identity_fns: Vec<String>,
-    /// Tracked `const f = createFactory(...)` / `new Factory(...)` without `initApp`.
-    /// Maps local variable name -> default `strict` option (`None` = Hono default `true`).
-    factories: HashMap<String, Option<bool>>,
+    /// Tracked `const f = createFactory(...)` / `new Factory(...)` (with optional `defaultAppOptions` & `initApp`).
+    factories: HashMap<String, FactoryInit<'a>>,
     /// Tracked `const mw = createMiddleware(fn)` / `defineMiddleware(fn)` / `f.createMiddleware(fn)`.
     mw_bindings: HashMap<String, String>,
     /// Tracked `const handlers = f.createHandlers(h1, h2, ...)`.
@@ -189,14 +201,14 @@ impl<'a> Analyzer<'a> {
         self.alloc_handler_js(js_code)
     }
 
-    fn try_match_factory_init(&self, expr: &Expression<'a>) -> Option<Option<bool>> {
+    fn try_match_factory_init(&self, expr: &'a Expression<'a>) -> Option<FactoryInit<'a>> {
         match strip_parens(expr) {
             Expression::CallExpression(call) => {
                 let Expression::Identifier(callee_id) = strip_parens(&call.callee) else {
                     return None;
                 };
                 if self.factory_ctors.iter().any(|c| c == callee_id.name.as_str()) {
-                    extract_factory_default_strict(&call.arguments)
+                    extract_factory_init(&call.arguments)
                 } else {
                     None
                 }
@@ -210,7 +222,7 @@ impl<'a> Analyzer<'a> {
                     .iter()
                     .any(|c| c == callee_id.name.as_str())
                 {
-                    extract_factory_default_strict(&new_expr.arguments)
+                    extract_factory_init(&new_expr.arguments)
                 } else {
                     None
                 }
@@ -219,29 +231,167 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn is_tracked_factory_expr(&self, expr: &Expression<'a>) -> bool {
+    fn is_tracked_factory_expr(&self, expr: &'a Expression<'a>) -> bool {
         match strip_parens(expr) {
             Expression::Identifier(id) => self.factories.contains_key(id.name.as_str()),
             other => self.try_match_factory_init(other).is_some(),
         }
     }
 
-    fn try_match_factory_create_app(&self, call: &CallExpression<'a>) -> Option<bool> {
+    fn try_match_factory_create_app(
+        &self,
+        call: &'a CallExpression<'a>,
+    ) -> Option<(bool, Option<FactoryInitFn<'a>>)> {
         let Expression::StaticMemberExpression(member) = strip_parens(&call.callee) else {
             return None;
         };
         if member.property.name.as_str() != "createApp" {
             return None;
         }
-        let default_strict = match strip_parens(&member.object) {
+        let f_init = match strip_parens(&member.object) {
             Expression::Identifier(id) => *self.factories.get(id.name.as_str())?,
             other => self.try_match_factory_init(other)?,
         };
-        Some(
-            extract_strict_option(&call.arguments)
-                .or(default_strict)
-                .unwrap_or(true),
-        )
+        let strict = extract_strict_option(&call.arguments)
+            .or(f_init.default_strict)
+            .unwrap_or(true);
+        Some((strict, f_init.init_fn))
+    }
+
+    fn apply_factory_init_fn(&mut self, var_name: &str, init_fn: FactoryInitFn<'a>) -> bool {
+        match init_fn {
+            FactoryInitFn::Func(func) => self.apply_factory_init_function(var_name, func),
+            FactoryInitFn::Expr(expr) => match strip_parens(expr) {
+                Expression::ArrowFunctionExpression(arrow) => {
+                    if arrow.r#async
+                        || arrow.params.items.len() != 1
+                        || arrow.params.rest.is_some()
+                    {
+                        return false;
+                    }
+                    let BindingPattern::BindingIdentifier(param_id) =
+                        &arrow.params.items[0].pattern
+                    else {
+                        return false;
+                    };
+                    let param_name = param_id.name.as_str();
+                    match &arrow.body {
+                        ArrowFunctionBody::FunctionBody(fb) => {
+                            self.replay_init_app_body(var_name, param_name, &fb.statements)
+                        }
+                        other => {
+                            let Some(e) = other.as_expression() else {
+                                return false;
+                            };
+                            self.replay_init_app_expr(var_name, param_name, e)
+                        }
+                    }
+                }
+                Expression::FunctionExpression(func) => {
+                    self.apply_factory_init_function(var_name, func)
+                }
+                _ => false,
+            },
+        }
+    }
+
+    fn apply_factory_init_function(&mut self, var_name: &str, func: &'a Function<'a>) -> bool {
+        if func.r#async
+            || func.generator
+            || func.params.items.len() != 1
+            || func.params.rest.is_some()
+        {
+            return false;
+        }
+        let BindingPattern::BindingIdentifier(param_id) = &func.params.items[0].pattern else {
+            return false;
+        };
+        let Some(body) = &func.body else {
+            return true;
+        };
+        self.replay_init_app_body(var_name, param_id.name.as_str(), &body.statements)
+    }
+
+    fn replay_init_app_expr(
+        &mut self,
+        var_name: &str,
+        param_name: &str,
+        expr: &'a Expression<'a>,
+    ) -> bool {
+        let mut alias_guard = None;
+        if param_name != var_name {
+            let prev = self.apps.remove(param_name);
+            let strict = self.apps.get(var_name).map(|a| a.strict).unwrap_or(true);
+            let mut alias = AppState::new(param_name.to_string(), strict);
+            alias.parent = Some(var_name.to_string());
+            self.apps.insert(param_name.to_string(), alias);
+            alias_guard = Some(prev);
+        }
+        let stripped = strip_parens(expr);
+        let ok = is_undefined_expr(stripped)
+            || matches!(stripped, Expression::Identifier(id) if id.name.as_str() == param_name)
+            || self.try_handle_call_chain(stripped);
+        if let Some(prev) = alias_guard {
+            self.apps.remove(param_name);
+            if let Some(old_state) = prev {
+                self.apps.insert(param_name.to_string(), old_state);
+            }
+        }
+        ok
+    }
+
+    fn replay_init_app_body(
+        &mut self,
+        var_name: &str,
+        param_name: &str,
+        stmts: &'a [Statement<'a>],
+    ) -> bool {
+        let mut alias_guard = None;
+        if param_name != var_name {
+            let prev = self.apps.remove(param_name);
+            let strict = self.apps.get(var_name).map(|a| a.strict).unwrap_or(true);
+            let mut alias = AppState::new(param_name.to_string(), strict);
+            alias.parent = Some(var_name.to_string());
+            self.apps.insert(param_name.to_string(), alias);
+            alias_guard = Some(prev);
+        }
+
+        let mut ok = true;
+        for stmt in stmts {
+            match stmt {
+                Statement::EmptyStatement(_) => {}
+                Statement::ExpressionStatement(es) => {
+                    if !self.try_handle_call_chain(&es.expression) {
+                        ok = false;
+                        break;
+                    }
+                }
+                Statement::ReturnStatement(ret) => {
+                    if let Some(arg) = &ret.argument {
+                        let stripped = strip_parens(arg);
+                        let is_noop_return = is_undefined_expr(stripped)
+                            || matches!(stripped, Expression::Identifier(id) if id.name.as_str() == param_name)
+                            || self.try_handle_call_chain(stripped);
+                        if !is_noop_return {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+
+        if let Some(prev) = alias_guard {
+            self.apps.remove(param_name);
+            if let Some(old_state) = prev {
+                self.apps.insert(param_name.to_string(), old_state);
+            }
+        }
+        ok
     }
 
     fn unwrap_mw_identity_expr(&self, expr: &'a Expression<'a>) -> &'a Expression<'a> {
@@ -550,17 +700,18 @@ impl<'a> Analyzer<'a> {
 
         let var_name = ident.name.to_string();
 
-        // Case 0: `const factory = createFactory()` / `const factory = new Factory()` (without `initApp`)
-        if !is_exported && var_decl.kind == VariableDeclarationKind::Const {
-            if let Some(default_strict) = self.try_match_factory_init(init) {
-                self.factories.insert(var_name.clone(), default_strict);
-                let sp = var_decl.span();
-                let idx = self.passthrough_stmts.len();
-                self.passthrough_stmts
-                    .push(self.slice(sp.start, sp.end).to_string());
-                self.prunable_var_stmts.push((var_name, idx));
-                return true;
-            }
+        // Case 0: `const factory = createFactory(...)` / `const factory = new Factory(...)`
+        if !is_exported
+            && var_decl.kind == VariableDeclarationKind::Const
+            && let Some(factory_init) = self.try_match_factory_init(init)
+        {
+            self.factories.insert(var_name.clone(), factory_init);
+            let sp = var_decl.span();
+            let idx = self.passthrough_stmts.len();
+            self.passthrough_stmts
+                .push(self.slice(sp.start, sp.end).to_string());
+            self.prunable_var_stmts.push((var_name, idx));
+            return true;
         }
 
         // Case 1: `const app = new Hono({ strict: false })`
@@ -586,37 +737,56 @@ impl<'a> Analyzer<'a> {
         // `const app = factory.createApp().get(...)`,
         // or `const app = new Hono().get(...).post(...)` (Hono RPC chaining idiom)
         if let Expression::CallExpression(call) = init {
-            if let Some((strict, steps)) = self.unwind_call_chain_from_factory_create_app(call) {
+            if let Some((strict, init_fn, steps)) =
+                self.unwind_call_chain_from_factory_create_app(call)
+            {
+                let saved_order = self.order_counter;
+                let saved_handler = self.handler_counter;
+                let saved_diags = self.diagnostics.len();
+                let saved_dyn = self.dynamic_stmts.len();
+                let saved_consumed = self.consumed_import_indices.clone();
                 self.apps
                     .insert(var_name.clone(), AppState::new(var_name.clone(), strict));
-                self.app_order.push(var_name.clone());
-                let mut prefix = String::new();
-                for step in steps {
-                    if step.method == "basePath" {
-                        if let Some(p) = extract_string_arg(step.call.arguments.first()) {
-                            prefix = join_paths(&prefix, &p);
+                let init_ok = init_fn
+                    .map(|fn_expr| self.apply_factory_init_fn(&var_name, fn_expr))
+                    .unwrap_or(true);
+                if init_ok {
+                    self.app_order.push(var_name.clone());
+                    let mut prefix = String::new();
+                    for step in steps {
+                        if step.method == "basePath" {
+                            if let Some(p) = extract_string_arg(step.call.arguments.first()) {
+                                prefix = join_paths(&prefix, &p);
+                            } else {
+                                self.diagnostics.push(Diagnostic::warning(
+                                    "W001",
+                                    "Dynamic argument in `basePath()` cannot be statically resolved",
+                                    Some((step.call.span.start, step.call.span.end)),
+                                ));
+                            }
                         } else {
-                            self.diagnostics.push(Diagnostic::warning(
-                                "W001",
-                                "Dynamic argument in `basePath()` cannot be statically resolved",
-                                Some((step.call.span.start, step.call.span.end)),
-                            ));
+                            self.apply_app_method(&var_name, &prefix, step.method, step.call);
                         }
-                    } else {
-                        self.apply_app_method(&var_name, &prefix, step.method, step.call);
                     }
-                }
-                if !prefix.is_empty() {
-                    if let Some(app_state) = self.apps.get_mut(&var_name) {
+                    if !prefix.is_empty()
+                        && let Some(app_state) = self.apps.get_mut(&var_name)
+                    {
                         app_state.base_path = prefix;
                     }
+                    if is_exported {
+                        self.exported_apps
+                            .insert(var_name.clone(), var_name.clone());
+                        self.exported_app = Some((var_name.clone(), ExportKind::Named(var_name)));
+                    }
+                    return true;
+                } else {
+                    self.apps.remove(&var_name);
+                    self.order_counter = saved_order;
+                    self.handler_counter = saved_handler;
+                    self.diagnostics.truncate(saved_diags);
+                    self.dynamic_stmts.truncate(saved_dyn);
+                    self.consumed_import_indices = saved_consumed;
                 }
-                if is_exported {
-                    self.exported_apps
-                        .insert(var_name.clone(), var_name.clone());
-                    self.exported_app = Some((var_name.clone(), ExportKind::Named(var_name)));
-                }
-                return true;
             }
 
             if let Some((new_expr, steps)) = unwind_call_chain_from_new(call) {
@@ -1161,9 +1331,9 @@ impl<'a> Analyzer<'a> {
     fn unwind_call_chain_from_factory_create_app(
         &self,
         call: &'a CallExpression<'a>,
-    ) -> Option<(bool, Vec<ChainStep<'a>>)> {
-        if let Some(strict) = self.try_match_factory_create_app(call) {
-            return Some((strict, Vec::new()));
+    ) -> Option<(bool, Option<FactoryInitFn<'a>>, Vec<ChainStep<'a>>)> {
+        if let Some((strict, init_fn)) = self.try_match_factory_create_app(call) {
+            return Some((strict, init_fn, Vec::new()));
         }
         let mut steps = Vec::new();
         let mut current = call;
@@ -1177,9 +1347,9 @@ impl<'a> Analyzer<'a> {
             });
             match &member.object {
                 Expression::CallExpression(inner_call) => {
-                    if let Some(strict) = self.try_match_factory_create_app(inner_call) {
+                    if let Some((strict, init_fn)) = self.try_match_factory_create_app(inner_call) {
                         steps.reverse();
-                        return Some((strict, steps));
+                        return Some((strict, init_fn, steps));
                     }
                     current = inner_call;
                 }
@@ -1455,61 +1625,99 @@ fn is_undefined_expr(expr: &Expression<'_>) -> bool {
     }
 }
 
-fn extract_factory_default_strict(args: &[Argument<'_>]) -> Option<Option<bool>> {
+fn extract_factory_init<'a>(args: &'a [Argument<'a>]) -> Option<FactoryInit<'a>> {
     if args.is_empty() {
-        return Some(None);
+        return Some(FactoryInit {
+            default_strict: None,
+            init_fn: None,
+        });
     }
     if args.len() > 1 {
         return None;
     }
     let expr = args[0].as_expression()?;
     if is_undefined_expr(expr) {
-        return Some(None);
+        return Some(FactoryInit {
+            default_strict: None,
+            init_fn: None,
+        });
     }
     let Expression::ObjectExpression(obj) = strip_parens(expr) else {
         return None;
     };
     let mut default_strict = None;
+    let mut init_fn = None;
     for prop in &obj.properties {
-        let ObjectPropertyKind::ObjectProperty(p) = prop else {
-            return None;
-        };
-        let key = match &p.key {
-            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
-            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-                s.value.as_str()?
-            }
-            _ => return None,
-        };
-        if key != "defaultAppOptions" {
-            // `initApp` or any unknown factory option -> bail out safely.
-            return None;
-        }
-        let Expression::ObjectExpression(inner) = strip_parens(&p.value) else {
-            return None;
-        };
-        for inner_prop in &inner.properties {
-            let ObjectPropertyKind::ObjectProperty(ip) = inner_prop else {
-                return None;
-            };
-            let ikey = match &ip.key {
-                PropertyKey::StaticIdentifier(id) => id.name.as_str(),
-                PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-                    s.value.as_str()?
+        match prop {
+            ObjectPropertyKind::ObjectProperty(p) => {
+                let key = match &p.key {
+                    PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                    PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                        s.value.as_str()?
+                    }
+                    _ => return None,
+                };
+                match key {
+                    "defaultAppOptions" => {
+                        if is_undefined_expr(&p.value) {
+                            continue;
+                        }
+                        let Expression::ObjectExpression(inner) = strip_parens(&p.value) else {
+                            return None;
+                        };
+                        for inner_prop in &inner.properties {
+                            let ObjectPropertyKind::ObjectProperty(ip) = inner_prop else {
+                                return None;
+                            };
+                            let ikey = match &ip.key {
+                                PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                                PropertyKey::StaticStringLiteral(s)
+                                | PropertyKey::StringLiteral(s) => s.value.as_str()?,
+                                _ => return None,
+                            };
+                            if ikey != "strict" {
+                                return None;
+                            }
+                            if let Expression::BooleanLiteral(b) = strip_parens(&ip.value) {
+                                default_strict = Some(b.value);
+                            } else {
+                                return None;
+                            }
+                        }
+                    }
+                    "initApp" => {
+                        if is_undefined_expr(&p.value) {
+                            init_fn = None;
+                        } else {
+                            init_fn = Some(FactoryInitFn::Expr(&p.value));
+                        }
+                    }
+                    _ => return None,
                 }
-                _ => return None,
-            };
-            if ikey != "strict" {
-                return None;
             }
-            if let Expression::BooleanLiteral(b) = strip_parens(&ip.value) {
-                default_strict = Some(b.value);
-            } else {
-                return None;
+            ObjectPropertyKind::MethodProperty(m) => {
+                if m.kind != ObjectMethodKind::Method {
+                    return None;
+                }
+                let key = match &m.key {
+                    PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                    PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                        s.value.as_str()?
+                    }
+                    _ => return None,
+                };
+                if key != "initApp" {
+                    return None;
+                }
+                init_fn = Some(FactoryInitFn::Func(&m.value));
             }
+            ObjectPropertyKind::SpreadProperty(_) => return None,
         }
     }
-    Some(default_strict)
+    Some(FactoryInit {
+        default_strict,
+        init_fn,
+    })
 }
 
 fn extract_strict_option(args: &[Argument<'_>]) -> Option<bool> {

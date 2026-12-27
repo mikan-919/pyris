@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { createFactory } from "hono/factory";
 import { cors } from "hono/cors";
 import { csrf } from "hono/csrf";
 import { bearerAuth } from "hono/bearer-auth";
@@ -181,5 +182,40 @@ app.get("/api/zval-hdr/plain", zValidator("header", MixedHeaderSchema), (c) => {
 app.get("/api/zval-hdr/transform", zValidator("header", TransformedHeaderSchema), (c) => {
   return c.json(c.req.valid("header"));
 });
+
+// Zero-Context createFactory({ defaultAppOptions, initApp }) parity (multiple createApp() instances + call-site strict override)
+const tenantFactory = createFactory<{
+  Bindings: { DEFAULT_ORIGIN?: string; CSRF_TRUSTED?: string };
+  Variables: { traceTag: string; factoryRegion: string };
+}>({
+  defaultAppOptions: { strict: false },
+  initApp: (instance) => {
+    instance.use("*", async (c, next) => {
+      const region = c.req.header("x-region") ?? "ap-northeast-1";
+      c.set("factoryRegion", region);
+      await next();
+      c.header("X-Factory-Region", region);
+    });
+  },
+});
+
+const tenantSub = tenantFactory.createApp();
+tenantSub.get("/info", (c) =>
+  c.json({
+    region: c.get("factoryRegion"),
+    trace: c.get("traceTag"),
+  })
+);
+
+const tenantStrictSub = tenantFactory.createApp({ strict: true });
+tenantStrictSub.get("/exact", (c) =>
+  c.json({
+    strictSub: true,
+    region: c.get("factoryRegion"),
+  })
+);
+
+app.route("/api/factory", tenantSub);
+app.route("/api/factory-strict", tenantStrictSub);
 
 export default app;
