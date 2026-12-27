@@ -7,6 +7,7 @@ use std::process::{self, Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use pyris_compiler::sourcemap::json_escape;
 use pyris_compiler::{CompileOptions, OptimizationReport, compile_file, generate_client_file};
 
 fn print_help() {
@@ -162,26 +163,6 @@ fn run_build(args: &[String]) {
             prev = snapshot_mtimes_with_deps(&watch_root, &tracked_deps);
         }
     }
-}
-
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 fn format_report_json(report: &OptimizationReport) -> String {

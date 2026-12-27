@@ -24,7 +24,8 @@ fn encode_vlq(value: i64, out: &mut String) {
     }
 }
 
-fn json_escape(s: &str) -> String {
+/// Escape a string as a JSON double-quoted string literal.
+pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {

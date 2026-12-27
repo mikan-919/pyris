@@ -310,8 +310,11 @@ fn is_string_or_nullish_ast(
     }
 }
 
-/// Checks whether a standalone JS expression string is guaranteed to evaluate to a JS `string`.
-pub(super) fn is_guaranteed_string_expr(js_expr: &str, known_string_vars: &HashSet<String>) -> bool {
+fn eval_parsed_expr_with_known(
+    js_expr: &str,
+    known_string_vars: &HashSet<String>,
+    pred: fn(&oxc_ast::ast::Expression<'_>, &HashSet<&str>, &HashSet<&str>) -> bool,
+) -> bool {
     use oxc_ast::ast::{Expression, Statement};
     let wrapped = format!("({js_expr});");
     let allocator = Allocator::default();
@@ -328,28 +331,17 @@ pub(super) fn is_guaranteed_string_expr(js_expr: &str, known_string_vars: &HashS
     }
     let empty: HashSet<&str> = HashSet::new();
     let known_refs: HashSet<&str> = known_string_vars.iter().map(|s| s.as_str()).collect();
-    is_guaranteed_string_ast(expr, &empty, &known_refs)
+    pred(expr, &empty, &known_refs)
+}
+
+/// Checks whether a standalone JS expression string is guaranteed to evaluate to a JS `string`.
+pub(super) fn is_guaranteed_string_expr(js_expr: &str, known_string_vars: &HashSet<String>) -> bool {
+    eval_parsed_expr_with_known(js_expr, known_string_vars, is_guaranteed_string_ast)
 }
 
 /// Checks whether a standalone JS expression string evaluates to `string | null | undefined`.
 pub(super) fn is_string_or_nullish_expr(js_expr: &str, known_string_vars: &HashSet<String>) -> bool {
-    use oxc_ast::ast::{Expression, Statement};
-    let wrapped = format!("({js_expr});");
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
-    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
-        return false;
-    }
-    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
-        return false;
-    };
-    let mut expr = &stmt.expression;
-    while let Expression::ParenthesizedExpression(p) = expr {
-        expr = &p.expression;
-    }
-    let empty: HashSet<&str> = HashSet::new();
-    let known_refs: HashSet<&str> = known_string_vars.iter().map(|s| s.as_str()).collect();
-    is_string_or_nullish_ast(expr, &empty, &known_refs)
+    eval_parsed_expr_with_known(js_expr, known_string_vars, is_string_or_nullish_ast)
 }
 
 /// If a guard condition has the form `ident !== "literal"` (or `"literal" !== ident`),

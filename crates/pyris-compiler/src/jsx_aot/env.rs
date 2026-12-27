@@ -53,17 +53,21 @@ pub(super) fn parse_boolean_literal_str(expr_src: &str) -> Option<bool> {
     }
 }
 
-pub(super) fn is_guaranteed_boolean_expr_str(expr_src: &str) -> bool {
+fn with_parsed_expr<T>(expr_src: &str, default: T, f: impl FnOnce(&Expression<'_>) -> T) -> T {
     let wrapped = format!("({expr_src});");
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
     if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
-        return false;
+        return default;
     }
     let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
-        return false;
+        return default;
     };
-    is_guaranteed_boolean_expr(&stmt.expression)
+    f(&stmt.expression)
+}
+
+pub(super) fn is_guaranteed_boolean_expr_str(expr_src: &str) -> bool {
+    with_parsed_expr(expr_src, false, is_guaranteed_boolean_expr)
 }
 
 pub(super) fn is_guaranteed_boolean_expr(expr: &Expression<'_>) -> bool {
@@ -426,16 +430,7 @@ pub(super) fn unquote_js_string(js_lit: &str) -> Option<String> {
 
 /// Check if an emitted HTML JS expression calls any non-builtin user function (which could throw).
 pub(super) fn expr_has_non_builtin_call(js_expr: &str) -> bool {
-    let wrapped = format!("({js_expr});");
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
-    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
-        return true;
-    }
-    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
-        return true;
-    };
-    check_expr_has_user_call(&stmt.expression)
+    with_parsed_expr(js_expr, true, check_expr_has_user_call)
 }
 
 fn check_expr_has_user_call(expr: &Expression<'_>) -> bool {

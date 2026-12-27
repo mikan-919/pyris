@@ -1524,10 +1524,10 @@ struct ChainStep<'a> {
     call: &'a CallExpression<'a>,
 }
 
-/// Unwind `new Hono().get(...).post(...)` into `(new_expr, [get_call, post_call])` in execution order.
-fn unwind_call_chain_from_new<'a>(
+/// Unwind `<root>.a(...).b(...)` into `(root_expr, [a_call, b_call])` in execution order.
+fn unwind_call_chain_root<'a>(
     call: &'a CallExpression<'a>,
-) -> Option<(&'a oxc_ast::ast::NewExpression<'a>, Vec<ChainStep<'a>>)> {
+) -> Option<(&'a Expression<'a>, Vec<ChainStep<'a>>)> {
     let mut steps = Vec::new();
     let mut current = call;
 
@@ -1541,43 +1541,33 @@ fn unwind_call_chain_from_new<'a>(
         });
 
         match &member.object {
-            Expression::NewExpression(new_expr) => {
-                steps.reverse();
-                return Some((new_expr, steps));
-            }
             Expression::CallExpression(inner_call) => {
                 current = inner_call;
             }
-            _ => return None,
+            root => {
+                steps.reverse();
+                return Some((root, steps));
+            }
         }
     }
 }
 
+/// Unwind `new Hono().get(...).post(...)` into `(new_expr, [get_call, post_call])` in execution order.
+fn unwind_call_chain_from_new<'a>(
+    call: &'a CallExpression<'a>,
+) -> Option<(&'a oxc_ast::ast::NewExpression<'a>, Vec<ChainStep<'a>>)> {
+    let (Expression::NewExpression(new_expr), steps) = unwind_call_chain_root(call)? else {
+        return None;
+    };
+    Some((new_expr, steps))
+}
+
 /// Unwind `app.get(...).post(...)` into `("app", [get_call, post_call])` in execution order.
 fn unwind_call_chain<'a>(call: &'a CallExpression<'a>) -> Option<(String, Vec<ChainStep<'a>>)> {
-    let mut steps = Vec::new();
-    let mut current = call;
-
-    loop {
-        let Expression::StaticMemberExpression(member) = &current.callee else {
-            return None;
-        };
-        steps.push(ChainStep {
-            method: member.property.name.as_str(),
-            call: current,
-        });
-
-        match &member.object {
-            Expression::Identifier(id) => {
-                steps.reverse();
-                return Some((id.name.to_string(), steps));
-            }
-            Expression::CallExpression(inner_call) => {
-                current = inner_call;
-            }
-            _ => return None,
-        }
-    }
+    let (Expression::Identifier(id), steps) = unwind_call_chain_root(call)? else {
+        return None;
+    };
+    Some((id.name.to_string(), steps))
 }
 
 fn extract_string_arg(arg: Option<&Argument<'_>>) -> Option<String> {

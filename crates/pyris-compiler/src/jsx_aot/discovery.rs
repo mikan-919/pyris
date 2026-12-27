@@ -548,8 +548,7 @@ fn expr_refs_only_allowed(
     }
 }
 
-/// Check if a passthrough import statement is solely `html` / `raw` from `hono/html`.
-pub fn is_hono_html_only_import(import_stmt: &str) -> bool {
+fn is_only_named_imports_from(import_stmt: &str, expected_source: &str, allowed: &[&str]) -> bool {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, import_stmt, SourceType::mjs()).parse();
     if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
@@ -558,7 +557,7 @@ pub fn is_hono_html_only_import(import_stmt: &str) -> bool {
     let Statement::ImportDeclaration(decl) = &parsed.program.body[0] else {
         return false;
     };
-    if decl.source.value.as_str() != Some("hono/html") {
+    if decl.source.value.as_str() != Some(expected_source) {
         return false;
     }
     let Some(specs) = &decl.specifiers else {
@@ -574,8 +573,13 @@ pub fn is_hono_html_only_import(import_stmt: &str) -> bool {
                 ModuleExportName::IdentifierReference(id) => id.name.as_str(),
                 ModuleExportName::StringLiteral(st) => st.value.as_str().unwrap_or(""),
             };
-            imported == "html" || imported == "raw"
+            allowed.contains(&imported)
         })
+}
+
+/// Check if a passthrough import statement is solely `html` / `raw` from `hono/html`.
+pub fn is_hono_html_only_import(import_stmt: &str) -> bool {
+    is_only_named_imports_from(import_stmt, "hono/html", &["html", "raw"])
 }
 
 /// Check if a passthrough import statement is solely from `hono/jsx/jsx-runtime` (or dev runtime).
@@ -596,32 +600,7 @@ pub fn is_jsx_runtime_import(import_stmt: &str) -> bool {
 
 /// Check if a passthrough import statement is solely `jsxRenderer` from `hono/jsx-renderer`.
 pub fn is_jsx_renderer_only_import(import_stmt: &str) -> bool {
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, import_stmt, SourceType::mjs()).parse();
-    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
-        return false;
-    }
-    let Statement::ImportDeclaration(decl) = &parsed.program.body[0] else {
-        return false;
-    };
-    if decl.source.value.as_str() != Some("hono/jsx-renderer") {
-        return false;
-    }
-    let Some(specs) = &decl.specifiers else {
-        return false;
-    };
-    !specs.is_empty()
-        && specs.iter().all(|s| {
-            let ImportDeclarationSpecifier::ImportSpecifier(named) = s else {
-                return false;
-            };
-            let imported = match &named.imported {
-                ModuleExportName::IdentifierName(id) => id.name.as_str(),
-                ModuleExportName::IdentifierReference(id) => id.name.as_str(),
-                ModuleExportName::StringLiteral(st) => st.value.as_str().unwrap_or(""),
-            };
-            imported == "jsxRenderer"
-        })
+    is_only_named_imports_from(import_stmt, "hono/jsx-renderer", &["jsxRenderer"])
 }
 
 fn extract_component_body(
