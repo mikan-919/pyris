@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.10] - 2026-12-28
+
+### Changed
+- **Hardened `zod_validator.rs` & `dispatch_guards.rs` test suite via `@yusaburi` static oracle & surgical micro-mutation audit (`46.7% → 86.7%` kill rate)**:
+  - Verified `224/224` strong test oracles (`0` hollow, `0` weak) across the workspace and added targeted compiler integration tests in `crates/pyris-compiler/tests/yusaburi_guards_and_zval.rs` covering exact 8-vs-9 property `zValidator("header")` inline threshold, `zValidator` hook dynamic-redirect fallback under outer middleware, `mount()` middleware prefix stripping (`strip_len`), denyList-only `ipRestriction` (without spurious allowList negation), and 1-branch vs 2-branch `some()` labeled-block guard emission (`7/15 → 13/15` viable mutants killed).
+- **Modularized 404 Not Found middleware fusion & nested guard codegen (`codegen/dispatch_not_found.rs`)**:
+  - Extracted `emit_sync_404_guards`, `emit_nested_404_level`, `prepare_mws_for_404`, `can_emit_unified_404_middlewares`, and `emit_unified_404_middlewares` out of `crates/pyris-compiler/src/codegen/dispatch.rs` (`6,590 → 5,991` lines, `-599` lines) into a dedicated `crates/pyris-compiler/src/codegen/dispatch_not_found.rs` (`623` lines) submodule while maintaining `karikomi` `0` dead symbols and `0` structural clones.
+
 ## [1.1.9] - 2026-12-28
 
 ### Added
