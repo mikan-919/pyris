@@ -2,6 +2,20 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.2] - 2026-12-27
+
+### Added
+- **Hono v5 HTTP `QUERY` method (`app.query(...)`) & typed RPC `$query`**: Support `HttpMethod::Query` end-to-end across static/parameterized routes, `zValidator("json", ...)`, `app.route()` sub-routers (100% Zero-Context AOT), `__PyrisFallbackRouter`, `packages/pyris` `Hono.query()` TypeScript definitions, and `pyris client` `$query` RPC generation.
+- **Zero-Context `createFactory({ defaultAppOptions, initApp })` / `new Factory({ initApp })` multi-instance replay**: Statically replay `initApp` callbacks (arrow block, arrow expression, function expression, and method shorthand) across multiple `factory.createApp(opts)` instances and `app.route()` sub-routers while pruning `hono/factory` imports.
+- **Multi-file barrel re-export resolution for `app.route()`**: Statically resolve `export { a as b } from`, `export { default as c } from`, `export * from`, and `import + export` sub-router chains with cycle detection (`E003`) and watch-dependency registration.
+
+### Fixed
+- **Multi-level `subApp.onError(...)` boundaries in `app.route()`**: Preserve nested sub-router error handlers across single-file and multi-file `app.route()` boundaries matching Hono v5 `compose.js` semantics (including `inNext` fallthrough to parent `app.onError`, non-`Error` cause normalization, and zero overhead when unused).
+- **Zero-Context `@hono/zod-validator` `zValidator("header", schema)` case-insensitive keymap & 400 outer headers**: Map lowercase Fetch headers to mixed-case Zod object keys (including `.transform()` / `.pipe()`) and preserve outer `requestId()` / dynamic `cors()` / post-`next()` headers on 400 validation failures.
+
+### Refactored
+- **Structural clone consolidation (`karikomi`)**: Deduplicated 5 structural clone pairs (`jsx_aot/discovery.rs`, `analyzer.rs`, `sourcemap.rs`/`pyris-cli`, `codegen/json_aot.rs`, `jsx_aot/env.rs`), reducing clone SLOC from 159 to 58 (-101 clone SLOC, 0 dead symbols).
+
 ## [1.1.0] - 2026-12-20
 
 ### Added
