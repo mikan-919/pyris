@@ -303,4 +303,38 @@ describe("v1.1.0 Zero-Context AOT: callback official middlewares & post-next cus
     expect(strictExact.status).toBe(200);
     expect(strictExact.headers.get("x-factory-region")).toBe("eu-central-1");
   });
+
+  test("Hono v5 HTTP QUERY method (app.query) fuses to Zero-Context and matches Hono v5 (static + zValidator json + param + sub-router)", async () => {
+    const okSearch = await assertParity("/api/search", {
+      method: "QUERY",
+      headers: { "Content-Type": "application/json", "X-Trace-Tag": "qry-1" },
+      body: JSON.stringify({ q: "hono-v5" }),
+    });
+    expect(okSearch.status).toBe(200);
+
+    const badSearch = await assertParity("/api/search", {
+      method: "QUERY",
+      headers: { "Content-Type": "application/json", "X-Trace-Tag": "qry-bad" },
+      body: JSON.stringify({ q: "" }),
+    });
+    expect(badSearch.status).toBe(400);
+
+    const catalogRes = await assertParity("/api/catalog/compilers?sort=desc", {
+      method: "QUERY",
+    });
+    expect(catalogRes.status).toBe(200);
+
+    const subQueryRes = await assertParity("/api/factory/search?tag=edge", {
+      method: "QUERY",
+      headers: { "X-Region": "ap-northeast-1" },
+    });
+    expect(subQueryRes.status).toBe(200);
+    expect(subQueryRes.headers.get("x-factory-region")).toBe("ap-northeast-1");
+
+    // Non-QUERY method on QUERY-only route still returns 404 parity
+    const wrongMethod = await assertParity("/api/catalog/compilers", {
+      method: "GET",
+    });
+    expect(wrongMethod.status).toBe(404);
+  });
 });

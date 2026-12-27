@@ -206,6 +206,13 @@ tenantSub.get("/info", (c) =>
     trace: c.get("traceTag"),
   })
 );
+tenantSub.query("/search", (c) =>
+  c.json({
+    method: c.req.method,
+    region: c.get("factoryRegion"),
+    tag: c.req.query("tag") ?? "none",
+  })
+);
 
 const tenantStrictSub = tenantFactory.createApp({ strict: true });
 tenantStrictSub.get("/exact", (c) =>
@@ -217,5 +224,29 @@ tenantStrictSub.get("/exact", (c) =>
 
 app.route("/api/factory", tenantSub);
 app.route("/api/factory-strict", tenantStrictSub);
+
+// Hono v5 HTTP QUERY method (`app.query(...)`) Zero-Context AOT parity (static + zValidator json + param)
+const QuerySearchSchema = z.object({
+  q: z.string().min(1),
+  limit: z.number().int().positive().default(10),
+});
+
+app.query("/api/search", zValidator("json", QuerySearchSchema), (c) => {
+  const body = c.req.valid("json");
+  return c.json({
+    method: c.req.method,
+    q: body.q,
+    limit: body.limit,
+    trace: c.get("traceTag"),
+  });
+});
+
+app.query("/api/catalog/:category", (c) =>
+  c.json({
+    method: c.req.method,
+    category: c.req.param("category"),
+    sort: c.req.query("sort") ?? "asc",
+  })
+);
 
 export default app;

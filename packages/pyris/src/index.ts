@@ -108,6 +108,10 @@ export class Hono<E extends Env = Env> {
     return this;
   }
 
+  query(_path: string, ..._handlers: Array<Handler<E> | MiddlewareHandler<E>>): this {
+    return this;
+  }
+
   all(_path: string, ..._handlers: Array<Handler<E> | MiddlewareHandler<E>>): this {
     return this;
   }

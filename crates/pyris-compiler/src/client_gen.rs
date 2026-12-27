@@ -113,6 +113,7 @@ pub fn generate_client_ts(app: &AppIR) -> String {
             HttpMethod::Patch => vec!["PATCH"],
             HttpMethod::Options => vec!["OPTIONS"],
             HttpMethod::Head => vec!["HEAD"],
+            HttpMethod::Query => vec!["QUERY"],
             HttpMethod::All => vec!["GET", "POST", "PUT", "PATCH", "DELETE"],
             HttpMethod::Custom(m) => vec![m.as_str()],
         };

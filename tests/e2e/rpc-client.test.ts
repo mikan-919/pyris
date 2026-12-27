@@ -125,6 +125,20 @@ app.post(
   },
 );
 
+const QueryFilterSchema = z.object({
+  keyword: z.string().min(1),
+  includeArchived: z.boolean().default(false),
+});
+
+app.query(
+  "/users/query",
+  zValidator("json", QueryFilterSchema),
+  (c) => {
+    const filter = c.req.valid("json");
+    return c.json({ matched: filter.keyword, archived: filter.includeArchived });
+  },
+);
+
 export default app;
 `;
       const entryPath = join(dir, "app.ts");
@@ -153,6 +167,9 @@ export default app;
       expect(clientCode).toContain("Promise<PyrisResponse<{ query: string; limit: number; exact: boolean }>>");
       expect(clientCode).toContain("json: { pinned?: boolean; title: string }");
       expect(clientCode).toContain("Promise<PyrisResponse<{ saved: { title: string; pinned: boolean } }>>");
+      expect(clientCode).toContain("$query(args:");
+      expect(clientCode).toContain("json: { includeArchived?: boolean; keyword: string }");
+      expect(clientCode).toContain("Promise<PyrisResponse<{ matched: string; archived: boolean }>>");
 
       // Strict TypeScript compile check with both positive & @ts-expect-error negative assertions
       writeFileSync(
@@ -192,14 +209,21 @@ async function verifyTypes() {
   const noteBody = await note.json();
   const noteTitle: string = noteBody.saved.title;
 
+  const qRes = await api.users.query.$query({ json: { keyword: "pyris" } });
+  const qBody = await qRes.json();
+  const qMatched: string = qBody.matched;
+  const qArchived: boolean = qBody.archived;
+
   // @ts-expect-error missing required json & headers on /users
   await api.users.$post({});
   // @ts-expect-error invalid enum role on /users
   await api.users.$post({ headers: { "x-tenant-id": "acme" }, json: { name: "Ada", role: "guest" } });
   // @ts-expect-error missing required q in search query
   await api.users.search.$get({ query: { limit: 5 } });
+  // @ts-expect-error missing required keyword in $query json body
+  await api.users.query.$query({ json: { includeArchived: true } });
 
-  return { roleCheck, tenantCheck, limitNum, noteTitle };
+  return { roleCheck, tenantCheck, limitNum, noteTitle, qMatched, qArchived };
 }
 void verifyTypes;
 `,
@@ -241,6 +265,10 @@ void verifyTypes;
       const nRes = await liveClient.notes.$post({ json: { title: "  AOT RPC  " } });
       expect(nRes.status).toBe(200);
       expect(await nRes.json()).toEqual({ saved: { title: "AOT RPC", pinned: false } });
+
+      const qLiveRes = await liveClient.users.query.$query({ json: { keyword: "edge-rpc" } });
+      expect(qLiveRes.status).toBe(200);
+      expect(await qLiveRes.json()).toEqual({ matched: "edge-rpc", archived: false });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -2365,7 +2365,7 @@ pub(super) const DYNAMIC_FALLBACK_RUNTIME_JS: &str = r#"class __PyrisFallbackRou
   }
   attach(app) {
     const self = this;
-    for (const m of ["get", "post", "put", "delete", "patch", "options", "all"]) {
+    for (const m of ["get", "post", "put", "delete", "patch", "options", "query", "all"]) {
       app[m] = (path, ...handlers) => { self._add(m, path, handlers); return app; };
     }
     app.on = (methods, paths, ...handlers) => {

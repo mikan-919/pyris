@@ -11,6 +11,7 @@ pub enum HttpMethod {
     Patch,
     Options,
     Head,
+    Query,
     All,
     Custom(String),
 }
@@ -24,6 +25,7 @@ impl HttpMethod {
             "delete" => Some(Self::Delete),
             "patch" => Some(Self::Patch),
             "options" => Some(Self::Options),
+            "query" => Some(Self::Query),
             "all" => Some(Self::All),
             _ => None,
         }
@@ -38,6 +40,7 @@ impl HttpMethod {
             "PATCH" => Self::Patch,
             "OPTIONS" => Self::Options,
             "HEAD" => Self::Head,
+            "QUERY" => Self::Query,
             "ALL" => Self::All,
             other => Self::Custom(other.to_string()),
         }
@@ -52,6 +55,7 @@ impl HttpMethod {
             Self::Patch => "PATCH",
             Self::Options => "OPTIONS",
             Self::Head => "HEAD",
+            Self::Query => "QUERY",
             Self::All => "ALL",
             Self::Custom(s) => s.as_str(),
         }
