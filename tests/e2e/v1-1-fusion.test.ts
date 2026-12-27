@@ -408,4 +408,59 @@ describe("v1.1.0 Zero-Context AOT: callback official middlewares & post-next cus
     });
     expect(badFormHook.status).toBe(422);
   });
+
+  test("Hono v5 defineHandler / composeHandlers and relative-imported factory/middleware fuse to Zero-Context and match Hono v5", async () => {
+    // 1. defineHandler with middleware + plain object return (auto JSON)
+    const dhObj = await assertParity("/api/dh/json/42", {
+      headers: { "X-Trace-Tag": "dh-1" },
+    });
+    expect(dhObj.status).toBe(200);
+    expect(dhObj.headers.get("x-define-mw")).toBe("local");
+
+    // 2. defineHandler with string return (auto HTML) & null return (204)
+    const dhHtml = await assertParity("/api/dh/html");
+    expect(dhHtml.status).toBe(200);
+    expect(dhHtml.headers.get("content-type")).toContain("text/html");
+
+    const dhEmpty = await assertParity("/api/dh/empty");
+    expect(dhEmpty.status).toBe(204);
+
+    // 3. composeHandlers with relative-imported defineMiddleware
+    const dhComp = await assertParity("/api/dh/composed", {
+      headers: { "X-Trace-Tag": "cmp-1" },
+    });
+    expect(dhComp.status).toBe(200);
+    expect(dhComp.headers.get("x-imported-mw")).toBe("zero-ctx");
+
+    // 4. relative-imported createMiddleware + defineMiddleware (401 & 200)
+    const imp401 = await assertParity("/api/imported/auth");
+    expect(imp401.status).toBe(401);
+
+    const imp200 = await assertParity("/api/imported/auth", {
+      headers: { "x-imported-token": "secret-ok" },
+    });
+    expect(imp200.status).toBe(200);
+    expect(imp200.headers.get("x-imported-mw")).toBe("zero-ctx");
+
+    // 5. relative-imported defineHandler (wrapping importedAuthMw)
+    const impDh401 = await assertParity("/api/imported/defined");
+    expect(impDh401.status).toBe(401);
+
+    const impDh200 = await assertParity("/api/imported/defined", {
+      headers: { "x-imported-token": "secret-ok" },
+    });
+    expect(impDh200.status).toBe(200);
+
+    // 6. relative-imported ...createHandlers spread
+    const impHandlers = await assertParity("/api/imported/handlers", {
+      headers: { "X-Trace-Tag": "imp-h" },
+    });
+    expect(impHandlers.status).toBe(200);
+    expect(impHandlers.headers.get("x-imported-mw")).toBe("zero-ctx");
+
+    // 7. relative-imported createFactory({ defaultAppOptions, initApp }) + factory.defineHandler
+    const facPing = await assertParity("/api/shared-factory/ping");
+    expect(facPing.status).toBe(200);
+    expect(facPing.headers.get("x-shared-factory")).toBe("active");
+  });
 });

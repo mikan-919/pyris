@@ -11,8 +11,9 @@ use oxc_ast::ast::{
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 
-use crate::analyzer::{analyze_source_with_options, transpile_to_js};
+use crate::analyzer::{analyze_source_with_external, analyze_source_with_options, transpile_to_js};
 use crate::diagnostics::Diagnostic;
+use crate::handler_helpers::collect_imported_handler_bindings;
 use crate::ir::{
     AppIR, HandlerExpr, ImportedJsxModule, ImportedName, MiddlewareEntry, ModuleScope, RouteEntry,
 };
@@ -73,14 +74,27 @@ impl ProjectResolver {
         })?;
 
         let filename = file_path.to_string_lossy().to_string();
-        let analyzed = analyze_source_with_options(&source, &filename, handler_prefix, target_export)?;
-        self.diagnostics.extend(analyzed.diagnostics);
-
-        let mut app = analyzed.app;
         let base_dir = file_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+
+        // Resolve self-contained relative-imported Hono factories/middlewares/handlers
+        // before analyzing this module so they fuse directly to Zero-Context AOT.
+        let (external_bindings, handler_deps) =
+            collect_imported_handler_bindings(base_dir, &source, &filename);
+        self.dependencies.extend(handler_deps);
+
+        let analyzed = analyze_source_with_external(
+            &source,
+            &filename,
+            handler_prefix,
+            target_export,
+            &external_bindings,
+        )?;
+        self.diagnostics.extend(analyzed.diagnostics);
+
+        let mut app = analyzed.app;
 
         // Round 12 + Round 15: Load relative `.tsx`/`.jsx` component modules referenced by
         // this file's own passthrough imports BEFORE merging rewritten sub-app imports.
@@ -565,7 +579,7 @@ impl ProjectResolver {
     }
 }
 
-fn module_export_name_str<'a>(name: &'a ModuleExportName<'a>) -> &'a str {
+pub(crate) fn module_export_name_str<'a>(name: &'a ModuleExportName<'a>) -> &'a str {
     match name {
         ModuleExportName::IdentifierName(id) => id.name.as_str(),
         ModuleExportName::IdentifierReference(id) => id.name.as_str(),
@@ -989,7 +1003,7 @@ fn load_jsx_module_recursive(
 }
 
 /// Resolve a relative TypeScript/JavaScript import specifier against `base_dir`.
-fn resolve_module_path(base_dir: &Path, specifier: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_module_path(base_dir: &Path, specifier: &str) -> Option<PathBuf> {
     let raw = base_dir.join(specifier);
     if raw.is_file() {
         return Some(raw);

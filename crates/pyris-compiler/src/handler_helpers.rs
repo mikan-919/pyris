@@ -1,0 +1,1227 @@
+//! Hono v5 `defineHandler` / `composeHandlers` AOT unwrapping and cross-file
+//! relative-imported `createFactory` / `createMiddleware` / `defineMiddleware` /
+//! `defineHandler` / `createHandlers` resolution.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{
+    Argument, ArrowFunctionBody, BindingPattern, Declaration, ExportDefaultDeclarationKind,
+    Expression, Function, ImportDeclarationSpecifier, ObjectMethodKind, ObjectPropertyKind,
+    PropertyKey, Statement, UnaryOperator, VariableDeclarationKind,
+};
+use oxc_parser::Parser;
+use oxc_span::{GetSpan, SourceType};
+
+use crate::analyzer::transpile_to_js;
+use crate::ir::ImportedName;
+use crate::jsx_aot::contains_ident;
+use crate::project::{module_export_name_str, resolve_module_path};
+
+/// Factory specification extracted from a relative-imported module.
+#[derive(Debug, Clone, Default)]
+pub struct ImportedFactorySpec {
+    pub default_strict: Option<bool>,
+    /// Standalone JS function expression for `initApp`, if self-contained.
+    pub init_app_js: Option<String>,
+}
+
+/// Self-contained handler/middleware/factory bindings resolved from relative imports
+/// (`./...`, `../...`) before analyzing a module.
+#[derive(Debug, Clone, Default)]
+pub struct ExternalBindings {
+    /// local ident -> unwrapped JS expression for single middleware/handler
+    pub mw_bindings: HashMap<String, String>,
+    /// local ident -> expanded JS handler chain for `defineHandler(...)` / `composeHandlers(...)`
+    pub handler_chain_bindings: HashMap<String, Vec<String>>,
+    /// local ident -> expanded JS handler list for `factory.createHandlers(...)` (spreadable)
+    pub handler_list_bindings: HashMap<String, Vec<String>>,
+    /// local ident -> factory spec for `createFactory(...)` / `new Factory(...)`
+    pub factories: HashMap<String, ImportedFactorySpec>,
+}
+
+impl ExternalBindings {
+    pub fn has_binding(&self, local_name: &str) -> bool {
+        self.mw_bindings.contains_key(local_name)
+            || self.handler_chain_bindings.contains_key(local_name)
+            || self.handler_list_bindings.contains_key(local_name)
+            || self.factories.contains_key(local_name)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReturnKind {
+    Response,
+    Json,
+    Html,
+    NoContent,
+    Unknown,
+}
+
+fn strip_parens<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
+    while let Expression::ParenthesizedExpression(p) = expr {
+        expr = &p.expression;
+    }
+    expr
+}
+
+fn is_undefined_expr(expr: &Expression<'_>) -> bool {
+    match strip_parens(expr) {
+        Expression::Identifier(id) => id.name.as_str() == "undefined",
+        Expression::UnaryExpression(u) => u.operator == UnaryOperator::Void,
+        _ => false,
+    }
+}
+
+fn classify_return_expr(expr: &Expression<'_>, ctx_param: Option<&str>) -> ReturnKind {
+    match strip_parens(expr) {
+        Expression::NewExpression(ne) => {
+            if let Expression::Identifier(id) = strip_parens(&ne.callee) {
+                if id.name.as_str() == "Response" {
+                    return ReturnKind::Response;
+                }
+            }
+            ReturnKind::Unknown
+        }
+        Expression::CallExpression(call) => {
+            if let Some(ctx) = ctx_param {
+                if let Expression::StaticMemberExpression(member) = strip_parens(&call.callee) {
+                    if let Expression::Identifier(obj) = strip_parens(&member.object) {
+                        if obj.name.as_str() == ctx
+                            && matches!(
+                                member.property.name.as_str(),
+                                "json"
+                                    | "text"
+                                    | "html"
+                                    | "body"
+                                    | "redirect"
+                                    | "newResponse"
+                                    | "notFound"
+                            )
+                        {
+                            return ReturnKind::Response;
+                        }
+                    }
+                }
+            }
+            ReturnKind::Unknown
+        }
+        Expression::ConditionalExpression(cond) => {
+            let a = classify_return_expr(&cond.consequent, ctx_param);
+            let b = classify_return_expr(&cond.alternate, ctx_param);
+            if a == ReturnKind::Response && b == ReturnKind::Response {
+                ReturnKind::Response
+            } else {
+                ReturnKind::Unknown
+            }
+        }
+        Expression::ObjectExpression(_)
+        | Expression::ArrayExpression(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_) => ReturnKind::Json,
+        Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => ReturnKind::Html,
+        Expression::NullLiteral(_) => ReturnKind::NoContent,
+        other if is_undefined_expr(other) => ReturnKind::NoContent,
+        _ => ReturnKind::Unknown,
+    }
+}
+
+fn wrap_return_expr(kind: ReturnKind, expr_src: &str, ctx_name: &str) -> String {
+    match kind {
+        ReturnKind::Response | ReturnKind::Unknown => expr_src.to_string(),
+        ReturnKind::Json => format!("{ctx_name}.json({expr_src})"),
+        ReturnKind::Html => format!("{ctx_name}.html({expr_src})"),
+        ReturnKind::NoContent => format!("{ctx_name}.body(null, 204)"),
+    }
+}
+
+fn block_always_terminates(stmts: &[Statement<'_>]) -> bool {
+    for stmt in stmts {
+        match stmt {
+            Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => return true,
+            Statement::BlockStatement(b) => {
+                if block_always_terminates(&b.body) {
+                    return true;
+                }
+            }
+            Statement::IfStatement(if_stmt) => {
+                if let Some(alt) = &if_stmt.alternate {
+                    let cons_ok = stmt_always_terminates(&if_stmt.consequent);
+                    let alt_ok = stmt_always_terminates(alt);
+                    if cons_ok && alt_ok {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn stmt_always_terminates(stmt: &Statement<'_>) -> bool {
+    match stmt {
+        Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => true,
+        Statement::BlockStatement(b) => block_always_terminates(&b.body),
+        Statement::IfStatement(if_stmt) => {
+            if let Some(alt) = &if_stmt.alternate {
+                stmt_always_terminates(&if_stmt.consequent) && stmt_always_terminates(alt)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn collect_returns_in_stmts<'a>(
+    stmts: &'a [Statement<'a>],
+    ctx_param: Option<&str>,
+    out: &mut Vec<(u32, u32, ReturnKind, Option<(u32, u32)>)>,
+) -> bool {
+    for stmt in stmts {
+        if !collect_returns_in_stmt(stmt, ctx_param, out) {
+            return false;
+        }
+    }
+    true
+}
+
+fn collect_returns_in_stmt<'a>(
+    stmt: &'a Statement<'a>,
+    ctx_param: Option<&str>,
+    out: &mut Vec<(u32, u32, ReturnKind, Option<(u32, u32)>)>,
+) -> bool {
+    match stmt {
+        Statement::ReturnStatement(ret) => {
+            let sp = ret.span();
+            match &ret.argument {
+                None => {
+                    out.push((sp.start, sp.end, ReturnKind::NoContent, None));
+                    true
+                }
+                Some(arg) => {
+                    let kind = classify_return_expr(arg, ctx_param);
+                    if kind == ReturnKind::Unknown {
+                        return false;
+                    }
+                    let asp = arg.span();
+                    out.push((sp.start, sp.end, kind, Some((asp.start, asp.end))));
+                    true
+                }
+            }
+        }
+        Statement::BlockStatement(b) => collect_returns_in_stmts(&b.body, ctx_param, out),
+        Statement::IfStatement(if_stmt) => {
+            if !collect_returns_in_stmt(&if_stmt.consequent, ctx_param, out) {
+                return false;
+            }
+            if let Some(alt) = &if_stmt.alternate {
+                if !collect_returns_in_stmt(alt, ctx_param, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        Statement::ForStatement(f) => collect_returns_in_stmt(&f.body, ctx_param, out),
+        Statement::ForInStatement(f) => collect_returns_in_stmt(&f.body, ctx_param, out),
+        Statement::ForOfStatement(f) => collect_returns_in_stmt(&f.body, ctx_param, out),
+        Statement::WhileStatement(w) => collect_returns_in_stmt(&w.body, ctx_param, out),
+        Statement::DoWhileStatement(d) => collect_returns_in_stmt(&d.body, ctx_param, out),
+        Statement::SwitchStatement(sw) => {
+            for case in &sw.cases {
+                if !collect_returns_in_stmts(&case.consequent, ctx_param, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        Statement::TryStatement(t) => {
+            if !collect_returns_in_stmts(&t.block.body, ctx_param, out) {
+                return false;
+            }
+            if let Some(h) = &t.handler {
+                if !collect_returns_in_stmts(&h.body.body, ctx_param, out) {
+                    return false;
+                }
+            }
+            if let Some(f) = &t.finalizer {
+                if !collect_returns_in_stmts(&f.body, ctx_param, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        Statement::LabeledStatement(l) => collect_returns_in_stmt(&l.body, ctx_param, out),
+        _ => true,
+    }
+}
+
+/// Adapt the final handler of `defineHandler(...mws, finalHandler)` so plain object,
+/// string, or `null`/`undefined` returns are explicitly converted to `c.json(...)`,
+/// `c.html(...)`, or `c.body(null, 204)` matching Hono v5 `toResponse`, keeping the
+/// handler eligible for 100% Zero-Context AOT inlining.
+pub fn adapt_define_handler_final(expr: &Expression<'_>, source: &str) -> Option<String> {
+    match strip_parens(expr) {
+        Expression::ArrowFunctionExpression(arrow) => {
+            let ctx_param = arrow.params.items.first().and_then(|p| match &p.pattern {
+                BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
+                _ => None,
+            });
+            match &arrow.body {
+                ArrowFunctionBody::FunctionBody(fb) => adapt_block_fn(
+                    arrow.span().start,
+                    arrow.span().end,
+                    arrow.params.span.start,
+                    arrow.params.span.end,
+                    arrow.params.items.is_empty() && arrow.params.rest.is_none(),
+                    ctx_param,
+                    &fb.statements,
+                    source,
+                ),
+                other => {
+                    let body_expr = other.as_expression()?;
+                    let kind = classify_return_expr(body_expr, ctx_param);
+                    match kind {
+                        ReturnKind::Unknown => None,
+                        ReturnKind::Response => {
+                            let sp = arrow.span();
+                            Some(source[sp.start as usize..sp.end as usize].trim().to_string())
+                        }
+                        ReturnKind::Json | ReturnKind::Html | ReturnKind::NoContent => {
+                            let bsp = body_expr.span();
+                            let expr_src = source[bsp.start as usize..bsp.end as usize].trim();
+                            let async_kw = if arrow.r#async { "async " } else { "" };
+                            if let Some(c) = ctx_param {
+                                let psp = arrow.params.span;
+                                let params_src =
+                                    source[psp.start as usize..psp.end as usize].trim();
+                                let wrapped = wrap_return_expr(kind, expr_src, c);
+                                Some(format!("{async_kw}{params_src} => {wrapped}"))
+                            } else if arrow.params.items.is_empty() && arrow.params.rest.is_none() {
+                                let wrapped = wrap_return_expr(kind, expr_src, "__pyris_c");
+                                Some(format!("{async_kw}(__pyris_c) => {wrapped}"))
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Expression::FunctionExpression(func) => {
+            if func.generator {
+                return None;
+            }
+            let body = func.body.as_ref()?;
+            let ctx_param = func.params.items.first().and_then(|p| match &p.pattern {
+                BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
+                _ => None,
+            });
+            adapt_block_fn(
+                func.span().start,
+                func.span().end,
+                func.params.span.start,
+                func.params.span.end,
+                func.params.items.is_empty() && func.params.rest.is_none(),
+                ctx_param,
+                &body.statements,
+                source,
+            )
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn adapt_block_fn(
+    fn_start: u32,
+    fn_end: u32,
+    params_start: u32,
+    params_end: u32,
+    params_empty: bool,
+    ctx_param: Option<&str>,
+    stmts: &[Statement<'_>],
+    source: &str,
+) -> Option<String> {
+    if !block_always_terminates(stmts) {
+        return None;
+    }
+    let mut returns = Vec::new();
+    if !collect_returns_in_stmts(stmts, ctx_param, &mut returns) {
+        return None;
+    }
+    let needs_rewrite = returns
+        .iter()
+        .any(|(_, _, kind, _)| *kind != ReturnKind::Response);
+    if !needs_rewrite {
+        return Some(
+            source[fn_start as usize..fn_end as usize]
+                .trim()
+                .to_string(),
+        );
+    }
+
+    let (ctx_name, inject_param) = match ctx_param {
+        Some(c) => (c, false),
+        None if params_empty => ("__pyris_c", true),
+        None => return None,
+    };
+
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    if inject_param {
+        edits.push((
+            (params_start - fn_start) as usize,
+            (params_end - fn_start) as usize,
+            format!("({ctx_name})"),
+        ));
+    }
+    for (r_start, r_end, kind, arg_span) in returns {
+        if kind == ReturnKind::Response {
+            continue;
+        }
+        match arg_span {
+            Some((a_start, a_end)) => {
+                let expr_src = source[a_start as usize..a_end as usize].trim();
+                let wrapped = wrap_return_expr(kind, expr_src, ctx_name);
+                edits.push((
+                    (a_start - fn_start) as usize,
+                    (a_end - fn_start) as usize,
+                    wrapped,
+                ));
+            }
+            None => {
+                edits.push((
+                    (r_start - fn_start) as usize,
+                    (r_end - fn_start) as usize,
+                    format!("return {ctx_name}.body(null, 204);"),
+                ));
+            }
+        }
+    }
+    edits.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut patched = source[fn_start as usize..fn_end as usize].to_string();
+    for (s, e, rep) in edits {
+        patched.replace_range(s..e, &rep);
+    }
+    Some(patched.trim().to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Cross-file relative-imported factory / middleware / handler resolution
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum ExportedBinding {
+    Mw(String),
+    HandlerChain(Vec<String>),
+    HandlerList(Vec<String>),
+    Factory(ImportedFactorySpec),
+}
+
+#[derive(Debug, Clone, Default)]
+struct ModuleExports {
+    /// export name ("default" or named) -> binding
+    exports: HashMap<String, ExportedBinding>,
+    /// Named re-exports: exported_name -> (relative_source, imported_name)
+    reexports: HashMap<String, (String, ImportedName)>,
+    /// Wildcard re-exports: relative sources (`export * from "./..."`)
+    wildcard_reexports: Vec<String>,
+}
+
+/// Resolve relative-imported self-contained Hono factory / middleware / handler bindings
+/// for a source file located in `base_dir`.
+pub fn collect_imported_handler_bindings(
+    base_dir: &Path,
+    entry_source: &str,
+    entry_filename: &str,
+) -> (ExternalBindings, HashSet<PathBuf>) {
+    let mut out = ExternalBindings::default();
+    let mut deps = HashSet::new();
+    let mut cache: HashMap<PathBuf, ModuleExports> = HashMap::new();
+
+    let allocator = Allocator::default();
+    let source_type = SourceType::from_path(entry_filename).unwrap_or_else(|_| SourceType::tsx());
+    let parsed = Parser::new(&allocator, entry_source, source_type).parse();
+    if !parsed.diagnostics.is_empty() {
+        return (out, deps);
+    }
+
+    for stmt in &parsed.program.body {
+        let Statement::ImportDeclaration(decl) = stmt else {
+            continue;
+        };
+        let Some(src) = decl.source.value.as_str() else {
+            continue;
+        };
+        if !src.starts_with("./") && !src.starts_with("../") {
+            continue;
+        }
+        let Some(specs) = &decl.specifiers else {
+            continue;
+        };
+        let Some(resolved) = resolve_module_path(base_dir, src) else {
+            continue;
+        };
+        for spec in specs {
+            let (local, imported) = match spec {
+                ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                    let imported_name = module_export_name_str(&s.imported).to_string();
+                    (s.local.name.to_string(), ImportedName::Named(imported_name))
+                }
+                ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
+                    (d.local.name.to_string(), ImportedName::Default)
+                }
+                ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => continue,
+            };
+            let mut visiting = HashSet::new();
+            if let Some(binding) =
+                resolve_export_recursive(&resolved, &imported, &mut cache, &mut deps, &mut visiting)
+            {
+                match binding {
+                    ExportedBinding::Mw(js) => {
+                        out.mw_bindings.insert(local, js);
+                    }
+                    ExportedBinding::HandlerChain(chain) => {
+                        out.handler_chain_bindings.insert(local, chain);
+                    }
+                    ExportedBinding::HandlerList(list) => {
+                        out.handler_list_bindings.insert(local, list);
+                    }
+                    ExportedBinding::Factory(spec) => {
+                        out.factories.insert(local, spec);
+                    }
+                }
+            }
+        }
+    }
+
+    (out, deps)
+}
+
+fn resolve_export_recursive(
+    file_path: &Path,
+    target: &ImportedName,
+    cache: &mut HashMap<PathBuf, ModuleExports>,
+    deps: &mut HashSet<PathBuf>,
+    visiting: &mut HashSet<PathBuf>,
+) -> Option<ExportedBinding> {
+    let canonical = fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+    if !visiting.insert(canonical.clone()) {
+        return None;
+    }
+
+    if !cache.contains_key(&canonical) {
+        let Ok(raw_src) = fs::read_to_string(file_path) else {
+            return None;
+        };
+        let filename = file_path.to_string_lossy().to_string();
+        let Ok(js_src) = transpile_to_js(&raw_src, &filename) else {
+            return None;
+        };
+        let parsed_exports = extract_module_handler_exports(&js_src);
+        cache.insert(canonical.clone(), parsed_exports);
+    }
+
+    let key = match target {
+        ImportedName::Default => "default",
+        ImportedName::Named(n) => n.as_str(),
+    };
+
+    let mod_exports = cache.get(&canonical)?.clone();
+    if let Some(binding) = mod_exports.exports.get(key) {
+        deps.insert(canonical);
+        return Some(binding.clone());
+    }
+
+    let dir = file_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    if let Some((re_src, re_name)) = mod_exports.reexports.get(key) {
+        if let Some(next_path) = resolve_module_path(dir, re_src) {
+            if let Some(b) = resolve_export_recursive(&next_path, re_name, cache, deps, visiting) {
+                deps.insert(canonical);
+                return Some(b);
+            }
+        }
+    }
+
+    if matches!(target, ImportedName::Named(_)) {
+        for wild_src in &mod_exports.wildcard_reexports {
+            if let Some(next_path) = resolve_module_path(dir, wild_src) {
+                if let Some(b) = resolve_export_recursive(&next_path, target, cache, deps, visiting)
+                {
+                    deps.insert(canonical);
+                    return Some(b);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
+    let mut result = ModuleExports::default();
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, js_source, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return result;
+    }
+
+    let mut factory_ctors: Vec<String> = Vec::new();
+    let mut factory_class_ctors: Vec<String> = Vec::new();
+    let mut mw_identity_fns: Vec<String> = Vec::new();
+    let mut define_handler_fns: Vec<String> = Vec::new();
+    let mut compose_handlers_fns: Vec<String> = Vec::new();
+
+    let mut local_factories: HashMap<String, ImportedFactorySpec> = HashMap::new();
+    let mut local_mw: HashMap<String, String> = HashMap::new();
+    let mut local_chains: HashMap<String, Vec<String>> = HashMap::new();
+    let mut local_lists: HashMap<String, Vec<String>> = HashMap::new();
+    let mut private_idents: HashSet<String> = HashSet::new();
+
+    // Pass 1: collect imports and top-level non-inlined declarations into `private_idents`.
+    for stmt in &parsed.program.body {
+        match stmt {
+            Statement::ImportDeclaration(decl) => {
+                let pkg = decl.source.value.as_str().unwrap_or("");
+                if let Some(specs) = &decl.specifiers {
+                    for spec in specs {
+                        match spec {
+                            ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                                let local = s.local.name.to_string();
+                                let imported = module_export_name_str(&s.imported);
+                                if pkg == "hono/factory" {
+                                    match imported {
+                                        "createFactory" => factory_ctors.push(local),
+                                        "Factory" => factory_class_ctors.push(local),
+                                        "createMiddleware" => mw_identity_fns.push(local),
+                                        _ => {
+                                            private_idents.insert(local);
+                                        }
+                                    }
+                                } else if pkg == "hono/handler" {
+                                    match imported {
+                                        "defineMiddleware" => mw_identity_fns.push(local),
+                                        "defineHandler" => define_handler_fns.push(local),
+                                        "composeHandlers" => compose_handlers_fns.push(local),
+                                        _ => {
+                                            private_idents.insert(local);
+                                        }
+                                    }
+                                } else {
+                                    private_idents.insert(local);
+                                }
+                            }
+                            ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
+                                private_idents.insert(d.local.name.to_string());
+                            }
+                            ImportDeclarationSpecifier::ImportNamespaceSpecifier(n) => {
+                                private_idents.insert(n.local.name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Statement::FunctionDeclaration(fd) => {
+                if let Some(id) = &fd.id {
+                    private_idents.insert(id.name.to_string());
+                }
+            }
+            Statement::ClassDeclaration(cd) => {
+                if let Some(id) = &cd.id {
+                    private_idents.insert(id.name.to_string());
+                }
+            }
+            Statement::ExportFromDeclaration(ef) => {
+                if let Some(src) = ef.source.value.as_str() {
+                    if src.starts_with("./") || src.starts_with("../") {
+                        for spec in &ef.specifiers {
+                            let local = module_export_name_str(&spec.local);
+                            let exported = module_export_name_str(&spec.exported).to_string();
+                            let imp = if local == "default" {
+                                ImportedName::Default
+                            } else {
+                                ImportedName::Named(local.to_string())
+                            };
+                            result.reexports.insert(exported, (src.to_string(), imp));
+                        }
+                    }
+                }
+            }
+            Statement::ExportAllDeclaration(ea) => {
+                if let Some(src) = ea.source.value.as_str() {
+                    if src.starts_with("./") || src.starts_with("../") {
+                        result.wildcard_reexports.push(src.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Pass 2: walk variable declarations & exports in order.
+    let mut pending_exports: Vec<(String, ExportedBinding)> = Vec::new();
+    for stmt in &parsed.program.body {
+        let (var_decl, is_exported) = match stmt {
+            Statement::VariableDeclaration(vd) => (vd, false),
+            Statement::ExportDeclaration(ed) => match &ed.declaration {
+                Declaration::VariableDeclaration(vd) => (vd, true),
+                Declaration::FunctionDeclaration(fd) => {
+                    if let Some(id) = &fd.id {
+                        private_idents.insert(id.name.to_string());
+                    }
+                    continue;
+                }
+                Declaration::ClassDeclaration(cd) => {
+                    if let Some(id) = &cd.id {
+                        private_idents.insert(id.name.to_string());
+                    }
+                    continue;
+                }
+                _ => continue,
+            },
+            Statement::ExportNamedDeclaration(en) => {
+                for spec in &en.specifiers {
+                    let local = module_export_name_str(&spec.local);
+                    let exported = module_export_name_str(&spec.exported).to_string();
+                    if let Some(js) = local_mw.get(local) {
+                        pending_exports.push((exported, ExportedBinding::Mw(js.clone())));
+                    } else if let Some(ch) = local_chains.get(local) {
+                        pending_exports
+                            .push((exported, ExportedBinding::HandlerChain(ch.clone())));
+                    } else if let Some(ls) = local_lists.get(local) {
+                        pending_exports.push((exported, ExportedBinding::HandlerList(ls.clone())));
+                    } else if let Some(f) = local_factories.get(local) {
+                        pending_exports.push((exported, ExportedBinding::Factory(f.clone())));
+                    }
+                }
+                continue;
+            }
+            Statement::ExportDefaultDeclaration(ed) => {
+                if let ExportDefaultDeclarationKind::Identifier(id) = &ed.declaration {
+                    let local = id.name.as_str();
+                    if let Some(js) = local_mw.get(local) {
+                        pending_exports.push(("default".to_string(), ExportedBinding::Mw(js.clone())));
+                    } else if let Some(ch) = local_chains.get(local) {
+                        pending_exports.push((
+                            "default".to_string(),
+                            ExportedBinding::HandlerChain(ch.clone()),
+                        ));
+                    } else if let Some(ls) = local_lists.get(local) {
+                        pending_exports.push((
+                            "default".to_string(),
+                            ExportedBinding::HandlerList(ls.clone()),
+                        ));
+                    } else if let Some(f) = local_factories.get(local) {
+                        pending_exports
+                            .push(("default".to_string(), ExportedBinding::Factory(f.clone())));
+                    }
+                }
+                continue;
+            }
+            _ => continue,
+        };
+
+        if var_decl.kind != VariableDeclarationKind::Const || var_decl.declarations.len() != 1 {
+            for decl in &var_decl.declarations {
+                if let BindingPattern::BindingIdentifier(id) = &decl.id {
+                    private_idents.insert(id.name.to_string());
+                }
+            }
+            continue;
+        }
+        let decl = &var_decl.declarations[0];
+        let BindingPattern::BindingIdentifier(id) = &decl.id else {
+            continue;
+        };
+        let var_name = id.name.to_string();
+        let Some(init) = &decl.init else {
+            private_idents.insert(var_name);
+            continue;
+        };
+
+        // 1. createFactory(...) / new Factory(...)
+        if let Some(spec) = try_extract_factory_spec(
+            init,
+            js_source,
+            &factory_ctors,
+            &factory_class_ctors,
+        ) {
+            local_factories.insert(var_name.clone(), spec.clone());
+            if is_exported {
+                pending_exports.push((var_name, ExportedBinding::Factory(spec)));
+            }
+            continue;
+        }
+
+        // 2. createMiddleware(fn) / defineMiddleware(fn) / factory.createMiddleware(fn) / factory.defineMiddleware(fn)
+        if let Some(mw_js) = try_unwrap_mw_identity(
+            init,
+            js_source,
+            &mw_identity_fns,
+            &local_factories,
+            &local_mw,
+        ) {
+            local_mw.insert(var_name.clone(), mw_js.clone());
+            if is_exported {
+                pending_exports.push((var_name, ExportedBinding::Mw(mw_js)));
+            }
+            continue;
+        }
+
+        // 3. defineHandler(...) / factory.defineHandler(...) / composeHandlers(...)
+        if let Some(chain) = try_extract_handler_chain(
+            init,
+            js_source,
+            &define_handler_fns,
+            &compose_handlers_fns,
+            &mw_identity_fns,
+            &local_factories,
+            &local_mw,
+            &local_chains,
+            &local_lists,
+        ) {
+            local_chains.insert(var_name.clone(), chain.clone());
+            if is_exported {
+                pending_exports.push((var_name, ExportedBinding::HandlerChain(chain)));
+            }
+            continue;
+        }
+
+        // 4. factory.createHandlers(...)
+        if let Some(list) = try_extract_create_handlers_list(
+            init,
+            js_source,
+            &define_handler_fns,
+            &compose_handlers_fns,
+            &mw_identity_fns,
+            &local_factories,
+            &local_mw,
+            &local_chains,
+            &local_lists,
+        ) {
+            local_lists.insert(var_name.clone(), list.clone());
+            if is_exported {
+                pending_exports.push((var_name, ExportedBinding::HandlerList(list)));
+            }
+            continue;
+        }
+
+        private_idents.insert(var_name);
+    }
+
+    // Filter out any exported binding that references a module-private identifier
+    // (guarantees zero ReferenceError when inlined into another module).
+    for (name, binding) in pending_exports {
+        let is_clean = match &binding {
+            ExportedBinding::Mw(js) => !references_any(js, &private_idents),
+            ExportedBinding::HandlerChain(xs) | ExportedBinding::HandlerList(xs) => {
+                xs.iter().all(|js| !references_any(js, &private_idents))
+            }
+            ExportedBinding::Factory(spec) => match &spec.init_app_js {
+                Some(js) => !references_any(js, &private_idents),
+                None => true,
+            },
+        };
+        if is_clean {
+            result.exports.insert(name, binding);
+        }
+    }
+
+    result
+}
+
+fn references_any(code: &str, idents: &HashSet<String>) -> bool {
+    idents.iter().any(|id| contains_ident(code, id))
+}
+
+fn try_extract_factory_spec(
+    expr: &Expression<'_>,
+    source: &str,
+    factory_ctors: &[String],
+    factory_class_ctors: &[String],
+) -> Option<ImportedFactorySpec> {
+    let args = match strip_parens(expr) {
+        Expression::CallExpression(call) => {
+            let Expression::Identifier(id) = strip_parens(&call.callee) else {
+                return None;
+            };
+            if !factory_ctors.iter().any(|c| c == id.name.as_str()) {
+                return None;
+            }
+            &call.arguments
+        }
+        Expression::NewExpression(ne) => {
+            let Expression::Identifier(id) = strip_parens(&ne.callee) else {
+                return None;
+            };
+            if !factory_class_ctors.iter().any(|c| c == id.name.as_str()) {
+                return None;
+            }
+            &ne.arguments
+        }
+        _ => return None,
+    };
+
+    if args.is_empty() {
+        return Some(ImportedFactorySpec::default());
+    }
+    if args.len() > 1 {
+        return None;
+    }
+    let arg_expr = args[0].as_expression()?;
+    if is_undefined_expr(arg_expr) {
+        return Some(ImportedFactorySpec::default());
+    }
+    let Expression::ObjectExpression(obj) = strip_parens(arg_expr) else {
+        return None;
+    };
+    let mut default_strict = None;
+    let mut init_app_js = None;
+    for prop in &obj.properties {
+        match prop {
+            ObjectPropertyKind::ObjectProperty(p) => {
+                let key = match &p.key {
+                    PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                    PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                        s.value.as_str()?
+                    }
+                    _ => return None,
+                };
+                match key {
+                    "defaultAppOptions" => {
+                        if let Expression::ObjectExpression(inner) = strip_parens(&p.value) {
+                            for ip in &inner.properties {
+                                if let ObjectPropertyKind::ObjectProperty(iprop) = ip {
+                                    let ikey = match &iprop.key {
+                                        PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                                        PropertyKey::StaticStringLiteral(s)
+                                        | PropertyKey::StringLiteral(s) => match s.value.as_str() {
+                                            Some(v) => v,
+                                            None => continue,
+                                        },
+                                        _ => continue,
+                                    };
+                                    if ikey == "strict" {
+                                        if let Expression::BooleanLiteral(b) =
+                                            strip_parens(&iprop.value)
+                                        {
+                                            default_strict = Some(b.value);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if !is_undefined_expr(&p.value) {
+                            return None;
+                        }
+                    }
+                    "initApp" => {
+                        if !is_undefined_expr(&p.value) {
+                            let sp = p.value.span();
+                            init_app_js = Some(
+                                source[sp.start as usize..sp.end as usize]
+                                    .trim()
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            ObjectPropertyKind::MethodProperty(m) => {
+                let key = match &m.key {
+                    PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                    PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                        s.value.as_str()?
+                    }
+                    _ => return None,
+                };
+                if key == "initApp" && m.kind == ObjectMethodKind::Method {
+                    let func: &Function<'_> = &m.value;
+                    let psp = func.params.span;
+                    let bsp = func.body.as_ref()?.span;
+                    let params_src = source[psp.start as usize..psp.end as usize].trim();
+                    let body_src = source[bsp.start as usize..bsp.end as usize].trim();
+                    init_app_js = Some(format!("function{params_src} {body_src}"));
+                } else {
+                    return None;
+                }
+            }
+            ObjectPropertyKind::SpreadProperty(_) => return None,
+        }
+    }
+    Some(ImportedFactorySpec {
+        default_strict,
+        init_app_js,
+    })
+}
+
+fn try_unwrap_mw_identity(
+    expr: &Expression<'_>,
+    source: &str,
+    mw_identity_fns: &[String],
+    local_factories: &HashMap<String, ImportedFactorySpec>,
+    local_mw: &HashMap<String, String>,
+) -> Option<String> {
+    let mut cur = strip_parens(expr);
+    let mut unwrapped_any = false;
+    for _ in 0..8 {
+        let Expression::CallExpression(call) = cur else {
+            break;
+        };
+        if call.arguments.len() != 1 {
+            break;
+        }
+        let Some(inner) = call.arguments[0].as_expression() else {
+            break;
+        };
+        let is_id = match strip_parens(&call.callee) {
+            Expression::Identifier(id) => mw_identity_fns.iter().any(|f| f == id.name.as_str()),
+            Expression::StaticMemberExpression(member) => {
+                matches!(
+                    member.property.name.as_str(),
+                    "createMiddleware" | "defineMiddleware"
+                ) && matches!(
+                    strip_parens(&member.object),
+                    Expression::Identifier(id) if local_factories.contains_key(id.name.as_str())
+                )
+            }
+            _ => false,
+        };
+        if is_id {
+            cur = strip_parens(inner);
+            unwrapped_any = true;
+        } else {
+            break;
+        }
+    }
+    if !unwrapped_any {
+        return None;
+    }
+    if let Expression::Identifier(id) = cur {
+        if let Some(js) = local_mw.get(id.name.as_str()) {
+            return Some(js.clone());
+        }
+    }
+    let sp = cur.span();
+    Some(source[sp.start as usize..sp.end as usize].trim().to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_single_handler(
+    expr: &Expression<'_>,
+    source: &str,
+    define_handler_fns: &[String],
+    compose_handlers_fns: &[String],
+    mw_identity_fns: &[String],
+    local_factories: &HashMap<String, ImportedFactorySpec>,
+    local_mw: &HashMap<String, String>,
+    local_chains: &HashMap<String, Vec<String>>,
+    local_lists: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    if let Some(chain) = try_extract_handler_chain(
+        expr,
+        source,
+        define_handler_fns,
+        compose_handlers_fns,
+        mw_identity_fns,
+        local_factories,
+        local_mw,
+        local_chains,
+        local_lists,
+    ) {
+        return chain;
+    }
+    if let Some(mw) = try_unwrap_mw_identity(expr, source, mw_identity_fns, local_factories, local_mw)
+    {
+        return vec![mw];
+    }
+    let stripped = strip_parens(expr);
+    if let Expression::Identifier(id) = stripped {
+        if let Some(js) = local_mw.get(id.name.as_str()) {
+            return vec![js.clone()];
+        }
+        if let Some(ch) = local_chains.get(id.name.as_str()) {
+            return ch.clone();
+        }
+    }
+    let sp = stripped.span();
+    vec![source[sp.start as usize..sp.end as usize].trim().to_string()]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_extract_handler_chain(
+    expr: &Expression<'_>,
+    source: &str,
+    define_handler_fns: &[String],
+    compose_handlers_fns: &[String],
+    mw_identity_fns: &[String],
+    local_factories: &HashMap<String, ImportedFactorySpec>,
+    local_mw: &HashMap<String, String>,
+    local_chains: &HashMap<String, Vec<String>>,
+    local_lists: &HashMap<String, Vec<String>>,
+) -> Option<Vec<String>> {
+    let Expression::CallExpression(call) = strip_parens(expr) else {
+        return None;
+    };
+    if call.arguments.is_empty() {
+        return None;
+    }
+    let is_define = match strip_parens(&call.callee) {
+        Expression::Identifier(id) => define_handler_fns.iter().any(|f| f == id.name.as_str()),
+        Expression::StaticMemberExpression(member) => {
+            member.property.name.as_str() == "defineHandler"
+                && matches!(
+                    strip_parens(&member.object),
+                    Expression::Identifier(id) if local_factories.contains_key(id.name.as_str())
+                )
+        }
+        _ => false,
+    };
+    let is_compose = match strip_parens(&call.callee) {
+        Expression::Identifier(id) => compose_handlers_fns.iter().any(|f| f == id.name.as_str()),
+        _ => false,
+    };
+    if !is_define && !is_compose {
+        return None;
+    }
+
+    if is_define {
+        // Form 2 (`defineHandler({ param, query, ... })`) starts with an ObjectExpression — bail out.
+        let first_expr = call.arguments[0].as_expression()?;
+        if matches!(strip_parens(first_expr), Expression::ObjectExpression(_)) {
+            return None;
+        }
+        let last_idx = call.arguments.len() - 1;
+        let final_expr = call.arguments[last_idx].as_expression()?;
+        let adapted_final = adapt_define_handler_final(final_expr, source)?;
+        let mut out = Vec::new();
+        for arg in &call.arguments[..last_idx] {
+            match arg {
+                Argument::SpreadElement(spread) => {
+                    if let Expression::Identifier(id) = strip_parens(&spread.argument) {
+                        if let Some(items) = local_lists.get(id.name.as_str()) {
+                            out.extend(items.iter().cloned());
+                            continue;
+                        }
+                    }
+                    return None;
+                }
+                other => {
+                    let e = other.as_expression()?;
+                    out.extend(resolve_single_handler(
+                        e,
+                        source,
+                        define_handler_fns,
+                        compose_handlers_fns,
+                        mw_identity_fns,
+                        local_factories,
+                        local_mw,
+                        local_chains,
+                        local_lists,
+                    ));
+                }
+            }
+        }
+        out.push(adapted_final);
+        Some(out)
+    } else {
+        let mut out = Vec::new();
+        for arg in &call.arguments {
+            match arg {
+                Argument::SpreadElement(spread) => {
+                    if let Expression::Identifier(id) = strip_parens(&spread.argument) {
+                        if let Some(items) = local_lists.get(id.name.as_str()) {
+                            out.extend(items.iter().cloned());
+                            continue;
+                        }
+                    }
+                    return None;
+                }
+                other => {
+                    let e = other.as_expression()?;
+                    out.extend(resolve_single_handler(
+                        e,
+                        source,
+                        define_handler_fns,
+                        compose_handlers_fns,
+                        mw_identity_fns,
+                        local_factories,
+                        local_mw,
+                        local_chains,
+                        local_lists,
+                    ));
+                }
+            }
+        }
+        Some(out)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_extract_create_handlers_list(
+    expr: &Expression<'_>,
+    source: &str,
+    define_handler_fns: &[String],
+    compose_handlers_fns: &[String],
+    mw_identity_fns: &[String],
+    local_factories: &HashMap<String, ImportedFactorySpec>,
+    local_mw: &HashMap<String, String>,
+    local_chains: &HashMap<String, Vec<String>>,
+    local_lists: &HashMap<String, Vec<String>>,
+) -> Option<Vec<String>> {
+    let Expression::CallExpression(call) = strip_parens(expr) else {
+        return None;
+    };
+    let Expression::StaticMemberExpression(member) = strip_parens(&call.callee) else {
+        return None;
+    };
+    if member.property.name.as_str() != "createHandlers" {
+        return None;
+    }
+    let is_tracked = matches!(
+        strip_parens(&member.object),
+        Expression::Identifier(id) if local_factories.contains_key(id.name.as_str())
+    );
+    if !is_tracked {
+        return None;
+    }
+    let mut out = Vec::new();
+    for arg in &call.arguments {
+        match arg {
+            Argument::SpreadElement(spread) => {
+                if let Expression::Identifier(id) = strip_parens(&spread.argument) {
+                    if let Some(items) = local_lists.get(id.name.as_str()) {
+                        out.extend(items.iter().cloned());
+                        continue;
+                    }
+                }
+                return None;
+            }
+            other => {
+                let e = other.as_expression()?;
+                if is_undefined_expr(e) {
+                    continue;
+                }
+                out.extend(resolve_single_handler(
+                    e,
+                    source,
+                    define_handler_fns,
+                    compose_handlers_fns,
+                    mw_identity_fns,
+                    local_factories,
+                    local_mw,
+                    local_chains,
+                    local_lists,
+                ));
+            }
+        }
+    }
+    Some(out)
+}

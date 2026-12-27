@@ -7,6 +7,7 @@ pub mod analyzer;
 pub mod client_gen;
 pub mod codegen;
 pub mod diagnostics;
+pub mod handler_helpers;
 pub mod ir;
 pub mod jsx_aot;
 pub mod path;

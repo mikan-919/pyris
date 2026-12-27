@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { createFactory } from "hono/factory";
+import { composeHandlers, defineHandler, defineMiddleware } from "hono/handler";
 import { cors } from "hono/cors";
 import { csrf } from "hono/csrf";
 import { bearerAuth } from "hono/bearer-auth";
@@ -8,6 +9,13 @@ import { poweredBy } from "hono/powered-by";
 import { requestId } from "hono/request-id";
 import { zValidator } from "@hono/zod-validator";
 import { z } from "zod";
+import {
+  importedAuthMw,
+  importedDefineHandler,
+  importedHandlers,
+  importedTraceMw,
+  sharedFactory,
+} from "./v1-1-shared-mw";
 
 export const traceLog: string[] = [];
 
@@ -302,5 +310,43 @@ app.post(
     return c.json({ ok: true, title: form.title });
   }
 );
+
+// Hono v5 defineHandler / defineMiddleware / composeHandlers & relative-imported factory/mw Zero-Context parity
+const localDefineMw = defineMiddleware(async (c, next) => {
+  c.header("x-define-mw", "local");
+  await next();
+});
+
+const localDefinedJson = defineHandler(localDefineMw, (c) => ({
+  mode: "defineHandler-obj",
+  id: c.req.param("id"),
+  trace: c.get("traceTag"),
+}));
+
+app.get("/api/dh/json/:id", localDefinedJson);
+app.get("/api/dh/html", defineHandler(() => "<p>defined-html</p>"));
+app.get("/api/dh/empty", defineHandler(() => null));
+app.get(
+  "/api/dh/composed",
+  composeHandlers(importedTraceMw, (c) =>
+    c.json({ composed: true, trace: c.get("traceTag") })
+  )
+);
+
+app.get("/api/imported/auth", importedAuthMw, importedTraceMw, (c) =>
+  c.json({ ok: true, user: (c as any).get("importedUser") })
+);
+app.get("/api/imported/defined", importedDefineHandler);
+app.get("/api/imported/handlers", ...importedHandlers);
+
+const sharedSub = sharedFactory.createApp();
+sharedSub.get(
+  "/ping",
+  sharedFactory.defineHandler((c) => ({
+    pong: true,
+    path: c.req.path,
+  }))
+);
+app.route("/api/shared-factory", sharedSub);
 
 export default app;

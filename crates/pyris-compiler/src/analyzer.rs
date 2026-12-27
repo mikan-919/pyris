@@ -17,6 +17,7 @@ use oxc_span::{GetSpan, SourceType};
 use oxc_transformer::{TransformOptions, Transformer};
 
 use crate::diagnostics::Diagnostic;
+use crate::handler_helpers::{adapt_define_handler_final, ExternalBindings};
 use crate::ir::{
     AppIR, ExportKind, HandlerExpr, HttpMethod, ImportedName, MiddlewareEntry, PendingRouteImport,
     RouteEntry,
@@ -100,13 +101,14 @@ impl AppState {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum FactoryInitFn<'a> {
     Expr(&'a Expression<'a>),
     Func(&'a Function<'a>),
+    ExternalJs(String),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct FactoryInit<'a> {
     default_strict: Option<bool>,
     init_fn: Option<FactoryInitFn<'a>>,
@@ -124,12 +126,19 @@ struct Analyzer<'a> {
     factory_ctors: Vec<String>,
     factory_class_ctors: Vec<String>,
     mw_identity_fns: Vec<String>,
+    define_handler_fns: Vec<String>,
+    compose_handlers_fns: Vec<String>,
     /// Tracked `const f = createFactory(...)` / `new Factory(...)` (with optional `defaultAppOptions` & `initApp`).
     factories: HashMap<String, FactoryInit<'a>>,
     /// Tracked `const mw = createMiddleware(fn)` / `defineMiddleware(fn)` / `f.createMiddleware(fn)`.
     mw_bindings: HashMap<String, String>,
+    /// Tracked `const h = defineHandler(...)` / `f.defineHandler(...)` / `composeHandlers(...)`.
+    handler_chain_bindings: HashMap<String, Vec<String>>,
     /// Tracked `const handlers = f.createHandlers(h1, h2, ...)`.
     handler_list_bindings: HashMap<String, Vec<String>>,
+    /// Candidate relative imports whose specifiers were all resolved into `ExternalBindings`:
+    /// `import_idx -> local_names` (pruned in `finish()` if no local name remains referenced).
+    prunable_external_imports: Vec<(usize, Vec<String>)>,
     /// Candidate top-level `const` declarations in `passthrough_stmts` that can be pruned in
     /// `finish()` if their bound variable is never referenced elsewhere: `(var_name, stmt_idx)`.
     prunable_var_stmts: Vec<(String, usize)>,
@@ -157,9 +166,13 @@ impl<'a> Analyzer<'a> {
             factory_ctors: Vec::new(),
             factory_class_ctors: Vec::new(),
             mw_identity_fns: Vec::new(),
+            define_handler_fns: Vec::new(),
+            compose_handlers_fns: Vec::new(),
             factories: HashMap::new(),
             mw_bindings: HashMap::new(),
+            handler_chain_bindings: HashMap::new(),
             handler_list_bindings: HashMap::new(),
+            prunable_external_imports: Vec::new(),
             prunable_var_stmts: Vec::new(),
             apps: HashMap::new(),
             app_order: Vec::new(),
@@ -174,6 +187,34 @@ impl<'a> Analyzer<'a> {
             exported_app: None,
             diagnostics: Vec::new(),
         }
+    }
+
+    fn seed_external_bindings(&mut self, external: &ExternalBindings) {
+        for (k, v) in &external.mw_bindings {
+            self.mw_bindings.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &external.handler_chain_bindings {
+            self.handler_chain_bindings.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &external.handler_list_bindings {
+            self.handler_list_bindings.insert(k.clone(), v.clone());
+        }
+        for (k, spec) in &external.factories {
+            self.factories.insert(
+                k.clone(),
+                FactoryInit {
+                    default_strict: spec.default_strict,
+                    init_fn: spec.init_app_js.clone().map(FactoryInitFn::ExternalJs),
+                },
+            );
+        }
+    }
+
+    fn has_external_binding(&self, local_name: &str) -> bool {
+        self.mw_bindings.contains_key(local_name)
+            || self.handler_chain_bindings.contains_key(local_name)
+            || self.handler_list_bindings.contains_key(local_name)
+            || self.factories.contains_key(local_name)
     }
 
     fn slice(&self, start: u32, end: u32) -> &'a str {
@@ -249,7 +290,7 @@ impl<'a> Analyzer<'a> {
             return None;
         }
         let f_init = match strip_parens(&member.object) {
-            Expression::Identifier(id) => *self.factories.get(id.name.as_str())?,
+            Expression::Identifier(id) => self.factories.get(id.name.as_str())?.clone(),
             other => self.try_match_factory_init(other)?,
         };
         let strict = extract_strict_option(&call.arguments)
@@ -261,6 +302,7 @@ impl<'a> Analyzer<'a> {
     fn apply_factory_init_fn(&mut self, var_name: &str, init_fn: FactoryInitFn<'a>) -> bool {
         match init_fn {
             FactoryInitFn::Func(func) => self.apply_factory_init_function(var_name, func),
+            FactoryInitFn::ExternalJs(js) => self.replay_external_init_app(var_name, &js),
             FactoryInitFn::Expr(expr) => match strip_parens(expr) {
                 Expression::ArrowFunctionExpression(arrow) => {
                     if arrow.r#async
@@ -310,6 +352,49 @@ impl<'a> Analyzer<'a> {
             return true;
         };
         self.replay_init_app_body(var_name, param_id.name.as_str(), &body.statements)
+    }
+
+    fn replay_external_init_app(&mut self, var_name: &str, init_js: &str) -> bool {
+        let wrapper = format!("const __pyris_ext_init = ({init_js});");
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, &wrapper, SourceType::mjs()).parse();
+        if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+            return false;
+        }
+        let Statement::VariableDeclaration(vd) = &parsed.program.body[0] else {
+            return false;
+        };
+        let Some(init_expr) = vd.declarations.first().and_then(|d| d.init.as_ref()) else {
+            return false;
+        };
+        let strict = self.apps.get(var_name).map(|a| a.strict).unwrap_or(true);
+        let mut tmp = Analyzer::new(&wrapper, self.handler_prefix.clone());
+        tmp.order_counter = self.order_counter;
+        tmp.handler_counter = self.handler_counter;
+        tmp.mw_bindings = self.mw_bindings.clone();
+        tmp.handler_chain_bindings = self.handler_chain_bindings.clone();
+        tmp.handler_list_bindings = self.handler_list_bindings.clone();
+        tmp.apps
+            .insert("__ext_app".to_string(), AppState::new("__ext_app".to_string(), strict));
+        if !tmp.apply_factory_init_fn("__ext_app", FactoryInitFn::Expr(init_expr)) {
+            return false;
+        }
+        self.order_counter = tmp.order_counter;
+        self.handler_counter = tmp.handler_counter;
+        if let (Some(src_state), Some(dst_state)) =
+            (tmp.apps.remove("__ext_app"), self.apps.get_mut(var_name))
+        {
+            dst_state.routes.extend(src_state.routes);
+            dst_state.middlewares.extend(src_state.middlewares);
+            if src_state.not_found.is_some() {
+                dst_state.not_found = src_state.not_found;
+            }
+            if src_state.on_error.is_some() {
+                dst_state.on_error = src_state.on_error;
+            }
+            dst_state.sub_on_errors.extend(src_state.sub_on_errors);
+        }
+        true
     }
 
     fn replay_init_app_expr(
@@ -438,6 +523,115 @@ impl<'a> Analyzer<'a> {
         self.slice(span.start, span.end).trim().to_string()
     }
 
+    fn resolve_handler_chain_js(&self, expr: &'a Expression<'a>) -> Vec<String> {
+        if let Some(chain) = self.try_extract_handler_chain(expr) {
+            return chain;
+        }
+        let unwrapped = self.unwrap_mw_identity_expr(expr);
+        if let Expression::Identifier(id) = unwrapped {
+            if let Some(chain) = self.handler_chain_bindings.get(id.name.as_str()) {
+                return chain.clone();
+            }
+            if let Some(bound_js) = self.mw_bindings.get(id.name.as_str()) {
+                return vec![bound_js.clone()];
+            }
+        }
+        let span = unwrapped.span();
+        vec![self.slice(span.start, span.end).trim().to_string()]
+    }
+
+    fn try_extract_handler_chain(&self, expr: &'a Expression<'a>) -> Option<Vec<String>> {
+        let Expression::CallExpression(call) = strip_parens(expr) else {
+            return None;
+        };
+        if call.arguments.is_empty() {
+            return None;
+        }
+        let is_define = match strip_parens(&call.callee) {
+            Expression::Identifier(id) => {
+                self.define_handler_fns.iter().any(|f| f == id.name.as_str())
+            }
+            Expression::StaticMemberExpression(member) => {
+                member.property.name.as_str() == "defineHandler"
+                    && self.is_tracked_factory_expr(&member.object)
+            }
+            _ => false,
+        };
+        let is_compose = match strip_parens(&call.callee) {
+            Expression::Identifier(id) => self
+                .compose_handlers_fns
+                .iter()
+                .any(|f| f == id.name.as_str()),
+            _ => false,
+        };
+        if !is_define && !is_compose {
+            return None;
+        }
+
+        if is_define {
+            // Form 2 (`defineHandler({ param, query, ... })`) starts with an ObjectExpression.
+            let first_expr = call.arguments[0].as_expression()?;
+            if matches!(strip_parens(first_expr), Expression::ObjectExpression(_)) {
+                return None;
+            }
+            let last_idx = call.arguments.len() - 1;
+            let final_expr = call.arguments[last_idx].as_expression()?;
+            let adapted_final = adapt_define_handler_final(final_expr, self.source)?;
+            let mut out = Vec::new();
+            for arg in &call.arguments[..last_idx] {
+                match arg {
+                    Argument::SpreadElement(spread) => {
+                        if let Expression::Identifier(id) = strip_parens(&spread.argument) {
+                            if let Some(items) = self.handler_list_bindings.get(id.name.as_str()) {
+                                out.extend(items.iter().cloned());
+                                continue;
+                            }
+                        }
+                        if let Some(items) =
+                            self.try_extract_factory_create_handlers(&spread.argument)
+                        {
+                            out.extend(items);
+                            continue;
+                        }
+                        return None;
+                    }
+                    other => {
+                        let e = other.as_expression()?;
+                        out.extend(self.resolve_handler_chain_js(e));
+                    }
+                }
+            }
+            out.push(adapted_final);
+            Some(out)
+        } else {
+            let mut out = Vec::new();
+            for arg in &call.arguments {
+                match arg {
+                    Argument::SpreadElement(spread) => {
+                        if let Expression::Identifier(id) = strip_parens(&spread.argument) {
+                            if let Some(items) = self.handler_list_bindings.get(id.name.as_str()) {
+                                out.extend(items.iter().cloned());
+                                continue;
+                            }
+                        }
+                        if let Some(items) =
+                            self.try_extract_factory_create_handlers(&spread.argument)
+                        {
+                            out.extend(items);
+                            continue;
+                        }
+                        return None;
+                    }
+                    other => {
+                        let e = other.as_expression()?;
+                        out.extend(self.resolve_handler_chain_js(e));
+                    }
+                }
+            }
+            Some(out)
+        }
+    }
+
     fn try_extract_factory_create_handlers(&self, expr: &'a Expression<'a>) -> Option<Vec<String>> {
         let Expression::CallExpression(call) = strip_parens(expr) else {
             return None;
@@ -474,7 +668,7 @@ impl<'a> Analyzer<'a> {
                     if is_undefined_expr(arg_expr) {
                         continue;
                     }
-                    out.push(self.resolve_handler_js(arg_expr));
+                    out.extend(self.resolve_handler_chain_js(arg_expr));
                 }
             }
         }
@@ -552,11 +746,20 @@ impl<'a> Analyzer<'a> {
                     let sp = import_decl.span();
                     let raw_stmt = self.slice(sp.start, sp.end).to_string();
                     let import_idx = self.imports.len();
+                    let mut import_locals: Vec<String> = Vec::new();
+                    let mut all_resolved_external = false;
                     if let Some(specifiers) = &import_decl.specifiers {
+                        all_resolved_external =
+                            (pkg.starts_with("./") || pkg.starts_with("../"))
+                                && !specifiers.is_empty();
                         for spec in specifiers {
                             match spec {
                                 ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
                                     let local = d.local.name.to_string();
+                                    if !self.has_external_binding(&local) {
+                                        all_resolved_external = false;
+                                    }
+                                    import_locals.push(local.clone());
                                     self.imported_idents.insert(
                                         local,
                                         (import_idx, pkg.to_string(), ImportedName::Default),
@@ -578,11 +781,24 @@ impl<'a> Analyzer<'a> {
                                             }
                                             _ => {}
                                         }
-                                    } else if pkg == "hono/handler"
-                                        && imported_str == "defineMiddleware"
-                                    {
-                                        self.mw_identity_fns.push(local.clone());
+                                    } else if pkg == "hono/handler" {
+                                        match imported_str {
+                                            "defineMiddleware" => {
+                                                self.mw_identity_fns.push(local.clone());
+                                            }
+                                            "defineHandler" => {
+                                                self.define_handler_fns.push(local.clone());
+                                            }
+                                            "composeHandlers" => {
+                                                self.compose_handlers_fns.push(local.clone());
+                                            }
+                                            _ => {}
+                                        }
                                     }
+                                    if !self.has_external_binding(&local) {
+                                        all_resolved_external = false;
+                                    }
+                                    import_locals.push(local.clone());
                                     let imported =
                                         ImportedName::Named(s.imported.name().to_string());
                                     self.imported_idents.insert(
@@ -590,9 +806,15 @@ impl<'a> Analyzer<'a> {
                                         (import_idx, pkg.to_string(), imported),
                                     );
                                 }
-                                _ => {}
+                                _ => {
+                                    all_resolved_external = false;
+                                }
                             }
                         }
+                    }
+                    if all_resolved_external && !import_locals.is_empty() {
+                        self.prunable_external_imports
+                            .push((import_idx, import_locals));
                     }
                     self.imports.push(ImportRecord { raw_stmt });
                 }
@@ -880,6 +1102,17 @@ impl<'a> Analyzer<'a> {
                 let idx = self.passthrough_stmts.len();
                 self.passthrough_stmts
                     .push(format!("const {var_name} = {unwrapped_js};"));
+                self.prunable_var_stmts.push((var_name, idx));
+                return true;
+            }
+
+            if let Some(chain) = self.try_extract_handler_chain(init) {
+                self.handler_chain_bindings
+                    .insert(var_name.clone(), chain.clone());
+                let idx = self.passthrough_stmts.len();
+                let sp = var_decl.span();
+                self.passthrough_stmts
+                    .push(self.slice(sp.start, sp.end).to_string());
                 self.prunable_var_stmts.push((var_name, idx));
                 return true;
             }
@@ -1320,7 +1553,9 @@ impl<'a> Analyzer<'a> {
                 }
                 other => {
                     if let Some(expr) = other.as_expression() {
-                        out.push(self.alloc_handler(expr));
+                        for js_code in self.resolve_handler_chain_js(expr) {
+                            out.push(self.alloc_handler_js(js_code));
+                        }
                     }
                 }
             }
@@ -1402,20 +1637,9 @@ impl<'a> Analyzer<'a> {
             )]
         })?;
 
-        let passthrough_imports: Vec<String> = self
-            .imports
-            .into_iter()
-            .enumerate()
-            .filter(|(idx, _)| !self.consumed_import_indices.contains(idx))
-            .map(|(_, rec)| rec.raw_stmt)
-            .collect();
-
-        // Prune dead `const factory = createFactory()`, `const mw = createMiddleware(...)`,
-        // and `const handlers = factory.createHandlers(...)` declarations that are no longer
-        // referenced after AOT unwrapping/expansion (fixed-point loop for chained dependencies).
-        let mut dropped_stmt_indices = HashSet::<usize>::new();
-        if !self.prunable_var_stmts.is_empty() {
-            let mut handler_and_dyn_code = String::new();
+        // Collect all handler & dynamic code once for dead-binding and external-import pruning.
+        let mut handler_and_dyn_code = String::new();
+        if !self.prunable_var_stmts.is_empty() || !self.prunable_external_imports.is_empty() {
             for s in &self.dynamic_stmts {
                 handler_and_dyn_code.push_str(s);
                 handler_and_dyn_code.push('\n');
@@ -1444,7 +1668,13 @@ impl<'a> Analyzer<'a> {
                 handler_and_dyn_code.push_str(&se.js_code);
                 handler_and_dyn_code.push('\n');
             }
+        }
 
+        // Prune dead `const factory = createFactory()`, `const mw = createMiddleware(...)`,
+        // `const h = defineHandler(...)`, and `const handlers = factory.createHandlers(...)`
+        // declarations that are no longer referenced after AOT unwrapping/expansion.
+        let mut dropped_stmt_indices = HashSet::<usize>::new();
+        if !self.prunable_var_stmts.is_empty() {
             loop {
                 let mut changed = false;
                 for (var_name, stmt_idx) in &self.prunable_var_stmts {
@@ -1475,6 +1705,28 @@ impl<'a> Analyzer<'a> {
             .enumerate()
             .filter(|(idx, _)| !dropped_stmt_indices.contains(idx))
             .map(|(_, s)| s)
+            .collect();
+
+        // Prune relative imports whose specifiers were all inlined from `ExternalBindings`
+        // and are no longer referenced anywhere in the remaining code.
+        for (imp_idx, locals) in &self.prunable_external_imports {
+            let still_used = locals.iter().any(|name| {
+                crate::jsx_aot::contains_ident(&handler_and_dyn_code, name)
+                    || passthrough_stmts
+                        .iter()
+                        .any(|s| crate::jsx_aot::contains_ident(s, name))
+            });
+            if !still_used {
+                self.consumed_import_indices.insert(*imp_idx);
+            }
+        }
+
+        let passthrough_imports: Vec<String> = self
+            .imports
+            .into_iter()
+            .enumerate()
+            .filter(|(idx, _)| !self.consumed_import_indices.contains(idx))
+            .map(|(_, rec)| rec.raw_stmt)
             .collect();
 
         let mut app = AppIR::new(state.name);
@@ -1743,6 +1995,23 @@ pub fn analyze_source_with_options(
     handler_prefix: &str,
     target_export: Option<&ImportedName>,
 ) -> Result<AnalyzeResult, Vec<Diagnostic>> {
+    analyze_source_with_external(
+        source,
+        filename,
+        handler_prefix,
+        target_export,
+        &ExternalBindings::default(),
+    )
+}
+
+/// Analyze a module with pre-resolved relative-imported factory/middleware/handler bindings.
+pub fn analyze_source_with_external(
+    source: &str,
+    filename: &str,
+    handler_prefix: &str,
+    target_export: Option<&ImportedName>,
+    external: &ExternalBindings,
+) -> Result<AnalyzeResult, Vec<Diagnostic>> {
     let js_source = transpile_to_js(source, filename)?;
 
     let allocator = Allocator::default();
@@ -1757,6 +2026,7 @@ pub fn analyze_source_with_options(
     }
 
     let mut analyzer = Analyzer::new(&js_source, handler_prefix);
+    analyzer.seed_external_bindings(external);
     analyzer.analyze_program(&parsed.program.body);
     analyzer.finish(target_export)
 }
