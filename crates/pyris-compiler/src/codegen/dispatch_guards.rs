@@ -1,0 +1,564 @@
+//! Guard and middleware pre-check codegen helpers extracted from `dispatch.rs`.
+
+use std::collections::BTreeMap;
+
+use super::FusedHeaderPool;
+use super::middleware_fusion::{
+    CsrfGuard, Ip4Rule, IpRestrictionGuard, JwtAuthGuard, JwtAuthKind, MethodOverrideMode,
+    MountMw, RequestIdMw, SomeBranch, StaticHeaderMw, TrailingSlashKind, TrailingSlashMw,
+};
+
+pub(super) fn emit_request_id_stmt(rid: &RequestIdMw) -> String {
+    if let Some(hname) = &rid.header_name {
+        let hname_lower = hname.to_ascii_lowercase();
+        let limit = rid.limit_length;
+        format!(
+            "let __pyris_req_id = request.headers.get({hname_lower:?}); if (!__pyris_req_id || __pyris_req_id.length > {limit} || __REQ_ID_RE.test(__pyris_req_id)) __pyris_req_id = crypto.randomUUID();"
+        )
+    } else {
+        "const __pyris_req_id = crypto.randomUUID();".to_string()
+    }
+}
+
+pub(super) fn emit_trailing_slash_guard_js(
+    ts: &TrailingSlashMw,
+    outer_mws: &[&StaticHeaderMw],
+    skip_method_check: bool,
+) -> String {
+    let method_cond = if skip_method_check {
+        String::new()
+    } else {
+        "(method === \"GET\" || method === \"HEAD\") && ".to_string()
+    };
+    let (path_cond, loc_expr) = match ts.kind {
+        TrailingSlashKind::Trim => (
+            "pathname.length > 1 && pathname.charCodeAt(pathname.length - 1) === 47",
+            "(__queryStart === -1 ? __url.slice(0, -1) : __url.slice(0, __queryStart - 1) + __url.slice(__queryStart))",
+        ),
+        TrailingSlashKind::Append => (
+            "pathname.charCodeAt(pathname.length - 1) !== 47",
+            "(__queryStart === -1 ? __url + \"/\" : __url.slice(0, __queryStart) + \"/\" + __url.slice(__queryStart))",
+        ),
+    };
+    let mut h = BTreeMap::new();
+    for outer in outer_mws {
+        for (k, v) in &outer.pre {
+            h.insert(k.to_ascii_lowercase(), v.clone());
+        }
+    }
+    for outer in outer_mws.iter().rev() {
+        for (k, v) in &outer.post {
+            h.insert(k.to_ascii_lowercase(), v.clone());
+        }
+        for k in &outer.post_delete {
+            h.remove(&k.to_ascii_lowercase());
+        }
+    }
+    h.remove("location");
+    if h.is_empty() {
+        format!(
+            "if ({method_cond}{path_cond}) return new Response(null, {{ status: 301, headers: {{ location: {loc_expr} }} }});"
+        )
+    } else {
+        let mut pairs = Vec::with_capacity(h.len() + 1);
+        for (k, v) in &h {
+            pairs.push(format!("{k:?}: {v:?}"));
+        }
+        pairs.push(format!("location: {loc_expr}"));
+        format!(
+            "if ({method_cond}{path_cond}) return new Response(null, {{ status: 301, headers: {{ {} }} }});",
+            pairs.join(", ")
+        )
+    }
+}
+
+pub(super) fn emit_plain_text_status_hdr(
+    status: u16,
+    outer_mws: &[&StaticHeaderMw],
+    header_pool: &mut FusedHeaderPool,
+) -> String {
+    let mut h = BTreeMap::new();
+    for outer in outer_mws {
+        for (k, v) in &outer.pre {
+            h.insert(k.to_ascii_lowercase(), v.clone());
+        }
+    }
+    h.entry("content-type".to_string())
+        .or_insert_with(|| "text/plain; charset=UTF-8".to_string());
+    for outer in outer_mws.iter().rev() {
+        for (k, v) in &outer.post {
+            h.insert(k.to_ascii_lowercase(), v.clone());
+        }
+        for k in &outer.post_delete {
+            h.remove(&k.to_ascii_lowercase());
+        }
+    }
+    header_pool.intern(status, h)
+}
+
+/// Returns `(sync_extract_and_401_js, async_verify_and_401_js)` for a `JwtAuthGuard`.
+pub(super) fn emit_jwt_guard_parts(
+    jg: &JwtAuthGuard,
+    suffix: &str,
+    outer_mws: &[&StaticHeaderMw],
+    header_pool: &mut FusedHeaderPool,
+) -> (String, String) {
+    let mut h = BTreeMap::new();
+    for outer in outer_mws {
+        for (k, v) in &outer.pre {
+            h.insert(k.to_ascii_lowercase(), v.clone());
+        }
+    }
+    for outer in outer_mws.iter().rev() {
+        for (k, v) in &outer.post {
+            h.insert(k.to_ascii_lowercase(), v.clone());
+        }
+        for k in &outer.post_delete {
+            h.remove(&k.to_ascii_lowercase());
+        }
+    }
+    let base_hdr = if h.is_empty() {
+        "null".to_string()
+    } else {
+        header_pool.intern(401, h)
+    };
+    let realm_expr = match &jg.realm {
+        Some(r) => format!("{r:?}"),
+        None => "null".to_string(),
+    };
+    let mut opt_fields: Vec<String> = Vec::new();
+    if !jg.nbf {
+        opt_fields.push("nbf: false".to_string());
+    }
+    if !jg.exp {
+        opt_fields.push("exp: false".to_string());
+    }
+    if !jg.iat {
+        opt_fields.push("iat: false".to_string());
+    }
+    if let Some(iss) = &jg.iss {
+        opt_fields.push(format!("iss: {iss:?}"));
+    }
+    if let Some(aud) = &jg.aud {
+        if aud.len() == 1 {
+            opt_fields.push(format!("aud: {:?}", aud[0]));
+        } else {
+            let items: Vec<String> = aud.iter().map(|a| format!("{a:?}")).collect();
+            opt_fields.push(format!("aud: [{}]", items.join(", ")));
+        }
+    }
+    if let Some(typ) = &jg.typ {
+        opt_fields.push(format!("typ: {typ:?}"));
+    }
+    let opts_expr = if opt_fields.is_empty() {
+        "null".to_string()
+    } else {
+        format!("{{ {} }}", opt_fields.join(", "))
+    };
+    let hdr_name = &jg.header_name;
+    let cookie_else = match &jg.cookie {
+        Some(ck) => format!(" else {{ __jt{suffix} = __pyris_get_cookie(request, {ck:?}); }}"),
+        None => String::new(),
+    };
+    let allow_anon = matches!(jg.kind, JwtAuthKind::Jwk { allow_anon: true, .. });
+    let missing_guard = if allow_anon {
+        String::new()
+    } else {
+        format!(
+            " if (!__jt{suffix}) return __pyris_jwt_401(request, {realm_expr}, \"invalid_request\", \"no authorization included in request\", {base_hdr});"
+        )
+    };
+    let sync_js = format!(
+        "const __jc{suffix} = request.headers.get({hdr_name:?}); let __jt{suffix}; if (__jc{suffix}) {{ const __jp{suffix} = __jc{suffix}.split(/\\s+/); if (__jp{suffix}.length !== 2 || __jp{suffix}[0].toLowerCase() !== \"bearer\") return __pyris_jwt_401(request, {realm_expr}, \"invalid_request\", \"invalid credentials structure\", {base_hdr}); __jt{suffix} = __jp{suffix}[1]; }}{cookie_else}{missing_guard}"
+    );
+    let async_js = match &jg.kind {
+        JwtAuthKind::Hmac { secret, alg } => format!(
+            "const __pyris_jwt_{suffix} = await __pyris_jwt_verify(__jt{suffix}, {secret:?}, {alg:?}, {opts_expr}); if (!__pyris_jwt_{suffix}) return __pyris_jwt_401(request, {realm_expr}, \"invalid_token\", \"token verification failure\", {base_hdr});"
+        ),
+        JwtAuthKind::Jwk {
+            keys_expr,
+            jwks_uri,
+            algs,
+            allow_anon,
+        } => {
+            let keys_s = keys_expr.as_deref().unwrap_or("null");
+            let uri_s = match jwks_uri {
+                Some(u) => format!("{u:?}"),
+                None => "null".to_string(),
+            };
+            let algs_s = format!(
+                "[{}]",
+                algs.iter()
+                    .map(|a| format!("{a:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            if *allow_anon {
+                format!(
+                    "let __pyris_jwt_{suffix}; if (__jt{suffix}) {{ __pyris_jwt_{suffix} = await __pyris_jwk_verify(__jt{suffix}, {keys_s}, {uri_s}, {algs_s}, {opts_expr}); if (!__pyris_jwt_{suffix}) return __pyris_jwt_401(request, {realm_expr}, \"invalid_token\", \"token verification failure\", {base_hdr}); }}"
+                )
+            } else {
+                format!(
+                    "const __pyris_jwt_{suffix} = await __pyris_jwk_verify(__jt{suffix}, {keys_s}, {uri_s}, {algs_s}, {opts_expr}); if (!__pyris_jwt_{suffix}) return __pyris_jwt_401(request, {realm_expr}, \"invalid_token\", \"token verification failure\", {base_hdr});"
+                )
+            }
+        }
+    };
+    (sync_js, async_js)
+}
+
+pub(super) fn mount_strip_len(mw_path: &str) -> usize {
+    if mw_path == "*" || mw_path == "/*" {
+        0
+    } else {
+        mw_path.trim_end_matches('*').trim_end_matches('/').len()
+    }
+}
+
+pub(super) fn emit_mount_guard_js(mt: &MountMw, strip_len: usize, uid: &str) -> String {
+    let h = &mt.handler_expr;
+    if mt.replace_request {
+        format!(
+            "const __mreq_{uid} = __pyris_mount_req(request, __url, __pathStart, __queryStart, pathname, {strip_len}); if (__mreq_{uid} instanceof Response) return __mreq_{uid}; const __mr_{uid} = await ({h})(__mreq_{uid}, env, executionCtx); if (__mr_{uid}) return __mr_{uid};"
+        )
+    } else {
+        format!(
+            "const __mr_{uid} = await ({h})(request, env, executionCtx); if (__mr_{uid}) return __mr_{uid};"
+        )
+    }
+}
+
+fn format_ip4_rule_list(rules: &[Ip4Rule], ip4_var: &str) -> String {
+    rules
+        .iter()
+        .map(|r| match r {
+            Ip4Rule::Wildcard => "true".to_string(),
+            Ip4Rule::Static(v) => format!("{ip4_var} === {v}"),
+            Ip4Rule::Cidr { net, mask } => format!("(({ip4_var} & {mask}) >>> 0) === {net}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" || ")
+}
+
+pub(super) fn emit_ip_restriction_guard_js(
+    ir: &IpRestrictionGuard,
+    hdr: &str,
+    uid: usize,
+) -> String {
+    let raw_var = format!("__pyris_ipr_{uid}");
+    let ip4_var = format!("__pyris_ip4_{uid}");
+    let mut parts = vec![
+        format!("const {raw_var} = {};", ir.get_ip_expr),
+        format!(
+            "const {ip4_var} = __pyris_ip4(typeof {raw_var} === \"string\" ? {raw_var} : {raw_var}?.remote?.address);"
+        ),
+        format!("if ({ip4_var} === -1) return new Response(\"Forbidden\", {hdr});"),
+    ];
+    if !ir.deny_rules.is_empty() {
+        if ir.deny_rules.iter().any(|r| matches!(r, Ip4Rule::Wildcard)) {
+            parts.push(format!("return new Response(\"Forbidden\", {hdr});"));
+            return parts.join(" ");
+        }
+        let cond = format_ip4_rule_list(&ir.deny_rules, &ip4_var);
+        parts.push(format!(
+            "if ({ip4_var} >= 0 && ({cond})) return new Response(\"Forbidden\", {hdr});"
+        ));
+    }
+    if ir.has_allow_list && !ir.allow_rules.iter().any(|r| matches!(r, Ip4Rule::Wildcard)) {
+        let cond = format_ip4_rule_list(&ir.allow_rules, &ip4_var);
+        parts.push(format!(
+            "if ({ip4_var} < 0 || !({cond})) return new Response(\"Forbidden\", {hdr});"
+        ));
+    }
+    parts.join(" ")
+}
+
+pub(super) fn emit_some_guard_js(
+    branches: &[SomeBranch],
+    outer_refs: &[&StaticHeaderMw],
+    header_pool: &mut FusedHeaderPool,
+    uid: usize,
+) -> String {
+    let apply_outer_headers = |h: &mut BTreeMap<String, String>| {
+        for outer in outer_refs {
+            for (k, v) in &outer.pre {
+                h.insert(k.to_ascii_lowercase(), v.clone());
+            }
+        }
+        for outer in outer_refs.iter().rev() {
+            for (k, v) in &outer.post {
+                h.insert(k.to_ascii_lowercase(), v.clone());
+            }
+            for k in &outer.post_delete {
+                h.remove(&k.to_ascii_lowercase());
+            }
+        }
+    };
+
+    let lbl = format!("__pyris_some_{uid}");
+    let mut body = Vec::with_capacity(branches.len());
+    for (bi, b) in branches.iter().enumerate() {
+        let is_last = bi + 1 == branches.len();
+        match b {
+            SomeBranch::Bearer(tok) => {
+                let expected = format!("Bearer {tok}");
+                if is_last {
+                    let mut h = BTreeMap::new();
+                    h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
+                    h.insert("www-authenticate".to_string(), "Bearer realm=\"\"".to_string());
+                    apply_outer_headers(&mut h);
+                    let hdr = header_pool.intern(401, h);
+                    body.push(format!(
+                        "if (request.headers.get(\"authorization\") !== {expected:?}) return new Response(\"Unauthorized\", {hdr});"
+                    ));
+                } else {
+                    body.push(format!(
+                        "if (request.headers.get(\"authorization\") === {expected:?}) break {lbl};"
+                    ));
+                }
+            }
+            SomeBranch::Basic(ba) => {
+                let bvar = format!("__pyris_sba_{uid}_{bi}");
+                let expected_full = format!("Basic {}", ba.expected_b64);
+                let expected_b64 = &ba.expected_b64;
+                let fail_cond = format!(
+                    "{bvar} !== {expected_full:?} && (!{bvar} || !__BASIC_AUTH_RE.test({bvar}) || {bvar}.trim().slice(5).trim() !== {expected_b64:?})"
+                );
+                if is_last {
+                    let mut h = BTreeMap::new();
+                    h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
+                    let escaped_realm = ba.realm.replace('\\', "\\\\").replace('"', "\\\"");
+                    h.insert(
+                        "www-authenticate".to_string(),
+                        format!("Basic realm=\"{escaped_realm}\""),
+                    );
+                    apply_outer_headers(&mut h);
+                    let hdr = header_pool.intern(401, h);
+                    let msg = &ba.invalid_message;
+                    body.push(format!(
+                        "const {bvar} = request.headers.get(\"authorization\"); if ({fail_cond}) return new Response({msg:?}, {hdr});"
+                    ));
+                } else {
+                    body.push(format!(
+                        "const {bvar} = request.headers.get(\"authorization\"); if (!({fail_cond})) break {lbl};"
+                    ));
+                }
+            }
+            SomeBranch::Ip(ir) => {
+                let raw_var = format!("__pyris_sipr_{uid}_{bi}");
+                let ip4_var = format!("__pyris_sip4_{uid}_{bi}");
+                let mut fail_parts = vec![format!("{ip4_var} === -1")];
+                let mut always_fail = false;
+                if !ir.deny_rules.is_empty() {
+                    if ir.deny_rules.iter().any(|r| matches!(r, Ip4Rule::Wildcard)) {
+                        always_fail = true;
+                    } else {
+                        let cond = format_ip4_rule_list(&ir.deny_rules, &ip4_var);
+                        fail_parts.push(format!("({ip4_var} >= 0 && ({cond}))"));
+                    }
+                }
+                if !always_fail
+                    && ir.has_allow_list
+                    && !ir.allow_rules.iter().any(|r| matches!(r, Ip4Rule::Wildcard))
+                {
+                    let cond = format_ip4_rule_list(&ir.allow_rules, &ip4_var);
+                    fail_parts.push(format!("({ip4_var} < 0 || !({cond}))"));
+                }
+                let setup = format!(
+                    "const {raw_var} = {}; const {ip4_var} = __pyris_ip4(typeof {raw_var} === \"string\" ? {raw_var} : {raw_var}?.remote?.address);",
+                    ir.get_ip_expr
+                );
+                if is_last {
+                    let mut h = BTreeMap::new();
+                    apply_outer_headers(&mut h);
+                    h.entry("content-type".to_string())
+                        .or_insert_with(|| "text/plain; charset=UTF-8".to_string());
+                    let hdr = header_pool.intern(403, h);
+                    if always_fail {
+                        body.push(format!(
+                            "{setup} return new Response(\"Forbidden\", {hdr});"
+                        ));
+                    } else {
+                        let fail_cond = fail_parts.join(" || ");
+                        body.push(format!(
+                            "{setup} if ({fail_cond}) return new Response(\"Forbidden\", {hdr});"
+                        ));
+                    }
+                } else if !always_fail {
+                    let fail_cond = fail_parts.join(" || ");
+                    body.push(format!("{setup} if (!({fail_cond})) break {lbl};"));
+                }
+            }
+            SomeBranch::Csrf(cg) => {
+                let fail_cond = csrf_fail_cond(cg, false);
+                if is_last {
+                    let mut h = BTreeMap::new();
+                    apply_outer_headers(&mut h);
+                    let hdr = header_pool.intern(403, h);
+                    body.push(format!(
+                        "if ({fail_cond}) return new Response(\"Forbidden\", {hdr});"
+                    ));
+                } else {
+                    body.push(format!("if (!({fail_cond})) break {lbl};"));
+                }
+            }
+            SomeBranch::Pred(expr_js) => {
+                if is_last {
+                    body.push(format!(
+                        "if (({expr_js}) !== true) throw new Error(\"No successful middleware found\");"
+                    ));
+                } else {
+                    body.push(format!("if (({expr_js}) === true) break {lbl};"));
+                }
+            }
+        }
+    }
+    if branches.len() <= 1 {
+        body.join(" ")
+    } else {
+        format!("{lbl}: {{ {} }}", body.join(" "))
+    }
+}
+
+pub(super) fn emit_method_override_guard_parts(
+    mo: &MethodOverrideMode,
+    uid: usize,
+    skip_get_check: bool,
+) -> (Option<String>, Option<String>) {
+    let not_get_prefix = if skip_get_check {
+        ""
+    } else {
+        "if (method !== \"GET\") { "
+    };
+    let not_get_suffix = if skip_get_check { "" } else { " }" };
+    match mo {
+        MethodOverrideMode::Header { header_name } => {
+            let v = format!("__pyris_mo_{uid}");
+            let h = format!("__pyris_mh_{uid}");
+            let js = format!(
+                "{not_get_prefix}const {v} = request.headers.get({header_name:?}); if ({v}) {{ const {h} = new Headers(request.headers); {h}.delete({header_name:?}); if (/^(?:GET|HEAD)$/i.test({v})) {{ {h}.delete(\"content-type\"); {h}.delete(\"content-length\"); return __pyris_fetch(new Request(__url, {{ headers: {h}, method: {v} }}), env, executionCtx); }} return __pyris_fetch(new Request(__url, {{ body: request.body, headers: {h}, method: {v}, duplex: request.body ? \"half\" : undefined }}), env, executionCtx); }}{not_get_suffix}"
+            );
+            (Some(js), None)
+        }
+        MethodOverrideMode::Query { query_name } => {
+            let qs = format!("__pyris_mqs_{uid}");
+            let v = format!("__pyris_mo_{uid}");
+            let u = format!("__pyris_mu_{uid}");
+            let h = format!("__pyris_mh_{uid}");
+            let js = format!(
+                "{not_get_prefix}const {qs} = __url.indexOf(\"?\", 8); const {v} = __pyris_query(__url, {qs}, {query_name:?}); if ({v}) {{ const {u} = new URL(__url); {u}.searchParams.delete({query_name:?}); if (/^(?:GET|HEAD)$/i.test({v})) {{ const {h} = new Headers(request.headers); {h}.delete(\"content-type\"); {h}.delete(\"content-length\"); return __pyris_fetch(new Request({u}.toString(), {{ headers: {h}, method: {v} }}), env, executionCtx); }} return __pyris_fetch(new Request({u}.toString(), {{ body: request.body, headers: request.headers, method: {v}, duplex: request.body ? \"half\" : undefined }}), env, executionCtx); }}{not_get_suffix}"
+            );
+            (Some(js), None)
+        }
+        MethodOverrideMode::Form { field_name } => {
+            let ct = format!("__pyris_mct_{uid}");
+            let cr = format!("__pyris_mcr_{uid}");
+            let fd = format!("__pyris_mfd_{uid}");
+            let usp = format!("__pyris_musp_{uid}");
+            let v = format!("__pyris_mo_{uid}");
+            let h = format!("__pyris_mh_{uid}");
+            let js = format!(
+                "{not_get_prefix}const {ct} = request.headers.get(\"content-type\"); if ({ct} && {ct}.startsWith(\"multipart/form-data\")) {{ const {cr} = request.clone(); const {fd} = await {cr}.formData(); const {v} = {fd}.get({field_name:?}); if ({v}) {{ const {h} = new Headers(request.headers); {h}.delete(\"content-type\"); {h}.delete(\"content-length\"); if (/^(?:GET|HEAD)$/i.test({v})) return __pyris_fetch(new Request(__url, {{ headers: {h}, method: {v} }}), env, executionCtx); {fd}.delete({field_name:?}); return __pyris_fetch(new Request(__url, {{ body: {fd}, headers: {h}, method: {v} }}), env, executionCtx); }} }} else if ({ct} && {ct}.startsWith(\"application/x-www-form-urlencoded\")) {{ const {cr} = request.clone(); const {usp} = new URLSearchParams(await {cr}.text()); const {v} = {usp}.get({field_name:?}); if ({v}) {{ {usp}.delete({field_name:?}); const {h} = new Headers(request.headers); {h}.delete(\"content-length\"); if (/^(?:GET|HEAD)$/i.test({v})) {{ {h}.delete(\"content-type\"); return __pyris_fetch(new Request(__url, {{ headers: {h}, method: {v} }}), env, executionCtx); }} return __pyris_fetch(new Request(__url, {{ body: {usp}, headers: {h}, method: {v} }}), env, executionCtx); }} }}{not_get_suffix}"
+            );
+            (None, Some(js))
+        }
+    }
+}
+
+pub(super) fn csrf_fail_cond(cg: &CsrfGuard, skip_method_check: bool) -> String {
+    let method_cond = if skip_method_check {
+        String::new()
+    } else {
+        "method !== \"GET\" && method !== \"HEAD\" && method !== \"OPTIONS\" && ".to_string()
+    };
+    let sfs_not_allowed = match cg.sec_fetch_sites.as_slice() {
+        [] => "true".to_string(),
+        [single] => format!("request.headers.get(\"sec-fetch-site\") !== {single:?}"),
+        many => {
+            let conds: Vec<String> = many.iter().map(|s| format!("__sfs !== {s:?}")).collect();
+            format!(
+                "((__sfs) => {})(request.headers.get(\"sec-fetch-site\"))",
+                conds.join(" && ")
+            )
+        }
+    };
+    let origin_not_allowed = match &cg.origins {
+        None => "request.headers.get(\"origin\") !== new URL(__url).origin".to_string(),
+        Some(list) => match list.as_slice() {
+            [] => "true".to_string(),
+            [single] => format!("request.headers.get(\"origin\") !== {single:?}"),
+            many => {
+                let conds: Vec<String> = many.iter().map(|s| format!("__co !== {s:?}")).collect();
+                format!(
+                    "((__co) => {})(request.headers.get(\"origin\"))",
+                    conds.join(" && ")
+                )
+            }
+        },
+    };
+    format!(
+        "{method_cond}{sfs_not_allowed} && {origin_not_allowed} && __CSRF_CT_RE.test(request.headers.get(\"content-type\") || \"text/plain\")"
+    )
+}
+
+pub(super) fn emit_csrf_guard_js_with_ret(
+    cg: &CsrfGuard,
+    ret_403_stmt: &str,
+    skip_method_check: bool,
+    uid: usize,
+) -> String {
+    if !cg.has_callback() {
+        let cond = csrf_fail_cond(cg, skip_method_check);
+        return format!("if ({cond}) {ret_403_stmt}");
+    }
+    let method_cond = if skip_method_check {
+        String::new()
+    } else {
+        "method !== \"GET\" && method !== \"HEAD\" && method !== \"OPTIONS\" && ".to_string()
+    };
+    let sfs_var = format!("__sfs_{uid}");
+    let sfs_ok_var = format!("__sfs_ok_{uid}");
+    let ori_var = format!("__ori_{uid}");
+    let ori_ok_var = format!("__ori_ok_{uid}");
+    let sfs_allowed_expr = if let Some(cb) = &cg.sec_fetch_site_cb {
+        let body = cb.expr_js.replace("__PYRIS_CSRF_SFS__", &sfs_var);
+        format!(
+            "({sfs_var} !== null && ({sfs_var} === \"same-origin\" || {sfs_var} === \"same-site\" || {sfs_var} === \"none\" || {sfs_var} === \"cross-site\") ? {body} : false)"
+        )
+    } else {
+        match cg.sec_fetch_sites.as_slice() {
+            [] => "false".to_string(),
+            [single] => format!("{sfs_var} === {single:?}"),
+            many => many
+                .iter()
+                .map(|s| format!("{sfs_var} === {s:?}"))
+                .collect::<Vec<_>>()
+                .join(" || "),
+        }
+    };
+    let ori_allowed_expr = if let Some(cb) = &cg.origin_cb {
+        let body = cb.expr_js.replace("__PYRIS_CSRF_ORIGIN__", &ori_var);
+        format!("({ori_var} !== null ? {body} : false)")
+    } else {
+        match &cg.origins {
+            None => format!("{ori_var} === new URL(__url).origin"),
+            Some(list) => match list.as_slice() {
+                [] => "false".to_string(),
+                [single] => format!("{ori_var} === {single:?}"),
+                many => many
+                    .iter()
+                    .map(|s| format!("{ori_var} === {s:?}"))
+                    .collect::<Vec<_>>()
+                    .join(" || "),
+            },
+        }
+    };
+    format!(
+        "if ({method_cond}__CSRF_CT_RE.test(request.headers.get(\"content-type\") || \"text/plain\")) {{ const {sfs_var} = request.headers.get(\"sec-fetch-site\"); const {sfs_ok_var} = {sfs_allowed_expr}; if (!{sfs_ok_var}) {{ const {ori_var} = request.headers.get(\"origin\"); const {ori_ok_var} = {ori_allowed_expr}; if (!{ori_ok_var}) {ret_403_stmt} }} }}"
+    )
+}
+
+pub(super) fn emit_csrf_guard_js(cg: &CsrfGuard, hdr: &str, skip_method_check: bool) -> String {
+    let ret = format!("return new Response(\"Forbidden\", {hdr});");
+    emit_csrf_guard_js_with_ret(cg, &ret, skip_method_check, 0)
+}

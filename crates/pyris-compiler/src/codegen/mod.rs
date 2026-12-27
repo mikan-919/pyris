@@ -10,7 +10,9 @@
 
 mod analysis;
 mod dispatch;
+mod dispatch_guards;
 mod inliner;
+mod inliner_mw;
 mod json_aot;
 mod middleware_fusion;
 mod runtime;
