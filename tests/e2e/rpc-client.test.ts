@@ -273,4 +273,190 @@ void verifyTypes;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("infers Hono v5 defineHandler (Form 1 & Form 2 Standard Schema param/query/header/json/body/response) types with tsc verification", async () => {
+    const dir = mkdtempSync(new URL("./dist/rpc-dh-", import.meta.url).pathname);
+    try {
+      const appSrc = `
+import { Hono } from "hono";
+import { defineHandler } from "hono/handler";
+import { z } from "zod";
+
+const ParamSchema = z.object({ id: z.coerce.number() });
+const QuerySchema = z.object({ q: z.string(), limit: z.coerce.number().default(10) });
+const HeaderSchema = z.object({ "x-client-key": z.string() });
+const JsonSchema = z.object({ title: z.string(), tags: z.array(z.string()).optional() });
+const BodySchema = z.object({ msg: z.string() });
+const RespSchema = z.object({ itemId: z.number(), label: z.string(), count: z.number() });
+
+const form1Handler = defineHandler(() => ({ status: "ok", count: 3 }));
+
+const form2WithResp = defineHandler({
+  param: ParamSchema,
+  query: QuerySchema,
+  header: HeaderSchema,
+  json: JsonSchema,
+  response: RespSchema,
+})((c, { param, query, header, json }) => ({
+  itemId: param.id,
+  label: header["x-client-key"] + ":" + query.q + ":" + json.title,
+  count: query.limit,
+}));
+
+const form2Inferred = defineHandler({
+  query: QuerySchema,
+  json: JsonSchema,
+})((c, { query, json }) => ({
+  q: query.q,
+  ...json,
+  ok: true,
+}));
+
+const form2Body = defineHandler({
+  body: BodySchema,
+})((c, { body }) => ({
+  received: body.msg,
+}));
+
+const app = new Hono();
+app.get("/dh1/status", form1Handler);
+app.post("/dh2/items/:id", form2WithResp);
+app.post("/dh2/inferred", form2Inferred);
+app.post("/dh2/body", form2Body);
+export default app;
+`;
+      const appPath = join(dir, "app.ts");
+      const outJsPath = join(dir, "app.js");
+      const clientTsPath = join(dir, "app.client.ts");
+      const checkTsPath = join(dir, "check.ts");
+      const tsconfigPath = join(dir, "tsconfig.json");
+      writeFileSync(appPath, appSrc);
+
+      const cliBin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+      const buildProc = Bun.spawnSync([cliBin, "build", appPath, "-o", outJsPath, "--fail-on-fallback"], {
+        cwd: process.cwd(),
+      });
+      if (buildProc.exitCode !== 0) {
+        throw new Error(`pyris build failed:\n${buildProc.stderr.toString()}`);
+      }
+      const clientProc = Bun.spawnSync([cliBin, "client", appPath, "-o", clientTsPath], {
+        cwd: process.cwd(),
+      });
+      if (clientProc.exitCode !== 0) {
+        throw new Error(`pyris client failed:\n${clientProc.stderr.toString()}`);
+      }
+
+      const clientCode = readFileSync(clientTsPath, "utf8");
+      expect(clientCode).toContain("Promise<PyrisResponse<{ status: string; count: number }>>");
+      expect(clientCode).toContain("Promise<PyrisResponse<{ count: number; itemId: number; label: string }>>");
+      expect(clientCode).toContain("Promise<PyrisResponse<{ q: string; tags?: string[]; title: string; ok: boolean }>>");
+      expect(clientCode).toContain("Promise<PyrisResponse<{ received: string }>>");
+
+      writeFileSync(
+        tsconfigPath,
+        JSON.stringify({
+          compilerOptions: {
+            strict: true,
+            noEmit: true,
+            target: "ES2022",
+            module: "ESNext",
+            moduleResolution: "bundler",
+            skipLibCheck: true,
+          },
+          files: [clientTsPath, checkTsPath],
+        }),
+      );
+      writeFileSync(
+        checkTsPath,
+        `
+import { createClient } from "./app.client";
+
+async function verifyDefineHandlerTypes() {
+  const api = createClient("http://localhost");
+
+  const r1 = await api.dh1.status.$get();
+  const d1 = await r1.json();
+  const statusStr: string = d1.status;
+  const countNum: number = d1.count;
+
+  const r2 = await api.dh2.items[":id"].$post({
+    param: { id: 42 },
+    query: { q: "search" },
+    headers: { "x-client-key": "k1" },
+    json: { title: "hello" },
+  });
+  const d2 = await r2.json();
+  const itemId: number = d2.itemId;
+  const label: string = d2.label;
+
+  const r3 = await api.dh2.inferred.$post({
+    query: { q: "abc", limit: 5 },
+    json: { title: "t1", tags: ["a"] },
+  });
+  const d3 = await r3.json();
+  const qVal: string = d3.q;
+  const titleVal: string = d3.title;
+  const okVal: boolean = d3.ok;
+
+  const r4Json = await api.dh2.body.$post({ json: { msg: "from-json" } });
+  const r4Form = await api.dh2.body.$post({ form: { msg: "from-form" } });
+  const d4 = await r4Json.json();
+  const recvStr: string = d4.received;
+
+  // @ts-expect-error missing required header x-client-key
+  await api.dh2.items[":id"].$post({ param: { id: 1 }, query: { q: "x" }, json: { title: "t" } });
+  // @ts-expect-error wrong type for title
+  await api.dh2.inferred.$post({ query: { q: "x" }, json: { title: 123 } });
+  // @ts-expect-error wrong type for body.msg
+  await api.dh2.body.$post({ json: { msg: 999 } });
+
+  return { statusStr, countNum, itemId, label, qVal, titleVal, okVal, recvStr, r4Form };
+}
+void verifyDefineHandlerTypes;
+`,
+      );
+
+      const tscProc = Bun.spawnSync(["bunx", "--bun", "tsc", "-p", tsconfigPath], {
+        cwd: process.cwd(),
+      });
+      if (tscProc.exitCode !== 0) {
+        throw new Error(
+          `tsc failed:\n${tscProc.stdout.toString()}\n${tscProc.stderr.toString()}\nClient:\n${clientCode}`,
+        );
+      }
+
+      const compiledMod = await import(`${outJsPath}?t=${Date.now()}`);
+      const clientMod = await import(`${clientTsPath}?t=${Date.now()}`);
+      const liveClient = clientMod.createClient("http://localhost", {
+        fetch: ((input: RequestInfo | URL, init?: RequestInit) =>
+          compiledMod.default.fetch(new Request(input, init))) as typeof fetch,
+      });
+
+      const live1 = await liveClient.dh1.status.$get();
+      expect(live1.status).toBe(200);
+      expect(await live1.json()).toEqual({ status: "ok", count: 3 });
+
+      const live2 = await liveClient.dh2.items[":id"].$post({
+        param: { id: "42" },
+        query: { q: "pyris" },
+        headers: { "x-client-key": "k1" },
+        json: { title: "v5" },
+      });
+      expect(live2.status).toBe(200);
+      expect(await live2.json()).toEqual({ itemId: 42, label: "k1:pyris:v5", count: 10 });
+
+      const live3 = await liveClient.dh2.inferred.$post({
+        query: { q: "rust" },
+        json: { title: "aot", tags: ["fast"] },
+      });
+      expect(live3.status).toBe(200);
+      expect(await live3.json()).toEqual({ q: "rust", title: "aot", tags: ["fast"], ok: true });
+
+      const live4 = await liveClient.dh2.body.$post({ form: { msg: "form-ok" } });
+      expect(live4.status).toBe(200);
+      expect(await live4.json()).toEqual({ received: "form-ok" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

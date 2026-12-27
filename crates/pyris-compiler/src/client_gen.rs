@@ -43,6 +43,8 @@ struct RouteInputSpecs {
     param: Option<ValidatedTargetType>,
     header: Option<ValidatedTargetType>,
     form: Option<ValidatedTargetType>,
+    body: Option<ValidatedTargetType>,
+    response: Option<ValidatedTargetType>,
 }
 
 impl RouteInputSpecs {
@@ -53,6 +55,7 @@ impl RouteInputSpecs {
             "param" => self.param.as_ref(),
             "header" => self.header.as_ref(),
             "form" => self.form.as_ref(),
+            "body" => self.body.as_ref(),
             _ => None,
         }
     }
@@ -64,6 +67,7 @@ impl RouteInputSpecs {
             "param" => self.param = Some(spec),
             "header" => self.header = Some(spec),
             "form" => self.form = Some(spec),
+            "body" => self.body = Some(spec),
             _ => {}
         }
     }
@@ -364,6 +368,26 @@ fn collect_validator_bindings(app: &AppIR) -> ValidatorBindings {
     b
 }
 
+fn lower_schema_source(schema_src: &str, bindings: &ValidatorBindings) -> Option<ValidatedTargetType> {
+    let wrapped = format!("({schema_src});");
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, &wrapped, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return None;
+    }
+    let Statement::ExpressionStatement(es) = &parsed.program.body[0] else {
+        return None;
+    };
+    let mut visited = HashSet::new();
+    let zod_ty = lower_zod_expr(unwrap_parens(&es.expression), bindings, &mut visited)?;
+    Some(ValidatedTargetType {
+        input_ts: zod_ty.input_ts,
+        output_ts: zod_ty.output_ts,
+        output_fields: zod_ty.output_fields,
+        has_required_input: zod_ty.has_required_input,
+    })
+}
+
 fn infer_route_input_specs(
     route: &RouteEntry,
     sorted_mws: &[&crate::ir::MiddlewareEntry],
@@ -440,6 +464,39 @@ fn infer_route_input_specs(
         } else if bindings.hono_validators.contains(cname) {
             if let Some(hv_ty) = infer_hono_validator_fn(target, second_arg) {
                 specs.set_target(target, hv_ty);
+            }
+        }
+    }
+
+    // Hono v5 defineHandler Form 2 ({ param, query, header, form, json, body, response })
+    for h in &route.handlers {
+        let Some(f2) = &h.form2 else {
+            continue;
+        };
+        for (target, schema_src) in &f2.inputs {
+            match target.as_str() {
+                "param" | "query" | "header" | "form" | "json" => {
+                    if let Some(vt) = lower_schema_source(schema_src, bindings) {
+                        specs.set_target(target, vt);
+                    }
+                }
+                "body" => {
+                    if let Some(vt) = lower_schema_source(schema_src, bindings) {
+                        specs.body = Some(vt.clone());
+                        if specs.json.is_none() && specs.form.is_none() {
+                            let mut opt_vt = vt;
+                            opt_vt.has_required_input = false;
+                            specs.json = Some(opt_vt.clone());
+                            specs.form = Some(opt_vt);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(resp_src) = &f2.response {
+            if let Some(vt) = lower_schema_source(resp_src, bindings) {
+                specs.response = Some(vt);
             }
         }
     }
@@ -1680,10 +1737,18 @@ struct LocalTypeEnv {
 /// Lightweight AOT inference of `c.json(...)` return shapes from the route's final handler,
 /// propagating `c.req.valid(...)` schemas, local `const` aliases, destructuring, and spreads.
 fn infer_route_json_type(route: &RouteEntry, inputs: &RouteInputSpecs) -> String {
+    if let Some(resp_spec) = &inputs.response {
+        return resp_spec.output_ts.clone();
+    }
     let Some(handler) = route.handlers.last() else {
         return "unknown".to_string();
     };
-    let wrapped = format!("const __h = ({});", handler.js_code);
+    let handler_src = if let Some(f2) = &handler.form2 {
+        &f2.final_handler_js
+    } else {
+        &handler.js_code
+    };
+    let wrapped = format!("const __h = ({handler_src});");
     let alloc = Allocator::default();
     let parsed = Parser::new(&alloc, &wrapped, SourceType::mjs()).parse();
     if !parsed.diagnostics.is_empty() {
@@ -1691,10 +1756,16 @@ fn infer_route_json_type(route: &RouteEntry, inputs: &RouteInputSpecs) -> String
     }
 
     let mut env = LocalTypeEnv::default();
-    for target in ["json", "query", "param", "header", "form"] {
+    let mut dh_input_fields: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    for target in ["json", "query", "param", "header", "form", "body"] {
         if let Some(spec) = inputs.get_target(target) {
             env.valid_targets.insert(target.to_string(), spec.clone());
+            dh_input_fields.insert(target.to_string(), (spec.output_ts.clone(), false));
         }
+    }
+    if !dh_input_fields.is_empty() {
+        env.obj_fields
+            .insert("__pyris_dh_input".to_string(), dh_input_fields);
     }
 
     let mut types = BTreeSet::new();
@@ -1769,6 +1840,10 @@ fn record_var_decl_types(vd: &oxc_ast::ast::VariableDeclaration<'_>, env: &mut L
                 }
             }
             BindingPattern::ObjectPattern(obj_pat) => {
+                let is_dh_input = matches!(
+                    unwrap_parens(init),
+                    Expression::Identifier(id) if id.name.as_str() == "__pyris_dh_input"
+                );
                 if let Some(fields) = &fields_opt {
                     for prop in &obj_pat.properties {
                         let Some(k) = extract_static_prop_name(&prop.key) else {
@@ -1782,7 +1857,15 @@ fn record_var_decl_types(vd: &oxc_ast::ast::VariableDeclaration<'_>, env: &mut L
                                     } else {
                                         fty.clone()
                                     };
-                                    env.vars.insert(bind_id.name.as_str().to_string(), resolved);
+                                    let bname = bind_id.name.as_str().to_string();
+                                    env.vars.insert(bname.clone(), resolved);
+                                    if is_dh_input {
+                                        if let Some(vt) = env.valid_targets.get(&k) {
+                                            if let Some(sub_fields) = &vt.output_fields {
+                                                env.obj_fields.insert(bname, sub_fields.clone());
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             BindingPattern::AssignmentPattern(assign) => {
@@ -1982,6 +2065,16 @@ fn infer_expr_type_with_fields(
                     .collect();
                 (format!("{{ {} }}", parts.join("; ")), Some(fields_map))
             }
+        }
+        Expression::StaticMemberExpression(m) => {
+            if let Expression::Identifier(id) = unwrap_parens(&m.object) {
+                if id.name.as_str() == "__pyris_dh_input" {
+                    if let Some(vt) = env.valid_targets.get(m.property.name.as_str()) {
+                        return (vt.output_ts.clone(), vt.output_fields.clone());
+                    }
+                }
+            }
+            (infer_js_expr_ts_type(expr, env), None)
         }
         Expression::CallExpression(call) => {
             if let Expression::StaticMemberExpression(m) = &call.callee {
