@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.7] - 2026-12-28
+
+### Changed
+- **Hardened compiler test suite via `@yusaburi` static oracle & surgical micro-mutation audit (`43.8% → 87.5%` kill rate)**:
+  - Verified `220/220` strong test oracles (`0` hollow, `0` weak) across the workspace and added targeted compiler integration tests in `crates/pyris-compiler/tests/define_handler_and_relative_imports.rs` covering response-only Form 2 `defineHandler({ response })`, explicit `new Response(...)` bypass vs `new Date(0)` / `undefined` / identifier classification, and cross-file relative-imported `createFactory` / `defineHandler` / `createHandlers` resolution (`7/16 → 14/16` viable mutants killed).
+- **Modularized CORS preflight & OPTIONS fast-path codegen (`codegen/dispatch_cors.rs`)**:
+  - Extracted CORS preflight header assembly, dynamic-origin preflight guards, and OPTIONS fast-path emission out of `crates/pyris-compiler/src/codegen/dispatch.rs` (`7,019 → 6,590` lines, `-429` lines) into a dedicated `crates/pyris-compiler/src/codegen/dispatch_cors.rs` (`449` lines) submodule while maintaining `karikomi` `0` dead symbols and `0` structural clones.
+
 ## [1.1.6] - 2026-12-28
 
 ### Added
