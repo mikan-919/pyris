@@ -2,6 +2,17 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.3] - 2026-12-28
+
+### Added
+- **Zero-Context AOT fusion for `@hono/zod-validator` `"form"` target & 3rd-argument custom hook**:
+  - Fuse `zValidator("form", schema)` with a tree-shaken `__pyris_zval_form(request)` helper supporting `application/x-www-form-urlencoded`, `multipart/form-data`, repeated keys / `[]` array fields, non-form Content-Type `{}` parity, and 400 malformed FormData outer-header preservation (0 B overhead when unused).
+  - Fuse 3rd-argument custom hooks `zValidator(target, schema, (result, c) => ...)` (passing `{ data, ...parseResult, target }`, supporting `const` bindings, `if` guard early returns with outer middleware headers, `c.get(...)` / `c.req.param(...)` placeholders, and default 400 fallthrough) into 100% Zero-Context AOT (`--fail-on-fallback` verified).
+  - Added Differential E2E coverage in `tests/e2e/v1-1-fusion.tsx` / `tests/e2e/v1-1-fusion.test.ts` and integration tests in `crates/pyris-compiler/tests/zvalidator_hook_and_form.rs`.
+
+### Changed
+- **Modularized `zValidator` codegen (`codegen/zod_validator.rs`)**: Extracted `ZodValidatorGuard` parsing, header-schema analysis, and guard emission out of `middleware_fusion.rs` and `dispatch.rs` into a dedicated `crates/pyris-compiler/src/codegen/zod_validator.rs` submodule.
+
 ## [1.1.2] - 2026-12-27
 
 ### Added
