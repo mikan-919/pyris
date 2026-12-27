@@ -6500,4 +6500,52 @@ export default app;
             );
         }
     }
+
+    #[test]
+    fn factory_cycle1_zval_header_case_map_and_400_outer_headers() {
+        // Zero-Context `zValidator("header", schema)` maps lowercase Fetch headers to mixed-case
+        // Zod keys (both inline zero-dict object literal and WeakMap-cached `__pyris_zval_hdr`),
+        // and preserves outer `cors()` / `requestId()` headers on 400 validation short-circuits.
+        let src = r#"
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+import { requestId } from "hono/request-id";
+import { zValidator } from "@hono/zod-validator";
+import { z } from "zod";
+
+const NamedMixedHdr = z
+  .object({ "X-Api-Key": z.string().min(4) })
+  .transform((v) => ({ key: v["X-Api-Key"] }));
+
+const app = new Hono();
+app.use("*", requestId());
+app.use("*", cors({ origin: "https://app.example.com", credentials: true }));
+
+app.get(
+  "/inline",
+  zValidator("header", z.object({ "X-Tenant-Id": z.string() })),
+  (c) => c.json({ tenant: c.req.valid("header")["X-Tenant-Id"] })
+);
+app.get("/named", zValidator("header", NamedMixedHdr), (c) => c.json(c.req.valid("header")));
+
+export default app;
+"#;
+        let out = compile_source(src, "zval_hdr.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            out.report.context_eliminated && !out.code.contains("class __PyrisContext"),
+            "expected 100% Zero-Context output:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("\"X-Tenant-Id\": request.headers.get(\"x-tenant-id\") ?? void 0"),
+            "expected inline z.object header fast path:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("__pyris_zval_hdr(request, NamedMixedHdr)")
+                && out.code.contains("function __pyris_zval_hdr("),
+            "expected WeakMap-cached __pyris_zval_hdr helper for named mixed-case schema:\n{}",
+            out.code
+        );
+    }
 }

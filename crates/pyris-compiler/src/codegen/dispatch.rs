@@ -3062,6 +3062,109 @@ fn emit_timeout_504_hdr(
 }
 
 fn emit_logger_pre_stmt(lg: &LoggerMw) -> (String, String) {
+    emit_logger_pre_stmt_inner(lg)
+}
+
+/// Extract static object literal `{ "X-Foo": request.headers.get("x-foo") ?? undefined, ... }`
+/// when a `zValidator("header", z.object({ ... }))` schema is an inline `z.object(...)` (optionally
+/// chained with non-strict wrappers like `.transform()`, `.pipe()`, `.refine()`, `.superRefine()`,
+/// `.readonly()`, `.describe()`, `.meta()`, `.brand()`) with <= 8 static keys.
+/// Bails out (`None`) on `.strict()`, `.passthrough()`, `.catchall()`, or variable schema references
+/// so `__pyris_zval_hdr(request, schema)` preserves exact full-header dictionary semantics.
+fn try_extract_static_zod_header_obj(schema_expr: &str) -> Option<String> {
+    use oxc_ast::ast::{Expression, ObjectPropertyKind, PropertyKey, Statement};
+
+    fn peel_to_z_object<'a>(mut expr: &'a Expression<'a>) -> Option<&'a oxc_ast::ast::ObjectExpression<'a>> {
+        loop {
+            while let Expression::ParenthesizedExpression(p) = expr {
+                expr = &p.expression;
+            }
+            let Expression::CallExpression(call) = expr else {
+                return None;
+            };
+            let mut callee = &call.callee;
+            while let Expression::ParenthesizedExpression(p) = callee {
+                callee = &p.expression;
+            }
+            let Expression::StaticMemberExpression(mem) = callee else {
+                return None;
+            };
+            let method = mem.property.name.as_str();
+            let mut recv = &mem.object;
+            while let Expression::ParenthesizedExpression(p) = recv {
+                recv = &p.expression;
+            }
+            if method == "object" {
+                if matches!(recv, Expression::Identifier(_)) && call.arguments.len() == 1 {
+                    let mut arg = call.arguments[0].as_expression()?;
+                    while let Expression::ParenthesizedExpression(p) = arg {
+                        arg = &p.expression;
+                    }
+                    if let Expression::ObjectExpression(obj) = arg {
+                        return Some(obj);
+                    }
+                }
+                return None;
+            }
+            if matches!(
+                method,
+                "transform"
+                    | "pipe"
+                    | "refine"
+                    | "superRefine"
+                    | "check"
+                    | "overwrite"
+                    | "readonly"
+                    | "describe"
+                    | "meta"
+                    | "brand"
+            ) {
+                expr = recv;
+                continue;
+            }
+            return None;
+        }
+    }
+
+    let wrapped = format!("({schema_expr});");
+    let alloc = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&alloc, &wrapped, oxc_span::SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return None;
+    }
+    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+        return None;
+    };
+    let obj = peel_to_z_object(&stmt.expression)?;
+    if obj.properties.is_empty() || obj.properties.len() > 8 {
+        return None;
+    }
+    let mut seen_lower = HashSet::<String>::new();
+    let mut fields = Vec::with_capacity(obj.properties.len());
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+            return None;
+        };
+        let key = match &p.key {
+            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                s.value.as_str()?
+            }
+            _ => return None,
+        };
+        if key.is_empty() {
+            return None;
+        }
+        let lower = key.to_ascii_lowercase();
+        if !seen_lower.insert(lower.clone()) {
+            return None;
+        }
+        fields.push(format!("{key:?}: request.headers.get({lower:?}) ?? void 0"));
+    }
+    Some(format!("{{ {} }}", fields.join(", ")))
+}
+
+fn emit_logger_pre_stmt_inner(lg: &LoggerMw) -> (String, String) {
     if lg.fn_expr == "console.log" {
         (
             "const __lp = __url.slice(__url.indexOf(\"/\", 8)); console.log(`<-- ${method} ${__lp}`); const __lt = Date.now();".to_string(),
@@ -3605,24 +3708,7 @@ fn emit_inlined_response_with_mws(
             entered_async = true;
         }
         for zv in &mw.z_validators {
-            let mut h_json = BTreeMap::new();
-            for outer in &mws[..mw_idx] {
-                for (k, v) in &outer.pre {
-                    h_json.insert(k.to_ascii_lowercase(), v.clone());
-                }
-            }
-            h_json
-                .entry("content-type".to_string())
-                .or_insert_with(|| "application/json; charset=UTF-8".to_string());
-            for outer in mws[..mw_idx].iter().rev() {
-                for (k, v) in &outer.post {
-                    h_json.insert(k.to_ascii_lowercase(), v.clone());
-                }
-                for k in &outer.post_delete {
-                    h_json.remove(&k.to_ascii_lowercase());
-                }
-            }
-            let json_hdr = header_pool.intern(400, h_json);
+            let outer_refs: Vec<&StaticHeaderMw> = mws[..mw_idx].iter().collect();
             let schema = &zv.schema_expr;
             let unique_target = mws
                 .iter()
@@ -3646,41 +3732,110 @@ fn emit_inlined_response_with_mws(
             } else {
                 format!("({schema})")
             };
+            let res_var_name = if unique_target {
+                format!("__zv_res{mw_idx}")
+            } else {
+                "__zv_res".to_string()
+            };
+            let zv_400_res = InlineResponse {
+                kind: InlineKind::Json,
+                body_expr: format!("JSON.stringify({res_var_name})"),
+                status: 400,
+                status_expr: None,
+                extra_headers: Vec::new(),
+                dyn_headers: Vec::new(),
+                preamble: Vec::new(),
+                steps: Vec::new(),
+                has_user_call: false,
+                is_async: false,
+            };
+            let ret_zv_400 = emit_custom_guard_return(
+                &zv_400_res,
+                false,
+                &outer_refs,
+                "",
+                head_aware,
+                header_pool,
+            )
+            .unwrap_or_else(|| {
+                let mut h_json = BTreeMap::new();
+                for outer in &mws[..mw_idx] {
+                    for (k, v) in &outer.pre {
+                        h_json.insert(k.to_ascii_lowercase(), v.clone());
+                    }
+                }
+                h_json
+                    .entry("content-type".to_string())
+                    .or_insert_with(|| "application/json; charset=UTF-8".to_string());
+                for outer in mws[..mw_idx].iter().rev() {
+                    for (k, v) in &outer.post {
+                        h_json.insert(k.to_ascii_lowercase(), v.clone());
+                    }
+                    for k in &outer.post_delete {
+                        h_json.remove(&k.to_ascii_lowercase());
+                    }
+                }
+                let json_hdr = header_pool.intern(400, h_json);
+                format!("return new Response(JSON.stringify({res_var_name}), {json_hdr});")
+            });
             let emit_zv_simple = |target_name: &str, input_expr: String| -> String {
                 if unique_target {
                     format!(
-                        "const __zv_res{mw_idx} = await {schema_recv}.safeParseAsync({input_expr}); if (!__zv_res{mw_idx}.success) return new Response(JSON.stringify(__zv_res{mw_idx}), {json_hdr}); const __pyris_valid_{target_name} = __zv_res{mw_idx}.data;"
+                        "const {res_var_name} = await {schema_recv}.safeParseAsync({input_expr}); if (!{res_var_name}.success) {{ {ret_zv_400} }} const __pyris_valid_{target_name} = {res_var_name}.data;"
                     )
                 } else {
                     format!(
-                        "let __pyris_valid_{target_name}; {{ const __zv_res = await {schema_recv}.safeParseAsync({input_expr}); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), {json_hdr}); __pyris_valid_{target_name} = __zv_res.data; }}"
+                        "let __pyris_valid_{target_name}; {{ const {res_var_name} = await {schema_recv}.safeParseAsync({input_expr}); if (!{res_var_name}.success) {{ {ret_zv_400} }} __pyris_valid_{target_name} = {res_var_name}.data; }}"
                     )
                 }
             };
             match zv.target.as_str() {
                 "json" => {
-                    let mut h_bad = BTreeMap::new();
-                    for outer in &mws[..mw_idx] {
-                        for (k, v) in &outer.pre {
-                            h_bad.insert(k.to_ascii_lowercase(), v.clone());
+                    let bad_json_res = InlineResponse {
+                        kind: InlineKind::Body,
+                        body_expr: "\"Malformed JSON in request body\"".to_string(),
+                        status: 400,
+                        status_expr: None,
+                        extra_headers: Vec::new(),
+                        dyn_headers: Vec::new(),
+                        preamble: Vec::new(),
+                        steps: Vec::new(),
+                        has_user_call: false,
+                        is_async: false,
+                    };
+                    let ret_bad_json = emit_custom_guard_return(
+                        &bad_json_res,
+                        true,
+                        &outer_refs,
+                        "",
+                        head_aware,
+                        header_pool,
+                    )
+                    .unwrap_or_else(|| {
+                        let mut h_bad = BTreeMap::new();
+                        for outer in &mws[..mw_idx] {
+                            for (k, v) in &outer.pre {
+                                h_bad.insert(k.to_ascii_lowercase(), v.clone());
+                            }
                         }
-                    }
-                    for outer in mws[..mw_idx].iter().rev() {
-                        for (k, v) in &outer.post {
-                            h_bad.insert(k.to_ascii_lowercase(), v.clone());
+                        for outer in mws[..mw_idx].iter().rev() {
+                            for (k, v) in &outer.post {
+                                h_bad.insert(k.to_ascii_lowercase(), v.clone());
+                            }
+                            for k in &outer.post_delete {
+                                h_bad.remove(&k.to_ascii_lowercase());
+                            }
                         }
-                        for k in &outer.post_delete {
-                            h_bad.remove(&k.to_ascii_lowercase());
-                        }
-                    }
-                    let bad_hdr = header_pool.intern(400, h_bad);
+                        let bad_hdr = header_pool.intern(400, h_bad);
+                        format!("return new Response(\"Malformed JSON in request body\", {bad_hdr});")
+                    });
                     if unique_target {
                         async_guards.push(format!(
-                            "const __ct{mw_idx} = request.headers.get(\"content-type\"); let __zv_in{mw_idx}; if (!__ct{mw_idx} || !__JSON_CT_RE.test(__ct{mw_idx})) {{ __zv_in{mw_idx} = {{}}; }} else {{ try {{ __zv_in{mw_idx} = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} const __zv_res{mw_idx} = await {schema_recv}.safeParseAsync(__zv_in{mw_idx}); if (!__zv_res{mw_idx}.success) return new Response(JSON.stringify(__zv_res{mw_idx}), {json_hdr}); const __pyris_valid_json = __zv_res{mw_idx}.data;"
+                            "const __ct{mw_idx} = request.headers.get(\"content-type\"); let __zv_in{mw_idx}; if (!__ct{mw_idx} || !__JSON_CT_RE.test(__ct{mw_idx})) {{ __zv_in{mw_idx} = {{}}; }} else {{ try {{ __zv_in{mw_idx} = await request.json(); }} catch {{ {ret_bad_json} }} }} const {res_var_name} = await {schema_recv}.safeParseAsync(__zv_in{mw_idx}); if (!{res_var_name}.success) {{ {ret_zv_400} }} const __pyris_valid_json = {res_var_name}.data;"
                         ));
                     } else {
                         async_guards.push(format!(
-                            "let __pyris_valid_json; {{ const __ct = request.headers.get(\"content-type\"); let __zv_in; if (!__ct || !__JSON_CT_RE.test(__ct)) {{ __zv_in = {{}}; }} else {{ try {{ __zv_in = await request.json(); }} catch {{ return new Response(\"Malformed JSON in request body\", {bad_hdr}); }} }} const __zv_res = await {schema_recv}.safeParseAsync(__zv_in); if (!__zv_res.success) return new Response(JSON.stringify(__zv_res), {json_hdr}); __pyris_valid_json = __zv_res.data; }}"
+                            "let __pyris_valid_json; {{ const __ct = request.headers.get(\"content-type\"); let __zv_in; if (!__ct || !__JSON_CT_RE.test(__ct)) {{ __zv_in = {{}}; }} else {{ try {{ __zv_in = await request.json(); }} catch {{ {ret_bad_json} }} }} const {res_var_name} = await {schema_recv}.safeParseAsync(__zv_in); if (!{res_var_name}.success) {{ {ret_zv_400} }} __pyris_valid_json = {res_var_name}.data; }}"
                         ));
                     }
                 }
@@ -3704,10 +3859,19 @@ fn emit_inlined_response_with_mws(
                     async_guards.push(emit_zv_simple("param", param_obj));
                 }
                 "header" => {
-                    async_guards.push(emit_zv_simple(
-                        "header",
-                        "Object.fromEntries(request.headers)".to_string(),
-                    ));
+                    if let Some(inline_obj) = try_extract_static_zod_header_obj(schema) {
+                        async_guards.push(emit_zv_simple("header", inline_obj));
+                    } else if zv.header_all_lowercase {
+                        async_guards.push(emit_zv_simple(
+                            "header",
+                            "Object.fromEntries(request.headers)".to_string(),
+                        ));
+                    } else {
+                        async_guards.push(emit_zv_simple(
+                            "header",
+                            format!("__pyris_zval_hdr(request, {schema})"),
+                        ));
+                    }
                 }
                 "cookie" => {
                     async_guards.push(emit_zv_simple(

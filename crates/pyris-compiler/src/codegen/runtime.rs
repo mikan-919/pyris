@@ -203,6 +203,39 @@ function __pyris_res_hdr(res, k, v, append) {
 }
 "#);
     }
+    if f.needs_zval_hdr_helper {
+        out.push_str(r#"
+const __PYRIS_ZVAL_HDR_MAPS = new WeakMap();
+function __pyris_zval_hdr(req, schema) {
+  const out = {};
+  if (schema && (typeof schema === "object" || typeof schema === "function") && ("_def" in schema || "_zod" in schema)) {
+    let km = __PYRIS_ZVAL_HDR_MAPS.get(schema);
+    if (km === void 0) {
+      const sh = "in" in schema && schema.in ? schema.in.shape : schema.shape;
+      if (sh && typeof sh === "object") {
+        let hasUpper = false;
+        const m = Object.create(null);
+        for (const k of Object.keys(sh)) {
+          const lk = k.toLowerCase();
+          m[lk] = k;
+          if (lk !== k) hasUpper = true;
+        }
+        km = hasUpper ? m : null;
+      } else {
+        km = null;
+      }
+      __PYRIS_ZVAL_HDR_MAPS.set(schema, km);
+    }
+    if (km !== null) {
+      req.headers.forEach((v, k) => { out[km[k] || k] = v; });
+      return out;
+    }
+  }
+  req.headers.forEach((v, k) => { out[k] = v; });
+  return out;
+}
+"#);
+    }
     if f.needs_hattr {
         out.push_str(r#"
 function __pyris_hattr(k, v) {

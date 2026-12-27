@@ -5,6 +5,8 @@ import { bearerAuth } from "hono/bearer-auth";
 import { basicAuth } from "hono/basic-auth";
 import { poweredBy } from "hono/powered-by";
 import { requestId } from "hono/request-id";
+import { zValidator } from "@hono/zod-validator";
+import { z } from "zod";
 
 export const traceLog: string[] = [];
 
@@ -150,6 +152,34 @@ app.post("/form/submit", (c) => c.json({ submitted: true, trace: c.get("traceTag
 app.post("/tasks/bg", (c) => {
   c.executionCtx.waitUntil(recordPostAudit(`waitUntil:${c.get("traceTag")}`));
   return c.json({ queued: true }, 202);
+});
+
+// Zero-Context zValidator("header", ...) case-insensitive key mapping parity (mixed-case + .transform()/.pipe())
+const MixedHeaderSchema = z.object({
+  "X-Api-Key": z.string().min(4),
+  "X-Client-Version": z.string().default("1.0"),
+});
+
+const TransformedHeaderSchema = z
+  .object({
+    "X-Batch-Size": z.coerce.number().int().positive(),
+    "X-Dry-Run": z.enum(["true", "false"]).optional(),
+  })
+  .transform((v) => ({
+    doubledBatch: v["X-Batch-Size"] * 2,
+    dryRun: v["X-Dry-Run"] === "true",
+  }));
+
+app.get("/api/zval-hdr/plain", zValidator("header", MixedHeaderSchema), (c) => {
+  const hdr = c.req.valid("header");
+  return c.json({
+    apiKey: hdr["X-Api-Key"],
+    clientVersion: hdr["X-Client-Version"],
+  });
+});
+
+app.get("/api/zval-hdr/transform", zValidator("header", TransformedHeaderSchema), (c) => {
+  return c.json(c.req.valid("header"));
 });
 
 export default app;

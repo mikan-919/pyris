@@ -71,6 +71,7 @@ describe("v1.1.0 Zero-Context AOT: callback official middlewares & post-next cus
     expect(code).not.toContain("hono/basic-auth");
     expect(code).not.toContain("hono/powered-by");
     expect(code).not.toContain("hono/request-id");
+    expect(code).not.toContain("@hono/zod-validator");
   });
 
   test("cors({ origin: (origin, c) => ... }) matches Hono v5 across allowed, mapped, env-fallback, denied, and OPTIONS preflight", async () => {
@@ -249,5 +250,39 @@ describe("v1.1.0 Zero-Context AOT: callback official middlewares & post-next cus
       body: "bad",
     });
     expect(denied.status).toBe(403);
+  });
+
+  test('zValidator("header", schema) maps lowercase Fetch headers to mixed-case Zod keys across plain & transformed schemas', async () => {
+    const okPlain = await assertParity("/api/zval-hdr/plain", {
+      headers: {
+        "X-Api-Key": "live_key_99",
+        "X-Client-Version": "2.4",
+        "X-Trace-Tag": "zh-1",
+      },
+    });
+    expect(okPlain.status).toBe(200);
+
+    // Default value when optional/default header is omitted
+    const okDefault = await assertParity("/api/zval-hdr/plain", {
+      headers: { "x-api-key": "live_key_00" },
+    });
+    expect(okDefault.status).toBe(200);
+
+    // Validation failure (400) when required mixed-case header is too short or missing
+    const badPlain = await assertParity("/api/zval-hdr/plain", {
+      headers: { "X-Api-Key": "bad" },
+    });
+    expect(badPlain.status).toBe(400);
+
+    // Transformed schema (`schema.in.shape`) with z.coerce.number()
+    const okTrans = await assertParity("/api/zval-hdr/transform", {
+      headers: { "X-Batch-Size": "16", "X-Dry-Run": "true" },
+    });
+    expect(okTrans.status).toBe(200);
+
+    const badTrans = await assertParity("/api/zval-hdr/transform", {
+      headers: { "X-Batch-Size": "not-a-number" },
+    });
+    expect(badTrans.status).toBe(400);
   });
 });
