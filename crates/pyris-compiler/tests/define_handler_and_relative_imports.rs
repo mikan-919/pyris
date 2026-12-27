@@ -201,3 +201,155 @@ export default app;
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn define_handler_form2_response_only_explicit_response_and_undefined_returns() {
+    let src = r#"
+import { Hono } from "hono";
+import { defineHandler } from "hono/handler";
+
+const RespSchema = { "~standard": { validate: (v: unknown) => ({ value: v }) } };
+
+const respOnly = defineHandler({ response: RespSchema })((c) => {
+  if (c.req.query("raw") === "1") {
+    return new Response("raw-bypass", { status: 202 });
+  }
+  return { ok: true };
+});
+
+const undefReturn = defineHandler((c) => {
+  if (c.req.query("u") === "1") {
+    return undefined;
+  }
+  return { ok: true };
+});
+
+const rawResp = defineHandler(() => new Response("direct", { status: 201 }));
+
+const app = new Hono();
+app.get("/resp-only", respOnly);
+app.get("/undef", undefReturn);
+app.get("/raw", rawResp);
+export default app;
+"#;
+
+    let out = compile_source(src, "form2_edge.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected 100% Zero-Context elimination:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("__pyris_dh_resp("),
+        "expected __pyris_dh_resp for response-only Form 2:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("\"raw-bypass\"") && out.code.contains("status: 202"),
+        "expected explicit Response to bypass __pyris_dh_resp:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("__pyris_dh_resp((RespSchema), new Response("),
+        "explicit Response must not be passed to __pyris_dh_resp:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("status: 204"),
+        "undefined return must compile to 204 No Content:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("\"direct\"") && out.code.contains("status: 201"),
+        "new Response(...) return must be fused directly:\n{}",
+        out.code
+    );
+
+    // Non-Response `new Date(0)` and plain identifier `x` must NOT be misclassified as Response / undefined
+    let non_resp_src = r#"
+import { Hono } from "hono";
+import { defineHandler } from "hono/handler";
+
+const dateHandler = defineHandler(() => new Date(0));
+const identHandler = defineHandler(() => {
+  const x = 42;
+  return x;
+});
+const app = new Hono();
+app.get("/date", dateHandler);
+app.get("/ident", identHandler);
+export default app;
+"#;
+    let out_nr = compile_source(non_resp_src, "non_resp.ts", &CompileOptions::default())
+        .expect("non-response compile should succeed");
+    assert!(
+        out_nr.code.contains("defineHandler"),
+        "new Date(0) and unknown identifier returns must fall back safely rather than being misclassified:\n{}",
+        out_nr.code
+    );
+    assert!(
+        !out_nr.code.contains("status: 204"),
+        "plain identifier `x` must not be misclassified as `undefined` (204):\n{}",
+        out_nr.code
+    );
+}
+
+#[test]
+fn cross_file_relative_imported_factory_define_handler_and_create_handlers() {
+    let dir = temp_test_dir("cross_file_factory");
+    fs::write(
+        dir.join("shared.ts"),
+        r#"
+import { createFactory } from "hono/factory";
+import { defineHandler } from "hono/handler";
+
+export const sharedFactory = createFactory({
+  defaultAppOptions: { strict: false },
+});
+
+export const sharedDefine = defineHandler((c) => ({ path: c.req.path, ok: true }));
+
+export const sharedHandlers = sharedFactory.createHandlers((c) => c.text("from-handlers"));
+"#,
+    )
+    .unwrap();
+
+    let entry = dir.join("index.ts");
+    fs::write(
+        &entry,
+        r#"
+import { sharedFactory, sharedDefine, sharedHandlers } from "./shared";
+
+const app = sharedFactory.createApp();
+app.get("/def", sharedDefine);
+app.get("/ch", ...sharedHandlers);
+export default app;
+"#,
+    )
+    .unwrap();
+
+    let out = compile_file(&entry, &CompileOptions::default()).expect("compile_file should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected 100% Zero-Context for relative-imported factory/defineHandler/createHandlers:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("./shared"),
+        "expected fully-inlined ./shared import to be pruned:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("\"hono/factory\"") && !out.code.contains("\"hono/handler\""),
+        "expected hono/factory & hono/handler imports to be pruned:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("\"from-handlers\""),
+        "expected spread createHandlers body to be inlined:\n{}",
+        out.code
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
