@@ -1,5 +1,25 @@
 import { describe, expect, test } from "bun:test";
+import honoApp from "./multi/index";
 import app from "./multi/dist/index.js";
+
+async function assertMultiParity(path: string) {
+  const hRes = await honoApp.request(path);
+  const pRes = await app.request(path);
+  const hText = await hRes.text();
+  const pText = await pRes.text();
+  expect(pRes.status).toBe(hRes.status);
+  expect(pText).toBe(hText);
+  hRes.headers.forEach((v, k) => {
+    const lk = k.toLowerCase();
+    if (lk === "content-type" && v.startsWith("application/json")) {
+      expect(pRes.headers.get(k)?.startsWith("application/json")).toBe(true);
+    } else if (lk !== "set-cookie") {
+      expect(pRes.headers.get(k)).toBe(v);
+    }
+  });
+  expect(pRes.headers.getSetCookie()).toEqual(hRes.headers.getSetCookie());
+  return pRes;
+}
 
 describe("Pyris Phase 2: cross-file route() & extended Hono semantics", () => {
   test("3-level nested cross-file route() with default export & scoped middleware", async () => {
@@ -62,5 +82,24 @@ describe("Pyris Phase 2: cross-file route() & extended Hono semantics", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/html");
     expect(await res.text()).toBe("<h1>Pyris</h1>");
+  });
+
+  test("barrel re-exported sub-apps (`export { a as b }`, `export { default as c }`, `export *`) match Hono v5", async () => {
+    const cList = await assertMultiParity("/api/comments");
+    expect(cList.status).toBe(200);
+    expect(cList.headers.get("x-api")).toBe("v1");
+    expect(cList.headers.get("x-scope")).toBe("comments");
+
+    const cItem = await assertMultiParity("/api/comments/99");
+    expect(cItem.status).toBe(200);
+    expect(cItem.headers.get("x-scope")).toBe("comments");
+
+    const tList = await assertMultiParity("/api/tags");
+    expect(tList.status).toBe(200);
+    expect(tList.headers.get("x-api")).toBe("v1");
+
+    const hPing = await assertMultiParity("/api/health/ping");
+    expect(hPing.status).toBe(200);
+    expect(hPing.headers.get("x-api")).toBe("v1");
   });
 });

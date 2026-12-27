@@ -5,7 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{ArrayPatternElement, BindingPattern, Statement};
+use oxc_ast::ast::{
+    ArrayPatternElement, BindingPattern, ImportDeclarationSpecifier, ModuleExportName, Statement,
+};
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 
@@ -118,19 +120,28 @@ impl ProjectResolver {
                     continue;
                 };
 
+                let (actual_path, actual_imported_name) =
+                    match self.resolve_barrel_reexport(&resolved_path, &req.imported_name) {
+                        Ok(pair) => pair,
+                        Err(diags) => {
+                            self.diagnostics.extend(diags);
+                            continue;
+                        }
+                    };
+
                 self.module_counter += 1;
                 let mod_id = self.module_counter;
                 let sub_prefix = format!("__m{mod_id}_");
 
                 let mut sub_app = self.load_and_flatten(
-                    &resolved_path,
+                    &actual_path,
                     &sub_prefix,
-                    Some(&req.imported_name),
+                    Some(&actual_imported_name),
                 )?;
 
                 // Merge passthrough imports from sub-app (rewriting relative specifiers from
                 // the sub-app's directory to this parent file's directory, then deduplicating).
-                let sub_base_dir = resolved_path
+                let sub_base_dir = actual_path
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or_else(|| Path::new("."));
@@ -183,7 +194,7 @@ impl ProjectResolver {
                     }
 
                     app.module_scopes.push(ModuleScope {
-                        label: resolved_path
+                        label: actual_path
                             .file_name()
                             .map(|s| s.to_string_lossy().to_string())
                             .unwrap_or_else(|| format!("module_{mod_id}")),
@@ -281,6 +292,214 @@ impl ProjectResolver {
 
         self.visiting.pop();
         Ok(app)
+    }
+
+    /// Follow relative barrel re-exports (`export { a as b } from "./sub"`, `export { default as b } from "./sub"`,
+    /// `export * from "./sub"`, `export * as ns` skipped, or `import x from "./sub"; export { x as b }`)
+    /// until reaching the concrete file that defines the target Hono sub-app export, while recording
+    /// every traversed barrel file in `self.dependencies` for `pyris dev` hot-reload watching.
+    fn resolve_barrel_reexport(
+        &mut self,
+        start_path: &Path,
+        wanted: &ImportedName,
+    ) -> Result<(PathBuf, ImportedName), Vec<Diagnostic>> {
+        let mut visited = HashSet::<PathBuf>::new();
+        self.resolve_barrel_step(start_path, wanted, &mut visited)
+    }
+
+    fn resolve_barrel_step(
+        &mut self,
+        file_path: &Path,
+        wanted: &ImportedName,
+        visited: &mut HashSet<PathBuf>,
+    ) -> Result<(PathBuf, ImportedName), Vec<Diagnostic>> {
+        let canonical = fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+        if !visited.insert(canonical.clone()) {
+            return Err(vec![Diagnostic::error(
+                "E003",
+                format!(
+                    "Circular barrel re-export detected at `{}`",
+                    file_path.display()
+                ),
+                None,
+            )]);
+        }
+
+        let Ok(source) = fs::read_to_string(file_path) else {
+            return Ok((file_path.to_path_buf(), wanted.clone()));
+        };
+        let base_dir = file_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let source_type = SourceType::from_path(file_path).unwrap_or_else(|_| SourceType::tsx());
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, &source, source_type).parse();
+        if !parsed.diagnostics.is_empty() {
+            return Ok((file_path.to_path_buf(), wanted.clone()));
+        }
+
+        let wanted_key = match wanted {
+            ImportedName::Default => "default",
+            ImportedName::Named(n) => n.as_str(),
+        };
+
+        // Track relative imports in this module in case it does `import sub from "./sub"; export { sub as alias };`
+        // or `import { sub } from "./sub"; export default sub;`
+        let mut rel_imports: Vec<(String, String, ImportedName)> = Vec::new();
+        let mut direct_export_from: Option<(String, ImportedName)> = None;
+        let mut local_reexport_ident: Option<String> = None;
+        let mut star_sources: Vec<String> = Vec::new();
+
+        for stmt in &parsed.program.body {
+            match stmt {
+                Statement::ImportDeclaration(decl) => {
+                    let Some(src) = decl.source.value.as_str() else {
+                        continue;
+                    };
+                    if !src.starts_with("./") && !src.starts_with("../") {
+                        continue;
+                    }
+                    if let Some(specs) = &decl.specifiers {
+                        for spec in specs {
+                            match spec {
+                                ImportDeclarationSpecifier::ImportDefaultSpecifier(def) => {
+                                    rel_imports.push((
+                                        def.local.name.to_string(),
+                                        src.to_string(),
+                                        ImportedName::Default,
+                                    ));
+                                }
+                                ImportDeclarationSpecifier::ImportSpecifier(named) => {
+                                    let imp_str = module_export_name_str(&named.imported);
+                                    let target = if imp_str == "default" {
+                                        ImportedName::Default
+                                    } else {
+                                        ImportedName::Named(imp_str.to_string())
+                                    };
+                                    rel_imports.push((
+                                        named.local.name.to_string(),
+                                        src.to_string(),
+                                        target,
+                                    ));
+                                }
+                                ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => {}
+                            }
+                        }
+                    }
+                }
+                Statement::ExportFromDeclaration(ef) => {
+                    let Some(src) = ef.source.value.as_str() else {
+                        continue;
+                    };
+                    if !src.starts_with("./") && !src.starts_with("../") {
+                        continue;
+                    }
+                    for spec in &ef.specifiers {
+                        let exported = module_export_name_str(&spec.exported);
+                        if exported == wanted_key {
+                            let local = module_export_name_str(&spec.local);
+                            let next_wanted = if local == "default" {
+                                ImportedName::Default
+                            } else {
+                                ImportedName::Named(local.to_string())
+                            };
+                            direct_export_from = Some((src.to_string(), next_wanted));
+                            break;
+                        }
+                    }
+                }
+                Statement::ExportAllDeclaration(ea) => {
+                    if ea.exported.is_some() {
+                        // `export * as ns from "./sub"` exports a namespace object, not a Hono app directly.
+                        continue;
+                    }
+                    if wanted_key != "default"
+                        && let Some(src) = ea.source.value.as_str()
+                        && (src.starts_with("./") || src.starts_with("../"))
+                    {
+                        star_sources.push(src.to_string());
+                    }
+                }
+                Statement::ExportNamedDeclaration(en) => {
+                    for spec in &en.specifiers {
+                        let exported = module_export_name_str(&spec.exported);
+                        if exported == wanted_key {
+                            local_reexport_ident =
+                                Some(module_export_name_str(&spec.local).to_string());
+                        }
+                    }
+                }
+                Statement::ExportDefaultDeclaration(ed) if wanted_key == "default" => {
+                    if let oxc_ast::ast::ExportDefaultDeclarationKind::Identifier(id) =
+                        &ed.declaration
+                    {
+                        local_reexport_ident = Some(id.name.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 1. Explicit `export { x as wanted } from "./child"`
+        if let Some((child_spec, next_wanted)) = direct_export_from
+            && let Some(child_path) = resolve_module_path(base_dir, &child_spec)
+        {
+            self.dependencies.insert(canonical);
+            return self.resolve_barrel_step(&child_path, &next_wanted, visited);
+        }
+
+        // 2. Imported binding re-exported via `export { x as wanted }` or `export default x`
+        if let Some(local_id) = &local_reexport_ident
+            && let Some((_, child_spec, next_wanted)) =
+                rel_imports.iter().find(|(loc, _, _)| loc == local_id)
+            && let Some(child_path) = resolve_module_path(base_dir, child_spec)
+        {
+            self.dependencies.insert(canonical);
+            return self.resolve_barrel_step(&child_path, next_wanted, visited);
+        }
+
+        // 3. `export * from "./child"` — probe children if this file itself doesn't define `wanted`.
+        if !star_sources.is_empty() {
+            let filename = file_path.to_string_lossy().to_string();
+            if analyze_source_with_options(&source, &filename, "", Some(wanted)).is_ok() {
+                return Ok((file_path.to_path_buf(), wanted.clone()));
+            }
+            for child_spec in &star_sources {
+                let Some(child_path) = resolve_module_path(base_dir, child_spec) else {
+                    continue;
+                };
+                let mut probe_visited = visited.clone();
+                if let Ok((found_path, found_wanted)) =
+                    self.resolve_barrel_step(&child_path, wanted, &mut probe_visited)
+                    && let Ok(found_src) = fs::read_to_string(&found_path)
+                {
+                    let found_name = found_path.to_string_lossy().to_string();
+                    if analyze_source_with_options(
+                        &found_src,
+                        &found_name,
+                        "",
+                        Some(&found_wanted),
+                    )
+                    .is_ok()
+                    {
+                        self.dependencies.insert(canonical);
+                        visited.extend(probe_visited);
+                        return Ok((found_path, found_wanted));
+                    }
+                }
+            }
+        }
+
+        Ok((file_path.to_path_buf(), wanted.clone()))
+    }
+}
+
+fn module_export_name_str<'a>(name: &'a ModuleExportName<'a>) -> &'a str {
+    match name {
+        ModuleExportName::IdentifierName(id) => id.name.as_str(),
+        ModuleExportName::IdentifierReference(id) => id.name.as_str(),
+        ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or(""),
     }
 }
 
@@ -536,11 +755,6 @@ fn visit_relative_dep_recursive(base_dir: &Path, specifier: &str, visited: &mut 
 }
 
 fn parse_relative_component_import(imp: &str) -> Option<(String, Vec<(String, String)>)> {
-    use oxc_allocator::Allocator;
-    use oxc_ast::ast::{ImportDeclarationSpecifier, ModuleExportName, Statement};
-    use oxc_parser::Parser;
-    use oxc_span::SourceType;
-
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, imp, SourceType::mjs()).parse();
     if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
@@ -558,11 +772,7 @@ fn parse_relative_component_import(imp: &str) -> Option<(String, Vec<(String, St
     for spec in specs {
         match spec {
             ImportDeclarationSpecifier::ImportSpecifier(named) => {
-                let imported = match &named.imported {
-                    ModuleExportName::IdentifierName(id) => id.name.as_str(),
-                    ModuleExportName::IdentifierReference(id) => id.name.as_str(),
-                    ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or(""),
-                };
+                let imported = module_export_name_str(&named.imported);
                 let local = named.local.name.as_str();
                 if local.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
                     bindings.push((imported.to_string(), local.to_string()));
@@ -586,11 +796,6 @@ fn parse_relative_component_import(imp: &str) -> Option<(String, Vec<(String, St
 
 /// Extract child relative component imports & barrel re-exports from a transpiled JS module.
 fn extract_child_component_refs(js_source: &str) -> Vec<(String, Vec<(String, String)>)> {
-    use oxc_allocator::Allocator;
-    use oxc_ast::ast::{ImportDeclarationSpecifier, ModuleExportName, Statement};
-    use oxc_parser::Parser;
-    use oxc_span::SourceType;
-
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, js_source, SourceType::mjs()).parse();
     if !parsed.diagnostics.is_empty() {
@@ -613,11 +818,7 @@ fn extract_child_component_refs(js_source: &str) -> Vec<(String, Vec<(String, St
                 for spec in specs {
                     match spec {
                         ImportDeclarationSpecifier::ImportSpecifier(named) => {
-                            let imported = match &named.imported {
-                                ModuleExportName::IdentifierName(id) => id.name.as_str(),
-                                ModuleExportName::IdentifierReference(id) => id.name.as_str(),
-                                ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or(""),
-                            };
+                            let imported = module_export_name_str(&named.imported);
                             let local = named.local.name.as_str();
                             if local.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
                                 bindings.push((imported.to_string(), local.to_string()));
@@ -645,16 +846,8 @@ fn extract_child_component_refs(js_source: &str) -> Vec<(String, Vec<(String, St
                 }
                 let mut bindings = Vec::new();
                 for spec in &ef.specifiers {
-                    let imported = match &spec.local {
-                        ModuleExportName::IdentifierName(id) => id.name.as_str(),
-                        ModuleExportName::IdentifierReference(id) => id.name.as_str(),
-                        ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or(""),
-                    };
-                    let exported = match &spec.exported {
-                        ModuleExportName::IdentifierName(id) => id.name.as_str(),
-                        ModuleExportName::IdentifierReference(id) => id.name.as_str(),
-                        ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or(""),
-                    };
+                    let imported = module_export_name_str(&spec.local);
+                    let exported = module_export_name_str(&spec.exported);
                     if exported.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
                         bindings.push((imported.to_string(), exported.to_string()));
                     }

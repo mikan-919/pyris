@@ -6548,4 +6548,62 @@ export default app;
             out.code
         );
     }
+
+    #[test]
+    fn factory_cycle1_barrel_subapp_reexports_and_watch_deps() {
+        // Multi-file barrel re-exports (`export { a as b } from`, `export { default as c } from`,
+        // `export * from`, and `import x; export { x }`) resolve cleanly in `compile_file`
+        // and record intermediate barrel files in `dependencies`.
+        let tmp = std::env::temp_dir().join(format!(
+            "pyris_barrel_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("routes")).unwrap();
+        std::fs::write(
+            tmp.join("routes/leaf.ts"),
+            r#"
+import { Hono } from "hono";
+export const itemsApp = new Hono().get("/:id", (c) => c.json({ id: c.req.param("id") }));
+export const metaApp = new Hono().get("/", (c) => c.json({ ok: true }));
+const defApp = new Hono().get("/ping", (c) => c.text("pong"));
+export default defApp;
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("routes/index.ts"),
+            r#"
+export { itemsApp as itemsRouter, default as pingRouter } from "./leaf";
+export * from "./leaf";
+"#,
+        )
+        .unwrap();
+        let entry_path = tmp.join("app.ts");
+        std::fs::write(
+            &entry_path,
+            r#"
+import { Hono } from "hono";
+import { itemsRouter, metaApp, pingRouter } from "./routes";
+const app = new Hono();
+app.route("/items", itemsRouter);
+app.route("/meta", metaApp);
+app.route("/health", pingRouter);
+export default app;
+"#,
+        )
+        .unwrap();
+        let compiled = compile_file(&entry_path, &CompileOptions::default()).unwrap();
+        assert_eq!(compiled.report.total_routes, 3);
+        assert_eq!(compiled.report.context_fallback_routes, 0);
+        assert!(
+            compiled
+                .dependencies
+                .iter()
+                .any(|p| p.ends_with("routes/index.ts")),
+            "expected traversed barrel file in watch dependencies: {:?}",
+            compiled.dependencies
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
