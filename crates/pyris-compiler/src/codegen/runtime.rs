@@ -279,7 +279,7 @@ async function __pyris_dh_val(schema, val, slot, failures) {
     }
     if f.needs_dh_resp_helper {
         out.push_str(r#"
-async function __pyris_dh_resp(schema, val) {
+async function __pyris_dh_resp(schema, val, t) {
   if (typeof schema === "function" && !("~standard" in schema)) {
     let r = schema(val);
     if (r instanceof Promise) r = await r;
@@ -287,7 +287,10 @@ async function __pyris_dh_resp(schema, val) {
   }
   let r = schema["~standard"].validate(val);
   if (r instanceof Promise) r = await r;
-  if (r.issues) return ['{"error":"Response validation failed"}', 500];
+  if (r.issues) {
+    if (t) throw Object.assign(new Error(""), { status: 500, getResponse: () => new Response('{"error":"Response validation failed"}', { status: 500, headers: { "content-type": "application/json; charset=UTF-8" } }) });
+    return ['{"error":"Response validation failed"}', 500];
+  }
   return [JSON.stringify(r.value), 200];
 }
 "#);

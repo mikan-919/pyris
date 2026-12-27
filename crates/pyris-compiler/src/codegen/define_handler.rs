@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use crate::trie::TrieParam;
 use super::FusedHeaderPool;
 use super::dispatch::{emit_custom_guard_return, emit_fast_decode};
-use super::inliner::{InlineKind, InlineResponse};
+use super::inliner::{InlineKind, InlineResponse, InlinedStep};
 use super::middleware_fusion::{CorsOrigin, StaticHeaderMw};
 
 #[derive(Clone)]
@@ -16,6 +16,29 @@ pub(super) struct DefineHandlerForm2Guard {
     pub(super) inputs: Vec<(String, String)>,
     /// Subset of `inputs` targets whose validator is an adapted inline function `(value) => ...`.
     pub(super) fn_targets: Vec<String>,
+    /// True when the app defines an inlinable `app.onError` so Form 2 validation / malformed-body
+    /// failures must throw an HTTPException-shaped error into `onError` instead of returning 400 directly.
+    pub(super) has_on_error: bool,
+}
+
+/// Rewrite `const __dh_r = await __pyris_dh_resp(schema, val);` calls inside an inlined Form 2
+/// response (including nested early-return / try steps) to pass `, 1` so response schema
+/// validation failures throw an HTTPException-shaped error into `app.onError`.
+pub(super) fn mark_dh_resp_throw_on_error(res: &mut InlineResponse) {
+    for stmt in &mut res.preamble {
+        if stmt.starts_with("const __dh_r = await __pyris_dh_resp(") && stmt.ends_with(");") {
+            let trimmed = &stmt[..stmt.len() - 2];
+            *stmt = format!("{trimmed}, 1);");
+        }
+    }
+    for step in &mut res.steps {
+        match step {
+            InlinedStep::EarlyReturn(er) => mark_dh_resp_throw_on_error(&mut er.res),
+            InlinedStep::TryReturn { res: inner, .. }
+            | InlinedStep::TryCatchReturn { res: inner, .. } => mark_dh_resp_throw_on_error(inner),
+            InlinedStep::Stmt(_) => {}
+        }
+    }
 }
 
 fn emit_dh_response_return(
@@ -154,11 +177,22 @@ fn emit_400_guard_return(
     mw_idx: usize,
     head_aware: bool,
     header_pool: &mut FusedHeaderPool,
+    throw_err_msg: Option<&str>,
 ) -> String {
     let fallback_ct = match kind {
         InlineKind::Json => Some("application/json; charset=UTF-8"),
         _ => None,
     };
+    if let Some(msg_expr) = throw_err_msg {
+        let mut h = BTreeMap::new();
+        if let Some(ct) = fallback_ct {
+            h.insert("content-type".to_string(), ct.to_string());
+        }
+        let hdr = header_pool.intern(400, h);
+        return format!(
+            "throw Object.assign(new Error({msg_expr}), {{ status: 400, getResponse: () => new Response({body_expr}, {hdr}) }});"
+        );
+    }
     let res = InlineResponse {
         kind,
         body_expr: body_expr.clone(),
@@ -285,6 +319,7 @@ pub(super) fn emit_define_handler_form2_guard(
                     mw_idx,
                     head_aware,
                     header_pool,
+                    dh.has_on_error.then_some("__dh_raw_form.__pyris_form_err"),
                 );
                 let av = assign_valid("form", &mut declared_valid);
                 let val_stmt = emit_validate("__dh_raw_form");
@@ -302,6 +337,7 @@ pub(super) fn emit_define_handler_form2_guard(
                     mw_idx,
                     head_aware,
                     header_pool,
+                    dh.has_on_error.then_some("\"Malformed JSON in request body\""),
                 );
                 let av = assign_valid("json", &mut declared_valid);
                 let val_stmt = emit_validate("__dh_raw_json");
@@ -319,6 +355,7 @@ pub(super) fn emit_define_handler_form2_guard(
                     mw_idx,
                     head_aware,
                     header_pool,
+                    dh.has_on_error.then_some("__dh_raw_body.__pyris_form_err"),
                 );
                 let ret_bad_json = emit_400_guard_return(
                     InlineKind::Body,
@@ -329,6 +366,7 @@ pub(super) fn emit_define_handler_form2_guard(
                     mw_idx,
                     head_aware,
                     header_pool,
+                    dh.has_on_error.then_some("\"Malformed JSON in request body\""),
                 );
                 let mut decl_valid_prefix = String::new();
                 if declared_valid.insert("form".to_string()) {
@@ -356,6 +394,7 @@ pub(super) fn emit_define_handler_form2_guard(
             mw_idx,
             head_aware,
             header_pool,
+            dh.has_on_error.then_some("\"\""),
         );
         stmts.push(format!("if (__dh_fail.length) {{ {ret_400} }}"));
     }

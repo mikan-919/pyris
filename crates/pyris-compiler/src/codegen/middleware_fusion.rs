@@ -600,6 +600,7 @@ pub(super) struct OfficialMwBindings {
     pub(super) adapter_runtime_key_fn: HashSet<String>,
     pub(super) proxy_fn: HashSet<String>,
     pub(super) has_custom_not_found: bool,
+    pub(super) has_on_error: bool,
     pub(super) http_exception: HashSet<String>,
     pub(super) schema_defs: std::collections::HashMap<String, String>,
     pub(super) form2_handlers: std::collections::HashMap<String, crate::ir::DefineHandlerForm2>,
@@ -1045,7 +1046,8 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
             }
         }
     }
-    if app.on_error.is_none() && app.sub_on_errors.is_empty() {
+    out.has_on_error = app.on_error.is_some();
+    if app.sub_on_errors.is_empty() {
         for route in &app.routes {
             for h in &route.handlers {
                 if let Some(f2) = &h.form2 {

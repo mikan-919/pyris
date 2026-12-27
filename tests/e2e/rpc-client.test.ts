@@ -459,4 +459,151 @@ void verifyDefineHandlerTypes;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("fuses defineHandler Form 2 with app.onError Zero-Context (Pyris === Hono v5) & infers inline validator RPC client types with tsc", async () => {
+    const dir = mkdtempSync(new URL("./dist/rpc-dh-onerror-", import.meta.url).pathname);
+    try {
+      const appSrc = `
+import { Hono } from "hono";
+import { defineHandler } from "hono/handler";
+import { z } from "zod";
+
+const app = new Hono();
+app.onError((err, c) => c.json({ caught: err.message, status: (err as any).status ?? 500 }, 418));
+
+app.post(
+  "/schema",
+  defineHandler({
+    json: z.object({ n: z.number() }),
+    response: z.object({ ok: z.boolean() }),
+  })((_c, { json }) => ({ ok: json.n > 0 ? true : ("bad" as any) }))
+);
+
+app.post(
+  "/inline",
+  defineHandler({
+    query: (v: Record<string, string>) => ({
+      q: String(v.q ?? ""),
+      page: Number(v.page ?? 1),
+    }),
+    json: (v: Record<string, unknown>, c) => {
+      if (!v || typeof v.name !== "string") return c.text("missing-name", 400);
+      if (v.name === "boom") throw new Error("boom-inline");
+      return { name: String(v.name), active: Boolean(v.active) };
+    },
+  })((_c, { query, json }) => ({
+    q: query.q,
+    page: query.page,
+    name: json.name,
+    active: json.active,
+  }))
+);
+
+app.get(
+  "/wrapped",
+  defineHandler({
+    response: (r: unknown) => ({ wrapped: true, data: r }),
+  })(() => ({ id: "abc", count: 7 }))
+);
+
+export default app;
+`;
+      const appPath = `${dir}/app.ts`;
+      const outJsPath = `${dir}/app.compiled.js`;
+      const clientTsPath = `${dir}/client.ts`;
+      const verifyTsPath = `${dir}/verify.ts`;
+      const tsconfigPath = `${dir}/tsconfig.json`;
+      writeFileSync(appPath, appSrc);
+
+      const buildProc = Bun.spawnSync(
+        ["cargo", "run", "-q", "-p", "pyris-cli", "--", "build", appPath, "--fail-on-fallback", "-o", outJsPath],
+        { cwd: process.cwd() },
+      );
+      expect(buildProc.exitCode).toBe(0);
+
+      const clientProc = Bun.spawnSync(
+        ["cargo", "run", "-q", "-p", "pyris-cli", "--", "client", appPath, "-o", clientTsPath],
+        { cwd: process.cwd() },
+      );
+      expect(clientProc.exitCode).toBe(0);
+
+      const clientCode = readFileSync(clientTsPath, "utf8");
+      expect(clientCode).toContain("wrapped: boolean");
+      expect(clientCode).toContain("name: string");
+      expect(clientCode).toContain("active: boolean");
+
+      writeFileSync(
+        tsconfigPath,
+        JSON.stringify({
+          compilerOptions: {
+            target: "ES2022",
+            module: "ESNext",
+            moduleResolution: "bundler",
+            strict: true,
+            noEmit: true,
+            skipLibCheck: true,
+          },
+          include: ["client.ts", "verify.ts"],
+        }),
+      );
+      writeFileSync(
+        verifyTsPath,
+        `
+import { createClient } from "./client";
+async function check() {
+  const api = createClient("http://localhost");
+  const r1 = await api.inline.$post({ query: { q: "hi", page: 2 }, json: { name: "pyris", active: true } });
+  const d1 = await r1.json();
+  const qStr: string = d1.q;
+  const pageNum: number = d1.page;
+  const nameStr: string = d1.name;
+  const activeBool: boolean = d1.active;
+
+  const r2 = await api.wrapped.$get();
+  const d2 = await r2.json();
+  const wBool: boolean = d2.wrapped;
+  const idStr: string = d2.data.id;
+  const cntNum: number = d2.data.count;
+
+  // @ts-expect-error wrong type for inline json.active
+  await api.inline.$post({ json: { name: "pyris", active: "nope" } });
+
+  return { qStr, pageNum, nameStr, activeBool, wBool, idStr, cntNum };
+}
+void check;
+`,
+      );
+
+      const tscProc = Bun.spawnSync(["bunx", "--bun", "tsc", "-p", tsconfigPath], {
+        cwd: process.cwd(),
+      });
+      if (tscProc.exitCode !== 0) {
+        throw new Error(`tsc failed:\n${tscProc.stdout.toString()}\n${tscProc.stderr.toString()}\nClient:\n${clientCode}`);
+      }
+
+      // Differential Hono v5 parity across all 6 onError & Form 2 paths
+      const honoMod = await import(`${appPath}?t=${Date.now()}`);
+      const pyrisMod = await import(`${outJsPath}?t=${Date.now()}`);
+      const cases: [string, Request][] = [
+        ["schema-400", new Request("http://localhost/schema", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ n: "no" }) })],
+        ["malformed-400", new Request("http://localhost/schema", { method: "POST", headers: { "content-type": "application/json" }, body: "{bad" })],
+        ["resp-500", new Request("http://localhost/schema", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ n: -1 }) })],
+        ["schema-200", new Request("http://localhost/schema", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ n: 5 }) })],
+        ["inline-early-400", new Request("http://localhost/inline", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({}) })],
+        ["inline-throw-418", new Request("http://localhost/inline", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: "boom" }) })],
+        ["inline-200", new Request("http://localhost/inline?q=hi&page=3", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: "pyris", active: true }) })],
+        ["wrapped-200", new Request("http://localhost/wrapped")],
+      ];
+      for (const [label, req] of cases) {
+        const [hRes, pRes] = await Promise.all([
+          honoMod.default.fetch(req.clone()),
+          pyrisMod.default.fetch(req.clone()),
+        ]);
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1055,6 +1055,16 @@ pub(super) fn try_inline_chain(
     }
 
     if let Some(f2) = form2_spec {
+        if official_mw.has_on_error {
+            let Some(oe) = inlined_on_error else {
+                return None;
+            };
+            if oe.body_expr.contains("instanceof")
+                || oe.preamble.iter().any(|s| s.contains("instanceof"))
+            {
+                return None;
+            }
+        }
         for mw_code in &f2.mws {
             if let Some(parsed_mw) = extract_static_header_middleware(mw_code, official_mw) {
                 if parsed_mw.cors.is_some() {
@@ -1080,6 +1090,7 @@ pub(super) fn try_inline_chain(
             define_handler_form2: Some(super::define_handler::DefineHandlerForm2Guard {
                 inputs: f2.inputs.clone(),
                 fn_targets: f2.fn_targets.clone(),
+                has_on_error: official_mw.has_on_error,
             }),
             ..Default::default()
         });
@@ -1372,6 +1383,9 @@ pub(super) fn try_inline_chain(
         &matched_routes,
         inlined_not_found,
     )?;
+    if form2_spec.is_some() && official_mw.has_on_error {
+        super::define_handler::mark_dh_resp_throw_on_error(&mut inlined);
+    }
     if !static_mws.is_empty()
         && matches!(inlined.kind, InlineKind::RedirectDynamic | InlineKind::RawResponse)
     {

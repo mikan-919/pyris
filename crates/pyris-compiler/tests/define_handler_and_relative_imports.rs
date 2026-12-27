@@ -108,22 +108,22 @@ export default app;
         out3.code
     );
 
-    // Form 2 on an app with custom `app.onError` must safely fall back so HTTPException reaches onError
+    // Form 2 on an app with non-inlinable async `app.onError` must safely fall back
     let form2_err_src = r#"
 import { Hono } from "hono";
 import { defineHandler } from "hono/handler";
 
 const schema = { "~standard": { validate: (v: unknown) => ({ value: v }) } };
 const app = new Hono();
-app.onError((err, c) => c.json({ err: err.message }, 500));
+app.onError(async (err, c) => c.json({ err: err.message }, 500));
 app.get("/form2-err", defineHandler({ query: schema })((c, input) => ({ input })));
 export default app;
 "#;
     let out4 = compile_source(form2_err_src, "form2-err.ts", &CompileOptions::default())
-        .expect("form2 with onError should compile safely");
+        .expect("form2 with async onError should compile safely");
     assert!(
         out4.code.contains("defineHandler"),
-        "expected Form 2 with custom app.onError to stay intact:\n{}",
+        "expected Form 2 with non-inlinable async app.onError to stay intact:\n{}",
         out4.code
     );
 }
@@ -422,5 +422,129 @@ export default app;
         !out_fb.report.context_eliminated,
         "expected safe fallback when inline validator uses c.req.header or response returns new Response:\n{}",
         out_fb.code
+    );
+}
+
+#[test]
+fn define_handler_form2_with_inlinable_on_error_fuses_zero_context() {
+    // 1. Inlinable app.onError + defineHandler Form 2 (Standard Schema + response + inline fn) -> Zero-Context
+    let src = r#"
+import { Hono } from "hono";
+import { defineHandler } from "hono/handler";
+import { z } from "zod";
+
+const app = new Hono();
+app.onError((err, c) => c.json({ caught: err.message, status: (err as any).status ?? 500 }, 418));
+
+app.post(
+  "/schema",
+  defineHandler({
+    json: z.object({ n: z.number() }),
+    response: z.object({ ok: z.boolean() }),
+  })((_c, { json }) => ({ ok: json.n > 0 }))
+);
+
+app.post(
+  "/fn",
+  defineHandler({
+    json: (v: { n?: number }, c) => {
+      if (!v || typeof v.n !== "number") return c.text("missing", 400);
+      return { n: v.n };
+    },
+  })((_c, { json }) => ({ doubled: json.n * 2 }))
+);
+export default app;
+"#;
+    let out = compile_source(src, "dh2_onerror.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context for defineHandler Form 2 with inlinable app.onError:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("hono/handler"),
+        "expected hono/handler import to be pruned:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("throw Object.assign(new Error("),
+        "expected validation/malformed-body errors to throw HTTPException-shaped error into onError:\n{}",
+        out.code
+    );
+
+    // 2. app.onError checking `instanceof HTTPException` must safely fall back
+    let inst_src = r#"
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { defineHandler } from "hono/handler";
+import { z } from "zod";
+
+const app = new Hono();
+app.onError((err, c) => err instanceof HTTPException ? err.getResponse() : c.text("err", 500));
+app.post(
+  "/schema",
+  defineHandler({ json: z.object({ n: z.number() }) })((_c, { json }) => json)
+);
+export default app;
+"#;
+    let out_inst = compile_source(inst_src, "dh2_onerror_inst.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        !out_inst.report.context_eliminated,
+        "expected safe fallback when app.onError uses instanceof HTTPException:\n{}",
+        out_inst.code
+    );
+}
+
+#[test]
+fn client_gen_infers_define_handler_form2_inline_validator_types() {
+    let src = r#"
+import { Hono } from "hono";
+import { defineHandler } from "hono/handler";
+
+const app = new Hono();
+app.post(
+  "/items",
+  defineHandler({
+    query: (v: Record<string, string>) => ({
+      q: String(v.q ?? ""),
+      page: Number(v.page ?? 1),
+    }),
+    json: (v: Record<string, unknown>, c) => {
+      if (!v || typeof v.name !== "string") return c.text("bad", 400);
+      return { name: String(v.name), active: Boolean(v.active) };
+    },
+  })((_c, { query, json }) => ({
+    query: query.q,
+    page: query.page,
+    name: json.name,
+    active: json.active,
+  }))
+);
+
+app.get(
+  "/wrapped",
+  defineHandler({
+    response: (r: unknown) => ({ wrapped: true, data: r }),
+  })(() => ({ id: "abc", count: 42 }))
+);
+export default app;
+"#;
+    let client_ts = pyris_compiler::generate_client_source(src, "dh2_inline_client.ts")
+        .expect("generate_client_source should succeed")
+        .code;
+    assert!(
+        client_ts.contains("q?: string | number | boolean")
+            && client_ts.contains("page?: string | number | boolean"),
+        "expected inline query validator input fields in client:\n{client_ts}"
+    );
+    assert!(
+        client_ts.contains("name: string") && client_ts.contains("active: boolean"),
+        "expected inline json validator fields in client:\n{client_ts}"
+    );
+    assert!(
+        client_ts.contains("wrapped: boolean") && client_ts.contains("id: string") && client_ts.contains("count: number"),
+        "expected response transformer to propagate inner handler return type:\n{client_ts}"
     );
 }

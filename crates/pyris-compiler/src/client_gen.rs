@@ -476,12 +476,16 @@ fn infer_route_input_specs(
         for (target, schema_src) in &f2.inputs {
             match target.as_str() {
                 "param" | "query" | "header" | "form" | "json" => {
-                    if let Some(vt) = lower_schema_source(schema_src, bindings) {
+                    if let Some(vt) = lower_schema_source(schema_src, bindings)
+                        .or_else(|| infer_inline_validator_source(target, schema_src))
+                    {
                         specs.set_target(target, vt);
                     }
                 }
                 "body" => {
-                    if let Some(vt) = lower_schema_source(schema_src, bindings) {
+                    if let Some(vt) = lower_schema_source(schema_src, bindings)
+                        .or_else(|| infer_inline_validator_source("json", schema_src))
+                    {
                         specs.body = Some(vt.clone());
                         if specs.json.is_none() && specs.form.is_none() {
                             let mut opt_vt = vt;
@@ -1035,6 +1039,75 @@ fn lower_zod_literal_arg(expr: &Expression<'_>) -> Option<String> {
         }
         _ => None,
     }
+}
+
+fn infer_inline_validator_source(target: &str, src: &str) -> Option<ValidatedTargetType> {
+    let wrapped = format!("({src});");
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, &wrapped, SourceType::ts()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return None;
+    }
+    let Statement::ExpressionStatement(es) = parsed.program.body.first()? else {
+        return None;
+    };
+    infer_hono_validator_fn(target, &es.expression)
+}
+
+fn infer_response_transformer_type(resp_fn_src: &str, inner_ty: &str) -> Option<String> {
+    let wrapped = format!("({resp_fn_src});");
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, &wrapped, SourceType::ts()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return None;
+    }
+    let Statement::ExpressionStatement(es) = parsed.program.body.first()? else {
+        return None;
+    };
+    let expr = unwrap_parens(&es.expression);
+    let (params, expr_body, stmts_body) = match expr {
+        Expression::ArrowFunctionExpression(arrow) => {
+            if let Some(eb) = arrow.body.as_expression() {
+                (&arrow.params, Some(eb), None)
+            } else if let ArrowFunctionBody::FunctionBody(fb) = &arrow.body {
+                (&arrow.params, None, Some(fb.statements.as_slice()))
+            } else {
+                return None;
+            }
+        }
+        Expression::FunctionExpression(func) => {
+            let fb = func.body.as_ref()?;
+            (&func.params, None, Some(fb.statements.as_slice()))
+        }
+        _ => return None,
+    };
+    let mut env = LocalTypeEnv::default();
+    if let Some(p0) = params.items.first() {
+        if let BindingPattern::BindingIdentifier(id) = &p0.pattern {
+            env.vars.insert(id.name.as_str().to_string(), inner_ty.to_string());
+        }
+    }
+    if let Some(eb) = expr_body {
+        return Some(infer_js_expr_ts_type(eb, &env));
+    }
+    if let Some(stmts) = stmts_body {
+        let mut out = BTreeSet::new();
+        for stmt in stmts {
+            match stmt {
+                Statement::VariableDeclaration(vd) => record_var_decl_types(vd, &mut env),
+                Statement::ReturnStatement(ret) => {
+                    if let Some(arg) = &ret.argument {
+                        out.insert(infer_js_expr_ts_type(arg, &env));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !out.is_empty() {
+            return Some(out.into_iter().collect::<Vec<_>>().join(" | "));
+        }
+    }
+    None
 }
 
 fn infer_hono_validator_fn(target: &str, fn_expr: &Expression<'_>) -> Option<ValidatedTargetType> {
@@ -1811,11 +1884,19 @@ fn infer_route_json_type(route: &RouteEntry, inputs: &RouteInputSpecs) -> String
         }
     }
 
-    if types.is_empty() || saw_non_json_return {
+    let inner_ty = if types.is_empty() || saw_non_json_return {
         "unknown".to_string()
     } else {
         types.into_iter().collect::<Vec<_>>().join(" | ")
+    };
+    if let Some(f2) = &handler.form2 {
+        if let Some(resp_src) = &f2.response {
+            if let Some(transformed) = infer_response_transformer_type(resp_src, &inner_ty) {
+                return transformed;
+            }
+        }
     }
+    inner_ty
 }
 
 fn unwrap_parens<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
@@ -1975,6 +2056,14 @@ fn collect_return_expr_type(
             if let Some(first) = call.arguments.first().and_then(Argument::as_expression) {
                 types.insert(infer_js_expr_ts_type(first, env));
                 return;
+            }
+        }
+        if let Expression::Identifier(id) = unwrap_parens(&call.callee) {
+            if id.name == "__pyris_dh_resp" && call.arguments.len() >= 2 {
+                if let Some(val_arg) = call.arguments[1].as_expression() {
+                    types.insert(infer_js_expr_ts_type(val_arg, env));
+                    return;
+                }
             }
         }
     }
