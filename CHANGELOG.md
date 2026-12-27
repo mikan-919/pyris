@@ -2,6 +2,16 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.5] - 2026-12-28
+
+### Changed
+- **Eliminated final 2 `karikomi` structural clone pairs (2 groups / 58 SLOC → 0 clones, 0 dead symbols)**:
+  - Unified `rewrite_safe_ctx_expr` and `rewrite_safe_post_ctx_expr` into a shared `rewrite_safe_ctx_expr_inner(..., post_res_var)` implementation.
+  - Unified `emit_body_limit_413_hdr` and `emit_timeout_504_hdr` into a shared `emit_plain_text_status_hdr(status, outer_mws, header_pool)` helper.
+- **Modularized giant codegen modules (`inliner.rs` & `dispatch.rs`)**:
+  - Extracted middleware callback & safe Context-expression rewriting helpers into `crates/pyris-compiler/src/codegen/inliner_mw.rs` (`inliner.rs`: 6,468 → 6,057 lines).
+  - Extracted request-id, trailing-slash, JWT, mount, IP-restriction, `some()`, method-override, CSRF, and plain-text status guard emitters into `crates/pyris-compiler/src/codegen/dispatch_guards.rs` (`dispatch.rs`: 7,464 → 6,895 lines).
+
 ## [1.1.4] - 2026-12-28
 
 ### Added
