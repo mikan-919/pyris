@@ -179,10 +179,11 @@ fn stmt_always_terminates(stmt: &Statement<'_>) -> bool {
 fn collect_returns_in_stmts<'a>(
     stmts: &'a [Statement<'a>],
     ctx_param: Option<&str>,
+    allow_unknown: bool,
     out: &mut Vec<(u32, u32, ReturnKind, Option<(u32, u32)>)>,
 ) -> bool {
     for stmt in stmts {
-        if !collect_returns_in_stmt(stmt, ctx_param, out) {
+        if !collect_returns_in_stmt(stmt, ctx_param, allow_unknown, out) {
             return false;
         }
     }
@@ -192,6 +193,7 @@ fn collect_returns_in_stmts<'a>(
 fn collect_returns_in_stmt<'a>(
     stmt: &'a Statement<'a>,
     ctx_param: Option<&str>,
+    allow_unknown: bool,
     out: &mut Vec<(u32, u32, ReturnKind, Option<(u32, u32)>)>,
 ) -> bool {
     match stmt {
@@ -204,7 +206,7 @@ fn collect_returns_in_stmt<'a>(
                 }
                 Some(arg) => {
                     let kind = classify_return_expr(arg, ctx_param);
-                    if kind == ReturnKind::Unknown {
+                    if !allow_unknown && kind == ReturnKind::Unknown {
                         return false;
                     }
                     let asp = arg.span();
@@ -213,48 +215,62 @@ fn collect_returns_in_stmt<'a>(
                 }
             }
         }
-        Statement::BlockStatement(b) => collect_returns_in_stmts(&b.body, ctx_param, out),
+        Statement::BlockStatement(b) => {
+            collect_returns_in_stmts(&b.body, ctx_param, allow_unknown, out)
+        }
         Statement::IfStatement(if_stmt) => {
-            if !collect_returns_in_stmt(&if_stmt.consequent, ctx_param, out) {
+            if !collect_returns_in_stmt(&if_stmt.consequent, ctx_param, allow_unknown, out) {
                 return false;
             }
             if let Some(alt) = &if_stmt.alternate {
-                if !collect_returns_in_stmt(alt, ctx_param, out) {
+                if !collect_returns_in_stmt(alt, ctx_param, allow_unknown, out) {
                     return false;
                 }
             }
             true
         }
-        Statement::ForStatement(f) => collect_returns_in_stmt(&f.body, ctx_param, out),
-        Statement::ForInStatement(f) => collect_returns_in_stmt(&f.body, ctx_param, out),
-        Statement::ForOfStatement(f) => collect_returns_in_stmt(&f.body, ctx_param, out),
-        Statement::WhileStatement(w) => collect_returns_in_stmt(&w.body, ctx_param, out),
-        Statement::DoWhileStatement(d) => collect_returns_in_stmt(&d.body, ctx_param, out),
+        Statement::ForStatement(f) => {
+            collect_returns_in_stmt(&f.body, ctx_param, allow_unknown, out)
+        }
+        Statement::ForInStatement(f) => {
+            collect_returns_in_stmt(&f.body, ctx_param, allow_unknown, out)
+        }
+        Statement::ForOfStatement(f) => {
+            collect_returns_in_stmt(&f.body, ctx_param, allow_unknown, out)
+        }
+        Statement::WhileStatement(w) => {
+            collect_returns_in_stmt(&w.body, ctx_param, allow_unknown, out)
+        }
+        Statement::DoWhileStatement(d) => {
+            collect_returns_in_stmt(&d.body, ctx_param, allow_unknown, out)
+        }
         Statement::SwitchStatement(sw) => {
             for case in &sw.cases {
-                if !collect_returns_in_stmts(&case.consequent, ctx_param, out) {
+                if !collect_returns_in_stmts(&case.consequent, ctx_param, allow_unknown, out) {
                     return false;
                 }
             }
             true
         }
         Statement::TryStatement(t) => {
-            if !collect_returns_in_stmts(&t.block.body, ctx_param, out) {
+            if !collect_returns_in_stmts(&t.block.body, ctx_param, allow_unknown, out) {
                 return false;
             }
             if let Some(h) = &t.handler {
-                if !collect_returns_in_stmts(&h.body.body, ctx_param, out) {
+                if !collect_returns_in_stmts(&h.body.body, ctx_param, allow_unknown, out) {
                     return false;
                 }
             }
             if let Some(f) = &t.finalizer {
-                if !collect_returns_in_stmts(&f.body, ctx_param, out) {
+                if !collect_returns_in_stmts(&f.body, ctx_param, allow_unknown, out) {
                     return false;
                 }
             }
             true
         }
-        Statement::LabeledStatement(l) => collect_returns_in_stmt(&l.body, ctx_param, out),
+        Statement::LabeledStatement(l) => {
+            collect_returns_in_stmt(&l.body, ctx_param, allow_unknown, out)
+        }
         _ => true,
     }
 }
@@ -350,7 +366,7 @@ fn adapt_block_fn(
         return None;
     }
     let mut returns = Vec::new();
-    if !collect_returns_in_stmts(stmts, ctx_param, &mut returns) {
+    if !collect_returns_in_stmts(stmts, ctx_param, false, &mut returns) {
         return None;
     }
     let needs_rewrite = returns
@@ -407,6 +423,250 @@ fn adapt_block_fn(
         patched.replace_range(s..e, &rep);
     }
     Some(patched.trim().to_string())
+}
+
+/// Fixed Hono v5 request validation target order for `defineHandler({ ... })`.
+const DH_FORM2_TARGETS: [&str; 7] = [
+    "param", "query", "header", "cookie", "form", "json", "body",
+];
+
+/// Extract `(inputs, response)` from a Hono v5 `defineHandler({ param, query, ... })` options object.
+/// Rejects spreads, computed keys, unknown keys, or inline validator functions `(val, c) => ...`
+/// so custom function validators safely fall back to Hono's runtime `defineHandler`.
+pub fn extract_define_handler_form2_options(
+    expr: &Expression<'_>,
+    source: &str,
+) -> Option<(Vec<(String, String)>, Option<String>)> {
+    let Expression::ObjectExpression(obj) = strip_parens(expr) else {
+        return None;
+    };
+    let mut raw_inputs: HashMap<String, String> = HashMap::new();
+    let mut response_schema: Option<String> = None;
+
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+            return None;
+        };
+        let key = match &p.key {
+            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                s.value.as_str()?
+            }
+            _ => return None,
+        };
+        let val = strip_parens(&p.value);
+        // Inline functions are custom `(value, c) => ...` validators, not Standard Schemas.
+        if matches!(
+            val,
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+        ) {
+            return None;
+        }
+        let vsp = val.span();
+        let val_src = source[vsp.start as usize..vsp.end as usize]
+            .trim()
+            .to_string();
+        if key == "response" {
+            response_schema = Some(val_src);
+        } else if DH_FORM2_TARGETS.contains(&key) {
+            raw_inputs.insert(key.to_string(), val_src);
+        } else {
+            return None;
+        }
+    }
+
+    let mut ordered_inputs = Vec::new();
+    for target in DH_FORM2_TARGETS {
+        if let Some(schema_src) = raw_inputs.remove(target) {
+            ordered_inputs.push((target.to_string(), schema_src));
+        }
+    }
+    Some((ordered_inputs, response_schema))
+}
+
+fn extract_input_binding_src(pat: &BindingPattern<'_>, ctx_name: &str, source: &str) -> Option<String> {
+    match pat {
+        BindingPattern::BindingIdentifier(id) => {
+            if id.name.as_str() == ctx_name {
+                return None;
+            }
+            Some(id.name.as_str().to_string())
+        }
+        BindingPattern::ObjectPattern(obj) => {
+            if obj.rest.is_some() || obj.properties.is_empty() {
+                return None;
+            }
+            for prop in &obj.properties {
+                if !matches!(
+                    &prop.key,
+                    PropertyKey::StaticIdentifier(_)
+                        | PropertyKey::StaticStringLiteral(_)
+                        | PropertyKey::StringLiteral(_)
+                ) {
+                    return None;
+                }
+                match &prop.value {
+                    BindingPattern::BindingIdentifier(id) => {
+                        if id.name.as_str() == ctx_name {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            let sp = obj.span();
+            Some(source[sp.start as usize..sp.end as usize].trim().to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Adapt the final handler of Hono v5 `defineHandler({ ... })(...mws, (c, input) => ...)` into a
+/// standard 1-arg `(c) => ...` handler eligible for Zero-Context AOT inlining:
+/// - Binds the 2nd parameter (`input` or `{ param, query, ... }`) from `__pyris_dh_input`.
+/// - When `response_schema` is `None`, adapts plain object/string/null returns to `c.json`/`c.html`/`c.body(null, 204)`.
+/// - When `response_schema` is `Some(schema)`, wraps non-Response returns in `__pyris_dh_resp(schema, expr)`.
+pub fn adapt_define_handler_form2_final(
+    expr: &Expression<'_>,
+    source: &str,
+    response_schema: Option<&str>,
+) -> Option<String> {
+    let (is_async, params, body_stmts_or_expr, fn_start, fn_end) = match strip_parens(expr) {
+        Expression::ArrowFunctionExpression(arrow) => (
+            arrow.r#async,
+            &arrow.params,
+            match &arrow.body {
+                ArrowFunctionBody::FunctionBody(fb) => Ok((fb.span.start, fb.span.end, fb.statements.as_slice())),
+                other => Err(other.as_expression()?),
+            },
+            arrow.span().start,
+            arrow.span().end,
+        ),
+        Expression::FunctionExpression(func) => {
+            if func.generator {
+                return None;
+            }
+            let body = func.body.as_ref()?;
+            (
+                func.r#async,
+                &func.params,
+                Ok((body.span.start, body.span.end, body.statements.as_slice())),
+                func.span().start,
+                func.span().end,
+            )
+        }
+        _ => return None,
+    };
+
+    if params.rest.is_some() || params.items.len() > 2 {
+        return None;
+    }
+    let ctx_name = match params.items.first() {
+        None => "__pyris_c",
+        Some(p) => match &p.pattern {
+            BindingPattern::BindingIdentifier(id) => id.name.as_str(),
+            _ => return None,
+        },
+    };
+    let input_binding = match params.items.get(1) {
+        None => None,
+        Some(p) => Some(extract_input_binding_src(&p.pattern, ctx_name, source)?),
+    };
+    let input_decl = match &input_binding {
+        Some(lhs) => format!("const {lhs} = __pyris_dh_input; "),
+        None => String::new(),
+    };
+    let async_kw = if is_async || response_schema.is_some() {
+        "async "
+    } else {
+        ""
+    };
+
+    match body_stmts_or_expr {
+        Err(body_expr) => {
+            let kind = classify_return_expr(body_expr, Some(ctx_name));
+            let bsp = body_expr.span();
+            let expr_src = source[bsp.start as usize..bsp.end as usize].trim();
+            let ret_expr = if let Some(resp_schema) = response_schema {
+                if kind == ReturnKind::Response {
+                    expr_src.to_string()
+                } else {
+                    format!("__pyris_dh_resp(({resp_schema}), ({expr_src}))")
+                }
+            } else {
+                if kind == ReturnKind::Unknown {
+                    return None;
+                }
+                wrap_return_expr(kind, expr_src, ctx_name)
+            };
+            Some(format!("{async_kw}({ctx_name}) => {{ {input_decl}return {ret_expr}; }}"))
+        }
+        Ok((body_start, body_end, stmts)) => {
+            if !block_always_terminates(stmts) {
+                return None;
+            }
+            let mut returns = Vec::new();
+            if !collect_returns_in_stmts(
+                stmts,
+                Some(ctx_name),
+                response_schema.is_some(),
+                &mut returns,
+            ) {
+                return None;
+            }
+
+            let mut edits: Vec<(usize, usize, String)> = Vec::new();
+            for (r_start, r_end, kind, arg_span) in returns {
+                if kind == ReturnKind::Response {
+                    continue;
+                }
+                match (response_schema, arg_span) {
+                    (Some(resp_schema), Some((a_start, a_end))) => {
+                        let expr_src = source[a_start as usize..a_end as usize].trim();
+                        edits.push((
+                            (a_start - body_start) as usize,
+                            (a_end - body_start) as usize,
+                            format!("__pyris_dh_resp(({resp_schema}), ({expr_src}))"),
+                        ));
+                    }
+                    (Some(resp_schema), None) => {
+                        edits.push((
+                            (r_start - body_start) as usize,
+                            (r_end - body_start) as usize,
+                            format!("return __pyris_dh_resp(({resp_schema}), void 0);"),
+                        ));
+                    }
+                    (None, Some((a_start, a_end))) => {
+                        let expr_src = source[a_start as usize..a_end as usize].trim();
+                        let wrapped = wrap_return_expr(kind, expr_src, ctx_name);
+                        edits.push((
+                            (a_start - body_start) as usize,
+                            (a_end - body_start) as usize,
+                            wrapped,
+                        ));
+                    }
+                    (None, None) => {
+                        edits.push((
+                            (r_start - body_start) as usize,
+                            (r_end - body_start) as usize,
+                            format!("return {ctx_name}.body(null, 204);"),
+                        ));
+                    }
+                }
+            }
+            let _ = (fn_start, fn_end);
+            edits.sort_by(|a, b| b.0.cmp(&a.0));
+            let mut body_patched = source[body_start as usize..body_end as usize].to_string();
+            for (s, e, rep) in edits {
+                body_patched.replace_range(s..e, &rep);
+            }
+            // Inject `const <input> = __pyris_dh_input;` right after opening `{`.
+            if !input_decl.is_empty() && body_patched.starts_with('{') {
+                body_patched.insert_str(1, &format!(" {input_decl}"));
+            }
+            Some(format!("{async_kw}({ctx_name}) => {body_patched}"))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

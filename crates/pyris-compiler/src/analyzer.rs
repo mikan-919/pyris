@@ -17,10 +17,13 @@ use oxc_span::{GetSpan, SourceType};
 use oxc_transformer::{TransformOptions, Transformer};
 
 use crate::diagnostics::Diagnostic;
-use crate::handler_helpers::{adapt_define_handler_final, ExternalBindings};
+use crate::handler_helpers::{
+    adapt_define_handler_final, adapt_define_handler_form2_final,
+    extract_define_handler_form2_options, ExternalBindings,
+};
 use crate::ir::{
-    AppIR, ExportKind, HandlerExpr, HttpMethod, ImportedName, MiddlewareEntry, PendingRouteImport,
-    RouteEntry,
+    AppIR, DefineHandlerForm2, ExportKind, HandlerExpr, HttpMethod, ImportedName, MiddlewareEntry,
+    PendingRouteImport, RouteEntry,
 };
 use crate::path::{join_paths, parse_path};
 
@@ -134,6 +137,8 @@ struct Analyzer<'a> {
     mw_bindings: HashMap<String, String>,
     /// Tracked `const h = defineHandler(...)` / `f.defineHandler(...)` / `composeHandlers(...)`.
     handler_chain_bindings: HashMap<String, Vec<String>>,
+    /// `const h = defineHandler({ ... })(...mws, final)` -> `(original_js, DefineHandlerForm2)`
+    form2_bindings: HashMap<String, (String, DefineHandlerForm2)>,
     /// Tracked `const handlers = f.createHandlers(h1, h2, ...)`.
     handler_list_bindings: HashMap<String, Vec<String>>,
     /// Candidate relative imports whose specifiers were all resolved into `ExternalBindings`:
@@ -171,6 +176,7 @@ impl<'a> Analyzer<'a> {
             factories: HashMap::new(),
             mw_bindings: HashMap::new(),
             handler_chain_bindings: HashMap::new(),
+            form2_bindings: HashMap::new(),
             handler_list_bindings: HashMap::new(),
             prunable_external_imports: Vec::new(),
             prunable_var_stmts: Vec::new(),
@@ -234,6 +240,18 @@ impl<'a> Analyzer<'a> {
             id,
             js_code,
             from_module_scope: false,
+            form2: None,
+        }
+    }
+
+    fn alloc_handler_form2(&mut self, js_code: String, form2: DefineHandlerForm2) -> HandlerExpr {
+        let id = format!("{}__h_{}", self.handler_prefix, self.handler_counter);
+        self.handler_counter += 1;
+        HandlerExpr {
+            id,
+            js_code,
+            from_module_scope: false,
+            form2: Some(Box::new(form2)),
         }
     }
 
@@ -538,6 +556,71 @@ impl<'a> Analyzer<'a> {
         }
         let span = unwrapped.span();
         vec![self.slice(span.start, span.end).trim().to_string()]
+    }
+
+    fn try_extract_define_handler_form2(&self, expr: &'a Expression<'a>) -> Option<DefineHandlerForm2> {
+        let Expression::CallExpression(outer_call) = strip_parens(expr) else {
+            return None;
+        };
+        if outer_call.arguments.is_empty() {
+            return None;
+        }
+        let Expression::CallExpression(inner_call) = strip_parens(&outer_call.callee) else {
+            return None;
+        };
+        if inner_call.arguments.len() != 1 {
+            return None;
+        }
+        let is_define = match strip_parens(&inner_call.callee) {
+            Expression::Identifier(id) => {
+                self.define_handler_fns.iter().any(|f| f == id.name.as_str())
+            }
+            Expression::StaticMemberExpression(member) => {
+                member.property.name.as_str() == "defineHandler"
+                    && self.is_tracked_factory_expr(&member.object)
+            }
+            _ => false,
+        };
+        if !is_define {
+            return None;
+        }
+        let opts_expr = inner_call.arguments[0].as_expression()?;
+        let (inputs, response) = extract_define_handler_form2_options(opts_expr, self.source)?;
+
+        let last_idx = outer_call.arguments.len() - 1;
+        let final_expr = outer_call.arguments[last_idx].as_expression()?;
+        let final_handler_js =
+            adapt_define_handler_form2_final(final_expr, self.source, response.as_deref())?;
+
+        let mut mws = Vec::new();
+        for arg in &outer_call.arguments[..last_idx] {
+            match arg {
+                Argument::SpreadElement(spread) => {
+                    if let Expression::Identifier(id) = strip_parens(&spread.argument) {
+                        if let Some(items) = self.handler_list_bindings.get(id.name.as_str()) {
+                            mws.extend(items.iter().cloned());
+                            continue;
+                        }
+                    }
+                    if let Some(items) = self.try_extract_factory_create_handlers(&spread.argument) {
+                        mws.extend(items);
+                        continue;
+                    }
+                    return None;
+                }
+                other => {
+                    let e = other.as_expression()?;
+                    mws.extend(self.resolve_handler_chain_js(e));
+                }
+            }
+        }
+
+        Some(DefineHandlerForm2 {
+            inputs,
+            response,
+            mws,
+            final_handler_js,
+        })
     }
 
     fn try_extract_handler_chain(&self, expr: &'a Expression<'a>) -> Option<Vec<String>> {
@@ -1106,6 +1189,18 @@ impl<'a> Analyzer<'a> {
                 return true;
             }
 
+            if let Some(form2) = self.try_extract_define_handler_form2(init) {
+                let isp = init.span();
+                let orig_js = self.slice(isp.start, isp.end).trim().to_string();
+                self.form2_bindings.insert(var_name.clone(), (orig_js, form2));
+                let idx = self.passthrough_stmts.len();
+                let sp = var_decl.span();
+                self.passthrough_stmts
+                    .push(self.slice(sp.start, sp.end).to_string());
+                self.prunable_var_stmts.push((var_name, idx));
+                return true;
+            }
+
             if let Some(chain) = self.try_extract_handler_chain(init) {
                 self.handler_chain_bindings
                     .insert(var_name.clone(), chain.clone());
@@ -1461,6 +1556,7 @@ impl<'a> Analyzer<'a> {
                     id: hid,
                     js_code: wrapper_js,
                     from_module_scope: false,
+                    form2: None,
                 };
                 if let Ok(exact_path) = parse_path(&normalized) {
                     let order = self.next_order();
@@ -1553,6 +1649,20 @@ impl<'a> Analyzer<'a> {
                 }
                 other => {
                     if let Some(expr) = other.as_expression() {
+                        if let Expression::Identifier(id) = strip_parens(expr) {
+                            if let Some((orig_js, form2)) =
+                                self.form2_bindings.get(id.name.as_str()).cloned()
+                            {
+                                out.push(self.alloc_handler_form2(orig_js, form2));
+                                continue;
+                            }
+                        }
+                        if let Some(form2) = self.try_extract_define_handler_form2(expr) {
+                            let sp = expr.span();
+                            let orig_js = self.slice(sp.start, sp.end).trim().to_string();
+                            out.push(self.alloc_handler_form2(orig_js, form2));
+                            continue;
+                        }
                         for js_code in self.resolve_handler_chain_js(expr) {
                             out.push(self.alloc_handler_js(js_code));
                         }

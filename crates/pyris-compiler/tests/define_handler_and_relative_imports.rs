@@ -56,7 +56,7 @@ export default app;
         out.code
     );
 
-    // Form 2 (`defineHandler({ ... })`) must bail out safely without mis-unwrapping
+    // Form 2 with Standard Schema now fuses to 100% Zero-Context AOT
     let form2_src = r#"
 import { Hono } from "hono";
 import { defineHandler } from "hono/handler";
@@ -70,9 +70,56 @@ export default app;
     let out2 = compile_source(form2_src, "form2.ts", &CompileOptions::default())
         .expect("form2 should compile safely");
     assert!(
-        out2.code.contains("defineHandler"),
-        "expected Form 2 defineHandler({{ ... }}) to stay intact:\n{}",
+        out2.report.context_eliminated,
+        "expected Standard Schema Form 2 to achieve 100% Zero-Context AOT:\n{}",
         out2.code
+    );
+    assert!(
+        !out2.code.contains("\"hono/handler\""),
+        "expected hono/handler import to be pruned for Form 2:\n{}",
+        out2.code
+    );
+    assert!(
+        out2.code.contains("__pyris_dh_val("),
+        "expected __pyris_dh_val helper in Form 2 output:\n{}",
+        out2.code
+    );
+
+    // Form 2 with inline custom validator function `(v, c) => ...` must safely fall back
+    let form2_fn_src = r#"
+import { Hono } from "hono";
+import { defineHandler } from "hono/handler";
+
+const h = defineHandler({ query: (v: unknown, c: any) => v })((c, input) => ({ input }));
+const app = new Hono();
+app.get("/form2-fn", h);
+export default app;
+"#;
+    let out3 = compile_source(form2_fn_src, "form2-fn.ts", &CompileOptions::default())
+        .expect("form2 custom validator fn should compile safely");
+    assert!(
+        out3.code.contains("defineHandler"),
+        "expected Form 2 with inline validator fn to stay intact:\n{}",
+        out3.code
+    );
+
+    // Form 2 on an app with custom `app.onError` must safely fall back so HTTPException reaches onError
+    let form2_err_src = r#"
+import { Hono } from "hono";
+import { defineHandler } from "hono/handler";
+
+const schema = { "~standard": { validate: (v: unknown) => ({ value: v }) } };
+const app = new Hono();
+app.onError((err, c) => c.json({ err: err.message }, 500));
+app.get("/form2-err", defineHandler({ query: schema })((c, input) => ({ input })));
+export default app;
+"#;
+    let out4 = compile_source(form2_err_src, "form2-err.ts", &CompileOptions::default())
+        .expect("form2 with onError should compile safely");
+    assert!(
+        out4.code.contains("defineHandler"),
+        "expected Form 2 with custom app.onError to stay intact:\n{}",
+        out4.code
     );
 }
 

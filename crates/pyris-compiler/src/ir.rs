@@ -62,6 +62,23 @@ impl HttpMethod {
     }
 }
 
+/// Hono v5 `defineHandler({ param, query, header, cookie, form, json, body, response })(...mws, handler)`
+/// metadata attached to a `HandlerExpr` for Zero-Context AOT fusion while keeping `js_code` intact
+/// for guaranteed-safe `__PyrisContext` fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefineHandlerForm2 {
+    /// Input targets in Hono v5 fixed order:
+    /// `("param" | "query" | "header" | "cookie" | "form" | "json" | "body", schema_js)`
+    pub inputs: Vec<(String, String)>,
+    /// Optional `response` Standard Schema JS expression.
+    pub response: Option<String>,
+    /// Inner middlewares passed before the final handler in `defineHandler(opts)(...mws, final)`.
+    pub mws: Vec<String>,
+    /// Adapted 1-arg final handler JS `(c) => ...` binding the 2nd `input` parameter from
+    /// `__pyris_dh_input` and adapting return values (including `__pyris_dh_resp` when `response` is set).
+    pub final_handler_js: String,
+}
+
 /// A handler or middleware expression extracted as stripped JavaScript source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandlerExpr {
@@ -71,6 +88,8 @@ pub struct HandlerExpr {
     pub js_code: String,
     /// True if this handler is already bound inside a `ModuleScope` IIFE.
     pub from_module_scope: bool,
+    /// Optional Hono v5 `defineHandler` Form 2 metadata for Zero-Context AOT fusion.
+    pub form2: Option<Box<DefineHandlerForm2>>,
 }
 
 /// A lexically isolated scope block emitted for an imported sub-app module.

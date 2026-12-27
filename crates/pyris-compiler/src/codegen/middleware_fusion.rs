@@ -466,6 +466,7 @@ pub(super) struct StaticHeaderMw {
     pub(super) bearer_tokens: Vec<String>,
     pub(super) basic_auths: Vec<BasicAuthGuard>,
     pub(super) z_validators: Vec<ZodValidatorGuard>,
+    pub(super) define_handler_form2: Option<super::define_handler::DefineHandlerForm2Guard>,
     pub(super) hono_validators: Vec<HonoValidatorGuard>,
     pub(super) csrf_guards: Vec<CsrfGuard>,
     pub(super) request_ids: Vec<RequestIdMw>,
@@ -601,6 +602,7 @@ pub(super) struct OfficialMwBindings {
     pub(super) has_custom_not_found: bool,
     pub(super) http_exception: HashSet<String>,
     pub(super) schema_defs: std::collections::HashMap<String, String>,
+    pub(super) form2_handlers: std::collections::HashMap<String, crate::ir::DefineHandlerForm2>,
 }
 
 fn eval_const_u64_expr(expr: &oxc_ast::ast::Expression<'_>) -> Option<u64> {
@@ -1039,6 +1041,15 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                                 .insert(id.name.as_str().to_string(), expr_src.to_string());
                         }
                     }
+                }
+            }
+        }
+    }
+    if app.on_error.is_none() && app.sub_on_errors.is_empty() {
+        for route in &app.routes {
+            for h in &route.handlers {
+                if let Some(f2) = &h.form2 {
+                    out.form2_handlers.insert(h.id.clone(), (**f2).clone());
                 }
             }
         }
@@ -4918,6 +4929,7 @@ pub(super) fn normalize_combine_middlewares(app: &AppIR) -> std::borrow::Cow<'_,
                         id: format!("{}__c{idx}", h.id),
                         js_code,
                         from_module_scope: false,
+                        form2: None,
                     };
                     if let Some((_, list)) = segments.last_mut().filter(|(p, _)| *p == ep) {
                         list.push(expanded_h);

@@ -524,6 +524,7 @@ fn is_pure_static_header_mw(m: &StaticHeaderMw) -> bool {
         && m.bearer_tokens.is_empty()
         && m.basic_auths.is_empty()
         && m.z_validators.is_empty()
+        && m.define_handler_form2.is_none()
         && m.hono_validators.is_empty()
         && m.csrf_guards.is_empty()
         && m.request_ids.is_empty()
@@ -554,6 +555,7 @@ fn is_options_noop_mw(m: &StaticHeaderMw) -> bool {
         && m.bearer_tokens.is_empty()
         && m.basic_auths.is_empty()
         && m.z_validators.is_empty()
+        && m.define_handler_form2.is_none()
         && m.hono_validators.is_empty()
         && m.request_ids.is_empty()
         && m.body_limits.is_empty()
@@ -606,6 +608,7 @@ fn emit_options_preflight_fast_path(
                     if m.bearer_tokens.is_empty()
                         && m.basic_auths.is_empty()
                         && m.z_validators.is_empty()
+        && m.define_handler_form2.is_none()
         && m.hono_validators.is_empty()
                         && m.csrf_guards.is_empty()
                         && m.request_ids.is_empty()
@@ -1231,9 +1234,6 @@ fn build_inlined_return_stmt_inner(
     }
     let is_null_body = matches!(res.kind, InlineKind::RedirectStatic(_)) || body_expr == "null";
     if let Some(st_expr) = &res.status_expr {
-        if dyn_cors_origin.is_some() || dyn_req_id_hdr.is_some() {
-            return None;
-        }
         let init_js = if headers.is_empty() {
             format!("{{ status: {st_expr} }}")
         } else {
@@ -1243,13 +1243,54 @@ fn build_inlined_return_stmt_inner(
                 .collect();
             format!("{{ status: {st_expr}, headers: {{ {} }} }}", hdr_pairs.join(", "))
         };
-        return Some(if is_null_body {
-            format!("return new Response(null, {init_js});")
+        if dyn_cors_origin.is_none() && dyn_req_id_hdr.is_none() {
+            return Some(if is_null_body {
+                format!("return new Response(null, {init_js});")
+            } else if head_aware {
+                format!("return __isHead ? new Response(null, {init_js}) : new Response({body_expr}, {init_js});")
+            } else {
+                format!("return new Response({body_expr}, {init_js});")
+            });
+        }
+        let mk_res = if is_null_body {
+            format!("const __r = new Response(null, {init_js});")
         } else if head_aware {
-            format!("return __isHead ? new Response(null, {init_js}) : new Response({body_expr}, {init_js});")
+            format!("const __r = __isHead ? new Response(null, {init_js}) : new Response({body_expr}, {init_js});")
         } else {
-            format!("return new Response({body_expr}, {init_js});")
-        });
+            format!("const __r = new Response({body_expr}, {init_js});")
+        };
+        let mut stmts = vec![mk_res];
+        if let Some(req_id_key) = &dyn_req_id_hdr {
+            stmts.push(format!("__r.headers.set({req_id_key:?}, __pyris_req_id);"));
+        }
+        if let Some(cors_origin) = dyn_cors_origin {
+            match cors_origin {
+                CorsOrigin::Dynamic { .. } => {
+                    stmts.push(
+                        "if (__pyris_co) __r.headers.set(\"access-control-allow-origin\", __pyris_co);"
+                            .to_string(),
+                    );
+                }
+                CorsOrigin::Single(s) => {
+                    stmts.push(format!(
+                        "const __co = request.headers.get(\"origin\"); if (__co === {s:?}) __r.headers.set(\"access-control-allow-origin\", __co);"
+                    ));
+                }
+                CorsOrigin::List(list) if !list.is_empty() => {
+                    let cond = list
+                        .iter()
+                        .map(|s| format!("__co === {s:?}"))
+                        .collect::<Vec<_>>()
+                        .join(" || ");
+                    stmts.push(format!(
+                        "const __co = request.headers.get(\"origin\"); if ({cond}) __r.headers.set(\"access-control-allow-origin\", __co);"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        stmts.push("return __r;".to_string());
+        return Some(format!("{{ {} }}", stmts.join(" ")));
     }
     if let Some(cors_origin) = dyn_cors_origin {
         match (cors_origin, &dyn_req_id_hdr) {
@@ -1395,8 +1436,12 @@ pub(super) fn try_inline_chain(
     inlined_on_error: Option<&InlineResponse>,
     inlined_not_found: Option<&InlineResponse>,
 ) -> Option<(InlineResponse, Vec<StaticHeaderMw>)> {
-    let last_code = chain.last().and_then(|id| handler_code_map.get(id))?;
-    let mut static_mws = Vec::with_capacity(chain.len().saturating_sub(1));
+    let last_id = chain.last()?;
+    let last_code = handler_code_map.get(last_id)?;
+    let form2_spec = official_mw.form2_handlers.get(last_id);
+    let mut static_mws = Vec::with_capacity(
+        chain.len().saturating_sub(1) + form2_spec.map_or(0, |f| f.mws.len() + 1),
+    );
     let mut active_renderer: Option<JsxRendererMw> = None;
 
     let mut cors_count = 0usize;
@@ -1436,6 +1481,36 @@ pub(super) fn try_inline_chain(
         }
     }
 
+    if let Some(f2) = form2_spec {
+        for mw_code in &f2.mws {
+            if let Some(parsed_mw) = extract_static_header_middleware(mw_code, official_mw) {
+                if parsed_mw.cors.is_some() {
+                    cors_count += 1;
+                    if cors_count > 1 {
+                        return None;
+                    }
+                }
+                if !parsed_mw.mounts.is_empty() {
+                    return None;
+                }
+                static_mws.push(parsed_mw);
+            } else if let Some(r) = jsx_aot::extract_jsx_renderer_middleware(mw_code, jsx_ctx) {
+                if active_renderer.is_some() {
+                    return None;
+                }
+                active_renderer = Some(r);
+            } else {
+                return None;
+            }
+        }
+        static_mws.push(StaticHeaderMw {
+            define_handler_form2: Some(super::define_handler::DefineHandlerForm2Guard {
+                inputs: f2.inputs.clone(),
+            }),
+            ..Default::default()
+        });
+    }
+
     let mut valid_targets: Vec<String> = Vec::new();
     let mut request_id_count = 0usize;
     let mut promoted_vars: Vec<(String, String)> = Vec::new();
@@ -1473,6 +1548,19 @@ pub(super) fn try_inline_chain(
                 return None;
             }
             valid_targets.push(hv.target.clone());
+        }
+        if let Some(dh) = &mw.define_handler_form2 {
+            for (target, _) in &dh.inputs {
+                if target == "body" {
+                    for sub in ["json", "form"] {
+                        if !valid_targets.iter().any(|t| t == sub) {
+                            valid_targets.push(sub.to_string());
+                        }
+                    }
+                } else if !valid_targets.iter().any(|t| t == target) {
+                    valid_targets.push(target.clone());
+                }
+            }
         }
         for _ in &mw.request_ids {
             request_id_count += 1;
@@ -1612,6 +1700,9 @@ pub(super) fn try_inline_chain(
     }
     let mw_is_async = |m: &StaticHeaderMw| {
         !m.z_validators.is_empty()
+            || m.define_handler_form2
+                .as_ref()
+                .is_some_and(|dh| !dh.inputs.is_empty())
             || m.custom_steps_is_async
             || m.cors.as_ref().is_some_and(|c| c.origin.is_async())
             || m.csrf_guards.iter().any(|cg| cg.is_async())
@@ -1677,6 +1768,7 @@ pub(super) fn try_inline_chain(
                 || !m.custom_steps.is_empty()
                 || !m.hono_validators.is_empty()
                 || !m.z_validators.is_empty()
+                || m.define_handler_form2.is_some()
                 || !m.body_limits.is_empty()
                 || !m.jwt_auths.is_empty()
                 || !m.mounts.is_empty()
@@ -1690,8 +1782,11 @@ pub(super) fn try_inline_chain(
         .filter_map(|id| official_mw.handler_route_meta.get(id).cloned())
         .collect();
     let valid_target_strs: Vec<&str> = valid_targets.iter().map(String::as_str).collect();
+    let effective_last_code = form2_spec
+        .map(|f| f.final_handler_js.as_str())
+        .unwrap_or(last_code.as_str());
     let mut inlined = try_inline_dynamic_parts_full(
-        last_code,
+        effective_last_code,
         params,
         jsx_ctx,
         active_renderer.as_ref(),
@@ -1800,6 +1895,9 @@ pub(super) fn try_inline_chain(
     }
     if static_mws.iter().any(|m| {
         !m.z_validators.is_empty()
+            || m.define_handler_form2
+                .as_ref()
+                .is_some_and(|dh| !dh.inputs.is_empty())
             || !m.jwt_auths.is_empty()
             || !m.mounts.is_empty()
             || m.custom_steps_is_async
@@ -3071,6 +3169,27 @@ fn emit_inlined_response_with_mws(
                 return false;
             }
         }
+        if let Some(dh) = &mw.define_handler_form2 {
+            if !dh.inputs.is_empty() {
+                entered_async = true;
+            }
+            let target_guards = if entered_async {
+                &mut async_guards
+            } else {
+                &mut auth_guards
+            };
+            if !super::define_handler::emit_define_handler_form2_guard(
+                dh,
+                mw_idx,
+                mws,
+                params,
+                head_aware,
+                header_pool,
+                target_guards,
+            ) {
+                return false;
+            }
+        }
         // Round 28 + 51: Official `hono/validator` Zero-Context AOT fusion
         for hv in &mw.hono_validators {
             if hv.target == "json" || hv.is_async {
@@ -3355,13 +3474,15 @@ fn emit_inlined_response_with_mws(
                 ) else {
                     return false;
                 };
-                if er.stmts.is_empty() {
+                let mut er_parts = er.stmts.clone();
+                er_parts.extend(er.res.preamble.iter().cloned());
+                if er_parts.is_empty() {
                     step_stmts.push(format!("if ({}) {er_ret}", er.cond));
                 } else {
                     step_stmts.push(format!(
                         "if ({}) {{ {} {er_ret} }}",
                         er.cond,
-                        er.stmts.join(" ")
+                        er_parts.join(" ")
                     ));
                 }
             }
@@ -3379,10 +3500,12 @@ fn emit_inlined_response_with_mws(
                 ) else {
                     return false;
                 };
-                let body = if stmts.is_empty() {
+                let mut try_parts = stmts.clone();
+                try_parts.extend(res.preamble.iter().cloned());
+                let body = if try_parts.is_empty() {
                     try_ret
                 } else {
-                    format!("{} {try_ret}", stmts.join(" "))
+                    format!("{} {try_ret}", try_parts.join(" "))
                 };
                 if let Some(cv) = catch_var {
                     step_stmts.push(format!(
@@ -3408,10 +3531,12 @@ fn emit_inlined_response_with_mws(
                     return false;
                 };
                 let try_body = stmts.join(" ");
-                let catch_body = if catch_stmts.is_empty() {
+                let mut catch_parts = catch_stmts.clone();
+                catch_parts.extend(res.preamble.iter().cloned());
+                let catch_body = if catch_parts.is_empty() {
                     catch_ret
                 } else {
-                    format!("{} {catch_ret}", catch_stmts.join(" "))
+                    format!("{} {catch_ret}", catch_parts.join(" "))
                 };
                 if let Some(cv) = catch_var {
                     step_stmts.push(format!(

@@ -463,4 +463,88 @@ describe("v1.1.0 Zero-Context AOT: callback official middlewares & post-next cus
     expect(facPing.status).toBe(200);
     expect(facPing.headers.get("x-shared-factory")).toBe("active");
   });
+
+  test("Hono v5 defineHandler Form 2 (Standard Schema param/query/header/cookie/form/json/body/response) fuses to Zero-Context and matches Hono v5", async () => {
+    // 1. All input targets valid + response schema valid + inner middleware
+    const okRes = await assertParity("/api/dh2/items/77?mode=ok", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Dh-Client": "web-app",
+        Cookie: "dh_sid=sess_99",
+        "X-Trace-Tag": "dh2-ok",
+      },
+      body: JSON.stringify({ name: "widget", count: 3 }),
+    });
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get("x-define-mw")).toBe("local");
+
+    // 2. Multi-target validation failure collects ALL slots in Hono v5 fixed order (400 Validation failed)
+    const multiFail = await assertParity("/api/dh2/items/not-a-num?mode=invalid", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Dh-Client": "x",
+        Cookie: "dh_sid=a",
+        "X-Trace-Tag": "dh2-400",
+      },
+      body: JSON.stringify({ name: "a", count: 0 }),
+    });
+    expect(multiFail.status).toBe(400);
+
+    // 3. Response schema validation failure (500 Response validation failed)
+    const badResp = await assertParity("/api/dh2/items/77?mode=bad-resp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Dh-Client": "web-app",
+        Cookie: "dh_sid=sess_99",
+        "X-Trace-Tag": "dh2-500",
+      },
+      body: JSON.stringify({ name: "widget", count: 3 }),
+    });
+    expect(badResp.status).toBe(500);
+
+    // 4. Explicit Response return bypasses response schema validation (202)
+    const bypass = await assertParity("/api/dh2/items/77?mode=bypass", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Dh-Client": "web-app",
+        Cookie: "dh_sid=sess_99",
+      },
+      body: JSON.stringify({ name: "widget", count: 3 }),
+    });
+    expect(bypass.status).toBe(202);
+
+    // 5. body target accepts JSON and URL-encoded form
+    const bodyJson = await assertParity("/api/dh2/body", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Trace-Tag": "dh2-bj" },
+      body: JSON.stringify({ label: "json-body" }),
+    });
+    expect(bodyJson.status).toBe(200);
+
+    const bodyForm = await assertParity("/api/dh2/body", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", "X-Trace-Tag": "dh2-bf" },
+      body: "label=form-body",
+    });
+    expect(bodyForm.status).toBe(200);
+
+    const bodyMalformed = await assertParity("/api/dh2/body", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{bad-json",
+    });
+    expect(bodyMalformed.status).toBe(400);
+
+    // 6. form target with tags[] array
+    const formOk = await assertParity("/api/dh2/form", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: "title=Form2&tags[]=one&tags[]=two",
+    });
+    expect(formOk.status).toBe(200);
+  });
 });

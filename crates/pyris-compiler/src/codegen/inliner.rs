@@ -1442,6 +1442,36 @@ fn parse_inline_return_expr<'a>(
                 is_async: true,
             });
         }
+        if name == "__pyris_dh_resp" && call.arguments.len() == 2 {
+            let mut replacements = Vec::new();
+            let arg0 = call.arguments[0].as_expression()?;
+            let arg1 = call.arguments[1].as_expression()?;
+            if !collect_ctx_replacements(arg0, ctx, &mut replacements, has_user_call)
+                || !collect_ctx_replacements(arg1, ctx, &mut replacements, has_user_call)
+            {
+                return None;
+            }
+            let call_js = inline_fast_decode_calls(&apply_span_replacements(
+                wrapped,
+                call.span(),
+                replacements,
+            )?);
+            let mut preamble = render_preamble_items(preamble_items);
+            preamble.push(format!("const __dh_r = await {call_js};"));
+            *has_user_call = true;
+            return Some(InlineResponse {
+                kind: InlineKind::Json,
+                body_expr: "__dh_r[0]".to_string(),
+                status: 200,
+                status_expr: Some("__dh_r[1]".to_string()),
+                extra_headers: Vec::new(),
+                dyn_headers: Vec::new(),
+                preamble,
+                steps: Vec::new(),
+                has_user_call: true,
+                is_async: true,
+            });
+        }
     }
 
     let Expression::StaticMemberExpression(mem) = &call.callee else {

@@ -98,6 +98,8 @@ pub(super) struct RuntimeFeatures {
     pub(super) needs_res_hdr_helper: bool,
     pub(super) needs_zval_hdr_helper: bool,
     pub(super) needs_zval_form_helper: bool,
+    pub(super) needs_dh_val_helper: bool,
+    pub(super) needs_dh_resp_helper: bool,
     pub(super) needs_dec_path: bool,
     pub(super) needs_compose: bool,
     pub(super) needs_compose2: bool,
@@ -185,6 +187,8 @@ impl RuntimeFeatures {
         needs_res_hdr_helper: false,
         needs_zval_hdr_helper: false,
         needs_zval_form_helper: false,
+        needs_dh_val_helper: false,
+        needs_dh_resp_helper: false,
         needs_dec_path: false,
             needs_compose: true,
             needs_compose2: true,
@@ -1410,6 +1414,9 @@ pub(super) fn analyze_runtime_features(
                 if static_mws.iter().any(|m| {
                     m.z_validators.iter().any(|z| z.target == "query")
                         || m.hono_validators.iter().any(|hv| hv.target == "query")
+                        || m.define_handler_form2
+                            .as_ref()
+                            .is_some_and(|dh| dh.inputs.iter().any(|(t, _)| t == "query"))
                 }) {
                     needs_query_obj_helper = true;
                 }
@@ -1418,6 +1425,9 @@ pub(super) fn analyze_runtime_features(
                         || m.hono_validators.iter().any(|hv| {
                             hv.target == "cookie" && hono_validator_needs_cookie_obj(hv)
                         })
+                        || m.define_handler_form2
+                            .as_ref()
+                            .is_some_and(|dh| dh.inputs.iter().any(|(t, _)| t == "cookie"))
                 }) {
                     needs_cookie_obj_helper = true;
                 }
@@ -1431,6 +1441,9 @@ pub(super) fn analyze_runtime_features(
                 if static_mws.iter().any(|m| {
                     m.z_validators.iter().any(|z| z.target == "param")
                         || m.hono_validators.iter().any(|hv| hv.target == "param")
+                        || m.define_handler_form2
+                            .as_ref()
+                            .is_some_and(|dh| dh.inputs.iter().any(|(t, _)| t == "param"))
                 }) && dummy_params.iter().any(|p| !p.safe_raw)
                 {
                     needs_decode_inline = true;
@@ -1635,6 +1648,8 @@ pub(super) fn analyze_runtime_features(
         needs_res_hdr_helper: false,
         needs_zval_hdr_helper: false,
         needs_zval_form_helper: false,
+        needs_dh_val_helper: false,
+        needs_dh_resp_helper: false,
         needs_dec_path: false,
             needs_compose: false,
             needs_compose2: false,
@@ -1806,6 +1821,8 @@ pub(super) fn analyze_runtime_features(
         needs_res_hdr_helper: false,
         needs_zval_hdr_helper: false,
         needs_zval_form_helper: false,
+        needs_dh_val_helper: false,
+        needs_dh_resp_helper: false,
         needs_dec_path: false,
         needs_compose,
         needs_compose2,

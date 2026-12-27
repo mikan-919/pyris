@@ -259,6 +259,34 @@ async function __pyris_zval_form(req) {
 }
 "#);
     }
+    if f.needs_dh_val_helper {
+        out.push_str(r#"
+async function __pyris_dh_val(schema, val, slot, failures) {
+  let r = schema["~standard"].validate(val);
+  if (r instanceof Promise) r = await r;
+  if (r.issues) {
+    failures.push({
+      slot,
+      issues: r.issues.map(({ message, path }) =>
+        path ? { message, path: path.map((p) => String(typeof p === "object" ? p.key : p)).join(".") } : { message }
+      ),
+    });
+    return void 0;
+  }
+  return r.value;
+}
+"#);
+    }
+    if f.needs_dh_resp_helper {
+        out.push_str(r#"
+async function __pyris_dh_resp(schema, val) {
+  let r = schema["~standard"].validate(val);
+  if (r instanceof Promise) r = await r;
+  if (r.issues) return ['{"error":"Response validation failed"}', 500];
+  return [JSON.stringify(r.value), 200];
+}
+"#);
+    }
     if f.needs_hattr {
         out.push_str(r#"
 function __pyris_hattr(k, v) {

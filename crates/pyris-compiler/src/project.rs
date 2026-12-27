@@ -263,6 +263,7 @@ impl ProjectResolver {
                                 id: format!("{sub_prefix}__we_{wrap_counter}"),
                                 js_code: format!("__pyris_wrap_err({target_expr}, {oe_id})"),
                                 from_module_scope: false,
+                                form2: None,
                             });
                             wrap_counter += 1;
                         }
@@ -280,6 +281,7 @@ impl ProjectResolver {
                                 id: format!("{sub_prefix}__we_{wrap_counter}"),
                                 js_code: format!("__pyris_wrap_err({target_expr}, {oe_id})"),
                                 from_module_scope: false,
+                                form2: None,
                             });
                             wrap_counter += 1;
                         }

@@ -349,4 +349,64 @@ sharedSub.get(
 );
 app.route("/api/shared-factory", sharedSub);
 
+// Hono v5 defineHandler Form 2 (Standard Schema options object: param/query/header/cookie/form/json/body/response)
+const DhParamSchema = z.object({ id: z.coerce.number().int().positive() });
+const DhQuerySchema = z.object({ mode: z.enum(["ok", "bad-resp", "bypass"]).default("ok") });
+const DhHeaderSchema = z.object({ "x-dh-client": z.string().min(2) });
+const DhCookieSchema = z.object({ dh_sid: z.string().min(3) });
+const DhJsonSchema = z.object({ name: z.string().min(2), count: z.number().int().min(1) });
+const DhRespSchema = z.object({
+  id: z.number(),
+  name: z.string(),
+  count: z.number(),
+  client: z.string(),
+  sid: z.string(),
+  trace: z.string(),
+});
+
+const dhFullForm2 = defineHandler({
+  param: DhParamSchema,
+  query: DhQuerySchema,
+  header: DhHeaderSchema,
+  cookie: DhCookieSchema,
+  json: DhJsonSchema,
+  response: DhRespSchema,
+})(localDefineMw, (c, { param, query, header, cookie, json }) => {
+  if (query.mode === "bypass") {
+    return c.text(`bypass:${param.id}`, 202);
+  }
+  if (query.mode === "bad-resp") {
+    return { id: "not-a-number" } as any;
+  }
+  return {
+    id: param.id,
+    name: json.name,
+    count: (c.req.valid("json") as { count: number }).count,
+    client: header["x-dh-client"],
+    sid: cookie.dh_sid,
+    trace: c.get("traceTag"),
+  };
+});
+
+app.post("/api/dh2/items/:id", dhFullForm2);
+
+const DhBodySchema = z.object({ label: z.string().min(2) });
+app.post(
+  "/api/dh2/body",
+  defineHandler({ body: DhBodySchema })((c, input) => ({
+    kind: "body",
+    label: input.body.label,
+    trace: c.get("traceTag"),
+  }))
+);
+
+app.post(
+  "/api/dh2/form",
+  defineHandler({ form: FormSubmitSchema })((_c, { form }) => ({
+    kind: "form",
+    title: form.title,
+    tags: form["tags[]"] ?? [],
+  }))
+);
+
 export default app;
