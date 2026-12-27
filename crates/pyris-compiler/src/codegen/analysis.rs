@@ -1017,7 +1017,7 @@ pub(super) fn analyze_runtime_features(
 
     let official_mw = collect_official_mw_bindings(app);
     let fuse_404_mw_raw = can_fuse_404_middlewares(app, handler_code_map, &official_mw, jsx_ctx)
-        || super::dispatch::can_emit_unified_404_middlewares(
+        || super::dispatch_not_found::can_emit_unified_404_middlewares(
             app,
             handler_code_map,
             &official_mw,
@@ -2176,7 +2176,7 @@ pub(super) fn analyze_inlined_handlers_and_report(
 ) -> (HashSet<String>, crate::OptimizationReport) {
     let official_mw = collect_official_mw_bindings(app);
     let fuse_404_mw = can_fuse_404_middlewares(app, handler_code_map, &official_mw, jsx_ctx)
-        || super::dispatch::can_emit_unified_404_middlewares(
+        || super::dispatch_not_found::can_emit_unified_404_middlewares(
             app,
             handler_code_map,
             &official_mw,

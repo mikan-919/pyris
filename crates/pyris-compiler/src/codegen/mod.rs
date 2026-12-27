@@ -13,6 +13,7 @@ mod define_handler;
 mod dispatch;
 mod dispatch_cors;
 mod dispatch_guards;
+mod dispatch_not_found;
 mod inliner;
 mod inliner_mw;
 mod json_aot;
