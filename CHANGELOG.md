@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.4] - 2026-12-28
+
+### Added
+- **Zero-Context AOT fusion for Hono v5 `defineHandler` / `composeHandlers` (`hono/handler` & `hono/factory`)**:
+  - Unwrap `defineHandler(...mws, handler)`, `factory.defineHandler(...mws, handler)`, and `composeHandlers(...handlers)` (both inline and `const`-bound) into 100% Zero-Context AOT chains while automatically adapting plain object/array/primitive (`c.json`), string/template (`c.html`), and `null`/`undefined` (`c.body(null, 204)`) returns to match Hono v5 `toResponse` semantics, pruning `hono/handler` imports when eliminated. Safely preserves options-object `defineHandler({ ... })` (Form 2) without mis-unwrapping.
+- **Cross-file relative-imported `createFactory` / `createMiddleware` / `defineMiddleware` / `defineHandler` / `createHandlers` resolution (`handler_helpers.rs`)**:
+  - Statically resolve self-contained relative-imported (`./...`, `../...`, including barrel re-exports) factories, middlewares, `defineHandler` chains, and spreadable `...createHandlers(...)` lists into 100% Zero-Context AOT with strict lexical hygiene (exports referencing module-private bindings stay safely imported without leaking), watch-dependency tracking, and automatic pruning of fully-inlined relative imports.
+  - Added Differential E2E coverage in `tests/e2e/v1-1-shared-mw.ts` + `tests/e2e/v1-1-fusion.{tsx,test.ts}` (`--fail-on-fallback` verified) and integration tests in `crates/pyris-compiler/tests/define_handler_and_relative_imports.rs`.
+
 ## [1.1.3] - 2026-12-28
 
 ### Added
