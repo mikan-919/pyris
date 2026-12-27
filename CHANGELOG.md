@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.9] - 2026-12-28
+
+### Added
+- **Zero-Context AOT fusion for Hono v5 `defineHandler` Form 2 inline custom validator functions `(value, c) => ...` (`handler_helpers.rs`, `codegen/define_handler.rs`, `codegen/runtime.rs`)**:
+  - Statically analyze and adapt sync/async inline validator functions across `param`, `query`, `header`, `cookie`, `form`, `json`, `body`, and `response` into 100% Zero-Context AOT guards, rewriting safe `c.text` / `c.json` / `c.html` / `c.body` / `c.redirect` early-return calls to `new Response(...)` while preserving outer middleware headers (`poweredBy`, `requestId`, `cors`, custom `pre`/`post` headers) and `HEAD` semantics.
+  - Preserves exact Hono v5.0.0 mixed Standard Schema + inline validator semantics (immediate `Response` short-circuiting, tree-shaking `__pyris_dh_val` to 0 B when all inputs are inline functions, and safe `__PyrisContext` fallback for unsupported `Context` APIs or raw `Response` returning `response` transformers).
+  - Added Differential E2E tests in `tests/e2e/v1-1-fusion.{tsx,test.ts}` (`29/29` Zero-Context, `--fail-on-fallback` verified against `hono@5.0.0`) and compiler integration tests in `crates/pyris-compiler/tests/define_handler_and_relative_imports.rs`.
+
 ## [1.1.8] - 2026-12-28
 
 ### Added
