@@ -2,6 +2,17 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.30] - 2026-12-29
+
+### Changed
+- **Modularized context-reference rewriting (`codegen/inliner_ctx.rs`)**:
+  - Extracted `apply_span_replacements`, `match_c_param_call`, `collect_ctx_replacements`, and `js_has_free_ident` out of `crates/pyris-compiler/src/codegen/inliner.rs` (`4,436 → 3,133` lines, `-1,303` lines net) into `crates/pyris-compiler/src/codegen/inliner_ctx.rs` (`1,318` lines), while maintaining `@karikomi` `0` dead symbols and `0` structural clones across all 55 modules.
+
+### Tests
+- **Hardened mutation-tested oracles for `codegen/dispatch_helpers.rs` and `codegen/dispatch_chain.rs` (`@yusaburi` surgical micro-mutation audit)**:
+  - Added 8 unit and integration tests across `crates/pyris-compiler/src/codegen/dispatch_helpers.rs`, `crates/pyris-compiler/src/codegen/dispatch_chain.rs`, and `crates/pyris-compiler/tests/yusaburi_dispatch_chain_and_helpers.rs` covering `parsed_path_to_js_regex` trailing vs interior wildcards, `contains_js_ident` identifier boundary checks, `try_rewrite_validator_static_access` 4-key vs 5-key threshold, `emit_logger_pre_stmt` default `console.log` vs custom function with `skip_cond`, `build_ctx_ctor` parameter omission when `req_param` is false, distinct vs duplicate `zValidator` target emission, `defineHandler` Form 2 + `onError` with `instanceof HTTPException`, and `defineHandler` Form 2 single `cors({ origin: "*" })` Zero-Context fusion.
+  - Raised `@yusaburi` surgical micro-mutation kill rate on `dispatch_helpers.rs` + `dispatch_chain.rs` from `54.2%` (`13/24`) to `91.7%` (`22/24` killed; `280/280` strong tests, `0` weak, `0` hollow; only 2 provably equivalent survivors remain).
+
 ## [1.1.29] - 2026-12-29
 
 ### Added
