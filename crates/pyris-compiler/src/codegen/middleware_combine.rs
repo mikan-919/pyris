@@ -275,9 +275,7 @@ pub(super) fn extract_except_guard_mw(
             let span = arg_expr.span();
             let arg_src = &wrapped[span.start as usize..span.end as usize];
             if let Some(mut m) = extract_static_header_middleware(arg_src, official) {
-                let is_pure_timeout = m.timeouts.len() == 1
-                    && m.timeouts[0].skip_cond.is_none()
-                    && m.pre.is_empty()
+                let base_empty = m.pre.is_empty()
                     && m.post.is_empty()
                     && m.post_delete.is_empty()
                     && m.cors.is_none()
@@ -293,8 +291,6 @@ pub(super) fn extract_except_guard_mw(
                     && m.trailing_slashes.is_empty()
                     && m.loggers.is_empty()
                     && m.timings.is_empty()
-                    && m.etags.is_empty()
-                    && m.compresses.is_empty()
                     && m.pretty_jsons.is_empty()
                     && m.language_detectors.is_empty()
                     && !m.has_method_not_allowed
@@ -304,9 +300,31 @@ pub(super) fn extract_except_guard_mw(
                     && m.mounts.is_empty()
                     && m.custom_steps.is_empty()
                     && m.custom_post_steps.is_empty();
-                if is_pure_timeout {
-                    m.timeouts[0].skip_cond = Some(pred_js);
-                    return Some(m);
+                if base_empty {
+                    if m.timeouts.len() == 1
+                        && m.timeouts[0].skip_cond.is_none()
+                        && m.etags.is_empty()
+                        && m.compresses.is_empty()
+                    {
+                        m.timeouts[0].skip_cond = Some(pred_js);
+                        return Some(m);
+                    }
+                    if m.etags.len() == 1
+                        && m.etags[0].skip_cond.is_none()
+                        && m.timeouts.is_empty()
+                        && m.compresses.is_empty()
+                    {
+                        m.etags[0].skip_cond = Some(pred_js);
+                        return Some(m);
+                    }
+                    if m.compresses.len() == 1
+                        && m.compresses[0].skip_cond.is_none()
+                        && m.timeouts.is_empty()
+                        && m.etags.is_empty()
+                    {
+                        m.compresses[0].skip_cond = Some(pred_js);
+                        return Some(m);
+                    }
                 }
             }
         }

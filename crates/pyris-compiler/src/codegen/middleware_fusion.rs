@@ -102,12 +102,14 @@ pub(super) struct TimingMw {
 pub(super) struct EtagMw {
     pub(super) weak: bool,
     pub(super) retained_headers: Option<Vec<String>>,
+    pub(super) skip_cond: Option<String>,
 }
 
 #[derive(Clone)]
 pub(super) struct CompressMw {
     pub(super) encoding: Option<String>,
     pub(super) threshold: u64,
+    pub(super) skip_cond: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1400,6 +1402,7 @@ pub(super) fn extract_static_header_middleware(
                     etags: vec![EtagMw {
                         weak,
                         retained_headers,
+                        skip_cond: None,
                     }],
                     ..Default::default()
                 });
@@ -1445,6 +1448,7 @@ pub(super) fn extract_static_header_middleware(
                     compresses: vec![CompressMw {
                         encoding,
                         threshold,
+                        skip_cond: None,
                     }],
                     ..Default::default()
                 });

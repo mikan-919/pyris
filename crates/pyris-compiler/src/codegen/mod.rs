@@ -14,6 +14,7 @@ mod dispatch;
 mod dispatch_chain;
 mod dispatch_cors;
 mod dispatch_guards;
+mod dispatch_helpers;
 mod dispatch_not_found;
 mod dispatch_return;
 mod inliner;

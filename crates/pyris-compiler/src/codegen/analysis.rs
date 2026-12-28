@@ -1139,6 +1139,24 @@ pub(super) fn analyze_runtime_features(
                     for cps in &m.custom_post_steps {
                         cps.push_all_exprs(&mut mw_404_expr);
                     }
+                    for to in &m.timeouts {
+                        if let Some(cond) = &to.skip_cond {
+                            mw_404_expr.push(' ');
+                            mw_404_expr.push_str(cond);
+                        }
+                    }
+                    for et in &m.etags {
+                        if let Some(cond) = &et.skip_cond {
+                            mw_404_expr.push(' ');
+                            mw_404_expr.push_str(cond);
+                        }
+                    }
+                    for cp in &m.compresses {
+                        if let Some(cond) = &cp.skip_cond {
+                            mw_404_expr.push(' ');
+                            mw_404_expr.push_str(cond);
+                        }
+                    }
                     if mw_404_expr.contains("__pyris_get_cookie(") {
                         needs_cookie_helper = true;
                     }

@@ -393,4 +393,233 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("fuses except(cond, etag) and except(cond, compress) Zero-Context with Hono v5 parity", async () => {
+    const dir = mkdtempSync(new URL("./dist/combine-etag-compress-", import.meta.url).pathname);
+    const srcPath = `${dir}/app.ts`;
+    const outPath = `${dir}/app.pyris.js`;
+
+    const bigPayload = "pyris-gzip-payload-".repeat(20); // > 100 bytes
+    const src = `
+import { Hono } from "hono";
+import { except } from "hono/combine";
+import { etag } from "hono/etag";
+import { compress } from "hono/compress";
+
+const app = new Hono();
+const BIG = ${JSON.stringify(bigPayload)};
+
+// 1. Predicate except + etag (sync & async)
+app.use("/et1/*", except((c) => c.req.header("x-no-etag") === "1", etag()));
+app.get("/et1/sync", (c) => c.text("etag-sync-body"));
+app.get("/et1/async", async (c) => {
+  await Promise.resolve();
+  return c.text("etag-async-body");
+});
+
+// 2. Mixed array [path, predicate] + weak etag
+app.use(
+  "/et2/*",
+  except(["/et2/live", (c) => c.req.query("raw") === "1"], etag({ weak: true }))
+);
+app.get("/et2/live", (c) => c.text("live-no-etag"));
+app.get("/et2/cached", (c) => c.text("cached-weak-etag"));
+
+// 3. Predicate except + compress (sync & async)
+app.use("/cp1/*", except((c) => c.req.header("x-raw") === "1", compress({ threshold: 100 })));
+app.get("/cp1/sync", (c) => c.json({ payload: BIG }));
+app.get("/cp1/async", async (c) => {
+  await Promise.resolve();
+  return c.json({ payload: BIG });
+});
+
+// 4. Mixed array [path, predicate] + compress(encoding: "gzip")
+app.use(
+  "/cp2/*",
+  except(["/cp2/stream/*", (c) => c.req.method === "POST"], compress({ encoding: "gzip", threshold: 100 }))
+);
+app.get("/cp2/stream/data", (c) => c.json({ payload: BIG }));
+app.get("/cp2/doc", (c) => c.json({ payload: BIG }));
+app.post("/cp2/doc", (c) => c.json({ payload: BIG }));
+
+// 5. Combined except(etag) + except(compress) on same route
+app.use("/both/*", except((c) => c.req.header("x-no-etag") === "1", etag()));
+app.use("/both/*", except((c) => c.req.header("x-no-gz") === "1", compress({ threshold: 100 })));
+app.get("/both/item", (c) => c.json({ payload: BIG }));
+
+export default app;
+`;
+
+    try {
+      writeFileSync(srcPath, src);
+      const pyrisBin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+      const buildProc = Bun.spawnSync(
+        [pyrisBin, "build", srcPath, "--fail-on-fallback", "-o", outPath],
+        { cwd: process.cwd() },
+      );
+      if (buildProc.exitCode !== 0) {
+        throw new Error(
+          `pyris build --fail-on-fallback failed:\n${buildProc.stdout.toString()}\n${buildProc.stderr.toString()}`,
+        );
+      }
+
+      const compiled = readFileSync(outPath, "utf8");
+      expect(compiled).not.toContain('from "hono/combine"');
+      expect(compiled).not.toContain('from "hono/etag"');
+      expect(compiled).not.toContain('from "hono/compress"');
+
+      const honoMod = await import(`${srcPath}?t=${Date.now()}`);
+      const pyrisMod = await import(`${outPath}?t=${Date.now()}`);
+
+      const readDecodedBody = async (res: Response): Promise<string> => {
+        const enc = res.headers.get("content-encoding");
+        if (enc === "gzip") {
+          const buf = await res.arrayBuffer();
+          return new TextDecoder().decode(Bun.gunzipSync(new Uint8Array(buf)));
+        }
+        return res.text();
+      };
+
+      const check = async (label: string, req: Request) => {
+        const [hRes, pRes] = await Promise.all([
+          honoMod.default.fetch(req.clone()),
+          pyrisMod.default.fetch(req.clone()),
+        ]);
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(pRes.headers.get("etag"), `${label} etag`).toBe(hRes.headers.get("etag"));
+        expect(pRes.headers.get("content-encoding"), `${label} content-encoding`).toBe(
+          hRes.headers.get("content-encoding"),
+        );
+        expect(await readDecodedBody(pRes), `${label} body`).toBe(await readDecodedBody(hRes));
+        return hRes;
+      };
+
+      // 1. et1 sync & async
+      const et1Sync = await check("et1 sync", new Request("http://localhost/et1/sync"));
+      expect(et1Sync.headers.get("etag")).toBeTruthy();
+      await check(
+        "et1 sync 304",
+        new Request("http://localhost/et1/sync", {
+          headers: { "if-none-match": et1Sync.headers.get("etag")! },
+        }),
+      );
+      const et1SyncBypass = await check(
+        "et1 sync bypass",
+        new Request("http://localhost/et1/sync", {
+          headers: { "x-no-etag": "1", "if-none-match": et1Sync.headers.get("etag")! },
+        }),
+      );
+      expect(et1SyncBypass.status).toBe(200);
+      expect(et1SyncBypass.headers.get("etag")).toBeNull();
+
+      const et1Async = await check("et1 async", new Request("http://localhost/et1/async"));
+      expect(et1Async.headers.get("etag")).toBeTruthy();
+      await check(
+        "et1 async 304",
+        new Request("http://localhost/et1/async", {
+          headers: { "if-none-match": et1Async.headers.get("etag")! },
+        }),
+      );
+      const et1AsyncBypass = await check(
+        "et1 async bypass",
+        new Request("http://localhost/et1/async", { headers: { "x-no-etag": "1" } }),
+      );
+      expect(et1AsyncBypass.headers.get("etag")).toBeNull();
+
+      // 2. et2 mixed [path, pred] + weak
+      const et2Live = await check("et2 live path bypass", new Request("http://localhost/et2/live"));
+      expect(et2Live.headers.get("etag")).toBeNull();
+      const et2Cached = await check("et2 cached weak", new Request("http://localhost/et2/cached"));
+      expect(et2Cached.headers.get("etag")).toMatch(/^W\/"/);
+      const et2QueryBypass = await check(
+        "et2 query bypass",
+        new Request("http://localhost/et2/cached?raw=1"),
+      );
+      expect(et2QueryBypass.headers.get("etag")).toBeNull();
+
+      // 3. cp1 sync & async
+      const cp1Sync = await check(
+        "cp1 sync gzip",
+        new Request("http://localhost/cp1/sync", { headers: { "accept-encoding": "gzip" } }),
+      );
+      expect(cp1Sync.headers.get("content-encoding")).toBe("gzip");
+      const cp1SyncBypass = await check(
+        "cp1 sync bypass",
+        new Request("http://localhost/cp1/sync", {
+          headers: { "accept-encoding": "gzip", "x-raw": "1" },
+        }),
+      );
+      expect(cp1SyncBypass.headers.get("content-encoding")).toBeNull();
+
+      const cp1Async = await check(
+        "cp1 async gzip",
+        new Request("http://localhost/cp1/async", { headers: { "accept-encoding": "gzip" } }),
+      );
+      expect(cp1Async.headers.get("content-encoding")).toBe("gzip");
+      const cp1AsyncBypass = await check(
+        "cp1 async bypass",
+        new Request("http://localhost/cp1/async", {
+          headers: { "accept-encoding": "gzip", "x-raw": "1" },
+        }),
+      );
+      expect(cp1AsyncBypass.headers.get("content-encoding")).toBeNull();
+
+      // 4. cp2 mixed [path, pred]
+      const cp2Stream = await check(
+        "cp2 stream path bypass",
+        new Request("http://localhost/cp2/stream/data", { headers: { "accept-encoding": "gzip" } }),
+      );
+      expect(cp2Stream.headers.get("content-encoding")).toBeNull();
+      const cp2DocGet = await check(
+        "cp2 doc GET gzip",
+        new Request("http://localhost/cp2/doc", { headers: { "accept-encoding": "gzip" } }),
+      );
+      expect(cp2DocGet.headers.get("content-encoding")).toBe("gzip");
+      const cp2DocPost = await check(
+        "cp2 doc POST pred bypass",
+        new Request("http://localhost/cp2/doc", {
+          method: "POST",
+          headers: { "accept-encoding": "gzip" },
+        }),
+      );
+      expect(cp2DocPost.headers.get("content-encoding")).toBeNull();
+
+      // 5. Combined except(etag) + except(compress)
+      const bothAll = await check(
+        "both active",
+        new Request("http://localhost/both/item", { headers: { "accept-encoding": "gzip" } }),
+      );
+      expect(bothAll.headers.get("etag")).toBeTruthy();
+      expect(bothAll.headers.get("content-encoding")).toBe("gzip");
+
+      const bothNoEtag = await check(
+        "both no-etag only",
+        new Request("http://localhost/both/item", {
+          headers: { "accept-encoding": "gzip", "x-no-etag": "1" },
+        }),
+      );
+      expect(bothNoEtag.headers.get("etag")).toBeNull();
+      expect(bothNoEtag.headers.get("content-encoding")).toBe("gzip");
+
+      const bothNoGz = await check(
+        "both no-gz only",
+        new Request("http://localhost/both/item", {
+          headers: { "accept-encoding": "gzip", "x-no-gz": "1" },
+        }),
+      );
+      expect(bothNoGz.headers.get("etag")).toBeTruthy();
+      expect(bothNoGz.headers.get("content-encoding")).toBeNull();
+
+      const bothNone = await check(
+        "both bypassed",
+        new Request("http://localhost/both/item", {
+          headers: { "accept-encoding": "gzip", "x-no-etag": "1", "x-no-gz": "1" },
+        }),
+      );
+      expect(bothNone.headers.get("etag")).toBeNull();
+      expect(bothNone.headers.get("content-encoding")).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
