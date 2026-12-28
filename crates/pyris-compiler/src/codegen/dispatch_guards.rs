@@ -217,11 +217,7 @@ pub(super) fn emit_jwt_guard_parts(
 }
 
 pub(super) fn mount_strip_len(mw_path: &str) -> usize {
-    if mw_path == "*" || mw_path == "/*" {
-        0
-    } else {
-        mw_path.trim_end_matches('*').trim_end_matches('/').len()
-    }
+    mw_path.trim_end_matches('*').trim_end_matches('/').len()
 }
 
 pub(super) fn emit_mount_guard_js(mt: &MountMw, strip_len: usize, uid: &str) -> String {
