@@ -229,4 +229,168 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Zero-Context AOT fusion for hono/combine with bodyLimit and timeout matches Hono v5", async () => {
+    const dir = mkdtempSync(new URL("./dist/combine-bl-to-", import.meta.url).pathname);
+    const srcPath = `${dir}/app.ts`;
+    const outPath = `${dir}/app.out.js`;
+    const src = `
+import { Hono } from "hono";
+import { except, some } from "hono/combine";
+import { bodyLimit } from "hono/body-limit";
+import { bearerAuth } from "hono/bearer-auth";
+import { timeout } from "hono/timeout";
+
+const app = new Hono();
+
+// 1. except(pred, bodyLimit)
+app.use("/bl1/*", except((c) => c.req.header("x-admin") === "1", bodyLimit({ maxSize: 16 })));
+app.post("/bl1/upload", async (c) => c.json({ len: (await c.req.text()).length }));
+
+// 2. some(bodyLimit, bearerAuth)
+app.use("/bl2/*", some(bodyLimit({ maxSize: 12 }), bearerAuth({ token: "big-upload-key" })));
+app.post("/bl2/upload", async (c) => c.json({ len: (await c.req.text()).length }));
+app.get("/bl2/ping", (c) => c.json({ pong: true }));
+
+// 3. some(bearerAuth, bodyLimit)
+app.use("/bl3/*", some(bearerAuth({ token: "big-upload-key" }), bodyLimit({ maxSize: 12 })));
+app.post("/bl3/upload", async (c) => c.json({ len: (await c.req.text()).length }));
+
+// 4. except([path, pred], bodyLimit, bearerAuth)
+app.use(
+  "/bl4/*",
+  except(
+    ["/bl4/bulk", (c) => c.req.header("x-bulk") === "1"],
+    bodyLimit({ maxSize: 10 }),
+    bearerAuth({ token: "k1" }),
+  ),
+);
+app.post("/bl4/bulk", async (c) => c.json({ bulk: (await c.req.text()).length }));
+app.post("/bl4/item", async (c) => c.json({ item: (await c.req.text()).length }));
+
+// 5. except(pred, timeout)
+app.use("/to1/*", except((c) => c.req.header("x-no-timeout") === "1", timeout(40)));
+app.get("/to1/fast", async (c) => {
+  await new Promise((r) => setTimeout(r, 5));
+  return c.json({ fast: true });
+});
+app.get("/to1/slow", async (c) => {
+  await new Promise((r) => setTimeout(r, 120));
+  return c.json({ slow: true });
+});
+
+// 6. except([path, pred], timeout)
+app.use(
+  "/to2/*",
+  except(["/to2/batch", (c) => c.req.header("x-slow") === "1"], timeout(40)),
+);
+app.get("/to2/batch", async (c) => {
+  await new Promise((r) => setTimeout(r, 120));
+  return c.json({ batch: true });
+});
+app.get("/to2/work", async (c) => {
+  await new Promise((r) => setTimeout(r, 120));
+  return c.json({ work: true });
+});
+
+export default app;
+`;
+
+    try {
+      writeFileSync(srcPath, src);
+      const pyrisBin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+      const build = Bun.spawnSync(
+        [pyrisBin, "build", srcPath, "--fail-on-fallback", "-o", outPath],
+        { cwd: process.cwd(), stdout: "pipe", stderr: "pipe" },
+      );
+      if (build.exitCode !== 0) {
+        throw new Error(
+          `pyris build failed (${build.exitCode}):\n${build.stdout.toString()}\n${build.stderr.toString()}`,
+        );
+      }
+      const code = readFileSync(outPath, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("hono/combine");
+      expect(code).not.toContain("hono/body-limit");
+      expect(code).not.toContain("hono/timeout");
+
+      const honoMod = await import(srcPath);
+      const pyrisMod = await import(outPath);
+
+      const smallBody = "hello";
+      const bigBody = "0123456789abcdefghij"; // 20 bytes
+
+      type Case = {
+        label: string;
+        method: string;
+        path: string;
+        headers?: Record<string, string>;
+        body?: string;
+        streamBody?: string;
+      };
+
+      const cases: Case[] = [
+        { label: "bl1 small", method: "POST", path: "/bl1/upload", body: smallBody },
+        { label: "bl1 big blocked", method: "POST", path: "/bl1/upload", body: bigBody },
+        { label: "bl1 big bypass", method: "POST", path: "/bl1/upload", headers: { "x-admin": "1" }, body: bigBody },
+        { label: "bl1 stream small", method: "POST", path: "/bl1/upload", streamBody: smallBody },
+        { label: "bl1 stream big blocked", method: "POST", path: "/bl1/upload", streamBody: bigBody },
+        { label: "bl1 stream big bypass", method: "POST", path: "/bl1/upload", headers: { "x-admin": "1" }, streamBody: bigBody },
+        { label: "bl2 small no-auth", method: "POST", path: "/bl2/upload", headers: { "content-length": String(smallBody.length) }, body: smallBody },
+        { label: "bl2 big no-auth -> 401", method: "POST", path: "/bl2/upload", headers: { "content-length": String(bigBody.length) }, body: bigBody },
+        { label: "bl2 big with bearer (content-length) -> 200", method: "POST", path: "/bl2/upload", headers: { authorization: "Bearer big-upload-key", "content-length": String(bigBody.length) }, body: bigBody },
+        { label: "bl2 GET no-body -> 200", method: "GET", path: "/bl2/ping" },
+        { label: "bl3 small no-auth -> 200", method: "POST", path: "/bl3/upload", body: smallBody },
+        { label: "bl3 big no-auth -> 413", method: "POST", path: "/bl3/upload", body: bigBody },
+        { label: "bl3 big with bearer -> 200", method: "POST", path: "/bl3/upload", headers: { authorization: "Bearer big-upload-key" }, body: bigBody },
+        { label: "bl4 path bypass", method: "POST", path: "/bl4/bulk", body: bigBody },
+        { label: "bl4 pred bypass", method: "POST", path: "/bl4/item", headers: { "x-bulk": "1" }, body: bigBody },
+        { label: "bl4 small + auth -> 200", method: "POST", path: "/bl4/item", headers: { authorization: "Bearer k1" }, body: smallBody },
+        { label: "bl4 big + auth -> 413", method: "POST", path: "/bl4/item", headers: { authorization: "Bearer k1" }, body: bigBody },
+        { label: "bl4 small no-auth -> 401", method: "POST", path: "/bl4/item", body: smallBody },
+        { label: "to1 fast", method: "GET", path: "/to1/fast" },
+        { label: "to1 slow -> 504", method: "GET", path: "/to1/slow" },
+        { label: "to1 slow bypass -> 200", method: "GET", path: "/to1/slow", headers: { "x-no-timeout": "1" } },
+        { label: "to2 batch path bypass -> 200", method: "GET", path: "/to2/batch" },
+        { label: "to2 work -> 504", method: "GET", path: "/to2/work" },
+        { label: "to2 work pred bypass -> 200", method: "GET", path: "/to2/work", headers: { "x-slow": "1" } },
+      ];
+
+      const makeReq = (c: Case): Request => {
+        if (c.streamBody !== undefined) {
+          const bytes = new TextEncoder().encode(c.streamBody);
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(bytes);
+              controller.close();
+            },
+          });
+          return new Request(`http://localhost${c.path}`, {
+            method: c.method,
+            headers: c.headers,
+            body: stream,
+          });
+        }
+        return new Request(`http://localhost${c.path}`, {
+          method: c.method,
+          headers: c.headers,
+          body: c.body,
+        });
+      };
+
+      for (const c of cases) {
+        const [hRes, pRes] = await Promise.all([
+          honoMod.default.fetch(makeReq(c)),
+          pyrisMod.default.fetch(makeReq(c)),
+        ]);
+        expect(pRes.status, `${c.label} status`).toBe(hRes.status);
+        expect(pRes.headers.get("www-authenticate"), `${c.label} www-authenticate`).toBe(
+          hRes.headers.get("www-authenticate"),
+        );
+        expect(await pRes.text(), `${c.label} body`).toBe(await hRes.text());
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

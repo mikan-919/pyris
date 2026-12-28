@@ -467,6 +467,21 @@ pub(super) fn emit_some_guard_js_with_jwt(
                     ));
                 }
             }
+            SomeBranch::BodyLimit(bl) => {
+                let max_sz = bl.max_size;
+                if is_last {
+                    let hdr_413 = emit_plain_text_status_hdr(413, outer_refs, header_pool);
+                    let bv = format!("__bl_{uid}_{bi}");
+                    body.push(format!(
+                        "if (request.body) {{ if (request.headers.has(\"content-length\") && !request.headers.has(\"transfer-encoding\")) {{ if (parseInt(request.headers.get(\"content-length\") || \"0\", 10) > {max_sz}) return new Response(\"Payload Too Large\", {hdr_413}); }} else {{ const {bv} = await __pyris_body_limit(request, {max_sz}); if ({bv} === null) return new Response(\"Payload Too Large\", {hdr_413}); request = {bv}; }} }}"
+                    ));
+                } else {
+                    let bv = format!("__bl_{uid}_{bi}");
+                    body.push(format!(
+                        "if (!request.body) break {lbl}; if (request.headers.has(\"content-length\") && !request.headers.has(\"transfer-encoding\")) {{ if (parseInt(request.headers.get(\"content-length\") || \"0\", 10) <= {max_sz}) break {lbl}; }} else {{ const {bv} = await __pyris_body_limit(request, {max_sz}); if ({bv} !== null) {{ request = {bv}; break {lbl}; }} }}"
+                    ));
+                }
+            }
             SomeBranch::Pred(expr_js) => {
                 if is_last {
                     body.push(format!(
@@ -521,6 +536,13 @@ pub(super) fn emit_some_guard_js_with_jwt(
                             SomeBranch::Csrf(cg) => {
                                 let fail_cond = csrf_fail_cond(cg, false);
                                 inner_checks.push(format!("if ({fail_cond}) break {inner_lbl};"));
+                            }
+                            SomeBranch::BodyLimit(bl) => {
+                                let max_sz = bl.max_size;
+                                let bv = format!("__abl_{uid}_{bi}_{si}");
+                                inner_checks.push(format!(
+                                    "if (request.body) {{ if (request.headers.has(\"content-length\") && !request.headers.has(\"transfer-encoding\")) {{ if (parseInt(request.headers.get(\"content-length\") || \"0\", 10) > {max_sz}) break {inner_lbl}; }} else {{ const {bv} = await __pyris_body_limit(request, {max_sz}); if ({bv} === null) break {inner_lbl}; request = {bv}; }} }}"
+                                ));
                             }
                             SomeBranch::Pred(expr_js) => {
                                 inner_checks.push(format!(

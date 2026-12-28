@@ -170,7 +170,7 @@ pub(super) fn extract_some_branch(
     let span = arg_expr.span();
     let arg_src = &wrapped[span.start as usize..span.end as usize];
     if let Some(m) = extract_static_header_middleware(arg_src, official) {
-        let is_pure_sync_guard_only = m.pre.is_empty()
+        let is_pure_guard_only = m.pre.is_empty()
             && m.post.is_empty()
             && m.post_delete.is_empty()
             && m.cors.is_none()
@@ -178,7 +178,6 @@ pub(super) fn extract_some_branch(
             && m.hono_validators.is_empty()
             && m.request_ids.is_empty()
             && m.trailing_slashes.is_empty()
-            && m.body_limits.is_empty()
             && m.loggers.is_empty()
             && m.timeouts.is_empty()
             && m.timings.is_empty()
@@ -193,12 +192,13 @@ pub(super) fn extract_some_branch(
             && m.mounts.is_empty()
             && m.custom_steps.is_empty()
             && m.custom_post_steps.is_empty();
-        if is_pure_sync_guard_only {
+        if is_pure_guard_only {
             if m.bearer_tokens.len() == 1
                 && m.basic_auths.is_empty()
                 && m.ip_restrictions.is_empty()
                 && m.csrf_guards.is_empty()
                 && m.jwt_auths.is_empty()
+                && m.body_limits.is_empty()
             {
                 return Some(SomeBranch::Bearer(m.bearer_tokens.into_iter().next()?));
             }
@@ -207,6 +207,7 @@ pub(super) fn extract_some_branch(
                 && m.ip_restrictions.is_empty()
                 && m.csrf_guards.is_empty()
                 && m.jwt_auths.is_empty()
+                && m.body_limits.is_empty()
             {
                 return Some(SomeBranch::Basic(m.basic_auths.into_iter().next()?));
             }
@@ -215,6 +216,7 @@ pub(super) fn extract_some_branch(
                 && m.basic_auths.is_empty()
                 && m.csrf_guards.is_empty()
                 && m.jwt_auths.is_empty()
+                && m.body_limits.is_empty()
             {
                 return Some(SomeBranch::Ip(m.ip_restrictions.into_iter().next()?));
             }
@@ -224,6 +226,7 @@ pub(super) fn extract_some_branch(
                 && m.basic_auths.is_empty()
                 && m.ip_restrictions.is_empty()
                 && m.jwt_auths.is_empty()
+                && m.body_limits.is_empty()
             {
                 return Some(SomeBranch::Csrf(m.csrf_guards.into_iter().next()?));
             }
@@ -232,8 +235,18 @@ pub(super) fn extract_some_branch(
                 && m.basic_auths.is_empty()
                 && m.ip_restrictions.is_empty()
                 && m.csrf_guards.is_empty()
+                && m.body_limits.is_empty()
             {
                 return Some(SomeBranch::Jwt(m.jwt_auths.into_iter().next()?));
+            }
+            if m.body_limits.len() == 1
+                && m.bearer_tokens.is_empty()
+                && m.basic_auths.is_empty()
+                && m.ip_restrictions.is_empty()
+                && m.csrf_guards.is_empty()
+                && m.jwt_auths.is_empty()
+            {
+                return Some(SomeBranch::BodyLimit(m.body_limits.into_iter().next()?));
             }
         }
         return None;
@@ -257,6 +270,47 @@ pub(super) fn extract_except_guard_mw(
     }
     let cond_expr = call.arguments[0].as_expression()?;
     let pred_js = extract_except_condition_pred(cond_expr, wrapped, official)?;
+    if call.arguments.len() == 2 {
+        if let Some(arg_expr) = call.arguments[1].as_expression() {
+            let span = arg_expr.span();
+            let arg_src = &wrapped[span.start as usize..span.end as usize];
+            if let Some(mut m) = extract_static_header_middleware(arg_src, official) {
+                let is_pure_timeout = m.timeouts.len() == 1
+                    && m.timeouts[0].skip_cond.is_none()
+                    && m.pre.is_empty()
+                    && m.post.is_empty()
+                    && m.post_delete.is_empty()
+                    && m.cors.is_none()
+                    && m.bearer_tokens.is_empty()
+                    && m.basic_auths.is_empty()
+                    && m.ip_restrictions.is_empty()
+                    && m.csrf_guards.is_empty()
+                    && m.jwt_auths.is_empty()
+                    && m.body_limits.is_empty()
+                    && m.z_validators.is_empty()
+                    && m.hono_validators.is_empty()
+                    && m.request_ids.is_empty()
+                    && m.trailing_slashes.is_empty()
+                    && m.loggers.is_empty()
+                    && m.timings.is_empty()
+                    && m.etags.is_empty()
+                    && m.compresses.is_empty()
+                    && m.pretty_jsons.is_empty()
+                    && m.language_detectors.is_empty()
+                    && !m.has_method_not_allowed
+                    && m.some_guards.is_empty()
+                    && m.method_overrides.is_empty()
+                    && m.caches.is_empty()
+                    && m.mounts.is_empty()
+                    && m.custom_steps.is_empty()
+                    && m.custom_post_steps.is_empty();
+                if is_pure_timeout {
+                    m.timeouts[0].skip_cond = Some(pred_js);
+                    return Some(m);
+                }
+            }
+        }
+    }
     let mut guards = Vec::with_capacity(call.arguments.len() - 1);
     for arg in &call.arguments[1..] {
         guards.push(extract_some_branch(arg.as_expression()?, wrapped, official)?);

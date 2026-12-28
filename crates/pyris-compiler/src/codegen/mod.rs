@@ -11,6 +11,7 @@
 mod analysis;
 mod define_handler;
 mod dispatch;
+mod dispatch_chain;
 mod dispatch_cors;
 mod dispatch_guards;
 mod dispatch_not_found;

@@ -86,9 +86,10 @@ pub(super) struct LoggerMw {
     pub(super) fn_expr: String,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct TimeoutMw {
     pub(super) duration_ms: u64,
+    pub(super) skip_cond: Option<String>,
 }
 
 #[derive(Clone)]
@@ -440,6 +441,7 @@ pub(super) enum SomeBranch {
     Ip(IpRestrictionGuard),
     Csrf(CsrfGuard),
     Jwt(JwtAuthGuard),
+    BodyLimit(BodyLimitGuard),
     Pred(String),
     Any(Vec<SomeBranch>),
     All(Vec<SomeBranch>),
@@ -448,7 +450,7 @@ pub(super) enum SomeBranch {
 impl SomeBranch {
     pub(super) fn has_async(&self) -> bool {
         match self {
-            Self::Jwt(_) => true,
+            Self::Jwt(_) | Self::BodyLimit(_) => true,
             Self::Any(list) | Self::All(list) => list.iter().any(Self::has_async),
             _ => false,
         }
@@ -1984,7 +1986,10 @@ pub(super) fn extract_static_header_middleware(
                     return None;
                 }
                 return Some(StaticHeaderMw {
-                    timeouts: vec![TimeoutMw { duration_ms }],
+                    timeouts: vec![TimeoutMw {
+                        duration_ms,
+                        skip_cond: None,
+                    }],
                     ..Default::default()
                 });
             }
