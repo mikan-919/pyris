@@ -411,6 +411,62 @@ pub(super) fn emit_some_guard_js(
                     body.push(format!("if (({expr_js}) === true) break {lbl};"));
                 }
             }
+            SomeBranch::Any(sub_branches) => {
+                let sub_js = emit_some_guard_js(
+                    sub_branches,
+                    outer_refs,
+                    header_pool,
+                    uid * 16 + bi + 1,
+                );
+                body.push(sub_js);
+            }
+            SomeBranch::All(sub_branches) => {
+                if is_last {
+                    for (si, sub) in sub_branches.iter().enumerate() {
+                        body.push(emit_some_guard_js(
+                            std::slice::from_ref(sub),
+                            outer_refs,
+                            header_pool,
+                            uid * 32 + bi * 8 + si + 1,
+                        ));
+                    }
+                } else {
+                    let inner_lbl = format!("__pyris_all_{uid}_{bi}");
+                    let mut inner_checks = Vec::with_capacity(sub_branches.len() + 1);
+                    for (si, sub) in sub_branches.iter().enumerate() {
+                        match sub {
+                            SomeBranch::Bearer(tok) => {
+                                let expected = format!("Bearer {tok}");
+                                inner_checks.push(format!(
+                                    "if (request.headers.get(\"authorization\") !== {expected:?}) break {inner_lbl};"
+                                ));
+                            }
+                            SomeBranch::Basic(ba) => {
+                                let bvar = format!("__pyris_aba_{uid}_{bi}_{si}");
+                                let expected_full = format!("Basic {}", ba.expected_b64);
+                                let expected_b64 = &ba.expected_b64;
+                                inner_checks.push(format!(
+                                    "const {bvar} = request.headers.get(\"authorization\"); if ({bvar} !== {expected_full:?} && (!{bvar} || !__BASIC_AUTH_RE.test({bvar}) || {bvar}.trim().slice(5).trim() !== {expected_b64:?})) break {inner_lbl};"
+                                ));
+                            }
+                            SomeBranch::Csrf(cg) => {
+                                let fail_cond = csrf_fail_cond(cg, false);
+                                inner_checks.push(format!("if ({fail_cond}) break {inner_lbl};"));
+                            }
+                            SomeBranch::Pred(expr_js) => {
+                                inner_checks.push(format!(
+                                    "if (({expr_js}) !== true) break {inner_lbl};"
+                                ));
+                            }
+                            _ => {
+                                inner_checks.push(format!("break {inner_lbl};"));
+                            }
+                        }
+                    }
+                    inner_checks.push(format!("break {lbl};"));
+                    body.push(format!("{inner_lbl}: {{ {} }}", inner_checks.join(" ")));
+                }
+            }
         }
     }
     if branches.len() <= 1 {

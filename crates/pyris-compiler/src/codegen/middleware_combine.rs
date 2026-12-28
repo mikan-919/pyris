@@ -1,0 +1,540 @@
+//! Zero-Context AOT compilation and normalization for `hono/combine`
+//! (`every`, `some`, `except` with static path, predicate function, mixed-condition array,
+//! dynamic-route overlap, and multi-guard support).
+
+use oxc_allocator::Allocator;
+use oxc_parser::Parser;
+use oxc_span::{GetSpan, SourceType};
+
+use crate::ir::AppIR;
+use super::middleware_fusion::{
+    CustomMwStep, OfficialMwBindings, SomeBranch, StaticHeaderMw, collect_official_mw_bindings,
+    extract_static_header_middleware,
+};
+
+fn extract_pred_expr(
+    arg_expr: &oxc_ast::ast::Expression<'_>,
+    wrapped: &str,
+    official: &OfficialMwBindings,
+) -> Option<String> {
+    use oxc_ast::ast::{ArrowFunctionBody, BindingPattern, Expression, Statement};
+
+    let (c_name, ret_expr) = match arg_expr {
+        Expression::ArrowFunctionExpression(arrow) => {
+            if arrow.r#async || arrow.params.items.len() != 1 {
+                return None;
+            }
+            let BindingPattern::BindingIdentifier(c_id) = &arrow.params.items[0].pattern else {
+                return None;
+            };
+            let ret = match &arrow.body {
+                ArrowFunctionBody::FunctionBody(body) => {
+                    if body.statements.len() != 1 {
+                        return None;
+                    }
+                    match &body.statements[0] {
+                        Statement::ExpressionStatement(es) => &es.expression,
+                        Statement::ReturnStatement(rs) => rs.argument.as_ref()?,
+                        _ => return None,
+                    }
+                }
+                other => other.as_expression()?,
+            };
+            (c_id.name.as_str(), ret)
+        }
+        Expression::FunctionExpression(func) => {
+            if func.r#async || func.r#generator || func.params.items.len() != 1 {
+                return None;
+            }
+            let BindingPattern::BindingIdentifier(c_id) = &func.params.items[0].pattern else {
+                return None;
+            };
+            let body = func.body.as_deref()?;
+            if body.statements.len() != 1 {
+                return None;
+            }
+            let Statement::ReturnStatement(rs) = &body.statements[0] else {
+                return None;
+            };
+            let arg = rs.argument.as_ref()?;
+            (c_id.name.as_str(), arg)
+        }
+        _ => return None,
+    };
+
+    let (expr_js, used_call, used_await) = super::inliner::rewrite_safe_ctx_expr(
+        ret_expr,
+        c_name,
+        &[],
+        false,
+        Some(official),
+        wrapped,
+    )?;
+    if used_call || used_await {
+        return None;
+    }
+    Some(expr_js)
+}
+
+fn path_literal_to_pred_js(raw: &str) -> Option<String> {
+    let parsed = crate::path::parse_path(raw).ok()?;
+    if !super::dispatch::is_simple_static_mw_path(&parsed.raw) {
+        return None;
+    }
+    let norm = parsed.raw.as_str();
+    if norm == "*" || norm == "/*" {
+        return Some("true".to_string());
+    }
+    if let Some(prefix) = norm.strip_suffix("/*") {
+        let prefix_slash = format!("{prefix}/");
+        return Some(format!(
+            "(pathname === {prefix:?} || pathname.startsWith({prefix_slash:?}))"
+        ));
+    }
+    Some(format!("pathname === {norm:?}"))
+}
+
+fn extract_except_condition_pred(
+    cond_expr: &oxc_ast::ast::Expression<'_>,
+    wrapped: &str,
+    official: &OfficialMwBindings,
+) -> Option<String> {
+    use oxc_ast::ast::Expression;
+
+    match cond_expr {
+        Expression::StringLiteral(s) => {
+            let raw = s.value.as_str()?;
+            path_literal_to_pred_js(raw)
+        }
+        Expression::ArrayExpression(arr) => {
+            if arr.elements.is_empty() {
+                return None;
+            }
+            let mut parts = Vec::with_capacity(arr.elements.len());
+            for el in &arr.elements {
+                let expr = el.as_expression()?;
+                let p = match expr {
+                    Expression::StringLiteral(s) => path_literal_to_pred_js(s.value.as_str()?)?,
+                    _ => format!("Boolean({})", extract_pred_expr(expr, wrapped, official)?),
+                };
+                parts.push(p);
+            }
+            if parts.len() == 1 {
+                Some(parts.into_iter().next()?)
+            } else {
+                Some(format!("({})", parts.join(" || ")))
+            }
+        }
+        _ => Some(format!(
+            "Boolean({})",
+            extract_pred_expr(cond_expr, wrapped, official)?
+        )),
+    }
+}
+
+pub(super) fn extract_some_branch(
+    arg_expr: &oxc_ast::ast::Expression<'_>,
+    wrapped: &str,
+    official: &OfficialMwBindings,
+) -> Option<SomeBranch> {
+    use oxc_ast::ast::Expression;
+
+    if let Expression::CallExpression(call) = arg_expr {
+        if let Expression::Identifier(callee) = &call.callee {
+            let cname = callee.name.as_str();
+            if official.combine_every.contains(cname) && !call.arguments.is_empty() {
+                let mut inner = Vec::with_capacity(call.arguments.len());
+                for arg in &call.arguments {
+                    inner.push(extract_some_branch(arg.as_expression()?, wrapped, official)?);
+                }
+                return Some(if inner.len() == 1 {
+                    inner.into_iter().next()?
+                } else {
+                    SomeBranch::All(inner)
+                });
+            }
+            if official.combine_some.contains(cname) && !call.arguments.is_empty() {
+                let mut inner = Vec::with_capacity(call.arguments.len());
+                for arg in &call.arguments {
+                    inner.push(extract_some_branch(arg.as_expression()?, wrapped, official)?);
+                }
+                return Some(if inner.len() == 1 {
+                    inner.into_iter().next()?
+                } else {
+                    SomeBranch::Any(inner)
+                });
+            }
+        }
+    }
+
+    let span = arg_expr.span();
+    let arg_src = &wrapped[span.start as usize..span.end as usize];
+    if let Some(m) = extract_static_header_middleware(arg_src, official) {
+        let is_pure_sync_guard_only = m.pre.is_empty()
+            && m.post.is_empty()
+            && m.post_delete.is_empty()
+            && m.cors.is_none()
+            && m.z_validators.is_empty()
+            && m.hono_validators.is_empty()
+            && m.request_ids.is_empty()
+            && m.trailing_slashes.is_empty()
+            && m.body_limits.is_empty()
+            && m.loggers.is_empty()
+            && m.timeouts.is_empty()
+            && m.timings.is_empty()
+            && m.etags.is_empty()
+            && m.compresses.is_empty()
+            && m.jwt_auths.is_empty()
+            && m.pretty_jsons.is_empty()
+            && m.language_detectors.is_empty()
+            && !m.has_method_not_allowed
+            && m.some_guards.is_empty()
+            && m.method_overrides.is_empty()
+            && m.caches.is_empty()
+            && m.mounts.is_empty()
+            && m.custom_steps.is_empty()
+            && m.custom_post_steps.is_empty();
+        if is_pure_sync_guard_only {
+            if m.bearer_tokens.len() == 1
+                && m.basic_auths.is_empty()
+                && m.ip_restrictions.is_empty()
+                && m.csrf_guards.is_empty()
+            {
+                return Some(SomeBranch::Bearer(m.bearer_tokens.into_iter().next()?));
+            }
+            if m.basic_auths.len() == 1
+                && m.bearer_tokens.is_empty()
+                && m.ip_restrictions.is_empty()
+                && m.csrf_guards.is_empty()
+            {
+                return Some(SomeBranch::Basic(m.basic_auths.into_iter().next()?));
+            }
+            if m.ip_restrictions.len() == 1
+                && m.bearer_tokens.is_empty()
+                && m.basic_auths.is_empty()
+                && m.csrf_guards.is_empty()
+            {
+                return Some(SomeBranch::Ip(m.ip_restrictions.into_iter().next()?));
+            }
+            if m.csrf_guards.len() == 1
+                && !m.csrf_guards[0].has_callback()
+                && m.bearer_tokens.is_empty()
+                && m.basic_auths.is_empty()
+                && m.ip_restrictions.is_empty()
+            {
+                return Some(SomeBranch::Csrf(m.csrf_guards.into_iter().next()?));
+            }
+        }
+        return None;
+    }
+
+    // Also support sync predicate functions: `(c) => <bool_expr>` or `(c) => { return <bool_expr>; }`
+    Some(SomeBranch::Pred(extract_pred_expr(arg_expr, wrapped, official)?))
+}
+
+/// Lower `except(condition, ...guards)` into a Zero-Context `some_guards` entry when
+/// `condition` is a predicate function, mixed array of predicates/static paths, or a static path
+/// that overlapped a dynamic route during static normalization, and all inner middlewares are
+/// pure sync guards (including nested `some(...)` / `every(...)`).
+pub(super) fn extract_except_guard_mw(
+    call: &oxc_ast::ast::CallExpression<'_>,
+    wrapped: &str,
+    official: &OfficialMwBindings,
+) -> Option<StaticHeaderMw> {
+    if call.arguments.len() < 2 {
+        return None;
+    }
+    let cond_expr = call.arguments[0].as_expression()?;
+    let pred_js = extract_except_condition_pred(cond_expr, wrapped, official)?;
+    let mut guards = Vec::with_capacity(call.arguments.len() - 1);
+    for arg in &call.arguments[1..] {
+        guards.push(extract_some_branch(arg.as_expression()?, wrapped, official)?);
+    }
+    let mut branches = Vec::new();
+    branches.push(SomeBranch::Pred(pred_js));
+    if guards.len() == 1 {
+        match guards.into_iter().next()? {
+            SomeBranch::Any(inner) => branches.extend(inner),
+            other => branches.push(other),
+        }
+    } else {
+        branches.push(SomeBranch::All(guards));
+    }
+    Some(StaticHeaderMw {
+        some_guards: vec![branches],
+        ..Default::default()
+    })
+}
+
+fn unwrap_combine_exprs(
+    expr: &oxc_ast::ast::Expression<'_>,
+    current_excepts: &[crate::path::ParsedPath],
+    mw_path: &crate::path::ParsedPath,
+    routes: &[crate::ir::RouteEntry],
+    wrapped: &str,
+    official: &OfficialMwBindings,
+    out: &mut Vec<(Vec<crate::path::ParsedPath>, String)>,
+) -> bool {
+    use oxc_ast::ast::Expression;
+    if let Expression::CallExpression(call) = expr {
+        if let Expression::Identifier(callee) = &call.callee {
+            let cname = callee.name.as_str();
+            if official.combine_every.contains(cname) {
+                if call.arguments.is_empty() {
+                    return false;
+                }
+                for arg in &call.arguments {
+                    let Some(arg_expr) = arg.as_expression() else {
+                        return false;
+                    };
+                    if !unwrap_combine_exprs(
+                        arg_expr,
+                        current_excepts,
+                        mw_path,
+                        routes,
+                        wrapped,
+                        official,
+                        out,
+                    ) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if official.combine_except.contains(cname) && call.arguments.len() >= 2 {
+                let Some(ep) = call.arguments[0]
+                    .as_expression()
+                    .and_then(parse_except_condition_paths)
+                else {
+                    return false;
+                };
+                let overlaps_dynamic_route = routes.iter().any(|r| {
+                    !r.path.is_static()
+                        && mw_path.matches_route_pattern(&r.path)
+                        && ep.iter().any(|p| {
+                            p.matches_route_pattern(&r.path) || r.path.matches_route_pattern(p)
+                        })
+                });
+                if overlaps_dynamic_route {
+                    return false;
+                }
+                let mut combined_ep = current_excepts.to_vec();
+                combined_ep.extend(ep);
+                for arg in &call.arguments[1..] {
+                    let Some(arg_expr) = arg.as_expression() else {
+                        return false;
+                    };
+                    if !unwrap_combine_exprs(
+                        arg_expr,
+                        &combined_ep,
+                        mw_path,
+                        routes,
+                        wrapped,
+                        official,
+                        out,
+                    ) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+    }
+    let span = expr.span();
+    let js = wrapped[span.start as usize..span.end as usize].to_string();
+    if extract_static_header_middleware(&js, official).is_some() {
+        out.push((current_excepts.to_vec(), js));
+        true
+    } else {
+        false
+    }
+}
+
+fn parse_except_condition_paths(
+    expr: &oxc_ast::ast::Expression<'_>,
+) -> Option<Vec<crate::path::ParsedPath>> {
+    use oxc_ast::ast::{ArrayExpressionElement, Expression};
+    match expr {
+        Expression::StringLiteral(s) => {
+            let raw = s.value.as_str()?;
+            let parsed = crate::path::parse_path(raw).ok()?;
+            if !super::dispatch::is_simple_static_mw_path(&parsed.raw) {
+                return None;
+            }
+            Some(vec![parsed])
+        }
+        Expression::ArrayExpression(arr) => {
+            if arr.elements.is_empty() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(arr.elements.len());
+            for el in &arr.elements {
+                let ArrayExpressionElement::StringLiteral(s) = el else {
+                    return None;
+                };
+                let raw = s.value.as_str()?;
+                let parsed = crate::path::parse_path(raw).ok()?;
+                if !super::dispatch::is_simple_static_mw_path(&parsed.raw) {
+                    return None;
+                }
+                out.push(parsed);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn normalize_combine_middlewares(app: &AppIR) -> std::borrow::Cow<'_, AppIR> {
+    use oxc_ast::ast::{Expression, Statement};
+
+    let official = collect_official_mw_bindings(app);
+    if official.combine_every.is_empty() && official.combine_except.is_empty() {
+        return std::borrow::Cow::Borrowed(app);
+    }
+
+    let mut changed = false;
+    let mut new_middlewares = Vec::with_capacity(app.middlewares.len());
+
+    for mw in &app.middlewares {
+        if mw.handlers.is_empty() {
+            new_middlewares.push(mw.clone());
+            continue;
+        }
+        let mut segments: Vec<(Vec<crate::path::ParsedPath>, Vec<crate::ir::HandlerExpr>)> =
+            Vec::new();
+
+        for h in &mw.handlers {
+            if h.from_module_scope {
+                if let Some((ep, list)) = segments.last_mut().filter(|(ep, _)| ep.is_empty()) {
+                    let _ = ep;
+                    list.push(h.clone());
+                } else {
+                    segments.push((Vec::new(), vec![h.clone()]));
+                }
+                continue;
+            }
+            let wrapped = format!("({});", h.js_code);
+            let allocator = Allocator::default();
+            let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+            let unwrapped_kind = if parsed.diagnostics.is_empty() && parsed.program.body.len() == 1
+            {
+                if let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] {
+                    let expr = match &stmt.expression {
+                        Expression::ParenthesizedExpression(p) => &p.expression,
+                        other => other,
+                    };
+                    if let Expression::CallExpression(call) = expr {
+                        if let Expression::Identifier(callee) = &call.callee {
+                            let cname = callee.name.as_str();
+                            if official.combine_every.contains(cname)
+                                || official.combine_except.contains(cname)
+                            {
+                                let mut flat = Vec::new();
+                                if unwrap_combine_exprs(
+                                    expr,
+                                    &[],
+                                    &mw.path,
+                                    &app.routes,
+                                    &wrapped,
+                                    &official,
+                                    &mut flat,
+                                ) && !flat.is_empty()
+                                {
+                                    // Hono's `every()`/`except()` uses `compose()` without `onError`,
+                                    // so an inner middleware throwing HTTPException skips outer
+                                    // post-next() headers inside the same `every()`/`except()`.
+                                    let mut saw_post = false;
+                                    let mut post_before_throw = false;
+                                    for (_, js) in &flat {
+                                        if let Some(m) =
+                                            extract_static_header_middleware(js, &official)
+                                        {
+                                            let can_throw = !m.bearer_tokens.is_empty()
+                                                || !m.basic_auths.is_empty()
+                                                || !m.ip_restrictions.is_empty()
+                                                || !m.csrf_guards.is_empty()
+                                                || !m.jwt_auths.is_empty()
+                                                || !m.body_limits.is_empty()
+                                                || !m.some_guards.is_empty()
+                                                || !m.z_validators.is_empty()
+                                                || !m.hono_validators.is_empty()
+                                                || m.custom_steps.iter().any(|s| {
+                                                    matches!(
+                                                        s,
+                                                        CustomMwStep::Guard { is_throw: true, .. }
+                                                    )
+                                                });
+                                            if saw_post && can_throw {
+                                                post_before_throw = true;
+                                                break;
+                                            }
+                                            if !m.post.is_empty() || !m.post_delete.is_empty() {
+                                                saw_post = true;
+                                            }
+                                        }
+                                    }
+                                    if post_before_throw {
+                                        None
+                                    } else {
+                                        Some(flat)
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(flat_items) = unwrapped_kind {
+                changed = true;
+                for (idx, (ep, js_code)) in flat_items.into_iter().enumerate() {
+                    let expanded_h = crate::ir::HandlerExpr {
+                        id: format!("{}__c{idx}", h.id),
+                        js_code,
+                        from_module_scope: false,
+                        form2: None,
+                    };
+                    if let Some((_, list)) = segments.last_mut().filter(|(p, _)| *p == ep) {
+                        list.push(expanded_h);
+                    } else {
+                        segments.push((ep, vec![expanded_h]));
+                    }
+                }
+            } else if let Some((_, list)) = segments.last_mut().filter(|(p, _)| p.is_empty()) {
+                list.push(h.clone());
+            } else {
+                segments.push((Vec::new(), vec![h.clone()]));
+            }
+        }
+
+        for (ep, handlers) in segments {
+            new_middlewares.push(crate::ir::MiddlewareEntry {
+                order: mw.order,
+                path: mw.path.clone(),
+                base_path: mw.base_path.clone(),
+                except_paths: ep,
+                handlers,
+            });
+        }
+    }
+
+    if !changed {
+        return std::borrow::Cow::Borrowed(app);
+    }
+    let mut cloned = app.clone();
+    cloned.middlewares = new_middlewares;
+    std::borrow::Cow::Owned(cloned)
+}

@@ -19,6 +19,7 @@ mod inliner_cookie;
 mod inliner_jsx;
 mod inliner_mw;
 mod json_aot;
+mod middleware_combine;
 mod middleware_fusion;
 mod runtime;
 mod zod_validator;
