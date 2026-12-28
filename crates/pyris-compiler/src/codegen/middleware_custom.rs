@@ -1,7 +1,7 @@
 //! Custom post-`next()` middleware statement extraction and `hono/validator` callback parsing.
 
 use super::middleware_fusion::{
-    CustomMwStep, CustomPostStep, HonoValidatorGuard, OfficialMwBindings,
+    CustomMwStep, CustomPostStep, HonoValidatorGuard, OfficialMwBindings, StaticHeaderMw,
 };
 
 fn expr_mentions_ident(expr: &oxc_ast::ast::Expression<'_>, target: &str) -> bool {
@@ -519,4 +519,122 @@ pub(super) fn parse_hono_validator_fn(
         is_async,
         has_user_call,
     })
+}
+
+fn ssg_not_found_response(extra_headers: Vec<(String, String)>) -> super::inliner::InlineResponse {
+    super::inliner::InlineResponse {
+        kind: super::inliner::InlineKind::Text,
+        body_expr: "\"404 Not Found\"".to_string(),
+        status: 404,
+        status_expr: None,
+        extra_headers,
+        dyn_headers: Vec::new(),
+        preamble: Vec::new(),
+        steps: Vec::new(),
+        has_user_call: false,
+        is_async: false,
+    }
+}
+
+/// Extract Zero-Context AOT guards for `hono/ssg` middlewares:
+/// `disableSSG()`, `onlySSG()`, and `ssgParams([...]` / `() => [...]` / `async () => [...]`).
+pub(super) fn extract_ssg_middleware(
+    name: &str,
+    call: &oxc_ast::ast::CallExpression<'_>,
+    official: &OfficialMwBindings,
+    wrapped: &str,
+) -> Option<StaticHeaderMw> {
+    use oxc_ast::ast::Expression;
+    if official.has_custom_not_found {
+        return None;
+    }
+    if official.disable_ssg.contains(name) {
+        if !call.arguments.is_empty() {
+            return None;
+        }
+        return Some(StaticHeaderMw {
+            custom_steps: vec![CustomMwStep::Guard {
+                cond: "Boolean(env?.HONO_SSG_CONTEXT)".to_string(),
+                res: ssg_not_found_response(vec![(
+                    "x-hono-disable-ssg".to_string(),
+                    "true".to_string(),
+                )]),
+                is_throw: false,
+            }],
+            ..Default::default()
+        });
+    }
+    if official.only_ssg.contains(name) {
+        if !call.arguments.is_empty() {
+            return None;
+        }
+        return Some(StaticHeaderMw {
+            custom_steps: vec![CustomMwStep::Guard {
+                cond: "!env?.HONO_SSG_CONTEXT".to_string(),
+                res: ssg_not_found_response(Vec::new()),
+                is_throw: false,
+            }],
+            ..Default::default()
+        });
+    }
+    if official.ssg_params.contains(name) {
+        if call.arguments.len() != 1 {
+            return None;
+        }
+        let mut arg_expr = call.arguments[0].as_expression()?;
+        loop {
+            match arg_expr {
+                Expression::ParenthesizedExpression(p) => arg_expr = &p.expression,
+                Expression::TSAsExpression(t) => arg_expr = &t.expression,
+                Expression::TSSatisfiesExpression(t) => arg_expr = &t.expression,
+                _ => break,
+            }
+        }
+        let sp = oxc_span::GetSpan::span(arg_expr);
+        let src = wrapped.get(sp.start as usize..sp.end as usize)?;
+        let (assign_expr, is_async, has_user_call) = match arg_expr {
+            Expression::ArrayExpression(_) => {
+                if super::inliner::expr_has_await(arg_expr) {
+                    return None;
+                }
+                (src.to_string(), false, false)
+            }
+            Expression::ArrowFunctionExpression(arrow) => {
+                if !arrow.params.items.is_empty() || arrow.params.rest.is_some() {
+                    return None;
+                }
+                let provably_sync_array = !arrow.r#async
+                    && arrow.body.as_expression().is_some_and(|expr| {
+                        matches!(expr.without_parentheses(), Expression::ArrayExpression(_))
+                    });
+                if provably_sync_array {
+                    (format!("(({src})())"), false, false)
+                } else {
+                    (format!("(await ({src})())"), true, true)
+                }
+            }
+            Expression::FunctionExpression(func) => {
+                if !func.params.items.is_empty() || func.params.rest.is_some() {
+                    return None;
+                }
+                (format!("(await ({src})())"), true, true)
+            }
+            _ => return None,
+        };
+        let cond = format!(
+            "((pathname.includes(\":\") || pathname.includes(\"*\")) && pathname.split(\"/\").some((__s) => __s.startsWith(\":\") || __s.includes(\"*\")) && ((request.ssgParams = {assign_expr}), true))"
+        );
+        return Some(StaticHeaderMw {
+            custom_steps: vec![CustomMwStep::Guard {
+                cond,
+                res: ssg_not_found_response(Vec::new()),
+                is_throw: false,
+            }],
+            custom_steps_is_async: is_async,
+            custom_steps_has_user_call: has_user_call,
+            custom_steps_first_async_idx: if is_async { Some(0) } else { None },
+            ..Default::default()
+        });
+    }
+    None
 }

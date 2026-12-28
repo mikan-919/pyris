@@ -31,340 +31,12 @@ pub(super) struct InlineCtx<'a> {
     pub(super) post_res_var: Option<&'a str>,
 }
 
-const MW_VAR_PLACEHOLDER_PREFIX: &str = "__PYRIS_MW_GET_";
-const MW_PARAM_PLACEHOLDER_PREFIX: &str = "__PYRIS_MW_PARAM_";
-const MW_ALL_PARAMS_PLACEHOLDER: &str = "__PYRIS_MW_ALL_PARAMS__";
-const MW_VAR_PLACEHOLDER_SUFFIX: &str = "__";
-
-fn encode_hex_placeholder(prefix: &str, key: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(
-        prefix.len() + key.len() * 2 + MW_VAR_PLACEHOLDER_SUFFIX.len(),
-    );
-    out.push_str(prefix);
-    for &b in key.as_bytes() {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out.push_str(MW_VAR_PLACEHOLDER_SUFFIX);
-    out
-}
-
-pub(super) fn encode_mw_var_placeholder(key: &str) -> String {
-    encode_hex_placeholder(MW_VAR_PLACEHOLDER_PREFIX, key)
-}
-
-pub(super) fn encode_mw_param_placeholder(key: &str) -> String {
-    encode_hex_placeholder(MW_PARAM_PLACEHOLDER_PREFIX, key)
-}
-
-fn decode_hex_key(hex: &str) -> Option<String> {
-    let bytes = hex.as_bytes();
-    if bytes.is_empty() || bytes.len() % 2 != 0 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        let hi = (pair[0] as char).to_digit(16)?;
-        let lo = (pair[1] as char).to_digit(16)?;
-        out.push(((hi << 4) | lo) as u8);
-    }
-    String::from_utf8(out).ok()
-}
-
-pub(super) fn resolve_mw_var_placeholders(
-    code: &str,
-    promoted_vars: &[(String, String)],
-    params: &[TrieParam],
-) -> String {
-    let mut stage = if !code.contains(MW_VAR_PLACEHOLDER_PREFIX) {
-        code.to_string()
-    } else {
-        let mut out = String::with_capacity(code.len());
-        let mut rest = code;
-        while let Some(pos) = rest.find(MW_VAR_PLACEHOLDER_PREFIX) {
-            out.push_str(&rest[..pos]);
-            let after_prefix = &rest[pos + MW_VAR_PLACEHOLDER_PREFIX.len()..];
-            if let Some(end) = after_prefix.find(MW_VAR_PLACEHOLDER_SUFFIX) {
-                let hex = &after_prefix[..end];
-                if let Some(key) = decode_hex_key(hex) {
-                    if let Some((_, var_expr)) = promoted_vars.iter().rev().find(|(k, _)| k == &key) {
-                        out.push_str(var_expr);
-                    } else {
-                        out.push_str("undefined");
-                    }
-                    rest = &after_prefix[end + MW_VAR_PLACEHOLDER_SUFFIX.len()..];
-                    continue;
-                }
-            }
-            out.push_str(MW_VAR_PLACEHOLDER_PREFIX);
-            rest = after_prefix;
-        }
-        out.push_str(rest);
-        out
-    };
-
-    if stage.contains(MW_ALL_PARAMS_PLACEHOLDER) {
-        let mut seen = HashSet::<&str>::new();
-        let mut fields: Vec<String> = Vec::new();
-        for p in params.iter().rev() {
-            if seen.insert(p.name.as_str()) {
-                let val = if p.safe_raw {
-                    p.expr.clone()
-                } else {
-                    inline_fast_decode_calls(&format!("__pyris_decode({})", p.expr))
-                };
-                fields.push(format!("{:?}: {val}", p.name));
-            }
-        }
-        fields.reverse();
-        let all_obj = format!("({{ {} }})", fields.join(", "));
-        stage = stage.replace(MW_ALL_PARAMS_PLACEHOLDER, &all_obj);
-    }
-
-    if !stage.contains(MW_PARAM_PLACEHOLDER_PREFIX) {
-        return stage;
-    }
-    let mut out = String::with_capacity(stage.len());
-    let mut rest = stage.as_str();
-    while let Some(pos) = rest.find(MW_PARAM_PLACEHOLDER_PREFIX) {
-        out.push_str(&rest[..pos]);
-        let after_prefix = &rest[pos + MW_PARAM_PLACEHOLDER_PREFIX.len()..];
-        if let Some(end) = after_prefix.find(MW_VAR_PLACEHOLDER_SUFFIX) {
-            let hex = &after_prefix[..end];
-            if let Some(key) = decode_hex_key(hex) {
-                if let Some(p) = params.iter().rev().find(|p| p.name == key) {
-                    let val = if p.safe_raw {
-                        p.expr.clone()
-                    } else {
-                        inline_fast_decode_calls(&format!("__pyris_decode({})", p.expr))
-                    };
-                    out.push_str(&val);
-                } else {
-                    out.push_str("undefined");
-                }
-                rest = &after_prefix[end + MW_VAR_PLACEHOLDER_SUFFIX.len()..];
-                continue;
-            }
-        }
-        out.push_str(MW_PARAM_PLACEHOLDER_PREFIX);
-        rest = after_prefix;
-    }
-    out.push_str(rest);
-    out
-}
-
-pub(super) fn resolve_mw_var_placeholders_in_response(
-    res: &mut InlineResponse,
-    promoted_vars: &[(String, String)],
-    params: &[TrieParam],
-) {
-    res.body_expr = resolve_mw_var_placeholders(&res.body_expr, promoted_vars, params);
-    if let Some(se) = &mut res.status_expr {
-        *se = resolve_mw_var_placeholders(se, promoted_vars, params);
-    }
-    for dh in &mut res.dyn_headers {
-        dh.0 = resolve_mw_var_placeholders(&dh.0, promoted_vars, params);
-        dh.1 = resolve_mw_var_placeholders(&dh.1, promoted_vars, params);
-    }
-    for p in &mut res.preamble {
-        *p = resolve_mw_var_placeholders(p, promoted_vars, params);
-    }
-    for st in &mut res.steps {
-        match st {
-            InlinedStep::Stmt(s) => *s = resolve_mw_var_placeholders(s, promoted_vars, params),
-            InlinedStep::EarlyReturn(er) => {
-                er.cond = resolve_mw_var_placeholders(&er.cond, promoted_vars, params);
-                for ps in &mut er.stmts {
-                    *ps = resolve_mw_var_placeholders(ps, promoted_vars, params);
-                }
-                resolve_mw_var_placeholders_in_response(&mut er.res, promoted_vars, params);
-            }
-            InlinedStep::TryReturn { stmts, res, .. } => {
-                for ps in stmts {
-                    *ps = resolve_mw_var_placeholders(ps, promoted_vars, params);
-                }
-                resolve_mw_var_placeholders_in_response(res, promoted_vars, params);
-            }
-            InlinedStep::TryCatchReturn {
-                stmts,
-                catch_stmts,
-                res,
-                ..
-            } => {
-                for ps in stmts {
-                    *ps = resolve_mw_var_placeholders(ps, promoted_vars, params);
-                }
-                for ps in catch_stmts {
-                    *ps = resolve_mw_var_placeholders(ps, promoted_vars, params);
-                }
-                resolve_mw_var_placeholders_in_response(res, promoted_vars, params);
-            }
-        }
-    }
-}
-
-pub(super) fn inline_response_contains_token(res: &InlineResponse, token: &str) -> bool {
-    if res.body_expr.contains(token)
-        || res.status_expr.as_deref().is_some_and(|s| s.contains(token))
-        || res
-            .dyn_headers
-            .iter()
-            .any(|dh| dh.0.contains(token) || dh.1.contains(token))
-        || res.preamble.iter().any(|p| p.contains(token))
-    {
-        return true;
-    }
-    res.steps.iter().any(|st| match st {
-        InlinedStep::Stmt(s) => s.contains(token),
-        InlinedStep::EarlyReturn(er) => {
-            er.cond.contains(token)
-                || er.stmts.iter().any(|s| s.contains(token))
-                || inline_response_contains_token(&er.res, token)
-        }
-        InlinedStep::TryReturn { stmts, res, .. } => {
-            stmts.iter().any(|s| s.contains(token)) || inline_response_contains_token(res, token)
-        }
-        InlinedStep::TryCatchReturn {
-            stmts,
-            catch_stmts,
-            res,
-            ..
-        } => {
-            stmts.iter().any(|s| s.contains(token))
-                || catch_stmts.iter().any(|s| s.contains(token))
-                || inline_response_contains_token(res, token)
-        }
-    })
-}
-
-/// Returns `true` if `s` begins with a non-nullish JS literal (`"..."`, `'...'`, `` `...` ``,
-/// numeric literal, `true`, or `false`), so `null` and `undefined` behave identically under `===`/`!==`.
-fn starts_with_non_nullish_literal(s: &str) -> bool {
-    let t = s.trim_start();
-    let Some(first) = t.as_bytes().first().copied() else {
-        return false;
-    };
-    if matches!(first, b'"' | b'\'' | b'`' | b'0'..=b'9') {
-        return true;
-    }
-    for kw in ["true", "false"] {
-        if let Some(rest) = t.strip_prefix(kw) {
-            let next_is_ident = rest
-                .as_bytes()
-                .first()
-                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$');
-            if !next_is_ident {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Simplifies redundant `?? undefined` on `(request.headers.get("...") ?? undefined)` in
-/// null-insensitive contexts:
-/// - `(request.headers.get(k) ?? undefined) ?? fallback` -> `request.headers.get(k) ?? fallback`
-/// - `(request.headers.get(k) ?? undefined) === <non-nullish lit>` -> `request.headers.get(k) === <lit>`
-/// - `(request.headers.get(k) ?? undefined) !== <non-nullish lit>` -> `request.headers.get(k) !== <lit>`
-/// - `!(request.headers.get(k) ?? undefined)` -> `!request.headers.get(k)`
-pub(super) fn simplify_header_coalesce(s: &str) -> String {
-    const PREFIX: &str = "(request.headers.get(";
-    const END_UNDEF: &str = ") ?? undefined)";
-    if !s.contains(END_UNDEF) {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(start) = rest.find(PREFIX) {
-        let before = &rest[..start];
-        out.push_str(before);
-        let after_prefix = &rest[start + PREFIX.len()..];
-        if let Some(end) = after_prefix.find(END_UNDEF) {
-            let arg = &after_prefix[..end];
-            if !arg.contains('(') && !arg.contains(')') {
-                let after_end = &after_prefix[end + END_UNDEF.len()..];
-                let trimmed_after = after_end.trim_start();
-                let is_coalesce = trimmed_after.starts_with("??");
-                let is_strict_lit_cmp = trimmed_after
-                    .strip_prefix("===")
-                    .or_else(|| trimmed_after.strip_prefix("!=="))
-                    .is_some_and(starts_with_non_nullish_literal);
-                let is_unary_not = {
-                    let prev_trim = out.trim_end();
-                    prev_trim.ends_with('!')
-                        && !prev_trim.ends_with("!=")
-                        && !trimmed_after.starts_with('.')
-                        && !trimmed_after.starts_with("?.")
-                        && !trimmed_after.starts_with('[')
-                };
-                if is_coalesce || is_strict_lit_cmp || is_unary_not {
-                    out.push_str("request.headers.get(");
-                    out.push_str(arg);
-                    out.push(')');
-                    rest = after_end;
-                    continue;
-                }
-                // Round 57: Strip redundant outer parens when `(request.headers.get(k) ?? undefined)`
-                // stands alone as a call argument or RHS of `= ...;`.
-                let prev_trim = out.trim_end();
-                let is_standalone_arg = (prev_trim.ends_with(',') || prev_trim.ends_with('('))
-                    && (trimmed_after.starts_with(',') || trimmed_after.starts_with(')'));
-                let is_assign_rhs = prev_trim.ends_with('=')
-                    && !prev_trim.ends_with("==")
-                    && !prev_trim.ends_with("!=")
-                    && !prev_trim.ends_with("<=")
-                    && !prev_trim.ends_with(">=")
-                    && trimmed_after.starts_with(';');
-                if is_standalone_arg || is_assign_rhs {
-                    out.push_str("request.headers.get(");
-                    out.push_str(arg);
-                    out.push_str(") ?? undefined");
-                    rest = after_end;
-                    continue;
-                }
-            }
-        }
-        out.push_str(PREFIX);
-        rest = after_prefix;
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Folds a standalone template literal whose `${...}` interpolations are all string or boolean
-/// literals (e.g. `` `fall:${"yes"}` `` -> `"fall:yes"`).
-fn try_fold_const_template_literal(s: &str) -> Option<String> {
-    let t = s.trim();
-    if !(t.starts_with('`') && t.ends_with('`') && t.contains("${")) {
-        return None;
-    }
-    let wrapped = format!("({t})");
-    let alloc = Allocator::default();
-    let parsed = Parser::new(&alloc, &wrapped, SourceType::mjs())
-        .parse_expression()
-        .ok()?;
-    let oxc_ast::ast::Expression::ParenthesizedExpression(p) = parsed else {
-        return None;
-    };
-    let oxc_ast::ast::Expression::TemplateLiteral(tpl) = &p.expression else {
-        return None;
-    };
-    let mut out = String::new();
-    for (i, q) in tpl.quasis.iter().enumerate() {
-        out.push_str(q.value.cooked.as_ref()?.as_str()?);
-        if let Some(expr) = tpl.expressions.get(i) {
-            match expr {
-                oxc_ast::ast::Expression::StringLiteral(sl) => out.push_str(sl.value.as_str()?),
-                oxc_ast::ast::Expression::BooleanLiteral(bl) => {
-                    out.push_str(if bl.value { "true" } else { "false" });
-                }
-                _ => return None,
-            }
-        }
-    }
-    Some(format!("{out:?}"))
-}
+pub(super) use super::inliner_placeholder::{
+    MW_ALL_PARAMS_PLACEHOLDER, encode_mw_param_placeholder, encode_mw_var_placeholder,
+    expr_has_await, inline_response_contains_token, resolve_mw_var_placeholders,
+    resolve_mw_var_placeholders_in_response, simplify_header_coalesce,
+    try_fold_const_template_literal,
+};
 
 pub(super) use super::inliner_mw::{
     MwCallbackExpr, rewrite_mw_callback_fn, rewrite_safe_ctx_expr, rewrite_safe_post_ctx_expr,
@@ -424,56 +96,6 @@ fn collect_proxy_init_replacements(
     collect_ctx_replacements(arg1, ctx, out, has_user_call)
 }
 
-pub(super) fn expr_has_await(expr: &oxc_ast::ast::Expression<'_>) -> bool {
-    use oxc_ast::ast::{ArrayExpressionElement, Expression, ObjectPropertyKind};
-    match expr {
-        Expression::AwaitExpression(_) => true,
-        Expression::ParenthesizedExpression(p) => expr_has_await(&p.expression),
-        Expression::UnaryExpression(u) => expr_has_await(&u.argument),
-        Expression::BinaryExpression(b) => expr_has_await(&b.left) || expr_has_await(&b.right),
-        Expression::LogicalExpression(l) => expr_has_await(&l.left) || expr_has_await(&l.right),
-        Expression::ConditionalExpression(c) => {
-            expr_has_await(&c.test) || expr_has_await(&c.consequent) || expr_has_await(&c.alternate)
-        }
-        Expression::TemplateLiteral(t) => t.expressions.iter().any(expr_has_await),
-        Expression::ArrayExpression(a) => a.elements.iter().any(|el| match el {
-            ArrayExpressionElement::SpreadElement(sp) => expr_has_await(&sp.argument),
-            other => other.as_expression().is_some_and(expr_has_await),
-        }),
-        Expression::ObjectExpression(o) => o.properties.iter().any(|p| match p {
-            ObjectPropertyKind::ObjectProperty(prop) => expr_has_await(&prop.value),
-            ObjectPropertyKind::SpreadProperty(sp) => expr_has_await(&sp.argument),
-            ObjectPropertyKind::MethodProperty(_) => false,
-        }),
-        Expression::StaticMemberExpression(m) => expr_has_await(&m.object),
-        Expression::ComputedMemberExpression(m) => {
-            expr_has_await(&m.object) || expr_has_await(&m.expression)
-        }
-        Expression::CallExpression(c) => {
-            expr_has_await(&c.callee)
-                || c.arguments
-                    .iter()
-                    .any(|a| a.as_expression().is_some_and(expr_has_await))
-        }
-        Expression::ChainExpression(ch) => {
-            use oxc_ast::ast::ChainElement;
-            match &ch.expression {
-                ChainElement::CallExpression(c) => {
-                    expr_has_await(&c.callee)
-                        || c.arguments
-                            .iter()
-                            .any(|a| a.as_expression().is_some_and(expr_has_await))
-                }
-                ChainElement::StaticMemberExpression(m) => expr_has_await(&m.object),
-                ChainElement::ComputedMemberExpression(m) => {
-                    expr_has_await(&m.object) || expr_has_await(&m.expression)
-                }
-                _ => false,
-            }
-        }
-        _ => false,
-    }
-}
 
 /// Round 24: Parse an early-return or `throw new HTTPException(...)` inside a custom middleware guard.
 /// Returns `(InlineResponse, has_user_call, is_http_exception_throw)`.
@@ -4685,6 +4307,26 @@ pub(super) fn collect_ctx_replacements(
                             }
                         }
                     }
+                }
+            }
+            // Zero-context `isSSGContext(c)` -> `Boolean(env?.HONO_SSG_CONTEXT)`
+            if let Expression::Identifier(fn_id) = &call.callee {
+                if ctx
+                    .official_mw
+                    .is_some_and(|m| m.is_ssg_context.contains(fn_id.name.as_str()))
+                {
+                    if call.arguments.len() == 1
+                        && matches!(call.arguments[0].as_expression(), Some(Expression::Identifier(id)) if id.name.as_str() == c_name)
+                    {
+                        let sp = call.span();
+                        out.push((
+                            sp.start as usize,
+                            sp.end as usize,
+                            "Boolean(env?.HONO_SSG_CONTEXT)".to_string(),
+                        ));
+                        return true;
+                    }
+                    return false;
                 }
             }
             // Round 16: Zero-context `getCookie(c, "name", prefix?)`

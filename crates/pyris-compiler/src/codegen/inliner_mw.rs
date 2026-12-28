@@ -172,6 +172,7 @@ fn is_provably_sync_callback_expr(
                             | "decodeURIComponent"
                     ) || official_mw.is_some_and(|m| {
                         m.cookie_get.contains(n)
+                            || m.is_ssg_context.contains(n)
                             || m.adapter_env_fn.contains(n)
                             || m.adapter_runtime_key_fn.contains(n)
                             || m.route_path_fn.contains(n)
