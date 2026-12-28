@@ -2,6 +2,18 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.19] - 2026-12-28
+
+### Added
+- **Top-level immutable `const` numeric & unmutated string-array folding for Zero-Context official middlewares (`codegen/middleware_fusion.rs`, `codegen/middleware_auth.rs`)**:
+  - Added `OfficialMwBindings::const_nums`, `OfficialMwBindings::const_str_arrays`, `resolve_const_u64()`, and `resolve_const_str_array()` to fold top-level `const` integers, constant arithmetic over `const` identifiers (e.g. `BASE_LIMIT * 2`), and unmutated `const` string arrays (supporting `as const` / `satisfies` and element-level `const` string references) across `bodyLimit({ maxSize })`, `timeout(duration)`, `prettyJSON({ space })`, `requestId({ limitLength, headerName })`, `cors({ origin, allowMethods, allowHeaders, exposeHeaders, maxAge })`, `bearerAuth({ token })`, `jwk({ alg })`, `compress({ threshold })`, and `ipRestriction({ denyList, allowList })`.
+  - Added conservative in-place array mutation eviction (`source_mutates_const_array`) so any `const` array mutated via `.push()`/`.splice()`/index assignment/etc. safely falls back and preserves 100% Hono v5 runtime parity.
+  - Extended `tests/e2e/const-auth-fusion.test.ts` with 17-case Differential E2E tests (`--fail-on-fallback` across all 7 middlewares + mutated-array `push()` safety guard).
+
+### Changed
+- **Modularized custom post-`next()` & `hono/validator` AST extraction (`codegen/middleware_custom.rs`)**:
+  - Extracted `parse_custom_post_stmt`, `expr_mentions_ident`, `expr_cannot_be_response`, `is_direct_response_expr`, and `parse_hono_validator_fn` out of `crates/pyris-compiler/src/codegen/middleware_fusion.rs` (`3,773 → 3,318` lines, `-455` lines) into `crates/pyris-compiler/src/codegen/middleware_custom.rs` (`521` lines) while maintaining `@karikomi` `0` dead symbols and `0` structural clones across all 43 modules.
+
 ## [1.1.18] - 2026-12-28
 
 ### Changed
