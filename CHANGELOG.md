@@ -2,6 +2,18 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.31] - 2026-12-29
+
+### Added
+- **Zero-Context AOT fusion for nested `hono/combine` `except(cond1, except(cond2, ...))` and `some(except(cond, guard), ...)` (`codegen/middleware_combine.rs`, `codegen/dispatch_guards.rs`)**:
+  - Replaced `collect_every_leaf_spans()` with recursive `collect_except_leaves()` + `push_except_cond_srcs()`, flattening arbitrarily nested `except()` / `every()` / mixed-condition `[path, pred]` / multi-middleware trees into sequential `except([...conds], leaf_mw)` items with full `hono/combine` and leaf middleware import pruning while preserving `post_before_throw` and async-predicate fallback soundness.
+  - Extended `extract_some_branch()` with `combine_except` support via shared `build_except_some_branches()`, enabling `some(except(cond, guard), ...)` and nested `except(cond1, except(cond2, guard))` to fuse directly to Zero-Context `some_guards`.
+  - Added Differential E2E parity suite (`--fail-on-fallback` + live `hono@5.0.0`, covering 2-level and 3-level nested `except()`, mixed `[path, pred]` + `every()`, `except(pred, except(staticPath, bearerAuth))`, and `some(except(cond, bearerAuth), basicAuth)`) in `tests/e2e/combine-except.test.ts` and compiler integration tests in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
+### Fixed
+- **Nested `SomeBranch::Any` short-circuit parity in `emit_some_guard_js_with_jwt()` (`codegen/dispatch_guards.rs`)**:
+  - Flattened nested `SomeBranch::Any` branches into the enclosing `some()` labeled block so a matching inner branch (e.g. `some(some(bearerAuth, basicAuth), bearerAuth)` or `some(except(cond, bearerAuth), basicAuth)`) breaks out of the outer `some()` guard immediately instead of falling through into subsequent outer branches.
+
 ## [1.1.30] - 2026-12-29
 
 ### Changed
