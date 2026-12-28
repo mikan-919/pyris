@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.18] - 2026-12-28
+
+### Changed
+- **Hardened `middleware_auth.rs` & `dispatch_guards.rs` test suite via `@yusaburi` static oracle & surgical micro-mutation audit (`43.5% → 90.9%` kill rate)**:
+  - Verified `241/241` strong test oracles (`0` hollow, `0` weak) across the workspace and added targeted compiler integration tests in `crates/pyris-compiler/tests/yusaburi_middleware_auth_and_guards.rs` covering `basicAuth` `onAuthSuccess` arity & `c.set` boundaries, `bearerAuth` `verifyToken` `const`-only/arity rules and nested `{ message }` option parsing, `jwk` `keys: undefined` vs dynamic identifier and missing-`alg` fallback guards, `some(ipRestriction(denyList), ...)` empty-allowList safety, and nested `some(some(...), ...)` distinct label emission (`10/23 → 20/22` viable mutants killed, `100%` kill rate on `middleware_auth.rs`).
+  - Simplified `mount_strip_len()` in `crates/pyris-compiler/src/codegen/dispatch_guards.rs` by removing redundant equivalent wildcard branches.
+- **Modularized inlined response return-statement & custom-guard codegen (`codegen/dispatch_return.rs`)**:
+  - Extracted `emit_language_detect_call`, `emit_language_detect_stmt`, `format_lang_cookie_expr`, `wrap_return_with_lang_cookie`, `wrap_return_with_dyn_headers`, `build_inlined_return_stmt`, `build_inlined_return_stmt_inner`, and `emit_custom_guard_return` out of `crates/pyris-compiler/src/codegen/dispatch.rs` (`6,074 → 5,390` lines, `-684` lines) into `crates/pyris-compiler/src/codegen/dispatch_return.rs` (`702` lines) while maintaining `@karikomi` `0` dead symbols and `0` structural clones across all 42 modules.
+
 ## [1.1.17] - 2026-12-28
 
 ### Added
