@@ -574,3 +574,83 @@ impl StaticHeaderMw {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::inliner::MwCallbackExpr;
+
+    #[test]
+    fn csrf_guard_sec_fetch_site_only_flags_callback_async_and_user_call() {
+        let sfs_only = CsrfGuard {
+            origins: None,
+            origin_cb: None,
+            sec_fetch_sites: vec!["same-origin".to_string()],
+            sec_fetch_site_cb: Some(MwCallbackExpr {
+                expr_js: "checkSite(__PYRIS_CSRF_SFS__)".to_string(),
+                is_async: true,
+                has_user_call: true,
+            }),
+        };
+        assert!(sfs_only.has_callback());
+        assert!(sfs_only.is_async());
+        assert!(sfs_only.has_user_call());
+
+        let static_only = CsrfGuard {
+            origins: None,
+            origin_cb: None,
+            sec_fetch_sites: vec!["same-origin".to_string()],
+            sec_fetch_site_cb: None,
+        };
+        assert!(!static_only.has_callback());
+        assert!(!static_only.is_async());
+        assert!(!static_only.has_user_call());
+    }
+
+    #[test]
+    fn cors_origin_expr_uses_placeholders_detects_param_only() {
+        let param_only = CorsOrigin::Dynamic {
+            expr_js: "__PYRIS_MW_PARAM_tenant__ === \"acme\" ? __PYRIS_CORS_ORIGIN__ : \"\""
+                .to_string(),
+            is_async: false,
+            has_user_call: false,
+        };
+        assert!(param_only.expr_uses_placeholders());
+
+        let plain = CorsOrigin::Dynamic {
+            expr_js: "__PYRIS_CORS_ORIGIN__".to_string(),
+            is_async: false,
+            has_user_call: false,
+        };
+        assert!(!plain.expr_uses_placeholders());
+    }
+
+    #[test]
+    fn parse_ip4_rule_rejects_overlong_and_empty_cidr_prefixes() {
+        assert!(matches!(
+            parse_ip4_rule("10.0.0.1/032"),
+            Some(Ip4Rule::Static(0x0a00_0001))
+        ));
+        assert!(parse_ip4_rule("10.0.0.1/0032").is_none());
+        assert!(parse_ip4_rule("10.0.0.1/").is_none());
+        assert!(parse_ip4_rule("10.0.0.1/33").is_none());
+    }
+
+    #[test]
+    fn static_header_mw_custom_steps_use_var_placeholders_checks_pre_dyn_and_post_steps() {
+        let empty = StaticHeaderMw::default();
+        assert!(!empty.custom_steps_use_var_placeholders());
+
+        let with_pre_dyn = StaticHeaderMw {
+            pre_dyn: vec![("x-tenant".to_string(), "req.headers.get(\"x\")".to_string())],
+            ..Default::default()
+        };
+        assert!(with_pre_dyn.custom_steps_use_var_placeholders());
+
+        let with_post_step = StaticHeaderMw {
+            custom_post_steps: vec![CustomPostStep::Stmt("void 0;".to_string())],
+            ..Default::default()
+        };
+        assert!(with_post_step.custom_steps_use_var_placeholders());
+    }
+}

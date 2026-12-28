@@ -304,3 +304,65 @@ pub(super) fn hono_validator_needs_cookie_obj(hv: &HonoValidatorGuard) -> bool {
     super::dispatch::try_rewrite_validator_static_access(&stmts, &vn, "cookie", hv_prefix, None)
         .is_none()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_import_source_handles_single_double_and_malformed_imports() {
+        assert_eq!(
+            extract_import_source("import { poweredBy } from 'hono/powered-by';"),
+            Some("hono/powered-by")
+        );
+        assert_eq!(
+            extract_import_source("import { cors } from \"hono/cors\""),
+            Some("hono/cors")
+        );
+        assert_eq!(extract_import_source("import no_quotes;"), None);
+        let mut f = KnownImportFeatures::default();
+        assert!(!apply_known_import_features("import no_quotes;", &mut f));
+        assert!(apply_known_import_features(
+            "import { poweredBy } from 'hono/powered-by';",
+            &mut f
+        ));
+        assert!(f.ctx_header_merge);
+    }
+
+    #[test]
+    fn hono_validator_needs_cookie_obj_discriminates_target_and_value_ident() {
+        let base = |target: &str, value_ident: Option<&str>, ret: &str| HonoValidatorGuard {
+            target: target.to_string(),
+            value_ident: value_ident.map(str::to_string),
+            steps: Vec::new(),
+            return_expr: ret.to_string(),
+            may_return_response: false,
+            is_async: false,
+            has_user_call: false,
+        };
+        // Non-cookie target must always return false even when full value object is returned
+        assert!(!hono_validator_needs_cookie_obj(&base(
+            "query",
+            Some("__PYRIS_MW_val"),
+            "({ all: __PYRIS_MW_val })"
+        )));
+        // Cookie target with unused value_ident (None) must return false
+        assert!(!hono_validator_needs_cookie_obj(&base(
+            "cookie",
+            None,
+            "({ ok: true })"
+        )));
+        // Cookie target returning whole value object must return true
+        assert!(hono_validator_needs_cookie_obj(&base(
+            "cookie",
+            Some("__PYRIS_MW_val"),
+            "({ all: __PYRIS_MW_val })"
+        )));
+        // Cookie target accessing only a static property rewrites cleanly without cookie obj helper
+        assert!(!hono_validator_needs_cookie_obj(&base(
+            "cookie",
+            Some("__PYRIS_MW_val"),
+            "({ sid: __PYRIS_MW_val[\"sid\"] })"
+        )));
+    }
+}

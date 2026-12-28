@@ -8,6 +8,7 @@ use crate::jsx_aot::{self, JsxContext};
 use super::FusedHeaderPool;
 use super::analysis::{can_inline_not_found_body, can_inline_on_error};
 use super::dispatch::*;
+use super::dispatch_inlined::emit_inlined_response_with_mws;
 use super::dispatch_guards::{
     emit_csrf_guard_js, emit_ip_restriction_guard_js, emit_some_guard_js,
 };
