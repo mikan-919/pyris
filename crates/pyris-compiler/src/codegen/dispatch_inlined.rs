@@ -121,6 +121,14 @@ pub(super) fn emit_inlined_response_with_mws(
         }
         let outer_refs: Vec<&StaticHeaderMw> = mws[..mw_idx].iter().collect();
         if let Some(cm) = &mw.cors {
+            if let Some(cond) = &cm.skip_cond {
+                let target = if entered_async {
+                    &mut async_guards
+                } else {
+                    &mut auth_guards
+                };
+                target.push(format!("const __pyris_cors_skip = (({cond}) === true);"));
+            }
             if let CorsOrigin::Dynamic {
                 expr_js, is_async, ..
             } = &cm.origin
@@ -134,9 +142,15 @@ pub(super) fn emit_inlined_response_with_mws(
                     &mut auth_guards
                 };
                 let eval = expr_js.replace("__PYRIS_CORS_ORIGIN__", "__pyris_co_in");
-                target.push(format!(
-                    "const __pyris_co_in = request.headers.get(\"origin\") || \"\"; const __pyris_co = {eval};"
-                ));
+                if cm.skip_cond.is_some() {
+                    target.push(format!(
+                        "let __pyris_co = \"\"; if (!__pyris_cors_skip) {{ const __pyris_co_in = request.headers.get(\"origin\") || \"\"; __pyris_co = {eval}; }}"
+                    ));
+                } else {
+                    target.push(format!(
+                        "const __pyris_co_in = request.headers.get(\"origin\") || \"\"; const __pyris_co = {eval};"
+                    ));
+                }
             }
             if known_method.is_none() || known_method == Some("OPTIONS") {
                 let precomputed = matches!(cm.origin, CorsOrigin::Dynamic { .. });
@@ -153,7 +167,13 @@ pub(super) fn emit_inlined_response_with_mws(
                     &mut auth_guards
                 };
                 if known_method == Some("OPTIONS") {
-                    target.push(ret);
+                    if cm.skip_cond.is_some() {
+                        target.push(format!("if (!__pyris_cors_skip) {ret}"));
+                    } else {
+                        target.push(ret);
+                    }
+                } else if cm.skip_cond.is_some() {
+                    target.push(format!("if (method === \"OPTIONS\" && !__pyris_cors_skip) {ret}"));
                 } else {
                     target.push(format!("if (method === \"OPTIONS\") {ret}"));
                 }

@@ -352,6 +352,7 @@ pub(super) struct CorsMw {
     pub(super) expose_headers: Option<String>,
     pub(super) credentials: bool,
     pub(super) max_age: Option<i64>,
+    pub(super) skip_cond: Option<String>,
 }
 
 #[derive(Clone)]

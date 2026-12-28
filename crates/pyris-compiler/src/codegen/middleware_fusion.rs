@@ -362,6 +362,7 @@ pub(super) fn extract_static_header_middleware(
                             expose_headers,
                             credentials,
                             max_age,
+                            skip_cond: None,
                         }),
                         ..Default::default()
                     });

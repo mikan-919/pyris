@@ -124,12 +124,12 @@ fn combine_except_predicate_with_unsupported_middleware_falls_back_safely() {
     let src = r#"
 import { Hono } from "hono";
 import { except } from "hono/combine";
-import { cors } from "hono/cors";
+import { externalMiddleware } from "./external";
 
 const app = new Hono();
-app.use("/cors/*", except((c) => c.req.method === "POST", cors()));
-app.get("/cors/a", (c) => c.text("a"));
-app.post("/cors/b", (c) => c.text("b"));
+app.use("/ext/*", except((c) => c.req.method === "POST", externalMiddleware()));
+app.get("/ext/a", (c) => c.text("a"));
+app.post("/ext/b", (c) => c.text("b"));
 export default app;
 "#;
     let out = compile_source(src, "combine_except_fb.ts", &CompileOptions::default())
@@ -178,6 +178,44 @@ export default app;
     assert!(
         out.code.contains("__pyris_lang_opt"),
         "expected optional __pyris_lang_opt binding for conditional languageDetector:\n{}",
+        out.code
+    );
+}
+
+#[test]
+fn combine_except_predicate_with_cors_fuses_zero_context() {
+    let src = r#"
+import { Hono } from "hono";
+import { except } from "hono/combine";
+import { cors } from "hono/cors";
+
+const app = new Hono();
+app.use("/c1/*", except((c) => c.req.header("x-no-cors") === "1", cors({ origin: "*" })));
+app.use("/c2/*", except(["/c2/raw", (c) => c.req.query("nocors") === "1"], cors({
+  origin: "https://app.example.com",
+  credentials: true,
+})));
+app.use("/c3/*", except((c) => c.req.header("x-bypass") === "1", cors({
+  origin: (origin) => origin.endsWith(".ok.test") ? origin : "",
+})));
+app.get("/c1/a", (c) => c.json({ ok: 1 }));
+app.get("/c2/raw", (c) => c.text("raw"));
+app.get("/c2/b", (c) => c.text("b"));
+app.get("/c3/c", (c) => c.text("c"));
+export default app;
+"#;
+    let out = compile_source(src, "combine_except_cors.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context fusion for except() + cors():\n{}",
+        out.code
+    );
+    assert!(!out.code.contains("hono/combine"));
+    assert!(!out.code.contains("hono/cors"));
+    assert!(
+        out.code.contains("__pyris_cors_skip"),
+        "expected __pyris_cors_skip guard for conditional cors():\n{}",
         out.code
     );
 }

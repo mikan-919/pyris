@@ -1268,4 +1268,264 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("fuses except(cond, cors) static, list & dynamic origin Zero-Context with Hono v5 parity", async () => {
+    const dir = mkdtempSync(new URL("./dist/combine-cors-", import.meta.url).pathname);
+    try {
+      const appPath = `${dir}/app.ts`;
+      const outPath = `${dir}/out.js`;
+      writeFileSync(
+        appPath,
+        `import { Hono } from "hono";
+import { except } from "hono/combine";
+import { cors } from "hono/cors";
+
+let dynCalls = 0;
+export function resetDynCalls() { dynCalls = 0; }
+export function getDynCalls() { return dynCalls; }
+
+const app = new Hono();
+
+// 1. Static Any origin + exposeHeaders bypassed by header
+app.use("/c1/*", except((c) => c.req.header("x-no-cors") === "1", cors({
+  origin: "*",
+  exposeHeaders: ["X-Custom"],
+})));
+app.get("/c1/sync", (c) => c.json({ ok: 1 }));
+app.get("/c1/async", async (c) => {
+  await Promise.resolve();
+  return c.text("async-ok");
+});
+
+// 2. Single origin + credentials + maxAge + mixed [path, pred] + Vary: Origin + OPTIONS + 404
+app.use("/c2/*", except(["/c2/internal", (c) => c.req.query("nocors") === "1"], cors({
+  origin: "https://app.example.com",
+  credentials: true,
+  maxAge: 600,
+  allowMethods: ["GET", "POST"],
+})));
+app.get("/c2/internal", (c) => c.text("internal"));
+app.get("/c2/data", (c) => c.json({ ok: 2 }));
+
+// 3. List origin bypassed by cookie
+app.use("/c3/*", except((c) => c.req.header("x-raw") === "1", cors({
+  origin: ["https://a.test", "https://b.test"],
+  allowHeaders: ["X-Token"],
+})));
+app.get("/c3/item", (c) => c.text("item"));
+
+// 4. Dynamic origin callback (must NOT be called when bypassed!)
+app.use("/c4/*", except((c) => c.req.header("x-bypass-dyn") === "1", cors({
+  origin: (origin) => {
+    dynCalls++;
+    return origin.endsWith(".ok.test") ? origin : "";
+  },
+  credentials: true,
+})));
+app.get("/c4/ping", (c) => c.text("pong"));
+
+export default app;
+`,
+      );
+
+      const cli = new URL("../../target/debug/pyris", import.meta.url).pathname;
+      const res = Bun.spawnSync(
+        [cli, "build", appPath, "-o", outPath, "--fail-on-fallback"],
+        { cwd: new URL("../..", import.meta.url).pathname },
+      );
+      const stderr = res.stderr.toString();
+      if (res.exitCode !== 0) {
+        throw new Error(`pyris build --fail-on-fallback failed:\n${stderr}`);
+      }
+
+      const compiledCode = readFileSync(outPath, "utf8");
+      expect(compiledCode).not.toContain("hono/combine");
+      expect(compiledCode).not.toContain("hono/cors");
+      expect(compiledCode).not.toContain("class __PyrisContext");
+
+      const hMod = await import(`${appPath}?t=${Date.now()}`);
+      const pMod = await import(`${outPath}?t=${Date.now()}`);
+      const honoApp = hMod.default;
+      const pyrisApp = pMod.default;
+
+      const check = async (label: string, req: Request) => {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label}: status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label}: body`).toBe(await hRes.text());
+        for (const h of [
+          "access-control-allow-origin",
+          "access-control-allow-credentials",
+          "access-control-expose-headers",
+          "access-control-allow-methods",
+          "access-control-allow-headers",
+          "access-control-max-age",
+          "vary",
+        ]) {
+          expect(pRes.headers.get(h), `${label}: header ${h}`).toBe(hRes.headers.get(h));
+        }
+        return { hRes, pRes };
+      };
+
+      // 1. Static Any origin (sync, async, OPTIONS, bypass)
+      const c1On = await check("c1 sync active", new Request("http://localhost/c1/sync"));
+      expect(c1On.hRes.headers.get("access-control-allow-origin")).toBe("*");
+      expect(c1On.hRes.headers.get("access-control-expose-headers")).toBe("X-Custom");
+      const c1Off = await check(
+        "c1 sync bypassed",
+        new Request("http://localhost/c1/sync", { headers: { "x-no-cors": "1" } }),
+      );
+      expect(c1Off.hRes.headers.get("access-control-allow-origin")).toBeNull();
+      expect(c1Off.hRes.headers.get("access-control-expose-headers")).toBeNull();
+      await check("c1 async active", new Request("http://localhost/c1/async"));
+      await check(
+        "c1 async bypassed",
+        new Request("http://localhost/c1/async", { headers: { "x-no-cors": "1" } }),
+      );
+      const c1OptOn = await check(
+        "c1 OPTIONS active",
+        new Request("http://localhost/c1/sync", { method: "OPTIONS" }),
+      );
+      expect(c1OptOn.hRes.status).toBe(204);
+      const c1OptOff = await check(
+        "c1 OPTIONS bypassed -> 404",
+        new Request("http://localhost/c1/sync", {
+          method: "OPTIONS",
+          headers: { "x-no-cors": "1" },
+        }),
+      );
+      expect(c1OptOff.hRes.status).toBe(404);
+
+      // 2. Single origin + credentials + mixed [path, pred] + Vary: Origin + OPTIONS + 404
+      const c2Internal = await check(
+        "c2 internal path bypass",
+        new Request("http://localhost/c2/internal", {
+          headers: { origin: "https://app.example.com" },
+        }),
+      );
+      expect(c2Internal.hRes.headers.get("access-control-allow-origin")).toBeNull();
+      expect(c2Internal.hRes.headers.get("vary")).toBeNull();
+
+      const c2Match = await check(
+        "c2 data matching origin",
+        new Request("http://localhost/c2/data", {
+          headers: { origin: "https://app.example.com" },
+        }),
+      );
+      expect(c2Match.hRes.headers.get("access-control-allow-origin")).toBe("https://app.example.com");
+      expect(c2Match.hRes.headers.get("access-control-allow-credentials")).toBe("true");
+      expect(c2Match.hRes.headers.get("vary")).toBe("Origin");
+
+      const c2NoMatch = await check(
+        "c2 data non-matching origin",
+        new Request("http://localhost/c2/data", {
+          headers: { origin: "https://evil.example.com" },
+        }),
+      );
+      expect(c2NoMatch.hRes.headers.get("access-control-allow-origin")).toBeNull();
+      expect(c2NoMatch.hRes.headers.get("vary")).toBe("Origin");
+
+      const c2Bypass = await check(
+        "c2 data query bypass",
+        new Request("http://localhost/c2/data?nocors=1", {
+          headers: { origin: "https://app.example.com" },
+        }),
+      );
+      expect(c2Bypass.hRes.headers.get("access-control-allow-origin")).toBeNull();
+      expect(c2Bypass.hRes.headers.get("access-control-allow-credentials")).toBeNull();
+      expect(c2Bypass.hRes.headers.get("vary")).toBeNull();
+
+      const c2OptOn = await check(
+        "c2 OPTIONS active",
+        new Request("http://localhost/c2/data", {
+          method: "OPTIONS",
+          headers: {
+            origin: "https://app.example.com",
+            "access-control-request-headers": "X-Foo, X-Bar",
+          },
+        }),
+      );
+      expect(c2OptOn.hRes.status).toBe(204);
+      expect(c2OptOn.hRes.headers.get("access-control-max-age")).toBe("600");
+
+      const c2OptOff = await check(
+        "c2 OPTIONS query bypass -> 404",
+        new Request("http://localhost/c2/data?nocors=1", {
+          method: "OPTIONS",
+          headers: { origin: "https://app.example.com" },
+        }),
+      );
+      expect(c2OptOff.hRes.status).toBe(404);
+
+      const c2NfOn = await check(
+        "c2 404 active",
+        new Request("http://localhost/c2/missing", {
+          headers: { origin: "https://app.example.com" },
+        }),
+      );
+      expect(c2NfOn.hRes.status).toBe(404);
+      expect(c2NfOn.hRes.headers.get("access-control-allow-origin")).toBe("https://app.example.com");
+
+      const c2NfOff = await check(
+        "c2 404 query bypass",
+        new Request("http://localhost/c2/missing?nocors=1", {
+          headers: { origin: "https://app.example.com" },
+        }),
+      );
+      expect(c2NfOff.hRes.status).toBe(404);
+      expect(c2NfOff.hRes.headers.get("access-control-allow-origin")).toBeNull();
+
+      // 3. List origin
+      const c3Match = await check(
+        "c3 list match",
+        new Request("http://localhost/c3/item", { headers: { origin: "https://b.test" } }),
+      );
+      expect(c3Match.hRes.headers.get("access-control-allow-origin")).toBe("https://b.test");
+      const c3Off = await check(
+        "c3 list bypass",
+        new Request("http://localhost/c3/item", {
+          headers: { origin: "https://b.test", "x-raw": "1" },
+        }),
+      );
+      expect(c3Off.hRes.headers.get("access-control-allow-origin")).toBeNull();
+
+      // 4. Dynamic origin callback invocation parity
+      hMod.resetDynCalls();
+      pMod.resetDynCalls();
+      const c4On = await check(
+        "c4 dynamic active",
+        new Request("http://localhost/c4/ping", { headers: { origin: "https://foo.ok.test" } }),
+      );
+      expect(c4On.hRes.headers.get("access-control-allow-origin")).toBe("https://foo.ok.test");
+      expect(pMod.getDynCalls()).toBe(hMod.getDynCalls());
+      expect(pMod.getDynCalls()).toBe(1);
+
+      hMod.resetDynCalls();
+      pMod.resetDynCalls();
+      const c4Off = await check(
+        "c4 dynamic bypassed",
+        new Request("http://localhost/c4/ping", {
+          headers: { origin: "https://foo.ok.test", "x-bypass-dyn": "1" },
+        }),
+      );
+      expect(c4Off.hRes.headers.get("access-control-allow-origin")).toBeNull();
+      expect(pMod.getDynCalls()).toBe(hMod.getDynCalls());
+      expect(pMod.getDynCalls()).toBe(0);
+
+      hMod.resetDynCalls();
+      pMod.resetDynCalls();
+      const c4OptOff = await check(
+        "c4 dynamic OPTIONS bypassed",
+        new Request("http://localhost/c4/ping", {
+          method: "OPTIONS",
+          headers: { origin: "https://foo.ok.test", "x-bypass-dyn": "1" },
+        }),
+      );
+      expect(c4OptOff.hRes.status).toBe(404);
+      expect(pMod.getDynCalls()).toBe(hMod.getDynCalls());
+      expect(pMod.getDynCalls()).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use super::FusedHeaderPool;
 use super::dispatch::append_vary_header;
+use super::dispatch_cors::emit_conditional_cors_headers_js;
 use super::inliner::{InlineKind, InlineResponse};
-use super::middleware_fusion::{CorsOrigin, LanguageDetectorMw, StaticHeaderMw};
+use super::middleware_fusion::{CorsMw, CorsOrigin, LanguageDetectorMw, StaticHeaderMw};
 
 fn format_req_id_set_stmt(req_id: &(String, bool), res_var: &str) -> String {
     let (key, is_opt) = req_id;
@@ -360,28 +361,35 @@ fn build_inlined_return_stmt_inner(
     let mut headers = BTreeMap::new();
     let mut dyn_req_id_hdr: Option<(String, bool)> = None;
     let mut dyn_cors_origin: Option<&CorsOrigin> = None;
+    let mut cond_cors: Option<&CorsMw> = None;
     for mw in mws {
         for (k, v) in &mw.pre {
             headers.insert(k.to_ascii_lowercase(), v.clone());
         }
         if let Some(cm) = &mw.cors {
-            if cm.credentials {
-                headers.insert(
-                    "access-control-allow-credentials".to_string(),
-                    "true".to_string(),
-                );
-            }
-            if let Some(exp) = &cm.expose_headers {
-                headers.insert("access-control-expose-headers".to_string(), exp.clone());
-            }
-            match &cm.origin {
-                CorsOrigin::Any => {
-                    headers.insert("access-control-allow-origin".to_string(), "*".to_string());
-                    dyn_cors_origin = None;
+            if cm.skip_cond.is_some() {
+                cond_cors = Some(cm);
+                dyn_cors_origin = None;
+            } else {
+                cond_cors = None;
+                if cm.credentials {
+                    headers.insert(
+                        "access-control-allow-credentials".to_string(),
+                        "true".to_string(),
+                    );
                 }
-                CorsOrigin::Single(_) | CorsOrigin::List(_) | CorsOrigin::Dynamic { .. } => {
-                    headers.remove("access-control-allow-origin");
-                    dyn_cors_origin = Some(&cm.origin);
+                if let Some(exp) = &cm.expose_headers {
+                    headers.insert("access-control-expose-headers".to_string(), exp.clone());
+                }
+                match &cm.origin {
+                    CorsOrigin::Any => {
+                        headers.insert("access-control-allow-origin".to_string(), "*".to_string());
+                        dyn_cors_origin = None;
+                    }
+                    CorsOrigin::Single(_) | CorsOrigin::List(_) | CorsOrigin::Dynamic { .. } => {
+                        headers.remove("access-control-allow-origin");
+                        dyn_cors_origin = Some(&cm.origin);
+                    }
                 }
             }
         }
@@ -423,13 +431,17 @@ fn build_inlined_return_stmt_inner(
         .iter()
         .any(|(k, _)| !seen_extra_keys.insert(k.to_ascii_lowercase()));
     if has_dup_extra {
-        if dyn_cors_origin.is_some() || dyn_req_id_hdr.is_some() || res.status_expr.is_some() {
+        if dyn_cors_origin.is_some()
+            || cond_cors.is_some()
+            || dyn_req_id_hdr.is_some()
+            || res.status_expr.is_some()
+        {
             return None;
         }
         let mut post_overwritten = HashSet::new();
         for mw in mws.iter().rev() {
             if let Some(cm) = &mw.cors {
-                if !matches!(cm.origin, CorsOrigin::Any) {
+                if cm.skip_cond.is_none() && !matches!(cm.origin, CorsOrigin::Any) {
                     append_vary_header(&mut headers, "Origin");
                 }
             }
@@ -470,7 +482,7 @@ fn build_inlined_return_stmt_inner(
     }
     for mw in mws.iter().rev() {
         if let Some(cm) = &mw.cors {
-            if !matches!(cm.origin, CorsOrigin::Any) {
+            if cm.skip_cond.is_none() && !matches!(cm.origin, CorsOrigin::Any) {
                 append_vary_header(&mut headers, "Origin");
             }
         }
@@ -500,7 +512,7 @@ fn build_inlined_return_stmt_inner(
                 .collect();
             format!("{{ status: {st_expr}, headers: {{ {} }} }}", hdr_pairs.join(", "))
         };
-        if dyn_cors_origin.is_none() && dyn_req_id_hdr.is_none() {
+        if dyn_cors_origin.is_none() && cond_cors.is_none() && dyn_req_id_hdr.is_none() {
             return Some(if is_null_body {
                 format!("return new Response(null, {init_js});")
             } else if head_aware {
@@ -520,7 +532,13 @@ fn build_inlined_return_stmt_inner(
         if let Some(req_id) = &dyn_req_id_hdr {
             stmts.push(format_req_id_set_stmt(req_id, "__r"));
         }
-        if let Some(cors_origin) = dyn_cors_origin {
+        if let Some(cm) = cond_cors {
+            stmts.push(emit_conditional_cors_headers_js(
+                cm,
+                "__r.headers",
+                "__pyris_cors_skip",
+            ));
+        } else if let Some(cors_origin) = dyn_cors_origin {
             match cors_origin {
                 CorsOrigin::Dynamic { .. } => {
                     stmts.push(
@@ -548,6 +566,22 @@ fn build_inlined_return_stmt_inner(
         }
         stmts.push("return __r;".to_string());
         return Some(format!("{{ {} }}", stmts.join(" ")));
+    }
+    if let Some(cm) = cond_cors {
+        let base_hdr = header_pool.intern(status, headers);
+        let mk_res = if head_aware && !is_null_body {
+            format!(
+                "const __r = __isHead ? new Response(null, {base_hdr}) : new Response({body_expr}, {base_hdr});"
+            )
+        } else {
+            format!("const __r = new Response({body_expr}, {base_hdr});")
+        };
+        let cors_stmt = emit_conditional_cors_headers_js(cm, "__r.headers", "__pyris_cors_skip");
+        if let Some(req_id) = &dyn_req_id_hdr {
+            let rid_stmt = format_req_id_set_stmt(req_id, "__r");
+            return Some(format!("{{ {mk_res} {rid_stmt} {cors_stmt} return __r; }}"));
+        }
+        return Some(format!("{{ {mk_res} {cors_stmt} return __r; }}"));
     }
     if let Some(cors_origin) = dyn_cors_origin {
         match (cors_origin, &dyn_req_id_hdr) {

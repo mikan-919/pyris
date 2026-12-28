@@ -1123,11 +1123,17 @@ pub(super) fn analyze_runtime_features(
                         has_user_call = true;
                     }
                     let mut mw_404_expr = String::new();
-                    if let Some(super::middleware_fusion::CorsOrigin::Dynamic { expr_js, .. }) =
-                        m.cors.as_ref().map(|c| &c.origin)
-                    {
-                        mw_404_expr.push(' ');
-                        mw_404_expr.push_str(expr_js);
+                    if let Some(cm) = &m.cors {
+                        if let super::middleware_fusion::CorsOrigin::Dynamic { expr_js, .. } =
+                            &cm.origin
+                        {
+                            mw_404_expr.push(' ');
+                            mw_404_expr.push_str(expr_js);
+                        }
+                        if let Some(cond) = &cm.skip_cond {
+                            mw_404_expr.push(' ');
+                            mw_404_expr.push_str(cond);
+                        }
                     }
                     for cg in &m.csrf_guards {
                         if let Some(cb) = &cg.origin_cb {
@@ -1289,11 +1295,17 @@ pub(super) fn analyze_runtime_features(
                     {
                         has_user_call = true;
                     }
-                    if let Some(super::middleware_fusion::CorsOrigin::Dynamic { expr_js, .. }) =
-                        mw.cors.as_ref().map(|c| &c.origin)
-                    {
-                        all_expr.push(' ');
-                        all_expr.push_str(expr_js);
+                    if let Some(cm) = &mw.cors {
+                        if let super::middleware_fusion::CorsOrigin::Dynamic { expr_js, .. } =
+                            &cm.origin
+                        {
+                            all_expr.push(' ');
+                            all_expr.push_str(expr_js);
+                        }
+                        if let Some(cond) = &cm.skip_cond {
+                            all_expr.push(' ');
+                            all_expr.push_str(cond);
+                        }
                     }
                     for cg in &mw.csrf_guards {
                         if let Some(cb) = &cg.origin_cb {

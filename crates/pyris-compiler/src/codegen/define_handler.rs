@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, HashSet};
 use crate::trie::TrieParam;
 use super::FusedHeaderPool;
 use super::dispatch::{emit_custom_guard_return, emit_fast_decode};
+use super::dispatch_cors::emit_conditional_cors_headers_js;
 use super::inliner::{InlineKind, InlineResponse, InlinedStep};
-use super::middleware_fusion::{CorsOrigin, StaticHeaderMw};
+use super::middleware_fusion::{CorsMw, CorsOrigin, StaticHeaderMw};
 
 #[derive(Clone)]
 pub(super) struct DefineHandlerForm2Guard {
@@ -59,6 +60,7 @@ fn emit_dh_response_return(
 ) -> String {
     let mut ops: Vec<String> = Vec::new();
     let mut dyn_cors_origin: Option<&CorsOrigin> = None;
+    let mut cond_cors: Option<&CorsMw> = None;
     let mut dyn_req_id_hdr: Option<(String, bool)> = None;
     let mut add_vary_origin = false;
 
@@ -68,20 +70,27 @@ fn emit_dh_response_return(
             ops.push(format!("if (!__dh_h.has({low:?})) __dh_h.set({low:?}, {v:?});"));
         }
         if let Some(cm) = &outer.cors {
-            if cm.credentials {
-                ops.push("__dh_h.set(\"access-control-allow-credentials\", \"true\");".to_string());
-            }
-            if let Some(exp) = &cm.expose_headers {
-                ops.push(format!("__dh_h.set(\"access-control-expose-headers\", {exp:?});"));
-            }
-            match &cm.origin {
-                CorsOrigin::Any => {
-                    ops.push("__dh_h.set(\"access-control-allow-origin\", \"*\");".to_string());
-                    dyn_cors_origin = None;
+            if cm.skip_cond.is_some() {
+                cond_cors = Some(cm);
+                dyn_cors_origin = None;
+                add_vary_origin = false;
+            } else {
+                cond_cors = None;
+                if cm.credentials {
+                    ops.push("__dh_h.set(\"access-control-allow-credentials\", \"true\");".to_string());
                 }
-                CorsOrigin::Single(_) | CorsOrigin::List(_) | CorsOrigin::Dynamic { .. } => {
-                    dyn_cors_origin = Some(&cm.origin);
-                    add_vary_origin = true;
+                if let Some(exp) = &cm.expose_headers {
+                    ops.push(format!("__dh_h.set(\"access-control-expose-headers\", {exp:?});"));
+                }
+                match &cm.origin {
+                    CorsOrigin::Any => {
+                        ops.push("__dh_h.set(\"access-control-allow-origin\", \"*\");".to_string());
+                        dyn_cors_origin = None;
+                    }
+                    CorsOrigin::Single(_) | CorsOrigin::List(_) | CorsOrigin::Dynamic { .. } => {
+                        dyn_cors_origin = Some(&cm.origin);
+                        add_vary_origin = true;
+                    }
                 }
             }
         }
@@ -100,7 +109,13 @@ fn emit_dh_response_return(
             ops.push(format!("__dh_h.set({req_id_key:?}, __pyris_req_id);"));
         }
     }
-    if let Some(cors_origin) = dyn_cors_origin {
+    if let Some(cm) = cond_cors {
+        ops.push(emit_conditional_cors_headers_js(
+            cm,
+            "__dh_h",
+            "__pyris_cors_skip",
+        ));
+    } else if let Some(cors_origin) = dyn_cors_origin {
         match cors_origin {
             CorsOrigin::Dynamic { .. } => {
                 ops.push("if (__pyris_co) __dh_h.set(\"access-control-allow-origin\", __pyris_co);".to_string());

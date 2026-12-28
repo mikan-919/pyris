@@ -1348,11 +1348,15 @@ pub(super) fn emit_fetch_function(
             }
         }
 
-        let cors_entry: Option<(&str, CorsMw)> = parsed_entries
+        let cors_entries: Vec<(&str, CorsMw)> = parsed_entries
             .iter()
-            .find_map(|(p, m)| m.cors.as_ref().map(|c| (*p, c.clone())));
+            .filter_map(|(p, m)| m.cors.as_ref().map(|c| (*p, c.clone())))
+            .collect();
 
-        if let Some((cors_path, cm)) = cors_entry {
+        for (cors_path, cm) in cors_entries {
+            if emitted_unconditional_404 {
+                break;
+            }
             let mut nf_mws: Vec<StaticHeaderMw> = parsed_entries
                 .iter()
                 .filter(|(p, m)| {
@@ -1370,14 +1374,22 @@ pub(super) fn emit_fetch_function(
                     ..Default::default()
                 })
                 .collect();
-            let dyn_co_prelude = if let CorsOrigin::Dynamic { expr_js, .. } = &cm.origin {
+            let mut prelude_parts: Vec<String> = Vec::new();
+            if let Some(cond) = &cm.skip_cond {
+                prelude_parts.push(format!("const __pyris_cors_skip = (({cond}) === true);"));
+            }
+            if let CorsOrigin::Dynamic { expr_js, .. } = &cm.origin {
                 let eval = expr_js.replace("__PYRIS_CORS_ORIGIN__", "__pyris_co_in");
-                Some(format!(
-                    "const __pyris_co_in = request.headers.get(\"origin\") || \"\"; const __pyris_co = {eval};"
-                ))
-            } else {
-                None
-            };
+                if cm.skip_cond.is_some() {
+                    prelude_parts.push(format!(
+                        "let __pyris_co = \"\"; if (!__pyris_cors_skip) {{ const __pyris_co_in = request.headers.get(\"origin\") || \"\"; __pyris_co = {eval}; }}"
+                    ));
+                } else {
+                    prelude_parts.push(format!(
+                        "const __pyris_co_in = request.headers.get(\"origin\") || \"\"; const __pyris_co = {eval};"
+                    ));
+                }
+            }
             nf_mws.push(StaticHeaderMw {
                 cors: Some(cm),
                 ..Default::default()
@@ -1385,8 +1397,8 @@ pub(super) fn emit_fetch_function(
             if let Some(raw_cors_nf_stmt) =
                 build_inlined_return_stmt(&base_nf_res, &nf_mws, false, header_pool, None)
             {
-                let cors_nf_stmt = if let Some(pre_co) = dyn_co_prelude {
-                    format!("{{ {pre_co} {raw_cors_nf_stmt} }}")
+                let cors_nf_stmt = if !prelude_parts.is_empty() {
+                    format!("{{ {} {raw_cors_nf_stmt} }}", prelude_parts.join(" "))
                 } else {
                     raw_cors_nf_stmt
                 };

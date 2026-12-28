@@ -275,9 +275,8 @@ pub(super) fn extract_except_guard_mw(
             let span = arg_expr.span();
             let arg_src = &wrapped[span.start as usize..span.end as usize];
             if let Some(mut m) = extract_static_header_middleware(arg_src, official) {
-                let core_empty = m.pre.is_empty()
+                let core_no_cors_empty = m.pre.is_empty()
                     && m.pre_dyn.is_empty()
-                    && m.cors.is_none()
                     && m.bearer_tokens.is_empty()
                     && m.basic_auths.is_empty()
                     && m.ip_restrictions.is_empty()
@@ -292,6 +291,7 @@ pub(super) fn extract_except_guard_mw(
                     && m.caches.is_empty()
                     && m.mounts.is_empty()
                     && m.custom_steps.is_empty();
+                let core_empty = core_no_cors_empty && m.cors.is_none();
                 let post_empty =
                     m.post.is_empty() && m.post_delete.is_empty() && m.custom_post_steps.is_empty();
                 let post_count = m.timeouts.len()
@@ -300,6 +300,18 @@ pub(super) fn extract_except_guard_mw(
                     + m.loggers.len()
                     + m.timings.len()
                     + m.pretty_jsons.len();
+                if core_no_cors_empty
+                    && m.trailing_slashes.is_empty()
+                    && m.language_detectors.is_empty()
+                    && post_empty
+                    && m.request_ids.is_empty()
+                    && post_count == 0
+                {
+                    if let Some(cm) = m.cors.as_mut().filter(|c| c.skip_cond.is_none()) {
+                        cm.skip_cond = Some(pred_js);
+                        return Some(m);
+                    }
+                }
                 if core_empty
                     && m.trailing_slashes.is_empty()
                     && m.language_detectors.is_empty()

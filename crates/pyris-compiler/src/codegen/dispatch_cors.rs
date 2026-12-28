@@ -258,13 +258,69 @@ pub(super) fn emit_cors_preflight_return_ex(
     )
 }
 
+pub(super) fn emit_conditional_cors_headers_js(
+    cm: &CorsMw,
+    hdrs_expr: &str,
+    skip_var: &str,
+) -> String {
+    let mut ops = Vec::new();
+    if cm.credentials {
+        ops.push(format!(
+            "{hdrs_expr}.set(\"access-control-allow-credentials\", \"true\");"
+        ));
+    }
+    if let Some(exp) = &cm.expose_headers {
+        ops.push(format!(
+            "{hdrs_expr}.set(\"access-control-expose-headers\", {exp:?});"
+        ));
+    }
+    match &cm.origin {
+        CorsOrigin::Any => {
+            ops.push(format!(
+                "{hdrs_expr}.set(\"access-control-allow-origin\", \"*\");"
+            ));
+        }
+        CorsOrigin::Single(s) => {
+            ops.push(format!(
+                "if (request.headers.get(\"origin\") === {s:?}) {hdrs_expr}.set(\"access-control-allow-origin\", {s:?});"
+            ));
+        }
+        CorsOrigin::List(list) if !list.is_empty() => {
+            let cond = list
+                .iter()
+                .map(|s| format!("__co === {s:?}"))
+                .collect::<Vec<_>>()
+                .join(" || ");
+            ops.push(format!(
+                "const __co = request.headers.get(\"origin\"); if ({cond}) {hdrs_expr}.set(\"access-control-allow-origin\", __co);"
+            ));
+        }
+        CorsOrigin::Dynamic { .. } => {
+            ops.push(format!(
+                "if (__pyris_co) {hdrs_expr}.set(\"access-control-allow-origin\", __pyris_co);"
+            ));
+        }
+        _ => {}
+    }
+    if !matches!(cm.origin, CorsOrigin::Any) {
+        ops.push(format!(
+            "const __cv = {hdrs_expr}.get(\"vary\"); {hdrs_expr}.set(\"vary\", __cv ? (__cv.includes(\"Origin\") ? __cv : __cv + \", Origin\") : \"Origin\");"
+        ));
+    }
+    format!("if (!{skip_var}) {{ {} }}", ops.join(" "))
+}
+
 pub(super) fn emit_cors_preflight_guard(
     cm: &CorsMw,
     outer_mws: &[&StaticHeaderMw],
     header_pool: &mut FusedHeaderPool,
 ) -> String {
     let ret = emit_cors_preflight_return(cm, outer_mws, header_pool);
-    format!("if (method === \"OPTIONS\") {ret}")
+    if let Some(cond) = &cm.skip_cond {
+        format!("if (method === \"OPTIONS\" && !(({cond}) === true)) {ret}")
+    } else {
+        format!("if (method === \"OPTIONS\") {ret}")
+    }
 }
 
 
@@ -363,6 +419,7 @@ pub(super) fn emit_options_preflight_fast_path(
                         && m.request_ids.is_empty()
                         && m.custom_steps.is_empty()
                         && m.custom_post_steps.is_empty()
+                        && cm.skip_cond.is_none()
                         && !cm.origin.expr_uses_placeholders()
                     {
                         cors_found = Some((h_pos, cm, local_outers));
