@@ -2,6 +2,16 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.13] - 2026-12-28
+
+### Added
+- **Zero-Context AOT fusion for Hono v5 `defineHandler` Form 2 with `err instanceof HTTPException` in `app.onError` (`codegen/analysis.rs`, `codegen/dispatch.rs`, `codegen/define_handler.rs`, `codegen/inliner.rs`, `codegen/middleware_fusion.rs`, `codegen/runtime.rs`)**:
+  - Fuse `defineHandler` Form 2 routes into Zero-Context AOT dispatch chains even when `app.onError` branches on `err instanceof HTTPException` (both block `if (err instanceof HTTPException) { ... }` and ternary `err instanceof HTTPException ? err.getResponse() : ...`), supporting `err.getResponse()` and custom `err.status` / `err.message` handling while preserving `hono/http-exception` imports when referenced.
+  - Instantiate genuine `new HTTPException(400, { res, message })` for input validation / malformed JSON & form failures and pass `HTTPException` to `__pyris_dh_resp(schema, val, HTTPException)` for 500 response-schema failures when `app.onError` inspects `instanceof`, achieving 100% Hono v5.0.0 runtime parity while keeping zero extra imports when `instanceof` is unused.
+- **Per-handler isolation of sibling sub-router `sub.onError` for root `defineHandler` Form 2 routes (`codegen/middleware_fusion.rs`)**:
+  - Replaced the whole-app `app.sub_on_errors.is_empty()` gate with per-handler `__pyris_wrap_err(` filtering so root Form 2 routes still fuse Zero-Context while sub-router `onError` routes safely preserve their isolated error boundaries.
+  - Added compiler integration tests in `crates/pyris-compiler/tests/define_handler_and_relative_imports.rs` and live Differential E2E tests against Hono v5 (`--fail-on-fallback`) in `tests/e2e/rpc-client.test.ts`.
+
 ## [1.1.12] - 2026-12-28
 
 ### Changed
