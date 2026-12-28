@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.33] - 2026-12-29
+
+### Added
+- **Zero-Context AOT fusion for `hono/combine` `except(cond, customPreMw / customPrePostMw / callbackAuth)` (`codegen/middleware_types.rs`, `codegen/middleware_combine.rs`, `codegen/dispatch_chain.rs`, `codegen/dispatch_inlined.rs`, `codegen/dispatch.rs`, `codegen/dispatch_not_found.rs`, `codegen/analysis.rs`)**:
+  - Extended `StaticHeaderMw` with `custom_steps_skip_cond: Option<String>` and `custom_steps_skip_inits: Vec<(usize, String)>`, allowing `except()` predicates, mixed `[path, pred]` arrays, and nested `except()` conditions wrapping any middleware lowered to `custom_steps` (inline/imported sync & async custom guards, `HTTPException` throws, `c.set()` context variables, combined pre-`next()` + post-`next()` custom middlewares, and callback-backed `bearerAuth({ verifyToken })` / `basicAuth({ verifyUser, onAuthSuccess })` / `hono/ssg`) to fuse to Zero-Context across route and 404 paths with full `hono/combine` and official middleware import pruning.
+  - Preserved exact Hono v5 `c.get()` / `c.var` bypass semantics under `custom_steps_skip_cond`: bypassed `SetVar` bindings disable literal/alias const-folding, hoist `let __pyris_var_N;` (or `= <outer_expr>` when shadowing an outer middleware `c.set()`) before the `if (!(skip_cond === true))` guard, and keep JSON `undefined` key omission parity.
+  - Shared `wrap_post_steps_with_skip_cond()` across post-only and combined pre/post `except()` lowering and scanned `custom_steps_skip_cond` in `analysis.rs` (`mw_404_expr` and route `all_expr`) so cookie/query helpers are emitted when referenced in bypass predicates.
+  - Added Differential E2E parity suite (`--fail-on-fallback` + live `hono@5.0.0`, covering custom sync guard + 404, mixed `[path, pred]` + `c.set()` JSON parity, outer `c.set()` override + combined pre/post + `HTTPException`, async custom guard + `c.set()`, and callback `bearerAuth({ verifyToken })`) in `tests/e2e/combine-except.test.ts` and compiler integration test in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.32] - 2026-12-29
 
 ### Added
