@@ -38,8 +38,9 @@ use super::middleware_fusion::{
     CacheMw, CompressMw, CorsMw, CorsOrigin, CustomMwStep, CustomPostStep, EtagMw,
     LanguageDetectorMw, LoggerMw, OfficialMwBindings, PrettyJsonMw, RequestIdMw, SomeBranch,
     StaticHeaderMw, TimingMw, collect_official_mw_bindings, extract_static_header_middleware,
-    fuse_static_mws_headers, sha1_hex,
+    fuse_static_mws_headers,
 };
+use super::middleware_types::sha1_hex;
 
 pub(super) use super::dispatch_helpers::{
     append_vary_header, can_aot_method_not_allowed, can_inline_header_const_into_next_guard,
@@ -1270,11 +1271,11 @@ pub(super) fn emit_inlined_response_with_mws(
         enum AsyncWrap {
             Timeout(u64, String, Option<String>),
             Timing(String),
-            Logger(String),
+            Logger(String, bool),
             Etag(&'static str, String, Option<String>),
             Compress(String, u64, Option<String>),
             Cache(&'static str, String),
-            PrettyJson(u64, String, bool),
+            PrettyJson(u64, String, bool, Option<String>),
             CustomPost {
                 body_js: String,
                 is_async: bool,
@@ -1336,9 +1337,9 @@ pub(super) fn emit_inlined_response_with_mws(
             }
         }
         if let Some((lg_idx, _, lg)) = logger_info {
-            let (pre_stmt, lf_ref) = emit_logger_pre_stmt(lg);
+            let (pre_stmt, lf_ref, has_skip) = emit_logger_pre_stmt(lg);
             pre_stmts.push((lg_idx, pre_stmt));
-            wraps.push((lg_idx, AsyncWrap::Logger(lf_ref)));
+            wraps.push((lg_idx, AsyncWrap::Logger(lf_ref, has_skip)));
         }
         if let (Some((et_idx, _, et)), Some((weak_s, ret_s))) = (etag_info, etag_call_args) {
             wraps.push((et_idx, AsyncWrap::Etag(weak_s, ret_s, et.skip_cond.clone())));
@@ -1351,7 +1352,10 @@ pub(super) fn emit_inlined_response_with_mws(
             wraps.push((ca_idx, AsyncWrap::Cache(fn_name, ca_args)));
         }
         if let Some((pj_idx, _, pj)) = pretty_json_info {
-            wraps.push((pj_idx, AsyncWrap::PrettyJson(pj.space, pj.query.clone(), pj.force)));
+            wraps.push((
+                pj_idx,
+                AsyncWrap::PrettyJson(pj.space, pj.query.clone(), pj.force, pj.skip_cond.clone()),
+            ));
         }
         pre_stmts.sort_by_key(|(idx, _)| *idx);
         wraps.sort_by(|(a, _), (b, _)| b.cmp(a));
@@ -1369,10 +1373,16 @@ pub(super) fn emit_inlined_response_with_mws(
                 AsyncWrap::Timing(finish) => {
                     promise_expr = format!("{promise_expr}.then((__tr) => {finish})");
                 }
-                AsyncWrap::Logger(lf_ref) => {
-                    promise_expr = format!(
-                        "{promise_expr}.then((__lr) => (__pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env), __lr))"
-                    );
+                AsyncWrap::Logger(lf_ref, has_skip) => {
+                    if has_skip {
+                        promise_expr = format!(
+                            "{promise_expr}.then((__lr) => (__lskip || __pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env), __lr))"
+                        );
+                    } else {
+                        promise_expr = format!(
+                            "{promise_expr}.then((__lr) => (__pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env), __lr))"
+                        );
+                    }
                 }
                 AsyncWrap::Etag(weak_s, ret_s, skip_cond) => {
                     if let Some(cond) = skip_cond {
@@ -1401,15 +1411,20 @@ pub(super) fn emit_inlined_response_with_mws(
                         "{fn_name}(request, executionCtx, {ca_args}, () => {promise_expr})"
                     );
                 }
-                AsyncWrap::PrettyJson(space, query, force) => {
-                    if force {
+                AsyncWrap::PrettyJson(space, query, force, skip_cond) => {
+                    let inner_pj = if force {
+                        format!("__pyris_pretty_json(__pr, {space})")
+                    } else {
+                        format!(
+                            "(__queryStart > 0 && __pyris_query(__url, __queryStart, {query:?}) !== undefined ? __pyris_pretty_json(__pr, {space}) : __pr)"
+                        )
+                    };
+                    if let Some(cond) = skip_cond {
                         promise_expr = format!(
-                            "{promise_expr}.then((__pr) => __pyris_pretty_json(__pr, {space}))"
+                            "{promise_expr}.then((__pr) => (({cond}) === true ? __pr : {inner_pj}))"
                         );
                     } else {
-                        promise_expr = format!(
-                            "{promise_expr}.then((__pr) => (__queryStart > 0 && __pyris_query(__url, __queryStart, {query:?}) !== undefined ? __pyris_pretty_json(__pr, {space}) : __pr))"
-                        );
+                        promise_expr = format!("{promise_expr}.then((__pr) => {inner_pj})");
                     }
                 }
                 AsyncWrap::CustomPost {
@@ -1605,7 +1620,17 @@ pub(super) fn emit_inlined_response_with_mws(
         let query = &pj.query;
         let force = pj.force;
         let wrap_res = |expr: String| -> String {
-            if force {
+            if let Some(cond) = &pj.skip_cond {
+                if force {
+                    format!(
+                        "const __pr = {expr}; return ({cond}) === true ? __pr : __pyris_pretty_json(__pr, {space});"
+                    )
+                } else {
+                    format!(
+                        "const __pr = {expr}; return ({cond}) === true ? __pr : ((__queryStart > 0 && __pyris_query(__url, __queryStart, {query:?}) !== undefined) ? __pyris_pretty_json(__pr, {space}) : __pr);"
+                    )
+                }
+            } else if force {
                 format!("return __pyris_pretty_json({expr}, {space});")
             } else {
                 format!(
@@ -1703,11 +1728,11 @@ pub(super) fn emit_inlined_response_with_mws(
         let mut pre_guards = auth_guards;
         let post_guards = pre_guards.split_off(split_idx);
         let mut pre_stmts: Vec<(usize, String)> = Vec::new();
-        let mut lf_ref_opt: Option<String> = None;
+        let mut lf_ref_opt: Option<(String, bool)> = None;
         if let Some((lg_idx, _, lg)) = logger_info {
-            let (pre_stmt, lf_ref) = emit_logger_pre_stmt(lg);
+            let (pre_stmt, lf_ref, has_skip) = emit_logger_pre_stmt(lg);
             pre_stmts.push((lg_idx, pre_stmt));
-            lf_ref_opt = Some(lf_ref);
+            lf_ref_opt = Some((lf_ref, has_skip));
         }
         if let Some((tm_idx, _, _)) = timing_info {
             if let Some(setup) = tm_setup {
@@ -1757,20 +1782,32 @@ pub(super) fn emit_inlined_response_with_mws(
             }
         }
         match (tm_finish, lf_ref_opt) {
-            (Some(finish), Some(lf_ref)) => {
+            (Some(finish), Some((lf_ref, has_skip))) => {
                 parts.push(format!("const __lr = {finish};"));
-                parts.push(format!(
-                    "__pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);"
-                ));
+                if has_skip {
+                    parts.push(format!(
+                        "if (!__lskip) __pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);"
+                    ));
+                } else {
+                    parts.push(format!(
+                        "__pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);"
+                    ));
+                }
                 parts.push("return __lr;".to_string());
             }
             (Some(finish), None) => {
                 parts.push(format!("return {finish};"));
             }
-            (None, Some(lf_ref)) => {
-                parts.push(format!(
-                    "__pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);"
-                ));
+            (None, Some((lf_ref, has_skip))) => {
+                if has_skip {
+                    parts.push(format!(
+                        "if (!__lskip) __pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);"
+                    ));
+                } else {
+                    parts.push(format!(
+                        "__pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);"
+                    ));
+                }
                 parts.push("return __lr;".to_string());
             }
             (None, None) => {}
@@ -2385,7 +2422,7 @@ pub(super) fn emit_fetch_function(
             }
         }
 
-        let global_logger: Option<(String, String)> = parsed_entries
+        let global_logger: Option<(String, String, bool)> = parsed_entries
             .iter()
             .filter(|(p, _)| *p == "*" || *p == "/*")
             .find_map(|(_, m)| m.loggers.first().map(emit_logger_pre_stmt));
@@ -2422,7 +2459,7 @@ pub(super) fn emit_fetch_function(
             .iter()
             .filter(|(p, _)| *p != "*" && *p != "/*")
             .find_map(|(p, m)| m.caches.first().map(|ca| (*p, ca.clone())));
-        if let Some((pre_stmt, _)) = &global_logger {
+        if let Some((pre_stmt, _, _)) = &global_logger {
             out.push_str(&format!("    {pre_stmt}\n"));
         }
         if let Some((Some(setup), _)) = &global_timing {
@@ -3199,7 +3236,7 @@ pub(super) fn emit_fetch_function(
 
         if !emitted_unconditional_404 {
             if let Some((lg_path, lg)) = scoped_logger {
-                let (pre_stmt, lf_ref) = emit_logger_pre_stmt(&lg);
+                let (pre_stmt, lf_ref, has_skip) = emit_logger_pre_stmt(&lg);
                 let inner_ret = if let Some(expr) = global_404_ret_stmt
                     .strip_prefix("return ")
                     .and_then(|s| s.strip_suffix(';'))
@@ -3208,9 +3245,12 @@ pub(super) fn emit_fetch_function(
                 } else {
                     format!("const __lr = (() => {{ {global_404_ret_stmt} }})();")
                 };
-                let body_blk = format!(
-                    "{{ {pre_stmt} {inner_ret} __pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env); return __lr; }}"
-                );
+                let log_end = if has_skip {
+                    format!("if (!__lskip) __pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);")
+                } else {
+                    format!("__pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);")
+                };
+                let body_blk = format!("{{ {pre_stmt} {inner_ret} {log_end} return __lr; }}");
                 if let Some(prefix) = lg_path.strip_suffix("/*") {
                     let prefix_slash = format!("{prefix}/");
                     out.push_str(&format!(
@@ -3467,17 +3507,27 @@ pub(super) fn emit_fetch_function(
             }
         } else {
             match (global_timing, global_logger) {
-                (Some((_, Some(finish))), Some((_, lf_ref))) => {
+                (Some((_, Some(finish))), Some((_, lf_ref, has_skip))) => {
+                    let log_end = if has_skip {
+                        format!("if (!__lskip) __pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);")
+                    } else {
+                        format!("__pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);")
+                    };
                     out.push_str(&format!(
-                        "    }})();\n    const __lr = {finish};\n    __pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);\n    return __lr;\n"
+                        "    }})();\n    const __lr = {finish};\n    {log_end}\n    return __lr;\n"
                     ));
                 }
                 (Some((_, Some(finish))), None) => {
                     out.push_str(&format!("    }})();\n    return {finish};\n"));
                 }
-                (None, Some((_, lf_ref))) => {
+                (None, Some((_, lf_ref, has_skip))) => {
+                    let log_end = if has_skip {
+                        format!("if (!__lskip) __pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);")
+                    } else {
+                        format!("__pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);")
+                    };
                     out.push_str(&format!(
-                        "    }})();\n    __pyris_log_end({lf_ref}, method, __lp, __lr.status, __lt, env);\n    return __lr;\n"
+                        "    }})();\n    {log_end}\n    return __lr;\n"
                     ));
                 }
                 _ => {}

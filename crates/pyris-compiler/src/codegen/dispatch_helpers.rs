@@ -662,15 +662,35 @@ pub(super) fn try_rewrite_validator_static_access(
 }
 
 
-pub(super) fn emit_logger_pre_stmt(lg: &LoggerMw) -> (String, String) {
+pub(super) fn emit_logger_pre_stmt(lg: &LoggerMw) -> (String, String, bool) {
     emit_logger_pre_stmt_inner(lg)
 }
 
-fn emit_logger_pre_stmt_inner(lg: &LoggerMw) -> (String, String) {
-    if lg.fn_expr == "console.log" {
+fn emit_logger_pre_stmt_inner(lg: &LoggerMw) -> (String, String, bool) {
+    if let Some(cond) = &lg.skip_cond {
+        if lg.fn_expr == "console.log" {
+            (
+                format!(
+                    "const __lskip = ({cond}) === true; let __lp, __lt; if (!__lskip) {{ __lp = __url.slice(__url.indexOf(\"/\", 8)); console.log(`<-- ${{method}} ${{__lp}}`); __lt = Date.now(); }}"
+                ),
+                "console.log".to_string(),
+                true,
+            )
+        } else {
+            (
+                format!(
+                    "const __lskip = ({cond}) === true; let __lp, __lf, __lt; if (!__lskip) {{ __lp = __url.slice(__url.indexOf(\"/\", 8)); __lf = {}; __lf(`<-- ${{method}} ${{__lp}}`); __lt = Date.now(); }}",
+                    lg.fn_expr
+                ),
+                "__lf".to_string(),
+                true,
+            )
+        }
+    } else if lg.fn_expr == "console.log" {
         (
             "const __lp = __url.slice(__url.indexOf(\"/\", 8)); console.log(`<-- ${method} ${__lp}`); const __lt = Date.now();".to_string(),
             "console.log".to_string(),
+            false,
         )
     } else {
         (
@@ -679,6 +699,7 @@ fn emit_logger_pre_stmt_inner(lg: &LoggerMw) -> (String, String) {
                 lg.fn_expr
             ),
             "__lf".to_string(),
+            false,
         )
     }
 }
@@ -732,17 +753,29 @@ pub(super) fn emit_timing_setup_and_finish(
     };
     if uses_metrics {
         let setup = if tm.total {
-            format!(
-                "const __tm = {{ h: [], t: new Map() }}; __pyris_tm_start(__tm, \"total\", {:?});",
-                tm.total_description
-            )
+            if let Some(cond) = &tm.skip_cond {
+                format!(
+                    "const __tm = {{ h: [], t: new Map() }}; if (!(({cond}) === true)) __pyris_tm_start(__tm, \"total\", {:?});",
+                    tm.total_description
+                )
+            } else {
+                format!(
+                    "const __tm = {{ h: [], t: new Map() }}; __pyris_tm_start(__tm, \"total\", {:?});",
+                    tm.total_description
+                )
+            }
         } else {
             "const __tm = { h: [], t: new Map() };".to_string()
         };
-        let finish = format!(
+        let base_finish = format!(
             "__pyris_timing_finish({res_var}, __tm, {}, {}, {tao_js})",
             tm.total, tm.auto_end
         );
+        let finish = if let Some(cond) = &tm.skip_cond {
+            format!("(({cond}) === true ? {res_var} : {base_finish})")
+        } else {
+            base_finish
+        };
         (Some(setup), Some(finish))
     } else {
         let esc_desc = tm
@@ -750,12 +783,21 @@ pub(super) fn emit_timing_setup_and_finish(
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
         let setup = if tm.total {
-            Some("const __tt = performance.now();".to_string())
+            if let Some(cond) = &tm.skip_cond {
+                Some(format!("const __tt = ({cond}) === true ? null : performance.now();"))
+            } else {
+                Some("const __tt = performance.now();".to_string())
+            }
         } else {
             None
         };
         let t0_arg = if tm.total { "__tt" } else { "null" };
-        let finish = format!("__pyris_timing_end({res_var}, {t0_arg}, {esc_desc:?}, {tao_js})");
+        let base_finish = format!("__pyris_timing_end({res_var}, {t0_arg}, {esc_desc:?}, {tao_js})");
+        let finish = if let Some(cond) = &tm.skip_cond {
+            format!("(({cond}) === true ? {res_var} : {base_finish})")
+        } else {
+            base_finish
+        };
         (setup, Some(finish))
     }
 }

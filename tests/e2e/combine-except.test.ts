@@ -622,4 +622,222 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("fuses except(cond, prettyJSON / timing / logger) Zero-Context with Hono v5 parity", async () => {
+    const dir = mkdtempSync(new URL("./dist/combine-post-mws-", import.meta.url).pathname);
+    const srcPath = `${dir}/app.ts`;
+    const outPath = `${dir}/app.pyris.js`;
+
+    const src = `
+import { Hono } from "hono";
+import { except } from "hono/combine";
+import { prettyJSON } from "hono/pretty-json";
+import { timing } from "hono/timing";
+import { logger } from "hono/logger";
+
+const app = new Hono();
+const entries: string[] = [];
+const pushLog = (msg: string) => {
+  entries.push(msg);
+};
+
+// 1. Predicate except + prettyJSON (force: true, sync & async)
+app.use("/pj1/*", except((c) => c.req.header("x-compact") === "1", prettyJSON({ force: true })));
+app.get("/pj1/sync", (c) => c.json({ a: 1, b: 2 }));
+app.get("/pj1/async", async (c) => {
+  await Promise.resolve();
+  return c.json({ a: 1, b: 2 });
+});
+
+// 2. Mixed array [path, predicate] + prettyJSON (query-triggered, space: 4)
+app.use(
+  "/pj2/*",
+  except(["/pj2/raw", (c) => c.req.header("x-raw") === "1"], prettyJSON({ space: 4 }))
+);
+app.get("/pj2/raw", (c) => c.json({ x: true }));
+app.get("/pj2/fmt", (c) => c.json({ x: true }));
+
+// 3. Predicate except + timing (sync & async)
+app.use(
+  "/tm1/*",
+  except((c) => c.req.header("x-no-timing") === "1", timing({ totalDescription: "Total" }))
+);
+app.get("/tm1/sync", (c) => c.text("tm-sync"));
+app.get("/tm1/async", async (c) => {
+  await Promise.resolve();
+  return c.text("tm-async");
+});
+
+// 4. Mixed array [path, predicate] + timing
+app.use("/tm2/*", except(["/tm2/health", (c) => c.req.query("silent") === "1"], timing()));
+app.get("/tm2/health", (c) => c.text("ok"));
+app.get("/tm2/work", (c) => c.text("work"));
+
+// 5. Predicate & mixed except + logger (sync & async)
+app.use("/lg1/*", except((c) => c.req.header("x-quiet") === "1", logger(pushLog)));
+app.get("/lg1/sync", (c) => c.text("lg-sync"));
+app.get("/lg1/async", async (c) => {
+  await Promise.resolve();
+  return c.text("lg-async");
+});
+app.use("/lg2/*", except(["/lg2/health", (c) => c.req.method === "POST"], logger(pushLog)));
+app.get("/lg2/health", (c) => c.text("ok"));
+app.get("/lg2/item", (c) => c.text("get-item"));
+app.post("/lg2/item", (c) => c.text("post-item"));
+
+// 6. Combined except(logger) + except(timing) + except(prettyJSON) on same route
+app.use("/all/*", except((c) => c.req.header("x-quiet") === "1", logger(pushLog)));
+app.use("/all/*", except((c) => c.req.header("x-no-timing") === "1", timing()));
+app.use("/all/*", except((c) => c.req.header("x-compact") === "1", prettyJSON({ force: true })));
+app.get("/all/data", (c) => c.json({ ok: true }));
+
+app.get("/dump-logs", (c) => c.json({ count: entries.length, lines: entries.splice(0) }));
+
+export default app;
+`;
+
+    try {
+      writeFileSync(srcPath, src);
+      const pyrisBin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+      const buildProc = Bun.spawnSync(
+        [pyrisBin, "build", srcPath, "--fail-on-fallback", "-o", outPath],
+        { cwd: process.cwd() },
+      );
+      if (buildProc.exitCode !== 0) {
+        throw new Error(
+          `pyris build --fail-on-fallback failed:\n${buildProc.stdout.toString()}\n${buildProc.stderr.toString()}`,
+        );
+      }
+
+      const compiled = readFileSync(outPath, "utf8");
+      expect(compiled).not.toContain('from "hono/combine"');
+      expect(compiled).not.toContain('from "hono/pretty-json"');
+      expect(compiled).not.toContain('from "hono/timing"');
+      expect(compiled).not.toContain('from "hono/logger"');
+
+      const honoMod = await import(`${srcPath}?t=${Date.now()}`);
+      const pyrisMod = await import(`${outPath}?t=${Date.now()}`);
+
+      const check = async (label: string, req: Request) => {
+        const [hRes, pRes] = await Promise.all([
+          honoMod.default.fetch(req.clone()),
+          pyrisMod.default.fetch(req.clone()),
+        ]);
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(Boolean(pRes.headers.get("server-timing")), `${label} has server-timing`).toBe(
+          Boolean(hRes.headers.get("server-timing")),
+        );
+        const hBody = await hRes.text();
+        expect(await pRes.text(), `${label} body`).toBe(hBody);
+        return { hRes, body: hBody };
+      };
+
+      const checkLogs = async (label: string, expectedCount: number) => {
+        const [hRes, pRes] = await Promise.all([
+          honoMod.default.fetch(new Request("http://localhost/dump-logs")),
+          pyrisMod.default.fetch(new Request("http://localhost/dump-logs")),
+        ]);
+        const [hDump, pDump] = await Promise.all([hRes.json(), pRes.json()]);
+        expect(hDump.count, `${label} hono log count`).toBe(expectedCount);
+        expect(pDump.count, `${label} pyris log count`).toBe(hDump.count);
+      };
+
+      // 1. pj1 sync & async
+      const pj1Sync = await check("pj1 sync pretty", new Request("http://localhost/pj1/sync"));
+      expect(pj1Sync.body).toContain("\n");
+      const pj1SyncCompact = await check(
+        "pj1 sync compact bypass",
+        new Request("http://localhost/pj1/sync", { headers: { "x-compact": "1" } }),
+      );
+      expect(pj1SyncCompact.body).not.toContain("\n");
+      const pj1Async = await check("pj1 async pretty", new Request("http://localhost/pj1/async"));
+      expect(pj1Async.body).toContain("\n");
+      const pj1AsyncCompact = await check(
+        "pj1 async compact bypass",
+        new Request("http://localhost/pj1/async", { headers: { "x-compact": "1" } }),
+      );
+      expect(pj1AsyncCompact.body).not.toContain("\n");
+
+      // 2. pj2 mixed [path, pred] + query-triggered
+      const pj2Raw = await check("pj2 raw path bypass", new Request("http://localhost/pj2/raw?pretty"));
+      expect(pj2Raw.body).not.toContain("\n");
+      const pj2Fmt = await check("pj2 fmt query active", new Request("http://localhost/pj2/fmt?pretty"));
+      expect(pj2Fmt.body).toContain("    \"x\"");
+      const pj2NoQuery = await check("pj2 fmt no query", new Request("http://localhost/pj2/fmt"));
+      expect(pj2NoQuery.body).not.toContain("\n");
+      const pj2HdrBypass = await check(
+        "pj2 fmt header bypass",
+        new Request("http://localhost/pj2/fmt?pretty", { headers: { "x-raw": "1" } }),
+      );
+      expect(pj2HdrBypass.body).not.toContain("\n");
+
+      // 3. tm1 sync & async
+      const tm1Sync = await check("tm1 sync active", new Request("http://localhost/tm1/sync"));
+      expect(tm1Sync.hRes.headers.get("server-timing")).toContain("total;");
+      const tm1SyncBypass = await check(
+        "tm1 sync bypass",
+        new Request("http://localhost/tm1/sync", { headers: { "x-no-timing": "1" } }),
+      );
+      expect(tm1SyncBypass.hRes.headers.get("server-timing")).toBeNull();
+      const tm1Async = await check("tm1 async active", new Request("http://localhost/tm1/async"));
+      expect(tm1Async.hRes.headers.get("server-timing")).toContain("total;");
+      const tm1AsyncBypass = await check(
+        "tm1 async bypass",
+        new Request("http://localhost/tm1/async", { headers: { "x-no-timing": "1" } }),
+      );
+      expect(tm1AsyncBypass.hRes.headers.get("server-timing")).toBeNull();
+
+      // 4. tm2 mixed [path, pred]
+      const tm2Health = await check("tm2 health path bypass", new Request("http://localhost/tm2/health"));
+      expect(tm2Health.hRes.headers.get("server-timing")).toBeNull();
+      const tm2Work = await check("tm2 work active", new Request("http://localhost/tm2/work"));
+      expect(tm2Work.hRes.headers.get("server-timing")).toContain("total;");
+      const tm2Silent = await check("tm2 work query bypass", new Request("http://localhost/tm2/work?silent=1"));
+      expect(tm2Silent.hRes.headers.get("server-timing")).toBeNull();
+
+      // 5. lg1 & lg2 sync, async & mixed
+      await check("lg1 sync logged", new Request("http://localhost/lg1/sync"));
+      await checkLogs("lg1 sync logged", 2);
+      await check("lg1 sync quiet", new Request("http://localhost/lg1/sync", { headers: { "x-quiet": "1" } }));
+      await checkLogs("lg1 sync quiet", 0);
+      await check("lg1 async logged", new Request("http://localhost/lg1/async"));
+      await checkLogs("lg1 async logged", 2);
+      await check("lg1 async quiet", new Request("http://localhost/lg1/async", { headers: { "x-quiet": "1" } }));
+      await checkLogs("lg1 async quiet", 0);
+      await check("lg2 health path bypass", new Request("http://localhost/lg2/health"));
+      await checkLogs("lg2 health path bypass", 0);
+      await check("lg2 item GET logged", new Request("http://localhost/lg2/item"));
+      await checkLogs("lg2 item GET logged", 2);
+      await check("lg2 item POST bypass", new Request("http://localhost/lg2/item", { method: "POST" }));
+      await checkLogs("lg2 item POST bypass", 0);
+
+      // 6. Combined all 3 with independent bypasses
+      const allOn = await check("all active", new Request("http://localhost/all/data"));
+      expect(allOn.hRes.headers.get("server-timing")).toContain("total;");
+      expect(allOn.body).toContain("\n");
+      await checkLogs("all active", 2);
+
+      const allOnlyPretty = await check(
+        "all quiet + no-timing",
+        new Request("http://localhost/all/data", {
+          headers: { "x-quiet": "1", "x-no-timing": "1" },
+        }),
+      );
+      expect(allOnlyPretty.hRes.headers.get("server-timing")).toBeNull();
+      expect(allOnlyPretty.body).toContain("\n");
+      await checkLogs("all quiet + no-timing", 0);
+
+      const allOff = await check(
+        "all bypassed",
+        new Request("http://localhost/all/data", {
+          headers: { "x-quiet": "1", "x-no-timing": "1", "x-compact": "1" },
+        }),
+      );
+      expect(allOff.hRes.headers.get("server-timing")).toBeNull();
+      expect(allOff.body).not.toContain("\n");
+      await checkLogs("all bypassed", 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

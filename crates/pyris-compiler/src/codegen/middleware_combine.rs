@@ -289,9 +289,6 @@ pub(super) fn extract_except_guard_mw(
                     && m.hono_validators.is_empty()
                     && m.request_ids.is_empty()
                     && m.trailing_slashes.is_empty()
-                    && m.loggers.is_empty()
-                    && m.timings.is_empty()
-                    && m.pretty_jsons.is_empty()
                     && m.language_detectors.is_empty()
                     && !m.has_method_not_allowed
                     && m.some_guards.is_empty()
@@ -300,29 +297,35 @@ pub(super) fn extract_except_guard_mw(
                     && m.mounts.is_empty()
                     && m.custom_steps.is_empty()
                     && m.custom_post_steps.is_empty();
-                if base_empty {
-                    if m.timeouts.len() == 1
-                        && m.timeouts[0].skip_cond.is_none()
-                        && m.etags.is_empty()
-                        && m.compresses.is_empty()
-                    {
-                        m.timeouts[0].skip_cond = Some(pred_js);
+                let post_count = m.timeouts.len()
+                    + m.etags.len()
+                    + m.compresses.len()
+                    + m.loggers.len()
+                    + m.timings.len()
+                    + m.pretty_jsons.len();
+                if base_empty && post_count == 1 {
+                    if let Some(to) = m.timeouts.first_mut().filter(|x| x.skip_cond.is_none()) {
+                        to.skip_cond = Some(pred_js);
                         return Some(m);
                     }
-                    if m.etags.len() == 1
-                        && m.etags[0].skip_cond.is_none()
-                        && m.timeouts.is_empty()
-                        && m.compresses.is_empty()
-                    {
-                        m.etags[0].skip_cond = Some(pred_js);
+                    if let Some(et) = m.etags.first_mut().filter(|x| x.skip_cond.is_none()) {
+                        et.skip_cond = Some(pred_js);
                         return Some(m);
                     }
-                    if m.compresses.len() == 1
-                        && m.compresses[0].skip_cond.is_none()
-                        && m.timeouts.is_empty()
-                        && m.etags.is_empty()
-                    {
-                        m.compresses[0].skip_cond = Some(pred_js);
+                    if let Some(cp) = m.compresses.first_mut().filter(|x| x.skip_cond.is_none()) {
+                        cp.skip_cond = Some(pred_js);
+                        return Some(m);
+                    }
+                    if let Some(lg) = m.loggers.first_mut().filter(|x| x.skip_cond.is_none()) {
+                        lg.skip_cond = Some(pred_js);
+                        return Some(m);
+                    }
+                    if let Some(tm) = m.timings.first_mut().filter(|x| x.skip_cond.is_none()) {
+                        tm.skip_cond = Some(pred_js);
+                        return Some(m);
+                    }
+                    if let Some(pj) = m.pretty_jsons.first_mut().filter(|x| x.skip_cond.is_none()) {
+                        pj.skip_cond = Some(pred_js);
                         return Some(m);
                     }
                 }

@@ -29,6 +29,7 @@ mod middleware_bindings;
 mod middleware_combine;
 mod middleware_custom;
 mod middleware_fusion;
+mod middleware_types;
 mod runtime;
 mod zod_validator;
 
