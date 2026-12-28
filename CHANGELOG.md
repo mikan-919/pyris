@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.22] - 2026-12-28
+
+### Changed
+- **Hardened `middleware_bindings.rs` & `middleware_custom.rs` test suite via `@yusaburi` static oracle & surgical micro-mutation audit (`29.2% → 87.5%` kill rate)**:
+  - Verified `253/253` strong test oracles (`0` hollow, `0` weak) across the workspace and added targeted compiler tests (`crates/pyris-compiler/tests/yusaburi_middleware_bindings_and_custom.rs` + unit test in `middleware_bindings.rs`) covering `camel_to_kebab` leading-uppercase & acronym CSP directives, `base64_encode` `len % 3 == 1` padding, `const` template-literal & `u64::MAX` boundaries, `const` string-array `.push()` eviction vs suffix-collision isolation (`OTHER_TOKENS.push`), `ssgParams` arity & `(c) => ...` fallback, `hono/validator` `new Response` / non-Response / 3-arg boundaries, custom post-`next()` `next`-in-call-arg and `let`-decl fallback, and malformed/multi-statement import pruning guards (`7/24 → 21/24` viable mutants killed, `100%` kill rate on `middleware_bindings.rs`).
+- **Modularized handler block & conditional statement lifting (`codegen/inliner_lift.rs`)**:
+  - Extracted `lift_simple_block_stmt`, `collect_stmt_ctx_replacements`, `lift_rewritten_non_returning_stmt`, `lift_branch_prefix_stmts`, and `lift_conditional_ctx_if` out of `crates/pyris-compiler/src/codegen/inliner.rs` (`5,233 → 4,436` lines, `-797` lines, bringing both `inliner.rs` and `dispatch.rs` below 5,000 lines) into `crates/pyris-compiler/src/codegen/inliner_lift.rs` (`810` lines) while maintaining `@karikomi` `0` dead symbols and `0` structural clones across all 48 modules.
+
 ## [1.1.21] - 2026-12-28
 
 ### Added
