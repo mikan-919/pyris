@@ -21,6 +21,7 @@ mod dispatch_not_found;
 mod dispatch_return;
 mod inliner;
 mod inliner_cookie;
+mod inliner_ctx;
 mod inliner_jsx;
 mod inliner_lift;
 mod inliner_mw;

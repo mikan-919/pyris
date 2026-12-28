@@ -621,4 +621,28 @@ pub(super) fn try_inline_chain(
     Some((inlined, static_mws))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_ctx_ctor_omits_params_when_req_param_is_false() {
+        let params = vec![TrieParam {
+            name: "id".to_string(),
+            expr: "p0".to_string(),
+            safe_raw: true,
+        }];
+        let ctor_no_param = build_ctx_ctor(false, false, None, &params);
+        assert_eq!(
+            ctor_no_param,
+            "new __PyrisContext(request, pathname, env, executionCtx)"
+        );
+        let ctor_with_param = build_ctx_ctor(false, true, None, &params);
+        assert_eq!(
+            ctor_with_param,
+            "new __PyrisContext(request, pathname, env, executionCtx, { \"id\": p0 })"
+        );
+    }
+}
+
 

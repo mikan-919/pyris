@@ -801,3 +801,75 @@ pub(super) fn emit_timing_setup_and_finish(
         (setup, Some(finish))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::path::parse_path;
+
+    #[test]
+    fn parsed_path_to_js_regex_accepts_trailing_wildcard_and_rejects_interior_wildcard() {
+        let trailing = parse_path("/files/*").expect("parse trailing wildcard");
+        assert_eq!(
+            parsed_path_to_js_regex(&trailing).as_deref(),
+            Some("^\\/files(?:\\/.*)?$")
+        );
+        let interior = parse_path("/files/*/meta").expect("parse interior wildcard");
+        assert_eq!(parsed_path_to_js_regex(&interior), None);
+    }
+
+    #[test]
+    fn contains_js_ident_respects_identifier_boundaries() {
+        assert!(contains_js_ident("return a + b;", "a"));
+        assert!(contains_js_ident("const x = a;", "a"));
+        assert!(!contains_js_ident("return a_1 + $a;", "a"));
+        assert!(!contains_js_ident("return a1 + _a;", "a"));
+    }
+
+    #[test]
+    fn try_rewrite_hono_validator_static_access_allows_exact_4_keys_and_rejects_5() {
+        let body_4 = vec!["return { a: v.a, b: v.b, c: v.c, d: v.d };".to_string()];
+        let res_4 = try_rewrite_validator_static_access(
+            &body_4, "v", "header", "__hv0_", None,
+        );
+        assert!(
+            res_4.is_some(),
+            "expected exactly 4 distinct header keys to rewrite statically"
+        );
+        let (_, rewritten) = res_4.unwrap();
+        assert!(rewritten.contains("request.headers.get(\"a\")"));
+        assert!(rewritten.contains("request.headers.get(\"d\")"));
+
+        let body_5 = vec!["return { a: v.a, b: v.b, c: v.c, d: v.d, e: v.e };".to_string()];
+        let res_5 = try_rewrite_validator_static_access(
+            &body_5, "v", "header", "__hv0_", None,
+        );
+        assert!(
+            res_5.is_none(),
+            "expected 5 distinct header keys to exceed static rewrite threshold"
+        );
+    }
+
+    #[test]
+    fn emit_logger_pre_stmt_distinguishes_default_console_log_from_custom_fn_with_skip_cond() {
+        let default_lg = LoggerMw {
+            fn_expr: "console.log".to_string(),
+            skip_cond: Some("request.headers.get(\"x-no-log\") === \"1\"".to_string()),
+        };
+        let (pre_def, fn_def, has_skip_def) = emit_logger_pre_stmt(&default_lg);
+        assert!(has_skip_def);
+        assert_eq!(fn_def, "console.log");
+        assert!(pre_def.contains("console.log(`<--"));
+        assert!(!pre_def.contains("__lf"));
+
+        let custom_lg = LoggerMw {
+            fn_expr: "myLogger".to_string(),
+            skip_cond: Some("request.headers.get(\"x-no-log\") === \"1\"".to_string()),
+        };
+        let (pre_cus, fn_cus, has_skip_cus) = emit_logger_pre_stmt(&custom_lg);
+        assert!(has_skip_cus);
+        assert_eq!(fn_cus, "__lf");
+        assert!(pre_cus.contains("__lf = myLogger;"));
+        assert!(!pre_cus.contains("console.log"));
+    }
+}
