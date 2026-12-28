@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.32] - 2026-12-29
+
+### Added
+- **Zero-Context AOT fusion for `hono/combine` `except(cond, cache(...))` and `except(cond, methodOverride(...))` (`codegen/middleware_types.rs`, `codegen/middleware_combine.rs`, `codegen/dispatch_guards.rs`, `codegen/dispatch_inlined.rs`, `codegen/dispatch.rs`, `codegen/analysis.rs`)**:
+  - Extended `CacheMw` with `skip_cond: Option<String>` and wrapped `MethodOverrideMode` in `MethodOverrideMw { mode, skip_cond }`, enabling predicate, mixed `[path, pred]`, and nested `except()` conditions on `hono/cache` and `hono/method-override` (`header`, `query`, and `form` modes) across sync, async/multi-wrap, global 404, scoped 404, and disjoint 404 (`Disjoint404Plan`) paths with full `hono/combine`, `hono/cache`, and `hono/method-override` import pruning.
+  - Added `m.caches` to `normalize_combine_middlewares()` `saw_dynamic_post` soundness tracking and scanned `caches` / `method_overrides` `skip_cond` expressions in `analysis.rs` so cookie/query helpers are emitted whenever referenced in bypass predicates.
+  - Added Differential E2E parity suite (`--fail-on-fallback` + live `hono@5.0.0`, covering `except([path, pred], cache({ wait: true }))` miss/hit/predicate-bypass/path-bypass and `except(cond, methodOverride(...))` across `header`, `query`, and `form` modes) in `tests/e2e/combine-except.test.ts` and compiler integration test in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.31] - 2026-12-29
 
 ### Added
