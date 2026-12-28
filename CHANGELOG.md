@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.12] - 2026-12-28
+
+### Changed
+- **Hardened `dispatch_cors.rs` & `dispatch_not_found.rs` test suite via `@yusaburi` static oracle & surgical micro-mutation audit (`50.0% → 81.2%` kill rate)**:
+  - Verified `230/230` strong test oracles (`0` hollow, `0` weak) across the workspace and added targeted compiler integration tests in `crates/pyris-compiler/tests/yusaburi_cors_and_not_found.rs` covering exact 4-origin CORS preflight ternary-chain thresholds (with and without `allowHeaders`), synchronous dynamic-origin preflight emission (no spurious async IIFE), `dynamic_stmts` / outer `basicAuth` OPTIONS fast-path safety, and `jwtPayload` promotion variable naming in 404 middleware chains (`8/16 → 13/16` viable mutants killed).
+- **Modularized cookie serialization & JSX/HTML loop-unrolling passes out of `codegen/inliner.rs`**:
+  - Extracted compile-time `hono/cookie` serialization (`encode_uri_component`, `is_valid_cookie_name`, `serialize_static_cookie_parts`, `serialize_static_cookie`) into `crates/pyris-compiler/src/codegen/inliner_cookie.rs` (`230` lines) and `__pyris_hmap` loop unrolling + CSE hoisting (`optimize_inlined_body`, `inline_top_level_hmap_loops`) into `crates/pyris-compiler/src/codegen/inliner_jsx.rs` (`297` lines), shrinking `crates/pyris-compiler/src/codegen/inliner.rs` from `6,087` to `5,570` lines (`-517` lines) while maintaining `@karikomi` `0` dead symbols and `0` structural clones.
+
 ## [1.1.11] - 2026-12-28
 
 ### Added
