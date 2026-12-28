@@ -2,6 +2,19 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.21] - 2026-12-28
+
+### Added
+- **Zero-Context AOT fusion for `hono/ssg` (`codegen/middleware_custom.rs`, `codegen/middleware_fusion.rs`, `codegen/inliner.rs`, `codegen/inliner_mw.rs`)**:
+  - Added `extract_ssg_middleware()` and `isSSGContext(c)` placeholder rewriting so `ssgParams(staticArray)`, `ssgParams(() => [...])` (sync & async 0-arg callbacks), `disableSSG()`, `onlySSG()`, and `isSSGContext(c)` (inside handlers, conditional branches, and `hono/combine` `except()` predicates) compile to 100% Zero-Context AOT with full `hono/ssg` import pruning and exact `request.ssgParams` / `x-hono-disable-ssg` / `Hono-SSG-Params` parity against Hono v5.
+  - Preserved safe fallback for context-dependent `ssgParams((c) => ...)` callbacks so runtime `Context` access remains 100% Hono-compatible.
+  - Added 14-case Differential E2E parity suite (`--fail-on-fallback` + live `hono@5.0.0`, covering static/sync/async `ssgParams`, `disableSSG`, `onlySSG`, `isSSGContext`, and `ssgParams((c) => ...)` fallback) in `tests/e2e/ssg-fusion.test.ts`.
+
+### Changed
+- **Modularized official middleware bindings & handler placeholder rewriting (`codegen/middleware_bindings.rs`, `codegen/inliner_placeholder.rs`)**:
+  - Extracted `OfficialMwBindings` and `const` string/number/array folding out of `crates/pyris-compiler/src/codegen/middleware_fusion.rs` (`3,324 → 2,620` lines, `-704` lines) into `crates/pyris-compiler/src/codegen/middleware_bindings.rs` (`739` lines).
+  - Extracted handler placeholder rewriting (`__PYRIS_CTX_PLACEHOLDER__`, `isSSGContext`, etc.) out of `crates/pyris-compiler/src/codegen/inliner.rs` (`5,591 → 5,232` lines, `-359` lines) into `crates/pyris-compiler/src/codegen/inliner_placeholder.rs` (`398` lines) while maintaining `@karikomi` `0` dead symbols and `0` structural clones across all 46 modules.
+
 ## [1.1.20] - 2026-12-28
 
 ### Added
