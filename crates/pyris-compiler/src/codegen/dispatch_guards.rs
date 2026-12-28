@@ -96,6 +96,66 @@ pub(super) fn emit_plain_text_status_hdr(
     header_pool.intern(status, h)
 }
 
+fn jwt_verify_opts_expr(jg: &JwtAuthGuard) -> String {
+    let mut opt_fields: Vec<String> = Vec::new();
+    if !jg.nbf {
+        opt_fields.push("nbf: false".to_string());
+    }
+    if !jg.exp {
+        opt_fields.push("exp: false".to_string());
+    }
+    if !jg.iat {
+        opt_fields.push("iat: false".to_string());
+    }
+    if let Some(iss) = &jg.iss {
+        opt_fields.push(format!("iss: {iss:?}"));
+    }
+    if let Some(aud) = &jg.aud {
+        if aud.len() == 1 {
+            opt_fields.push(format!("aud: {:?}", aud[0]));
+        } else {
+            let items: Vec<String> = aud.iter().map(|a| format!("{a:?}")).collect();
+            opt_fields.push(format!("aud: [{}]", items.join(", ")));
+        }
+    }
+    if let Some(typ) = &jg.typ {
+        opt_fields.push(format!("typ: {typ:?}"));
+    }
+    if opt_fields.is_empty() {
+        "null".to_string()
+    } else {
+        format!("{{ {} }}", opt_fields.join(", "))
+    }
+}
+
+fn jwt_verify_call_expr(jg: &JwtAuthGuard, tok_var: &str, opts_expr: &str) -> String {
+    match &jg.kind {
+        JwtAuthKind::Hmac { secret, alg } => {
+            format!("await __pyris_jwt_verify({tok_var}, {secret:?}, {alg:?}, {opts_expr})")
+        }
+        JwtAuthKind::Jwk {
+            keys_expr,
+            jwks_uri,
+            algs,
+            ..
+        } => {
+            let keys_s = keys_expr.as_deref().unwrap_or("null");
+            let uri_s = match jwks_uri {
+                Some(u) => format!("{u:?}"),
+                None => "null".to_string(),
+            };
+            let algs_s = format!(
+                "[{}]",
+                algs.iter()
+                    .map(|a| format!("{a:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            format!("await __pyris_jwk_verify({tok_var}, {keys_s}, {uri_s}, {algs_s}, {opts_expr})")
+        }
+    }
+}
+
 /// Returns `(sync_extract_and_401_js, async_verify_and_401_js)` for a `JwtAuthGuard`.
 pub(super) fn emit_jwt_guard_parts(
     jg: &JwtAuthGuard,
@@ -126,35 +186,7 @@ pub(super) fn emit_jwt_guard_parts(
         Some(r) => format!("{r:?}"),
         None => "null".to_string(),
     };
-    let mut opt_fields: Vec<String> = Vec::new();
-    if !jg.nbf {
-        opt_fields.push("nbf: false".to_string());
-    }
-    if !jg.exp {
-        opt_fields.push("exp: false".to_string());
-    }
-    if !jg.iat {
-        opt_fields.push("iat: false".to_string());
-    }
-    if let Some(iss) = &jg.iss {
-        opt_fields.push(format!("iss: {iss:?}"));
-    }
-    if let Some(aud) = &jg.aud {
-        if aud.len() == 1 {
-            opt_fields.push(format!("aud: {:?}", aud[0]));
-        } else {
-            let items: Vec<String> = aud.iter().map(|a| format!("{a:?}")).collect();
-            opt_fields.push(format!("aud: [{}]", items.join(", ")));
-        }
-    }
-    if let Some(typ) = &jg.typ {
-        opt_fields.push(format!("typ: {typ:?}"));
-    }
-    let opts_expr = if opt_fields.is_empty() {
-        "null".to_string()
-    } else {
-        format!("{{ {} }}", opt_fields.join(", "))
-    };
+    let opts_expr = jwt_verify_opts_expr(jg);
     let hdr_name = &jg.header_name;
     let cookie_else = match &jg.cookie {
         Some(ck) => format!(" else {{ __jt{suffix} = __pyris_get_cookie(request, {ck:?}); }}"),
@@ -171,38 +203,15 @@ pub(super) fn emit_jwt_guard_parts(
     let sync_js = format!(
         "const __jc{suffix} = request.headers.get({hdr_name:?}); let __jt{suffix}; if (__jc{suffix}) {{ const __jp{suffix} = __jc{suffix}.split(/\\s+/); if (__jp{suffix}.length !== 2 || __jp{suffix}[0].toLowerCase() !== \"bearer\") return __pyris_jwt_401(request, {realm_expr}, \"invalid_request\", \"invalid credentials structure\", {base_hdr}); __jt{suffix} = __jp{suffix}[1]; }}{cookie_else}{missing_guard}"
     );
-    let async_js = match &jg.kind {
-        JwtAuthKind::Hmac { secret, alg } => format!(
-            "const __pyris_jwt_{suffix} = await __pyris_jwt_verify(__jt{suffix}, {secret:?}, {alg:?}, {opts_expr}); if (!__pyris_jwt_{suffix}) return __pyris_jwt_401(request, {realm_expr}, \"invalid_token\", \"token verification failure\", {base_hdr});"
-        ),
-        JwtAuthKind::Jwk {
-            keys_expr,
-            jwks_uri,
-            algs,
-            allow_anon,
-        } => {
-            let keys_s = keys_expr.as_deref().unwrap_or("null");
-            let uri_s = match jwks_uri {
-                Some(u) => format!("{u:?}"),
-                None => "null".to_string(),
-            };
-            let algs_s = format!(
-                "[{}]",
-                algs.iter()
-                    .map(|a| format!("{a:?}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            if *allow_anon {
-                format!(
-                    "let __pyris_jwt_{suffix}; if (__jt{suffix}) {{ __pyris_jwt_{suffix} = await __pyris_jwk_verify(__jt{suffix}, {keys_s}, {uri_s}, {algs_s}, {opts_expr}); if (!__pyris_jwt_{suffix}) return __pyris_jwt_401(request, {realm_expr}, \"invalid_token\", \"token verification failure\", {base_hdr}); }}"
-                )
-            } else {
-                format!(
-                    "const __pyris_jwt_{suffix} = await __pyris_jwk_verify(__jt{suffix}, {keys_s}, {uri_s}, {algs_s}, {opts_expr}); if (!__pyris_jwt_{suffix}) return __pyris_jwt_401(request, {realm_expr}, \"invalid_token\", \"token verification failure\", {base_hdr});"
-                )
-            }
-        }
+    let verify_call = jwt_verify_call_expr(jg, &format!("__jt{suffix}"), &opts_expr);
+    let async_js = if allow_anon {
+        format!(
+            "let __pyris_jwt_{suffix}; if (__jt{suffix}) {{ __pyris_jwt_{suffix} = {verify_call}; if (!__pyris_jwt_{suffix}) return __pyris_jwt_401(request, {realm_expr}, \"invalid_token\", \"token verification failure\", {base_hdr}); }}"
+        )
+    } else {
+        format!(
+            "const __pyris_jwt_{suffix} = {verify_call}; if (!__pyris_jwt_{suffix}) return __pyris_jwt_401(request, {realm_expr}, \"invalid_token\", \"token verification failure\", {base_hdr});"
+        )
     };
     (sync_js, async_js)
 }
@@ -279,6 +288,17 @@ pub(super) fn emit_some_guard_js(
     header_pool: &mut FusedHeaderPool,
     uid: usize,
 ) -> String {
+    emit_some_guard_js_with_jwt(branches, outer_refs, header_pool, uid, None, true)
+}
+
+pub(super) fn emit_some_guard_js_with_jwt(
+    branches: &[SomeBranch],
+    outer_refs: &[&StaticHeaderMw],
+    header_pool: &mut FusedHeaderPool,
+    uid: usize,
+    jwt_var: Option<&str>,
+    declare_jwt: bool,
+) -> String {
     let apply_outer_headers = |h: &mut BTreeMap<String, String>| {
         for outer in outer_refs {
             for (k, v) in &outer.pre {
@@ -303,13 +323,33 @@ pub(super) fn emit_some_guard_js(
             SomeBranch::Bearer(tok) => {
                 let expected = format!("Bearer {tok}");
                 if is_last {
-                    let mut h = BTreeMap::new();
-                    h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
-                    h.insert("www-authenticate".to_string(), "Bearer realm=\"\"".to_string());
-                    apply_outer_headers(&mut h);
-                    let hdr = header_pool.intern(401, h);
+                    let mut h_no = BTreeMap::new();
+                    h_no.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
+                    h_no.insert("www-authenticate".to_string(), "Bearer realm=\"\"".to_string());
+                    apply_outer_headers(&mut h_no);
+                    let hdr_no = header_pool.intern(401, h_no);
+
+                    let mut h_fmt = BTreeMap::new();
+                    h_fmt.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
+                    h_fmt.insert(
+                        "www-authenticate".to_string(),
+                        "Bearer error=\"invalid_request\"".to_string(),
+                    );
+                    apply_outer_headers(&mut h_fmt);
+                    let hdr_fmt = header_pool.intern(400, h_fmt);
+
+                    let mut h_inv = BTreeMap::new();
+                    h_inv.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
+                    h_inv.insert(
+                        "www-authenticate".to_string(),
+                        "Bearer error=\"invalid_token\"".to_string(),
+                    );
+                    apply_outer_headers(&mut h_inv);
+                    let hdr_inv = header_pool.intern(401, h_inv);
+
+                    let avar = format!("__pyris_sb_{uid}_{bi}");
                     body.push(format!(
-                        "if (request.headers.get(\"authorization\") !== {expected:?}) return new Response(\"Unauthorized\", {hdr});"
+                        "const {avar} = request.headers.get(\"authorization\"); if ({avar} !== {expected:?}) {{ if (!{avar}) return new Response(\"Unauthorized\", {hdr_no}); if (!/^Bearer +[A-Za-z0-9._~+\\/-]+=*$/.test({avar})) return new Response(\"Bad Request\", {hdr_fmt}); return new Response(\"Unauthorized\", {hdr_inv}); }}"
                     ));
                 } else {
                     body.push(format!(
@@ -402,6 +442,35 @@ pub(super) fn emit_some_guard_js(
                     body.push(format!("if (!({fail_cond})) break {lbl};"));
                 }
             }
+            SomeBranch::Jwt(jg) => {
+                let suf = format!("s{uid}_{bi}");
+                if is_last {
+                    let (sync_js, async_js) =
+                        emit_jwt_guard_parts(jg, &suf, outer_refs, header_pool);
+                    let assign = match jwt_var {
+                        Some(jv) => format!(" {jv} = __pyris_jwt_{suf};"),
+                        None => String::new(),
+                    };
+                    body.push(format!("{sync_js} {async_js}{assign}"));
+                } else {
+                    let hdr_name = &jg.header_name;
+                    let cookie_else = match &jg.cookie {
+                        Some(ck) => {
+                            format!(" else {{ __jt{suf} = __pyris_get_cookie(request, {ck:?}); }}")
+                        }
+                        None => String::new(),
+                    };
+                    let opts_expr = jwt_verify_opts_expr(jg);
+                    let verify_call = jwt_verify_call_expr(jg, &format!("__jt{suf}"), &opts_expr);
+                    let assign = match jwt_var {
+                        Some(jv) => format!("{jv} = __jv{suf}; "),
+                        None => String::new(),
+                    };
+                    body.push(format!(
+                        "const __jc{suf} = request.headers.get({hdr_name:?}); let __jt{suf}; if (__jc{suf}) {{ const __jp{suf} = __jc{suf}.split(/\\s+/); if (__jp{suf}.length === 2 && __jp{suf}[0].toLowerCase() === \"bearer\") __jt{suf} = __jp{suf}[1]; }}{cookie_else} if (__jt{suf}) {{ const __jv{suf} = {verify_call}; if (__jv{suf}) {{ {assign}break {lbl}; }} }}"
+                    ));
+                }
+            }
             SomeBranch::Pred(expr_js) => {
                 if is_last {
                     body.push(format!(
@@ -412,22 +481,26 @@ pub(super) fn emit_some_guard_js(
                 }
             }
             SomeBranch::Any(sub_branches) => {
-                let sub_js = emit_some_guard_js(
+                let sub_js = emit_some_guard_js_with_jwt(
                     sub_branches,
                     outer_refs,
                     header_pool,
                     uid * 16 + bi + 1,
+                    jwt_var,
+                    false,
                 );
                 body.push(sub_js);
             }
             SomeBranch::All(sub_branches) => {
                 if is_last {
                     for (si, sub) in sub_branches.iter().enumerate() {
-                        body.push(emit_some_guard_js(
+                        body.push(emit_some_guard_js_with_jwt(
                             std::slice::from_ref(sub),
                             outer_refs,
                             header_pool,
                             uid * 32 + bi * 8 + si + 1,
+                            jwt_var,
+                            false,
                         ));
                     }
                 } else {
@@ -469,10 +542,14 @@ pub(super) fn emit_some_guard_js(
             }
         }
     }
+    let decl_prefix = match jwt_var {
+        Some(jv) if declare_jwt => format!("let {jv}; "),
+        _ => String::new(),
+    };
     if branches.len() <= 1 {
-        body.join(" ")
+        format!("{decl_prefix}{}", body.join(" "))
     } else {
-        format!("{lbl}: {{ {} }}", body.join(" "))
+        format!("{decl_prefix}{lbl}: {{ {} }}", body.join(" "))
     }
 }
 

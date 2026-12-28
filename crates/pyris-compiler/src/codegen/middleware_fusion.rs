@@ -436,9 +436,28 @@ pub(super) enum SomeBranch {
     Basic(BasicAuthGuard),
     Ip(IpRestrictionGuard),
     Csrf(CsrfGuard),
+    Jwt(JwtAuthGuard),
     Pred(String),
     Any(Vec<SomeBranch>),
     All(Vec<SomeBranch>),
+}
+
+impl SomeBranch {
+    pub(super) fn has_async(&self) -> bool {
+        match self {
+            Self::Jwt(_) => true,
+            Self::Any(list) | Self::All(list) => list.iter().any(Self::has_async),
+            _ => false,
+        }
+    }
+}
+
+impl StaticHeaderMw {
+    pub(super) fn has_async_some_guard(&self) -> bool {
+        self.some_guards
+            .iter()
+            .any(|branches| branches.iter().any(SomeBranch::has_async))
+    }
 }
 
 #[derive(Debug, Clone)]

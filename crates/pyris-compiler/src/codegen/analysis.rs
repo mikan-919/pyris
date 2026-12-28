@@ -324,6 +324,7 @@ pub(super) fn can_fuse_404_middlewares(
                         || !m.caches.is_empty()
                         || !m.mounts.is_empty()
                         || !m.jwt_auths.is_empty()
+                        || m.has_async_some_guard()
                         || !m.pretty_jsons.is_empty()
                         || !m.language_detectors.is_empty()
                         || m.has_method_not_allowed
@@ -386,6 +387,7 @@ pub(super) fn can_fuse_404_middlewares(
                     || m.csrf_guards.iter().any(|cg| cg.is_async())
                     || !m.body_limits.is_empty()
                     || !m.jwt_auths.is_empty()
+                    || m.has_async_some_guard()
                     || !m.mounts.is_empty()
                     || m.method_overrides
                         .iter()
@@ -398,6 +400,7 @@ pub(super) fn can_fuse_404_middlewares(
                     if m.custom_steps_is_async
                         || m.csrf_guards.iter().any(|cg| cg.is_async())
                         || !m.jwt_auths.is_empty()
+                        || m.has_async_some_guard()
                         || !m.mounts.is_empty()
                     {
                         async_mw_indices.push((idx, mw.path.raw.as_str()));
@@ -474,6 +477,7 @@ pub(super) fn can_fuse_404_middlewares(
                         || !m.caches.is_empty()
                         || !m.mounts.is_empty()
                         || !m.jwt_auths.is_empty()
+                        || m.has_async_some_guard()
                         || !m.pretty_jsons.is_empty()
                         || !m.language_detectors.is_empty()
                         || m.has_method_not_allowed
@@ -708,6 +712,7 @@ pub(super) fn find_disjoint_fusable_404_mws(
                                 && m.caches.is_empty()
                                 && m.mounts.is_empty()
                                 && m.jwt_auths.is_empty()
+                                && !m.has_async_some_guard()
                                 && m.request_ids.is_empty()
                                 && m.custom_steps.is_empty()
                                 && m.custom_post_steps.is_empty()
@@ -764,6 +769,7 @@ pub(super) fn find_disjoint_fusable_404_mws(
                 || !m.timings.is_empty()
                 || !m.compresses.is_empty()
                 || !m.jwt_auths.is_empty()
+                || m.has_async_some_guard()
                 || m.custom_steps_is_async
                 || m.custom_steps_has_user_call
                 || !m.custom_post_steps.is_empty()
@@ -2008,6 +2014,7 @@ fn diagnose_route_fallback(
                     || !m.z_validators.is_empty()
                     || !m.body_limits.is_empty()
                     || !m.jwt_auths.is_empty()
+                    || m.has_async_some_guard()
                     || !m.mounts.is_empty()
             })
         } else {

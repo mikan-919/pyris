@@ -291,6 +291,14 @@ fn prepare_mws_for_404(
             };
             promoted_vars.push(("jwtPayload".to_string(), var_name));
         }
+        for (si, branches) in mw.some_guards.iter().enumerate() {
+            if branches.iter().any(|b| b.has_async()) {
+                promoted_vars.push((
+                    "jwtPayload".to_string(),
+                    format!("__pyris_sjwt_{mw_idx}_{si}"),
+                ));
+            }
+        }
         let mw_prefix = format!("__pyris_m{mw_idx}_");
         let mut mw_const_strings: HashMap<String, String> = HashMap::new();
         let mut mw_local_consts: HashSet<String> = HashSet::new();
@@ -368,6 +376,7 @@ fn prepare_mws_for_404(
             || m.csrf_guards.iter().any(|cg| cg.is_async())
             || !m.body_limits.is_empty()
             || !m.jwt_auths.is_empty()
+            || m.has_async_some_guard()
     };
     let lg_pos = static_mws.iter().position(|m| !m.loggers.is_empty());
     let tm_pos = static_mws.iter().position(|m| !m.timings.is_empty());
@@ -428,6 +437,7 @@ fn prepare_mws_for_404(
     }
     if static_mws.iter().any(|m| {
         !m.jwt_auths.is_empty()
+            || m.has_async_some_guard()
             || !m.body_limits.is_empty()
             || m.custom_steps_is_async
             || m.custom_post_is_async

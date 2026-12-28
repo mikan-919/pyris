@@ -21,7 +21,7 @@ use super::dispatch_guards::{
     emit_csrf_guard_js_with_ret, emit_ip_restriction_guard_js,
     emit_jwt_guard_parts, emit_method_override_guard_parts, emit_mount_guard_js,
     emit_plain_text_status_hdr, emit_request_id_stmt, emit_some_guard_js,
-    emit_trailing_slash_guard_js, mount_strip_len,
+    emit_some_guard_js_with_jwt, emit_trailing_slash_guard_js, mount_strip_len,
 };
 use super::dispatch_not_found::{
     emit_nested_404_level, emit_sync_404_guards, emit_unified_404_middlewares,
@@ -32,8 +32,8 @@ use super::inliner::{
 };
 use super::middleware_fusion::{
     CacheMw, CompressMw, CorsMw, CorsOrigin, CustomMwStep, CustomPostStep, EtagMw,
-    LanguageDetectorMw, LoggerMw, OfficialMwBindings, PrettyJsonMw, RequestIdMw, StaticHeaderMw,
-    TimingMw, collect_official_mw_bindings, extract_static_header_middleware,
+    LanguageDetectorMw, LoggerMw, OfficialMwBindings, PrettyJsonMw, RequestIdMw, SomeBranch,
+    StaticHeaderMw, TimingMw, collect_official_mw_bindings, extract_static_header_middleware,
     fuse_static_mws_headers, sha1_hex,
 };
 
@@ -1183,6 +1183,14 @@ pub(super) fn try_inline_chain(
             };
             promoted_vars.push(("jwtPayload".to_string(), var_name));
         }
+        for (si, branches) in mw.some_guards.iter().enumerate() {
+            if branches.iter().any(SomeBranch::has_async) {
+                promoted_vars.push((
+                    "jwtPayload".to_string(),
+                    format!("__pyris_sjwt_{mw_idx}_{si}"),
+                ));
+            }
+        }
         let mw_prefix = format!("__pyris_m{mw_idx}_");
         let mut mw_known_strings: HashSet<String> = HashSet::new();
         let mut mw_const_strings: HashMap<String, String> = HashMap::new();
@@ -1313,6 +1321,7 @@ pub(super) fn try_inline_chain(
             || m.csrf_guards.iter().any(|cg| cg.is_async())
             || !m.body_limits.is_empty()
             || !m.jwt_auths.is_empty()
+            || m.has_async_some_guard()
             || !m.mounts.is_empty()
             || m.hono_validators.iter().any(|hv| {
                 hv.is_async || matches!(hv.target.as_str(), "json" | "form")
@@ -1509,6 +1518,7 @@ pub(super) fn try_inline_chain(
                 .as_ref()
                 .is_some_and(|dh| !dh.inputs.is_empty())
             || !m.jwt_auths.is_empty()
+            || m.has_async_some_guard()
             || !m.mounts.is_empty()
             || m.custom_steps_is_async
             || m.custom_post_is_async
@@ -2435,8 +2445,31 @@ pub(super) fn emit_inlined_response_with_mws(
         for (si, branches) in mw.some_guards.iter().enumerate() {
             let outer_refs: Vec<&StaticHeaderMw> = mws[..mw_idx].iter().collect();
             let uid = mw_idx * 16 + si;
-            target_guards.push(emit_some_guard_js(branches, &outer_refs, header_pool, uid));
+            if branches.iter().any(SomeBranch::has_async) {
+                let jwt_var = format!("__pyris_sjwt_{mw_idx}_{si}");
+                entered_async = true;
+                async_guards.push(emit_some_guard_js_with_jwt(
+                    branches,
+                    &outer_refs,
+                    header_pool,
+                    uid,
+                    Some(&jwt_var),
+                    true,
+                ));
+            } else {
+                let dst = if entered_async {
+                    &mut async_guards
+                } else {
+                    &mut auth_guards
+                };
+                dst.push(emit_some_guard_js(branches, &outer_refs, header_pool, uid));
+            }
         }
+        let target_guards = if entered_async {
+            &mut async_guards
+        } else {
+            &mut auth_guards
+        };
         // Round 76 (v0.6.0): hono/trailing-slash alwaysRedirect pre-guard (GET/HEAD only)
         let is_get_or_head = head_aware || matches!(known_method, Some("GET" | "HEAD"));
         let is_non_get_head = matches!(known_method, Some(m) if m != "GET" && m != "HEAD");
@@ -4728,12 +4761,26 @@ pub(super) fn emit_fetch_function(
                     .filter(|(op, _)| *op == "*" || *op == "/*")
                     .map(|(_, outer)| outer)
                     .collect();
-                guards.push(emit_some_guard_js(
-                    branches,
-                    &outer_global,
-                    header_pool,
-                    i * 16 + si,
-                ));
+                if branches.iter().any(SomeBranch::has_async) {
+                    let sg_js = emit_some_guard_js_with_jwt(
+                        branches,
+                        &outer_global,
+                        header_pool,
+                        i * 16 + si,
+                        None,
+                        true,
+                    );
+                    guards.push(format!(
+                        "return (async () => {{ try {{ {sg_js} {global_404_ret_stmt} }} catch (err) {{ {async_catch} }} }})();"
+                    ));
+                } else {
+                    guards.push(emit_some_guard_js(
+                        branches,
+                        &outer_global,
+                        header_pool,
+                        i * 16 + si,
+                    ));
+                }
             }
             for (mi, mo) in mw_val.method_overrides.iter().enumerate() {
                 let (sync_js, async_js) =

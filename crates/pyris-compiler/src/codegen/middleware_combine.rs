@@ -184,7 +184,6 @@ pub(super) fn extract_some_branch(
             && m.timings.is_empty()
             && m.etags.is_empty()
             && m.compresses.is_empty()
-            && m.jwt_auths.is_empty()
             && m.pretty_jsons.is_empty()
             && m.language_detectors.is_empty()
             && !m.has_method_not_allowed
@@ -199,6 +198,7 @@ pub(super) fn extract_some_branch(
                 && m.basic_auths.is_empty()
                 && m.ip_restrictions.is_empty()
                 && m.csrf_guards.is_empty()
+                && m.jwt_auths.is_empty()
             {
                 return Some(SomeBranch::Bearer(m.bearer_tokens.into_iter().next()?));
             }
@@ -206,6 +206,7 @@ pub(super) fn extract_some_branch(
                 && m.bearer_tokens.is_empty()
                 && m.ip_restrictions.is_empty()
                 && m.csrf_guards.is_empty()
+                && m.jwt_auths.is_empty()
             {
                 return Some(SomeBranch::Basic(m.basic_auths.into_iter().next()?));
             }
@@ -213,6 +214,7 @@ pub(super) fn extract_some_branch(
                 && m.bearer_tokens.is_empty()
                 && m.basic_auths.is_empty()
                 && m.csrf_guards.is_empty()
+                && m.jwt_auths.is_empty()
             {
                 return Some(SomeBranch::Ip(m.ip_restrictions.into_iter().next()?));
             }
@@ -221,8 +223,17 @@ pub(super) fn extract_some_branch(
                 && m.bearer_tokens.is_empty()
                 && m.basic_auths.is_empty()
                 && m.ip_restrictions.is_empty()
+                && m.jwt_auths.is_empty()
             {
                 return Some(SomeBranch::Csrf(m.csrf_guards.into_iter().next()?));
+            }
+            if m.jwt_auths.len() == 1
+                && m.bearer_tokens.is_empty()
+                && m.basic_auths.is_empty()
+                && m.ip_restrictions.is_empty()
+                && m.csrf_guards.is_empty()
+            {
+                return Some(SomeBranch::Jwt(m.jwt_auths.into_iter().next()?));
             }
         }
         return None;
