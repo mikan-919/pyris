@@ -483,41 +483,80 @@ fn unwrap_combine_exprs(
                 return true;
             }
             if official.combine_except.contains(cname) && call.arguments.len() >= 2 {
-                let Some(ep) = call.arguments[0]
-                    .as_expression()
-                    .and_then(parse_except_condition_paths)
-                else {
+                let Some(cond_expr) = call.arguments[0].as_expression() else {
                     return false;
                 };
-                let overlaps_dynamic_route = routes.iter().any(|r| {
-                    !r.path.is_static()
-                        && mw_path.matches_route_pattern(&r.path)
-                        && ep.iter().any(|p| {
-                            p.matches_route_pattern(&r.path) || r.path.matches_route_pattern(p)
-                        })
-                });
-                if overlaps_dynamic_route {
-                    return false;
-                }
-                let mut combined_ep = current_excepts.to_vec();
-                combined_ep.extend(ep);
-                for arg in &call.arguments[1..] {
-                    let Some(arg_expr) = arg.as_expression() else {
-                        return false;
-                    };
-                    if !unwrap_combine_exprs(
-                        arg_expr,
-                        &combined_ep,
-                        mw_path,
-                        routes,
-                        wrapped,
-                        official,
-                        out,
-                    ) {
-                        return false;
+                if let Some(ep) = parse_except_condition_paths(cond_expr) {
+                    let overlaps_dynamic_route = routes.iter().any(|r| {
+                        !r.path.is_static()
+                            && mw_path.matches_route_pattern(&r.path)
+                            && ep.iter().any(|p| {
+                                p.matches_route_pattern(&r.path) || r.path.matches_route_pattern(p)
+                            })
+                    });
+                    if !overlaps_dynamic_route {
+                        let mut combined_ep = current_excepts.to_vec();
+                        combined_ep.extend(ep);
+                        for arg in &call.arguments[1..] {
+                            let Some(arg_expr) = arg.as_expression() else {
+                                return false;
+                            };
+                            if !unwrap_combine_exprs(
+                                arg_expr,
+                                &combined_ep,
+                                mw_path,
+                                routes,
+                                wrapped,
+                                official,
+                                out,
+                            ) {
+                                return false;
+                            }
+                        }
+                        return true;
                     }
                 }
-                return true;
+
+                // Predicate, mixed `[path, pred]`, or dynamic-route-overlapping static-path `except(...)`:
+                // 1) Keep directly fusable single-middleware or multi-guard `except(...)` intact.
+                let whole_span = expr.span();
+                let whole_js = wrapped[whole_span.start as usize..whole_span.end as usize].to_string();
+                if extract_static_header_middleware(&whole_js, official).is_some() {
+                    out.push((current_excepts.to_vec(), whole_js));
+                    return true;
+                }
+
+                // 2) Otherwise, flatten multi-middleware `except(cond, mw1, mw2, ...)` and nested
+                //    `except(cond, every(mw1, mw2, ...))` into sequential `except(cond, leaf_mw)` items
+                //    when `cond` is a supported predicate/mixed condition and every leaf is fusable.
+                if extract_except_condition_pred(cond_expr, wrapped, official).is_some() {
+                    let cond_span = cond_expr.span();
+                    let cond_src = &wrapped[cond_span.start as usize..cond_span.end as usize];
+                    let mut leaf_spans = Vec::new();
+                    for arg in &call.arguments[1..] {
+                        let Some(arg_expr) = arg.as_expression() else {
+                            return false;
+                        };
+                        if !collect_every_leaf_spans(arg_expr, official, &mut leaf_spans) {
+                            return false;
+                        }
+                    }
+                    if leaf_spans.is_empty() {
+                        return false;
+                    }
+                    let mut rewritten_items = Vec::with_capacity(leaf_spans.len());
+                    for leaf_span in leaf_spans {
+                        let leaf_js = &wrapped[leaf_span.start as usize..leaf_span.end as usize];
+                        let rewritten = format!("{cname}({cond_src}, {leaf_js})");
+                        if extract_static_header_middleware(&rewritten, official).is_none() {
+                            return false;
+                        }
+                        rewritten_items.push((current_excepts.to_vec(), rewritten));
+                    }
+                    out.extend(rewritten_items);
+                    return true;
+                }
+                return false;
             }
         }
     }
@@ -529,6 +568,39 @@ fn unwrap_combine_exprs(
     } else {
         false
     }
+}
+
+fn collect_every_leaf_spans(
+    expr: &oxc_ast::ast::Expression<'_>,
+    official: &OfficialMwBindings,
+    out: &mut Vec<oxc_span::Span>,
+) -> bool {
+    use oxc_ast::ast::Expression;
+    use oxc_span::GetSpan;
+    let expr = match expr {
+        Expression::ParenthesizedExpression(p) => &p.expression,
+        other => other,
+    };
+    if let Expression::CallExpression(call) = expr {
+        if let Expression::Identifier(callee) = &call.callee {
+            if official.combine_every.contains(callee.name.as_str()) {
+                if call.arguments.is_empty() {
+                    return false;
+                }
+                for arg in &call.arguments {
+                    let Some(arg_expr) = arg.as_expression() else {
+                        return false;
+                    };
+                    if !collect_every_leaf_spans(arg_expr, official, out) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+    }
+    out.push(expr.span());
+    true
 }
 
 fn parse_except_condition_paths(
@@ -624,8 +696,11 @@ pub(super) fn normalize_combine_middlewares(app: &AppIR) -> std::borrow::Cow<'_,
                                 {
                                     // Hono's `every()`/`except()` uses `compose()` without `onError`,
                                     // so an inner middleware throwing HTTPException skips outer
-                                    // post-next() headers inside the same `every()`/`except()`.
-                                    let mut saw_post = false;
+                                    // post-next() headers/hooks inside the same `every()`/`except()`.
+                                    // Likewise, `cors()` preflight (OPTIONS 204) only replays static
+                                    // outer post headers, not dynamic/conditional post hooks.
+                                    let mut saw_static_post = false;
+                                    let mut saw_dynamic_post = false;
                                     let mut post_before_throw = false;
                                     for (_, js) in &flat {
                                         if let Some(m) =
@@ -646,12 +721,25 @@ pub(super) fn normalize_combine_middlewares(app: &AppIR) -> std::borrow::Cow<'_,
                                                         CustomMwStep::Guard { is_throw: true, .. }
                                                     )
                                                 });
-                                            if saw_post && can_throw {
+                                            if (saw_static_post || saw_dynamic_post) && can_throw {
+                                                post_before_throw = true;
+                                                break;
+                                            }
+                                            if saw_dynamic_post && m.cors.is_some() {
                                                 post_before_throw = true;
                                                 break;
                                             }
                                             if !m.post.is_empty() || !m.post_delete.is_empty() {
-                                                saw_post = true;
+                                                saw_static_post = true;
+                                            }
+                                            if !m.custom_post_steps.is_empty()
+                                                || !m.loggers.is_empty()
+                                                || !m.timings.is_empty()
+                                                || !m.etags.is_empty()
+                                                || !m.compresses.is_empty()
+                                                || !m.pretty_jsons.is_empty()
+                                            {
+                                                saw_dynamic_post = true;
                                             }
                                         }
                                     }

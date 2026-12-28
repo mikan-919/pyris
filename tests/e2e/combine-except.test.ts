@@ -1528,4 +1528,218 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("fuses multi-middleware except(cond, mw1, mw2, ...) and nested every() Zero-Context with Hono v5 parity", async () => {
+    const dir = mkdtempSync(new URL("./dist/combine-multi-", import.meta.url).pathname);
+    try {
+      const appPath = `${dir}/app.ts`;
+      const outPath = `${dir}/out.js`;
+      writeFileSync(
+        appPath,
+        `import { Hono } from "hono";
+import { except, every } from "hono/combine";
+import { poweredBy } from "hono/powered-by";
+import { secureHeaders } from "hono/secure-headers";
+import { timing } from "hono/timing";
+import { etag } from "hono/etag";
+import { cors } from "hono/cors";
+import { requestId } from "hono/request-id";
+import { prettyJSON } from "hono/pretty-json";
+import { bearerAuth } from "hono/bearer-auth";
+import { logger } from "hono/logger";
+
+const logs: string[] = [];
+const logFn = (s: string) => { logs.push(s); };
+export function resetLogs() { logs.length = 0; }
+export function getLogCount() { return logs.length; }
+
+const app = new Hono();
+
+// 1. 4 middlewares in a single except(pred, ...)
+app.use("/m1/*", except(
+  (c) => c.req.header("x-skip") === "1",
+  timing(),
+  etag(),
+  poweredBy(),
+  secureHeaders(),
+));
+app.get("/m1/data", (c) => c.json({ ok: 1 }));
+app.get("/m1/async", async (c) => {
+  await Promise.resolve();
+  return c.text("async-m1");
+});
+
+// 2. Mixed [path, pred] + cors + requestId + prettyJSON
+app.use("/m2/*", except(
+  ["/m2/public", (c) => c.req.query("raw") === "1"],
+  cors({ origin: "*" }),
+  requestId(),
+  prettyJSON({ force: true }),
+));
+app.get("/m2/public", (c) => c.json({ pub: true, rid: c.get("requestId") }));
+app.get("/m2/api", (c) => c.json({ pub: false, rid: c.get("requestId") }));
+
+// 3. Guard (bearerAuth) + post middlewares (poweredBy + logger) in one except()
+app.use("/m3/*", except(
+  (c) => c.req.header("x-bypass") === "1",
+  bearerAuth({ token: "s3cr3t" }),
+  poweredBy(),
+  logger(logFn),
+));
+app.get("/m3/secret", (c) => c.text("top-secret"));
+
+// 4. Nested every() inside except(pred, every(mw1, mw2))
+app.use("/m4/*", except(
+  (c) => c.req.header("x-skip-every") === "1",
+  every(poweredBy(), secureHeaders()),
+));
+app.get("/m4/ok", (c) => c.text("m4-ok"));
+
+export default app;
+`,
+      );
+
+      const cli = new URL("../../target/debug/pyris", import.meta.url).pathname;
+      const res = Bun.spawnSync(
+        [cli, "build", appPath, "-o", outPath, "--fail-on-fallback"],
+        { cwd: new URL("../..", import.meta.url).pathname },
+      );
+      const stderr = res.stderr.toString();
+      if (res.exitCode !== 0) {
+        throw new Error(`pyris build --fail-on-fallback failed:\n${stderr}`);
+      }
+
+      const compiledCode = readFileSync(outPath, "utf8");
+      expect(compiledCode).not.toContain("hono/combine");
+      expect(compiledCode).not.toContain("hono/powered-by");
+      expect(compiledCode).not.toContain("hono/secure-headers");
+      expect(compiledCode).not.toContain("hono/timing");
+      expect(compiledCode).not.toContain("hono/etag");
+      expect(compiledCode).not.toContain("hono/cors");
+      expect(compiledCode).not.toContain("hono/request-id");
+      expect(compiledCode).not.toContain("hono/pretty-json");
+      expect(compiledCode).not.toContain("hono/bearer-auth");
+      expect(compiledCode).not.toContain("hono/logger");
+      expect(compiledCode).not.toContain("class __PyrisContext");
+
+      const hMod = await import(`${appPath}?t=${Date.now()}`);
+      const pMod = await import(`${outPath}?t=${Date.now()}`);
+      const honoApp = hMod.default;
+      const pyrisApp = pMod.default;
+
+      const check = async (label: string, req: Request) => {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label}: status`).toBe(hRes.status);
+        const hBody = await hRes.text();
+        const pBody = await pRes.text();
+        expect(pBody, `${label}: body`).toBe(hBody);
+        for (const h of [
+          "x-powered-by",
+          "x-content-type-options",
+          "etag",
+          "access-control-allow-origin",
+        ]) {
+          expect(pRes.headers.get(h), `${label}: header ${h}`).toBe(hRes.headers.get(h));
+        }
+        expect(pRes.headers.has("server-timing"), `${label}: server-timing presence`).toBe(
+          hRes.headers.has("server-timing"),
+        );
+        expect(pRes.headers.has("x-request-id"), `${label}: x-request-id presence`).toBe(
+          hRes.headers.has("x-request-id"),
+        );
+        return { hRes, pRes, hBody, pBody };
+      };
+
+      // 1. 4 middlewares active vs bypassed (sync & async)
+      const m1On = await check("m1 sync active", new Request("http://localhost/m1/data"));
+      expect(m1On.hRes.headers.get("x-powered-by")).toBe("Hono");
+      expect(m1On.hRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(m1On.hRes.headers.get("etag")).toBeTruthy();
+      expect(m1On.hRes.headers.has("server-timing")).toBe(true);
+
+      const m1Off = await check(
+        "m1 sync bypassed",
+        new Request("http://localhost/m1/data", { headers: { "x-skip": "1" } }),
+      );
+      expect(m1Off.hRes.headers.get("x-powered-by")).toBeNull();
+      expect(m1Off.hRes.headers.get("x-content-type-options")).toBeNull();
+      expect(m1Off.hRes.headers.get("etag")).toBeNull();
+      expect(m1Off.hRes.headers.has("server-timing")).toBe(false);
+
+      await check("m1 async active", new Request("http://localhost/m1/async"));
+      await check(
+        "m1 async bypassed",
+        new Request("http://localhost/m1/async", { headers: { "x-skip": "1" } }),
+      );
+
+      // 2. Mixed [path, pred] + cors + requestId + prettyJSON
+      const m2Pub = await check("m2 public path bypass", new Request("http://localhost/m2/public"));
+      expect(m2Pub.hRes.headers.get("access-control-allow-origin")).toBeNull();
+      expect(m2Pub.hRes.headers.has("x-request-id")).toBe(false);
+      expect(m2Pub.hBody).toBe('{"pub":true}');
+
+      const m2ApiOn = await check(
+        "m2 api active",
+        new Request("http://localhost/m2/api", { headers: { "x-request-id": "req-123" } }),
+      );
+      expect(m2ApiOn.hRes.headers.get("access-control-allow-origin")).toBe("*");
+      expect(m2ApiOn.hRes.headers.get("x-request-id")).toBe("req-123");
+      expect(m2ApiOn.hBody).toContain("\n");
+
+      const m2ApiOff = await check(
+        "m2 api query bypass",
+        new Request("http://localhost/m2/api?raw=1", { headers: { "x-request-id": "req-123" } }),
+      );
+      expect(m2ApiOff.hRes.headers.get("access-control-allow-origin")).toBeNull();
+      expect(m2ApiOff.hRes.headers.has("x-request-id")).toBe(false);
+      expect(m2ApiOff.hBody).toBe('{"pub":false}');
+
+      // 3. Guard + post middlewares (401 skips post, 200 runs all, bypass skips all)
+      hMod.resetLogs();
+      pMod.resetLogs();
+      const m3Deny = await check("m3 401 unauthorized", new Request("http://localhost/m3/secret"));
+      expect(m3Deny.hRes.status).toBe(401);
+      expect(m3Deny.hRes.headers.get("x-powered-by")).toBeNull();
+      expect(pMod.getLogCount()).toBe(hMod.getLogCount());
+      expect(pMod.getLogCount()).toBe(0);
+
+      hMod.resetLogs();
+      pMod.resetLogs();
+      const m3Ok = await check(
+        "m3 200 authorized",
+        new Request("http://localhost/m3/secret", {
+          headers: { authorization: "Bearer s3cr3t" },
+        }),
+      );
+      expect(m3Ok.hRes.status).toBe(200);
+      expect(m3Ok.hRes.headers.get("x-powered-by")).toBe("Hono");
+      expect(pMod.getLogCount()).toBe(hMod.getLogCount());
+      expect(pMod.getLogCount()).toBe(2);
+
+      hMod.resetLogs();
+      pMod.resetLogs();
+      const m3Bypass = await check(
+        "m3 bypassed",
+        new Request("http://localhost/m3/secret", { headers: { "x-bypass": "1" } }),
+      );
+      expect(m3Bypass.hRes.status).toBe(200);
+      expect(m3Bypass.hRes.headers.get("x-powered-by")).toBeNull();
+      expect(pMod.getLogCount()).toBe(hMod.getLogCount());
+      expect(pMod.getLogCount()).toBe(0);
+
+      // 4. Nested every() inside except()
+      const m4On = await check("m4 every active", new Request("http://localhost/m4/ok"));
+      expect(m4On.hRes.headers.get("x-powered-by")).toBe("Hono");
+      expect(m4On.hRes.headers.get("x-content-type-options")).toBe("nosniff");
+      const m4Off = await check(
+        "m4 every bypassed",
+        new Request("http://localhost/m4/ok", { headers: { "x-skip-every": "1" } }),
+      );
+      expect(m4Off.hRes.headers.get("x-powered-by")).toBeNull();
+      expect(m4Off.hRes.headers.get("x-content-type-options")).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

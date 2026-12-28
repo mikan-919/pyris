@@ -219,3 +219,105 @@ export default app;
         out.code
     );
 }
+
+#[test]
+fn combine_except_predicate_multi_middleware_and_nested_every_fuses_zero_context() {
+    let src = r#"
+import { Hono } from "hono";
+import { except, every } from "hono/combine";
+import { poweredBy } from "hono/powered-by";
+import { secureHeaders } from "hono/secure-headers";
+import { timing } from "hono/timing";
+import { etag } from "hono/etag";
+import { cors } from "hono/cors";
+import { requestId } from "hono/request-id";
+import { prettyJSON } from "hono/pretty-json";
+import { bearerAuth } from "hono/bearer-auth";
+
+const app = new Hono();
+app.use(
+  "/m1/*",
+  except((c) => c.req.header("x-raw") === "1", timing(), etag(), poweredBy(), secureHeaders())
+);
+app.use(
+  "/m2/*",
+  except(
+    ["/m2/public", (c) => c.req.query("skip") === "1"],
+    cors({ origin: "*" }),
+    requestId(),
+    prettyJSON({ force: true })
+  )
+);
+app.use(
+  "/m3/*",
+  except((c) => c.req.header("x-bypass") === "1", bearerAuth({ token: "s3cr3t" }), poweredBy())
+);
+app.use(
+  "/m4/*",
+  except((c) => c.req.header("x-no-hdr") === "1", every(poweredBy(), secureHeaders()))
+);
+app.get("/m1/a", (c) => c.text("a"));
+app.get("/m2/public", (c) => c.json({ ok: 1 }));
+app.get("/m2/b", (c) => c.json({ id: c.get("requestId") }));
+app.get("/m3/c", (c) => c.text("c"));
+app.get("/m4/d", (c) => c.text("d"));
+export default app;
+"#;
+    let out = compile_source(src, "combine_except_multi.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context fusion for multi-middleware except() and nested every():\n{}",
+        out.code
+    );
+    assert!(!out.code.contains("hono/combine"));
+    assert!(!out.code.contains("hono/powered-by"));
+    assert!(!out.code.contains("hono/secure-headers"));
+    assert!(!out.code.contains("hono/timing"));
+    assert!(!out.code.contains("hono/etag"));
+    assert!(!out.code.contains("hono/cors"));
+    assert!(!out.code.contains("hono/request-id"));
+    assert!(!out.code.contains("hono/pretty-json"));
+    assert!(!out.code.contains("hono/bearer-auth"));
+}
+
+#[test]
+fn combine_except_predicate_post_before_throw_or_cors_falls_back_safely() {
+    let src_throw = r#"
+import { Hono } from "hono";
+import { except } from "hono/combine";
+import { poweredBy } from "hono/powered-by";
+import { bearerAuth } from "hono/bearer-auth";
+
+const app = new Hono();
+app.use("/t/*", except((c) => c.req.header("x-skip") === "1", poweredBy(), bearerAuth({ token: "tok" })));
+app.get("/t/a", (c) => c.text("a"));
+export default app;
+"#;
+    let out_throw = compile_source(src_throw, "combine_except_pbt.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        !out_throw.report.context_eliminated,
+        "expected safe fallback when dynamic post middleware precedes throwing guard inside except():\n{}",
+        out_throw.code
+    );
+
+    let src_cors = r#"
+import { Hono } from "hono";
+import { except } from "hono/combine";
+import { poweredBy } from "hono/powered-by";
+import { cors } from "hono/cors";
+
+const app = new Hono();
+app.use("/c/*", except((c) => c.req.header("x-skip") === "1", poweredBy(), cors({ origin: "*" })));
+app.get("/c/a", (c) => c.text("a"));
+export default app;
+"#;
+    let out_cors = compile_source(src_cors, "combine_except_pbc.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        !out_cors.report.context_eliminated,
+        "expected safe fallback when dynamic post middleware precedes cors() inside except():\n{}",
+        out_cors.code
+    );
+}
