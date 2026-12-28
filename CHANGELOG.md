@@ -2,6 +2,18 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.24] - 2026-12-28
+
+### Added
+- **Zero-Context AOT fusion for `hono/combine` `except()` with `hono/pretty-json`, `hono/timing`, and `hono/logger` (`codegen/middleware_combine.rs`, `codegen/middleware_fusion.rs`, `codegen/dispatch.rs`, `codegen/dispatch_helpers.rs`, `codegen/analysis.rs`)**:
+  - Added `skip_cond: Option<String>` to `PrettyJsonMw`, `TimingMw`, and `LoggerMw` and generalized `extract_except_guard_mw()` so all 6 pure post-response official middlewares (`timeout`, `etag`, `compress`, `logger`, `timing`, `prettyJSON`) fuse under `except(pred, mw)` / `except([path, pred], mw)` to 100% Zero-Context AOT across sync, async, multi-wrap (`AsyncWrap::Logger` / `AsyncWrap::PrettyJson`), and 404 paths with full `hono/combine`, `hono/pretty-json`, `hono/timing`, and `hono/logger` import pruning.
+  - Extended `analysis.rs` to scan `loggers`, `timings`, and `pretty_jsons` `skip_cond` predicates for `__pyris_query`, `__pyris_queries`, and `__pyris_get_cookie` runtime helpers.
+  - Added Differential E2E parity suite (`--fail-on-fallback` + live `hono@5.0.0`, verifying `prettyJSON` indentation/compact toggle, `Server-Timing` header suppression, `logger` invocation counts, and 3-way combined `except()` stacks across sync/async/mixed routes) in `tests/e2e/combine-except.test.ts`.
+
+### Changed
+- **Modularized middleware fusion data types & helpers (`codegen/middleware_types.rs`)**:
+  - Extracted `StaticHeaderMw`, `CorsMw`, `CacheMw`, `EtagMw`, `CompressMw`, `LoggerMw`, `TimingMw`, `PrettyJsonMw`, `RequestIdMw`, `LanguageDetectorMw`, `CustomMwStep`, `CustomPostStep`, `SomeBranch`, and `sha1_hex` out of `crates/pyris-compiler/src/codegen/middleware_fusion.rs` (`2,632 → 2,070` lines, `-562` lines net) into `crates/pyris-compiler/src/codegen/middleware_types.rs` (`565` lines) while maintaining `@karikomi` `0` dead symbols and `0` structural clones across all 50 modules.
+
 ## [1.1.23] - 2026-12-28
 
 ### Added
