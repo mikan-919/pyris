@@ -2211,4 +2211,221 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("except(cond, customPreMw / customPrePostMw / verifyToken) matches Hono v5 with Zero-Context fusion", async () => {
+    const dir = mkdtempSync(new URL("./dist/combine-except-custom-", import.meta.url).pathname);
+    const srcPath = `${dir}/app.ts`;
+    const outPath = `${dir}/out.mjs`;
+
+    const src = `
+import { Hono } from "hono";
+import { except } from "hono/combine";
+import { bearerAuth } from "hono/bearer-auth";
+import { HTTPException } from "hono/http-exception";
+
+const app = new Hono<{ Variables: { role?: string; trace?: string; outer?: string } }>();
+
+// 1. Custom sync guard (403 early return) + 404 path
+app.use(
+  "/g1/*",
+  except((c) => c.req.header("x-bypass") === "1", async (c, next) => {
+    if (c.req.header("x-key") !== "ok") return c.text("denied", 403);
+    await next();
+  })
+);
+app.get("/g1/data", (c) => c.text("ok1"));
+
+// 2. Mixed [path, predicate] + custom c.set() (JSON key omission / undefined parity)
+app.use(
+  "/g2/*",
+  except(["/g2/public", (c) => c.req.query("skip") === "1"], async (c, next) => {
+    c.set("role", "member");
+    await next();
+  })
+);
+app.get("/g2/public", (c) => c.json({ role: c.get("role") }));
+app.get("/g2/private", (c) => c.json({ role: c.get("role") }));
+
+// 3. Outer c.set() + inner except(cond, c.set()) override + combined pre/post + HTTPException
+app.use("/g3/*", async (c, next) => {
+  c.set("outer", "base");
+  await next();
+});
+app.use(
+  "/g3/*",
+  except((c) => c.req.header("x-skip-both") === "1", async (c, next) => {
+    const tag = c.req.header("x-tag") ?? "def";
+    c.set("outer", "overridden:" + tag);
+    c.set("trace", tag);
+    if (tag === "block") throw new HTTPException(401, { message: "blocked" });
+    await next();
+    c.header("X-Traced", tag);
+  })
+);
+app.get("/g3/item", (c) => c.json({ outer: c.get("outer"), trace: c.get("trace") ?? "none" }));
+
+// 4. Async custom guard + c.set() wrapped in except()
+app.use(
+  "/g4/*",
+  except((c) => c.req.header("x-no-async") === "1", async (c, next) => {
+    const resolved = await Promise.resolve(c.req.header("x-user") ?? "");
+    if (!resolved) return c.text("unauth-async", 401);
+    c.set("role", "async:" + resolved);
+    await next();
+  })
+);
+app.get("/g4/me", (c) => c.json({ role: c.get("role") ?? "anon" }));
+
+// 5. Callback-backed bearerAuth({ verifyToken }) wrapped in except()
+app.use(
+  "/g5/*",
+  except(
+    (c) => c.req.header("x-open") === "1",
+    bearerAuth({ verifyToken: (token) => token === "secret-cb" })
+  )
+);
+app.get("/g5/item", (c) => c.text("ok5"));
+
+export default app;
+`;
+
+    try {
+      writeFileSync(srcPath, src);
+      const pyrisBin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+      const buildProc = Bun.spawnSync(
+        [pyrisBin, "build", srcPath, "--fail-on-fallback", "-o", outPath],
+        { cwd: process.cwd() },
+      );
+      if (buildProc.exitCode !== 0) {
+        throw new Error(
+          `pyris build --fail-on-fallback failed:\n${buildProc.stdout.toString()}\n${buildProc.stderr.toString()}`,
+        );
+      }
+
+      const compiled = readFileSync(outPath, "utf8");
+      expect(compiled).not.toContain('from "hono/combine"');
+      expect(compiled).not.toContain('from "hono/bearer-auth"');
+
+      const honoMod = await import(`${srcPath}?t=${Date.now()}`);
+      const pyrisMod = await import(`${outPath}?t=${Date.now()}`);
+
+      const check = async (label: string, req: Request) => {
+        const [hRes, pRes] = await Promise.all([
+          honoMod.default.fetch(req.clone()),
+          pyrisMod.default.fetch(req.clone()),
+        ]);
+        const [hBody, pBody] = await Promise.all([hRes.text(), pRes.text()]);
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(pRes.headers.get("x-traced"), `${label} x-traced`).toBe(
+          hRes.headers.get("x-traced"),
+        );
+        expect(pBody, `${label} body`).toBe(hBody);
+        return { status: hRes.status, body: hBody, traced: hRes.headers.get("x-traced") };
+      };
+
+      // 1. Custom sync guard + 404
+      expect((await check("g1 deny", new Request("http://localhost/g1/data"))).status).toBe(403);
+      expect(
+        (
+          await check(
+            "g1 allow",
+            new Request("http://localhost/g1/data", { headers: { "x-key": "ok" } }),
+          )
+        ).body,
+      ).toBe("ok1");
+      expect(
+        (
+          await check(
+            "g1 bypass",
+            new Request("http://localhost/g1/data", { headers: { "x-bypass": "1" } }),
+          )
+        ).body,
+      ).toBe("ok1");
+      expect((await check("g1 404 deny", new Request("http://localhost/g1/missing"))).status).toBe(
+        403,
+      );
+      expect(
+        (
+          await check(
+            "g1 404 bypass",
+            new Request("http://localhost/g1/missing", { headers: { "x-bypass": "1" } }),
+          )
+        ).status,
+      ).toBe(404);
+
+      // 2. Mixed [path, pred] + c.set() undefined parity
+      expect((await check("g2 public", new Request("http://localhost/g2/public"))).body).toBe("{}");
+      expect((await check("g2 private", new Request("http://localhost/g2/private"))).body).toBe(
+        '{"role":"member"}',
+      );
+      expect(
+        (await check("g2 private skip", new Request("http://localhost/g2/private?skip=1"))).body,
+      ).toBe("{}");
+
+      // 3. Outer c.set() + inner override + pre/post + HTTPException
+      const g3Active = await check(
+        "g3 active",
+        new Request("http://localhost/g3/item", { headers: { "x-tag": "t1" } }),
+      );
+      expect(g3Active.body).toBe('{"outer":"overridden:t1","trace":"t1"}');
+      expect(g3Active.traced).toBe("t1");
+      const g3Bypass = await check(
+        "g3 bypass",
+        new Request("http://localhost/g3/item", {
+          headers: { "x-tag": "block", "x-skip-both": "1" },
+        }),
+      );
+      expect(g3Bypass.status).toBe(200);
+      expect(g3Bypass.body).toBe('{"outer":"base","trace":"none"}');
+      expect(g3Bypass.traced).toBeNull();
+      const g3Block = await check(
+        "g3 block",
+        new Request("http://localhost/g3/item", { headers: { "x-tag": "block" } }),
+      );
+      expect(g3Block.status).toBe(401);
+      expect(g3Block.traced).toBeNull();
+
+      // 4. Async custom guard + c.set()
+      expect((await check("g4 deny", new Request("http://localhost/g4/me"))).status).toBe(401);
+      expect(
+        (
+          await check(
+            "g4 allow",
+            new Request("http://localhost/g4/me", { headers: { "x-user": "alice" } }),
+          )
+        ).body,
+      ).toBe('{"role":"async:alice"}');
+      expect(
+        (
+          await check(
+            "g4 bypass",
+            new Request("http://localhost/g4/me", { headers: { "x-no-async": "1" } }),
+          )
+        ).body,
+      ).toBe('{"role":"anon"}');
+
+      // 5. Callback-backed bearerAuth({ verifyToken })
+      expect((await check("g5 deny", new Request("http://localhost/g5/item"))).status).toBe(401);
+      expect(
+        (
+          await check(
+            "g5 allow",
+            new Request("http://localhost/g5/item", {
+              headers: { authorization: "Bearer secret-cb" },
+            }),
+          )
+        ).body,
+      ).toBe("ok5");
+      expect(
+        (
+          await check(
+            "g5 bypass",
+            new Request("http://localhost/g5/item", { headers: { "x-open": "1" } }),
+          )
+        ).body,
+      ).toBe("ok5");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

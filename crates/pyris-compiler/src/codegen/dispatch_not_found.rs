@@ -34,6 +34,12 @@ pub(super) fn emit_sync_404_guards(
         .iter()
         .any(|s| matches!(s, CustomMwStep::Guard { .. }));
     if has_guard {
+        let mut custom_skip_stmts: Vec<String> = Vec::new();
+        let target: &mut Vec<String> = if mw_val.custom_steps_skip_cond.is_some() {
+            &mut custom_skip_stmts
+        } else {
+            &mut *guards
+        };
         let skip_all_setvars = vec![true; mw_val.custom_steps.len()];
         let mut pending_inline_header: Option<(String, String)> = None;
         for (step_idx, step) in mw_val.custom_steps.iter().enumerate() {
@@ -53,10 +59,10 @@ pub(super) fn emit_sync_404_guards(
                     }
                     let local_id = ident.replace("__PYRIS_MW_", nf_prefix);
                     let local_expr = expr.replace("__PYRIS_MW_", nf_prefix);
-                    guards.push(format!("const {local_id} = {local_expr};"));
+                    target.push(format!("const {local_id} = {local_expr};"));
                 }
                 CustomMwStep::Stmt(stmt) => {
-                    guards.push(stmt.replace("__PYRIS_MW_", nf_prefix));
+                    target.push(stmt.replace("__PYRIS_MW_", nf_prefix));
                 }
                 CustomMwStep::Guard {
                     cond,
@@ -78,10 +84,19 @@ pub(super) fn emit_sync_404_guards(
                         false,
                         header_pool,
                     ) {
-                        guards.push(format!("if ({cond_js}) {ret_stmt}"));
+                        target.push(format!("if ({cond_js}) {ret_stmt}"));
                     }
                 }
                 CustomMwStep::SetVar { .. } => {}
+            }
+        }
+        if let Some(skip_cond) = &mw_val.custom_steps_skip_cond {
+            if !custom_skip_stmts.is_empty() {
+                let skip_js = skip_cond.replace("__PYRIS_MW_", nf_prefix);
+                guards.push(format!(
+                    "if (!(({skip_js}) === true)) {{ {} }}",
+                    custom_skip_stmts.join(" ")
+                ));
             }
         }
     }

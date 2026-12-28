@@ -179,19 +179,35 @@ pub(super) fn emit_inlined_response_with_mws(
                 }
             }
         }
-        let (folded_setvars, alias_setvars) = compute_const_folded_setvars(&mw.custom_steps);
+        let has_custom_skip = mw.custom_steps_skip_cond.is_some();
+        let (folded_setvars, alias_setvars) = if has_custom_skip {
+            (
+                vec![false; mw.custom_steps.len()],
+                vec![false; mw.custom_steps.len()],
+            )
+        } else {
+            compute_const_folded_setvars(&mw.custom_steps)
+        };
+        if has_custom_skip && mw.custom_steps_is_async {
+            entered_async = true;
+        }
+        let mut custom_skip_stmts: Vec<String> = Vec::new();
+        let mut custom_skip_decls: Vec<String> = Vec::new();
         let mut pending_inline_header: Option<(String, String)> = None;
         for (step_idx, step) in mw.custom_steps.iter().enumerate() {
             // Round 34: Per-step sync/async split — only enter async IIFE at the first
             // step requiring an async/try-catch boundary.
-            if mw.custom_steps_is_async
+            if !has_custom_skip
+                && mw.custom_steps_is_async
                 && mw
                     .custom_steps_first_async_idx
                     .is_some_and(|first| step_idx >= first)
             {
                 entered_async = true;
             }
-            let target_guards = if entered_async {
+            let target_guards = if has_custom_skip {
+                &mut custom_skip_stmts
+            } else if entered_async {
                 &mut async_guards
             } else {
                 &mut auth_guards
@@ -229,7 +245,23 @@ pub(super) fn emit_inlined_response_with_mws(
                 CustomMwStep::SetVar { expr, .. } => {
                     if !folded_setvars[step_idx] && !alias_setvars[step_idx] {
                         let val_expr = expr.replace("__PYRIS_MW_", &mw_prefix);
-                        target_guards.push(format!("const __pyris_var_{var_idx} = {val_expr};"));
+                        if has_custom_skip {
+                            if let Some((_, prev_expr)) = mw
+                                .custom_steps_skip_inits
+                                .iter()
+                                .find(|(idx, _)| *idx == step_idx)
+                            {
+                                custom_skip_decls.push(format!(
+                                    "let __pyris_var_{var_idx} = {prev_expr};"
+                                ));
+                            } else {
+                                custom_skip_decls.push(format!("let __pyris_var_{var_idx};"));
+                            }
+                            target_guards.push(format!("__pyris_var_{var_idx} = {val_expr};"));
+                        } else {
+                            target_guards
+                                .push(format!("const __pyris_var_{var_idx} = {val_expr};"));
+                        }
                         var_idx += 1;
                     }
                 }
@@ -256,6 +288,21 @@ pub(super) fn emit_inlined_response_with_mws(
                     };
                     target_guards.push(format!("if ({cond_js}) {ret_stmt}"));
                 }
+            }
+        }
+        if let Some(skip_cond) = &mw.custom_steps_skip_cond {
+            let target_guards = if entered_async {
+                &mut async_guards
+            } else {
+                &mut auth_guards
+            };
+            target_guards.extend(custom_skip_decls);
+            if !custom_skip_stmts.is_empty() {
+                let skip_js = skip_cond.replace("__PYRIS_MW_", &mw_prefix);
+                target_guards.push(format!(
+                    "if (!(({skip_js}) === true)) {{ {} }}",
+                    custom_skip_stmts.join(" ")
+                ));
             }
         }
         if mw.custom_steps_is_async {

@@ -300,7 +300,11 @@ pub(super) fn try_inline_chain(
             *expr = resolve_mw_var_placeholders(expr, &promoted_vars, params)
                 .replace("__PYRIS_MW_", &mw_prefix);
         }
-        for step in &mut mw.custom_steps {
+        if let Some(cond) = &mut mw.custom_steps_skip_cond {
+            *cond = resolve_mw_var_placeholders(cond, &promoted_vars, params);
+        }
+        let has_custom_skip = mw.custom_steps_skip_cond.is_some();
+        for (step_idx, step) in mw.custom_steps.iter_mut().enumerate() {
             match step {
                 CustomMwStep::LocalConst { ident, expr } => {
                     *expr = resolve_mw_var_placeholders(expr, &promoted_vars, params);
@@ -323,7 +327,17 @@ pub(super) fn try_inline_chain(
                 CustomMwStep::SetVar { key, expr } => {
                     *expr = resolve_mw_var_placeholders(expr, &promoted_vars, params);
                     let trimmed = expr.trim();
-                    if let Some(lit) = mw_const_strings
+                    if has_custom_skip {
+                        if let Some((_, prev_expr)) =
+                            promoted_vars.iter().rev().find(|(k, _)| k == key)
+                        {
+                            mw.custom_steps_skip_inits
+                                .push((step_idx, prev_expr.clone()));
+                        }
+                        let var_name = format!("__pyris_var_{var_idx}");
+                        promoted_vars.push((key.clone(), var_name));
+                        var_idx += 1;
+                    } else if let Some(lit) = mw_const_strings
                         .get(trimmed)
                         .cloned()
                         .or_else(|| super::json_aot::extract_js_string_literal(expr))

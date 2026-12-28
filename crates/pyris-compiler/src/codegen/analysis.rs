@@ -1221,6 +1221,10 @@ pub(super) fn analyze_runtime_features(
                             mw_404_expr.push_str(cond);
                         }
                     }
+                    if let Some(cond) = &m.custom_steps_skip_cond {
+                        mw_404_expr.push(' ');
+                        mw_404_expr.push_str(cond);
+                    }
                     if mw_404_expr.contains("__pyris_get_cookie(") {
                         needs_cookie_helper = true;
                     }
@@ -1338,6 +1342,10 @@ pub(super) fn analyze_runtime_features(
                     }
                     for cps in &mw.custom_post_steps {
                         cps.push_all_exprs(&mut all_expr);
+                    }
+                    if let Some(cond) = &mw.custom_steps_skip_cond {
+                        all_expr.push(' ');
+                        all_expr.push_str(cond);
                     }
                     for step in &mw.custom_steps {
                         match step {

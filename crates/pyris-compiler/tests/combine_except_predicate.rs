@@ -458,3 +458,63 @@ export default app;
     assert!(!out.code.contains("\"hono/cache\""));
     assert!(!out.code.contains("\"hono/method-override\""));
 }
+
+#[test]
+fn combine_except_custom_pre_and_post_mw_fuses_zero_context() {
+    let src = r#"
+import { Hono } from "hono";
+import { except } from "hono/combine";
+import { bearerAuth } from "hono/bearer-auth";
+import { HTTPException } from "hono/http-exception";
+
+const app = new Hono<{ Variables: { role?: string; trace?: string } }>();
+
+app.use(
+  "/g1/*",
+  except((c) => c.req.header("x-bypass") === "1", async (c, next) => {
+    if (c.req.header("x-key") !== "ok") return c.text("denied", 403);
+    await next();
+  })
+);
+app.use(
+  "/g2/*",
+  except(["/g2/public", (c) => c.req.query("skip") === "1"], async (c, next) => {
+    c.set("role", "member");
+    await next();
+  })
+);
+app.use(
+  "/g3/*",
+  except((c) => c.req.header("x-skip-both") === "1", async (c, next) => {
+    const tag = c.req.header("x-tag") ?? "def";
+    c.set("trace", tag);
+    if (tag === "block") throw new HTTPException(401, { message: "blocked" });
+    await next();
+    c.header("X-Traced", tag);
+  })
+);
+app.use(
+  "/g4/*",
+  except(
+    (c) => c.req.header("x-open") === "1",
+    bearerAuth({ verifyToken: (token) => token === "secret-cb" })
+  )
+);
+
+app.get("/g1/data", (c) => c.text("ok1"));
+app.get("/g2/public", (c) => c.json({ role: c.get("role") }));
+app.get("/g2/private", (c) => c.json({ role: c.get("role") }));
+app.get("/g3/item", (c) => c.json({ trace: c.get("trace") ?? "none" }));
+app.get("/g4/item", (c) => c.text("ok4"));
+export default app;
+"#;
+    let out = compile_source(src, "combine_except_custom_mw.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context fusion for except(cond, customPreMw / customPrePostMw / bearerAuth verifyToken):\n{}",
+        out.code
+    );
+    assert!(!out.code.contains("\"hono/combine\""));
+    assert!(!out.code.contains("\"hono/bearer-auth\""));
+}

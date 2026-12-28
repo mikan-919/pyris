@@ -543,6 +543,13 @@ pub(super) struct StaticHeaderMw {
     /// (`await`, or a user call inside an `async` middleware). Leading pure sync steps run
     /// synchronously before allocating the async IIFE/Promise.
     pub(super) custom_steps_first_async_idx: Option<usize>,
+    /// Optional JS boolean predicate from `hono/combine` `except(cond, customMw)` that bypasses
+    /// `custom_steps` when `=== true`.
+    pub(super) custom_steps_skip_cond: Option<String>,
+    /// For `SetVar` steps under `custom_steps_skip_cond` that shadow an outer promoted variable,
+    /// records `(step_idx, outer_expr)` so the hoisted `let __pyris_var_N = <outer_expr>;`
+    /// preserves the outer binding when the middleware is bypassed.
+    pub(super) custom_steps_skip_inits: Vec<(usize, String)>,
     pub(super) custom_post_steps: Vec<CustomPostStep>,
     pub(super) custom_post_has_user_call: bool,
     pub(super) custom_post_is_async: bool,
@@ -573,6 +580,13 @@ impl StaticHeaderMw {
                     .as_ref()
                     .is_some_and(|c| has_any_ph(&c.expr_js))
         }) {
+            return true;
+        }
+        if self
+            .custom_steps_skip_cond
+            .as_deref()
+            .is_some_and(has_any_ph)
+        {
             return true;
         }
         let has_param_ph = |s: &str| {

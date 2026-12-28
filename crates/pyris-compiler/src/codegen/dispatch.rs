@@ -781,17 +781,25 @@ pub(super) fn emit_fetch_function(
                     .map(|(_, outer)| outer)
                     .collect();
                 // On 404 paths, SetVar steps are skipped so all SetVars are effectively unused.
+                let has_custom_skip = mw_val.custom_steps_skip_cond.is_some();
+                if has_custom_skip && mw_val.custom_steps_is_async {
+                    entered_async_nf = true;
+                }
+                let mut custom_skip_stmts: Vec<String> = Vec::new();
                 let skip_all_setvars = vec![true; mw_val.custom_steps.len()];
                 let mut pending_inline_header: Option<(String, String)> = None;
                 for (step_idx, step) in mw_val.custom_steps.iter().enumerate() {
-                    if mw_val.custom_steps_is_async
+                    if !has_custom_skip
+                        && mw_val.custom_steps_is_async
                         && mw_val
                             .custom_steps_first_async_idx
                             .is_some_and(|first| step_idx >= first)
                     {
                         entered_async_nf = true;
                     }
-                    let target = if entered_async_nf {
+                    let target = if has_custom_skip {
+                        &mut custom_skip_stmts
+                    } else if entered_async_nf {
                         &mut async_guards
                     } else {
                         &mut sync_guards
@@ -841,6 +849,20 @@ pub(super) fn emit_fetch_function(
                             }
                         }
                         CustomMwStep::SetVar { .. } => {}
+                    }
+                }
+                if let Some(skip_cond) = &mw_val.custom_steps_skip_cond {
+                    if !custom_skip_stmts.is_empty() {
+                        let target = if entered_async_nf {
+                            &mut async_guards
+                        } else {
+                            &mut sync_guards
+                        };
+                        let skip_js = skip_cond.replace("__PYRIS_MW_", &nf_prefix);
+                        target.push(format!(
+                            "if (!(({skip_js}) === true)) {{ {} }}",
+                            custom_skip_stmts.join(" ")
+                        ));
                     }
                 }
             }
