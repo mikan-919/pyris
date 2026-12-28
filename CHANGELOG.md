@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.27] - 2026-12-29
+
+### Added
+- **Zero-Context AOT fusion for `hono/combine` `except()` with `hono/trailing-slash` (`trimTrailingSlash` / `appendTrailingSlash`) and `hono/language` (`languageDetector`) (`codegen/middleware_combine.rs`, `codegen/middleware_types.rs`, `codegen/middleware_fusion.rs`, `codegen/dispatch_guards.rs`, `codegen/dispatch_return.rs`, `codegen/dispatch_chain.rs`, `codegen/dispatch_not_found.rs`, `codegen/dispatch.rs`, `codegen/analysis.rs`)**:
+  - Added `skip_cond: Option<String>` to `TrailingSlashMw` and `LanguageDetectorMw`, extending `extract_except_guard_mw()` so `except(cond, trimTrailingSlash(...))`, `except(cond, appendTrailingSlash(...))` (both default post-404 and `alwaysRedirect: true` pre-route modes), and `except(cond, languageDetector(...))` (including `caches: ["cookie"]`) fuse to 100% Zero-Context AOT with full `hono/combine`, `hono/trailing-slash`, and `hono/language` import pruning.
+  - Added `LanguageDetectorMw::var_name()` (`__pyris_lang_opt` when conditional) so bypassed requests keep `c.get("language") === undefined` with JSON key omission parity and skip cookie writes (`Set-Cookie` omitted on both 200 and 404 paths), while extending `analysis.rs` to scan `trailing_slashes` and `language_detectors` `skip_cond` predicates for `__pyris_query`, `__pyris_queries`, and `__pyris_get_cookie` helpers.
+  - Added Differential E2E parity suite (`--fail-on-fallback` + live `hono@5.0.0`) in `tests/e2e/combine-except.test.ts` and compiler integration test `combine_except_predicate_with_trailing_slash_and_language_detector_fuses_zero_context` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.26] - 2026-12-29
 
 ### Changed
