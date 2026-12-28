@@ -473,7 +473,7 @@ export default app;
         out.code
     );
 
-    // 2. app.onError checking `instanceof HTTPException` must safely fall back
+    // 2. app.onError checking `instanceof HTTPException` (both ternary & block-if with err.getResponse() and custom err.status) fuses Zero-Context with real `new HTTPException(...)`
     let inst_src = r#"
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -484,16 +484,87 @@ const app = new Hono();
 app.onError((err, c) => err instanceof HTTPException ? err.getResponse() : c.text("err", 500));
 app.post(
   "/schema",
-  defineHandler({ json: z.object({ n: z.number() }) })((_c, { json }) => json)
+  defineHandler({
+    json: z.object({ n: z.number() }),
+    response: z.object({ ok: z.boolean() }),
+  })((_c, { json }) => ({ ok: json.n > 0 }))
 );
 export default app;
 "#;
     let out_inst = compile_source(inst_src, "dh2_onerror_inst.ts", &CompileOptions::default())
         .expect("compile_source should succeed");
     assert!(
-        !out_inst.report.context_eliminated,
-        "expected safe fallback when app.onError uses instanceof HTTPException:\n{}",
+        out_inst.report.context_eliminated,
+        "expected Zero-Context when app.onError uses instanceof HTTPException:\n{}",
         out_inst.code
+    );
+    assert!(
+        out_inst.code.contains("new HTTPException(400,")
+            && out_inst.code.contains(", HTTPException)"),
+        "expected genuine HTTPException construction for 400 and 500 Form 2 errors:\n{}",
+        out_inst.code
+    );
+    assert!(
+        out_inst.code.contains("hono/http-exception"),
+        "expected hono/http-exception import to be retained:\n{}",
+        out_inst.code
+    );
+
+    // 3. Non-inlinable async app.onError must still safely fall back
+    let async_oe_src = r#"
+import { Hono } from "hono";
+import { defineHandler } from "hono/handler";
+import { z } from "zod";
+
+const app = new Hono();
+app.onError(async (err, c) => {
+  await Promise.resolve();
+  return c.text(err.message, 500);
+});
+app.post(
+  "/schema",
+  defineHandler({ json: z.object({ n: z.number() }) })((_c, { json }) => json)
+);
+export default app;
+"#;
+    let out_async_oe = compile_source(async_oe_src, "dh2_onerror_async.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        !out_async_oe.report.context_eliminated,
+        "expected safe fallback when app.onError is async:\n{}",
+        out_async_oe.code
+    );
+
+    // 4. Root Form 2 route still fuses Zero-Context when a sibling sub-router defines sub.onError
+    let sub_oe_src = r#"
+import { Hono } from "hono";
+import { defineHandler } from "hono/handler";
+import { z } from "zod";
+
+const sub = new Hono();
+sub.onError((err, c) => c.json({ sub: err.message }, 502));
+sub.get("/boom", () => { throw new Error("sub-fail"); });
+
+const app = new Hono();
+app.route("/sub", sub);
+app.post(
+  "/root-dh",
+  defineHandler({ json: z.object({ n: z.number() }) })((_c, { json }) => ({ n: json.n }))
+);
+export default app;
+"#;
+    let out_sub_oe = compile_source(sub_oe_src, "dh2_sub_onerror.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    let root_dh_report = out_sub_oe
+        .report
+        .routes
+        .iter()
+        .find(|r| r.path == "/root-dh")
+        .expect("expected /root-dh route report");
+    assert!(
+        root_dh_report.zero_context,
+        "expected root Form 2 route to fuse Zero-Context despite sibling sub.onError:\n{}",
+        out_sub_oe.code
     );
 }
 

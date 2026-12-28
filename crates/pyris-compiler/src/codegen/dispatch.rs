@@ -549,7 +549,7 @@ fn build_inlined_return_stmt_inner(
             .iter()
             .any(|m| !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty());
         if has_static_hdr_mw {
-            let oe = inlined_on_error?;
+            let oe = inlined_on_error.filter(|oe| oe.steps.is_empty())?;
             let oe_ret = build_inlined_return_stmt(oe, mws, head_aware, header_pool, None)?;
             return Some(format!("{{ const err = {}; {oe_ret} }}", res.body_expr));
         }
@@ -1054,15 +1054,34 @@ pub(super) fn try_inline_chain(
         }
     }
 
+    let mut form2_http_exc: Option<String> = None;
     if let Some(f2) = form2_spec {
         if official_mw.has_on_error {
             let Some(oe) = inlined_on_error else {
                 return None;
             };
-            if oe.body_expr.contains("instanceof")
-                || oe.preamble.iter().any(|s| s.contains("instanceof"))
-            {
-                return None;
+            fn oe_uses_instanceof(res: &InlineResponse) -> bool {
+                if res.body_expr.contains("instanceof")
+                    || res.preamble.iter().any(|s| s.contains("instanceof"))
+                {
+                    return true;
+                }
+                res.steps.iter().any(|st| match st {
+                    InlinedStep::EarlyReturn(er) => {
+                        er.cond.contains("instanceof")
+                            || er.stmts.iter().any(|s| s.contains("instanceof"))
+                            || oe_uses_instanceof(&er.res)
+                    }
+                    InlinedStep::TryReturn { res: inner, .. }
+                    | InlinedStep::TryCatchReturn { res: inner, .. } => oe_uses_instanceof(inner),
+                    InlinedStep::Stmt(s) => s.contains("instanceof"),
+                })
+            }
+            if oe_uses_instanceof(oe) {
+                let Some(cls) = official_mw.http_exception_class.clone() else {
+                    return None;
+                };
+                form2_http_exc = Some(cls);
             }
         }
         for mw_code in &f2.mws {
@@ -1091,6 +1110,7 @@ pub(super) fn try_inline_chain(
                 inputs: f2.inputs.clone(),
                 fn_targets: f2.fn_targets.clone(),
                 has_on_error: official_mw.has_on_error,
+                http_exc_ident: form2_http_exc.clone(),
             }),
             ..Default::default()
         });
@@ -1384,7 +1404,7 @@ pub(super) fn try_inline_chain(
         inlined_not_found,
     )?;
     if form2_spec.is_some() && official_mw.has_on_error {
-        super::define_handler::mark_dh_resp_throw_on_error(&mut inlined);
+        super::define_handler::mark_dh_resp_throw_on_error(&mut inlined, form2_http_exc.as_deref());
     }
     if !static_mws.is_empty()
         && matches!(inlined.kind, InlineKind::RedirectDynamic | InlineKind::RawResponse)
@@ -1430,7 +1450,9 @@ pub(super) fn try_inline_chain(
                 || !m.compresses.is_empty()
                 || !m.caches.is_empty()
         });
-        if has_dyn_hdr_mw || (has_static_hdr_mw && inlined_on_error.is_none()) {
+        if has_dyn_hdr_mw
+            || (has_static_hdr_mw && !inlined_on_error.is_some_and(|oe| oe.steps.is_empty()))
+        {
             return None;
         }
     }
@@ -3831,9 +3853,7 @@ pub(super) fn emit_fetch_function(
 ) -> Option<String> {
     let official_mw = collect_official_mw_bindings(app);
     let inlined_oe_opt = can_inline_on_error(app, jsx_ctx);
-    let inlined_oe_for_throw = inlined_oe_opt
-        .as_ref()
-        .filter(|oe| oe.steps.is_empty());
+    let inlined_oe_for_throw = inlined_oe_opt.as_ref();
     let inlined_nf_for_call = can_inline_not_found_for_explicit_call(app, jsx_ctx);
     let custom_oe_stmt: Option<String> = inlined_oe_opt.as_ref().map(|oe_inlined| {
         let mut s = String::new();

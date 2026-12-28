@@ -977,7 +977,19 @@ pub(super) fn can_inline_on_error(app: &AppIR, jsx_ctx: &JsxContext) -> Option<I
     if err_name != "err" && body_src.contains(err_name) {
         return None;
     }
-    let synthetic = format!("({}) => {body_src}", c_id.name.as_str());
+    let synthetic = if let Some(Expression::ConditionalExpression(cond)) = arrow.body.as_expression() {
+        let test_src = &wrapped[cond.test.span().start as usize..cond.test.span().end as usize];
+        let cons_src =
+            &wrapped[cond.consequent.span().start as usize..cond.consequent.span().end as usize];
+        let alt_src =
+            &wrapped[cond.alternate.span().start as usize..cond.alternate.span().end as usize];
+        format!(
+            "({}) => {{ if ({test_src}) {{ return {cons_src}; }} return {alt_src}; }}",
+            c_id.name.as_str()
+        )
+    } else {
+        format!("({}) => {body_src}", c_id.name.as_str())
+    };
     let inlined = try_inline_dynamic_parts_with_jsx(&synthetic, &[], jsx_ctx, None)?;
     if inlined.is_async
         || !inlined.preamble.is_empty()
@@ -1164,7 +1176,7 @@ pub(super) fn analyze_runtime_features(
         }
     }
 
-    let inlined_oe_for_throw = can_inline_on_error(app, jsx_ctx).filter(|oe| oe.steps.is_empty());
+    let inlined_oe_for_throw = can_inline_on_error(app, jsx_ctx);
     let inlined_nf_for_call = can_inline_not_found_for_explicit_call(app, jsx_ctx);
     let dispatch_branches = resolve_route_dispatch_branches(app);
     for (route, branches) in app.routes.iter().zip(dispatch_branches.iter()) {
@@ -2231,7 +2243,7 @@ pub(super) fn analyze_inlined_handlers_and_report(
         });
     }
     let inlined_oe_opt = can_inline_on_error(app, jsx_ctx);
-    let inlined_oe_for_throw = inlined_oe_opt.as_ref().filter(|oe| oe.steps.is_empty());
+    let inlined_oe_for_throw = inlined_oe_opt.as_ref();
     let inlined_nf_for_call = can_inline_not_found_for_explicit_call(app, jsx_ctx);
     let mut has_non_inlined_route = false;
     let mut route_reports = Vec::with_capacity(app.routes.len());
@@ -2530,10 +2542,10 @@ pub(super) fn compute_jsx_prune_plan(
         }
     }
     if let Some(oe) = &app.on_error {
-        if !inlined_only.contains(&oe.id) {
-            active_code.push_str(&oe.js_code);
-            active_code.push('\n');
-        }
+        // Even when inlined into __pyris_fetch catch blocks, identifiers referenced inside
+        // app.onError (e.g. `HTTPException` in `err instanceof HTTPException`) remain live.
+        active_code.push_str(&oe.js_code);
+        active_code.push('\n');
     }
     for se in &app.sub_on_errors {
         active_code.push_str(&se.js_code);

@@ -606,4 +606,124 @@ void check;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("fuses defineHandler Form 2 with instanceof HTTPException onError (getResponse & custom branch) and sibling sub-router onError (Pyris === Hono v5)", async () => {
+    const dir = mkdtempSync(new URL("./dist/rpc-dh-httpexc-", import.meta.url).pathname);
+    try {
+      // 1. Ternary `err instanceof HTTPException ? err.getResponse() : c.json(...)` with --fail-on-fallback
+      const app1Src = `
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { defineHandler } from "hono/handler";
+import { z } from "zod";
+
+const app = new Hono();
+app.onError((err, c) =>
+  err instanceof HTTPException
+    ? err.getResponse()
+    : c.json({ unhandled: err.message }, 500)
+);
+
+app.post(
+  "/schema",
+  defineHandler({
+    json: z.object({ n: z.number() }),
+    response: z.object({ ok: z.boolean() }),
+  })((_c, { json }) => ({ ok: json.n > 0 ? true : ("bad" as any) }))
+);
+
+app.post(
+  "/inline",
+  defineHandler({
+    json: (v: Record<string, unknown>, c) => {
+      if (!v || typeof v.name !== "string") return c.text("bad-name", 400);
+      if (v.name === "boom") throw new Error("boom-inline");
+      return { name: String(v.name) };
+    },
+  })((_c, { json }) => ({ name: json.name }))
+);
+
+export default app;
+`;
+      const app1Path = `${dir}/app1.ts`;
+      const out1Path = `${dir}/app1.compiled.js`;
+      writeFileSync(app1Path, app1Src);
+      const build1 = Bun.spawnSync(
+        ["cargo", "run", "-q", "-p", "pyris-cli", "--", "build", app1Path, "--fail-on-fallback", "-o", out1Path],
+        { cwd: process.cwd() },
+      );
+      expect(build1.exitCode).toBe(0);
+
+      const hono1 = await import(`${app1Path}?t=${Date.now()}`);
+      const pyris1 = await import(`${out1Path}?t=${Date.now()}`);
+      const cases1: [string, Request][] = [
+        ["getResponse-schema-400", new Request("http://localhost/schema", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ n: "bad" }) })],
+        ["getResponse-malformed-400", new Request("http://localhost/schema", { method: "POST", headers: { "content-type": "application/json" }, body: "{bad" })],
+        ["getResponse-resp-500", new Request("http://localhost/schema", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ n: -1 }) })],
+        ["getResponse-schema-200", new Request("http://localhost/schema", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ n: 3 }) })],
+        ["getResponse-inline-early-400", new Request("http://localhost/inline", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({}) })],
+        ["getResponse-inline-throw-500", new Request("http://localhost/inline", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: "boom" }) })],
+      ];
+      for (const [label, req] of cases1) {
+        const [hRes, pRes] = await Promise.all([
+          hono1.default.fetch(req.clone()),
+          pyris1.default.fetch(req.clone()),
+        ]);
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      }
+
+      // 2. Block `if (err instanceof HTTPException) { return c.json(..., err.status); }` with --fail-on-fallback
+      const app2Src = `
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { defineHandler } from "hono/handler";
+import { z } from "zod";
+
+const app = new Hono();
+app.onError((err, c) => {
+  if (err instanceof HTTPException) {
+    return c.json({ httpExc: true, status: err.status, msg: err.message }, err.status);
+  }
+  return c.json({ httpExc: false, msg: err.message }, 500);
+});
+
+app.post(
+  "/schema",
+  defineHandler({
+    json: z.object({ n: z.number() }),
+    response: z.object({ ok: z.boolean() }),
+  })((_c, { json }) => ({ ok: json.n > 0 ? true : ("bad" as any) }))
+);
+
+export default app;
+`;
+      const app2Path = `${dir}/app2.ts`;
+      const out2Path = `${dir}/app2.compiled.js`;
+      writeFileSync(app2Path, app2Src);
+      const build2 = Bun.spawnSync(
+        ["cargo", "run", "-q", "-p", "pyris-cli", "--", "build", app2Path, "--fail-on-fallback", "-o", out2Path],
+        { cwd: process.cwd() },
+      );
+      expect(build2.exitCode).toBe(0);
+
+      const hono2 = await import(`${app2Path}?t=${Date.now()}`);
+      const pyris2 = await import(`${out2Path}?t=${Date.now()}`);
+      const cases2: [string, Request][] = [
+        ["block-schema-400", new Request("http://localhost/schema", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ n: "no" }) })],
+        ["block-malformed-400", new Request("http://localhost/schema", { method: "POST", headers: { "content-type": "application/json" }, body: "{bad" })],
+        ["block-resp-500", new Request("http://localhost/schema", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ n: -2 }) })],
+      ];
+      for (const [label, req] of cases2) {
+        const [hRes, pRes] = await Promise.all([
+          hono2.default.fetch(req.clone()),
+          pyris2.default.fetch(req.clone()),
+        ]);
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

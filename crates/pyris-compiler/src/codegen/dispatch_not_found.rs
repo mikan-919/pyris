@@ -448,7 +448,7 @@ pub(super) fn can_emit_unified_404_middlewares(
     let mut scratch = String::new();
     let mut dummy_pool = FusedHeaderPool::default();
     let inlined_oe = can_inline_on_error(app, jsx_ctx);
-    let inlined_oe_for_throw = inlined_oe.as_ref().filter(|oe| oe.steps.is_empty());
+    let inlined_oe_for_throw = inlined_oe.as_ref();
     emit_unified_404_middlewares(
         &mut scratch,
         app,

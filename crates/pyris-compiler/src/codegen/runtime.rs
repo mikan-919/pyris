@@ -288,7 +288,7 @@ async function __pyris_dh_resp(schema, val, t) {
   let r = schema["~standard"].validate(val);
   if (r instanceof Promise) r = await r;
   if (r.issues) {
-    if (t) throw Object.assign(new Error(""), { status: 500, getResponse: () => new Response('{"error":"Response validation failed"}', { status: 500, headers: { "content-type": "application/json; charset=UTF-8" } }) });
+    if (t) throw typeof t === "function" ? new t(500, { res: new Response('{"error":"Response validation failed"}', { status: 500, headers: { "content-type": "application/json; charset=UTF-8" } }) }) : Object.assign(new Error(""), { status: 500, getResponse: () => new Response('{"error":"Response validation failed"}', { status: 500, headers: { "content-type": "application/json; charset=UTF-8" } }) });
     return ['{"error":"Response validation failed"}', 500];
   }
   return [JSON.stringify(r.value), 200];

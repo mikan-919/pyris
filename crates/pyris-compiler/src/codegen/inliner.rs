@@ -1254,6 +1254,27 @@ fn parse_inline_return_expr<'a>(
         return None;
     };
 
+    if obj.name.as_str() == "err"
+        && mem.property.name.as_str() == "getResponse"
+        && call.arguments.is_empty()
+        && extra_headers.is_empty()
+        && pre_status.is_none()
+    {
+        *has_user_call = true;
+        return Some(InlineResponse {
+            kind: InlineKind::RawResponse,
+            body_expr: "err.getResponse()".to_string(),
+            status: 200,
+            status_expr: None,
+            extra_headers,
+            dyn_headers: Vec::new(),
+            preamble: render_preamble_items(preamble_items),
+            steps: Vec::new(),
+            has_user_call: true,
+            is_async: false,
+        });
+    }
+
     if obj.name.as_str() == "Response"
         && mem.property.name.as_str() == "json"
         && (1..=2).contains(&call.arguments.len())

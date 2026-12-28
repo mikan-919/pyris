@@ -602,6 +602,7 @@ pub(super) struct OfficialMwBindings {
     pub(super) has_custom_not_found: bool,
     pub(super) has_on_error: bool,
     pub(super) http_exception: HashSet<String>,
+    pub(super) http_exception_class: Option<String>,
     pub(super) schema_defs: std::collections::HashMap<String, String>,
     pub(super) form2_handlers: std::collections::HashMap<String, crate::ir::DefineHandlerForm2>,
 }
@@ -934,11 +935,13 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                     && app.on_error.is_none()
                 {
                     out.csrf.insert(local);
-                } else if src == "hono/http-exception"
-                    && imported == "HTTPException"
-                    && app.on_error.is_none()
-                {
-                    out.http_exception.insert(local);
+                } else if src == "hono/http-exception" && imported == "HTTPException" {
+                    if out.http_exception_class.is_none() {
+                        out.http_exception_class = Some(local.clone());
+                    }
+                    if app.on_error.is_none() {
+                        out.http_exception.insert(local);
+                    }
                 } else if src == "hono/cookie" {
                     if imported == "getCookie" {
                         out.cookie_get.insert(local);
@@ -1047,9 +1050,9 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
         }
     }
     out.has_on_error = app.on_error.is_some();
-    if app.sub_on_errors.is_empty() {
-        for route in &app.routes {
-            for h in &route.handlers {
+    for route in &app.routes {
+        for h in &route.handlers {
+            if !h.js_code.starts_with("__pyris_wrap_err(") {
                 if let Some(f2) = &h.form2 {
                     out.form2_handlers.insert(h.id.clone(), (**f2).clone());
                 }
