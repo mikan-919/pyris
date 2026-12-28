@@ -1969,4 +1969,246 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("fuses except(cond, cache(...)) and except(cond, methodOverride(...)) Zero-Context with Hono v5 parity", async () => {
+    const dir = mkdtempSync(new URL("./dist/combine-cache-mo-", import.meta.url).pathname);
+    const prevCaches = (globalThis as any).caches;
+    const makeMockCaches = () => {
+      const stores = new Map<string, Map<string, Response>>();
+      return {
+        async open(name: string) {
+          let store = stores.get(name);
+          if (!store) {
+            store = new Map();
+            stores.set(name, store);
+          }
+          return {
+            async match(req: Request | string) {
+              const key = typeof req === "string" ? req : req.url;
+              const hit = store!.get(key);
+              return hit ? hit.clone() : undefined;
+            },
+            async put(req: Request | string, res: Response) {
+              const key = typeof req === "string" ? req : req.url;
+              store!.set(key, res.clone());
+            },
+          };
+        },
+      };
+    };
+
+    try {
+      const appSrc = `
+import { Hono } from "hono";
+import { except } from "hono/combine";
+import { cache } from "hono/cache";
+import { methodOverride } from "hono/method-override";
+
+const app = new Hono();
+let cacheHits = 0;
+export const resetHits = () => { cacheHits = 0; };
+export const getHits = () => cacheHits;
+
+// 1. Mixed array [path, pred] except + cache (wait: true)
+app.use(
+  "/ca/*",
+  except(
+    ["/ca/live", (c) => c.req.header("x-nocache") === "1"],
+    cache({ cacheName: "test-cache", cacheControl: "max-age=60", wait: true })
+  )
+);
+app.get("/ca/item", (c) => {
+  cacheHits++;
+  return c.text(\`v-\${cacheHits}\`);
+});
+app.get("/ca/live", (c) => {
+  cacheHits++;
+  return c.text(\`live-\${cacheHits}\`);
+});
+
+// 2. Predicate except + methodOverride (header)
+app.use(
+  "/mo1/*",
+  except(
+    (c) => c.req.header("x-no-override") === "1",
+    methodOverride({ app, header: "X-HTTP-Method-Override" })
+  )
+);
+app.post("/mo1/item", (c) => c.text("posted-1"));
+app.delete("/mo1/item", (c) => c.text("deleted-1"));
+
+// 3. Mixed array [path, pred] except + methodOverride (query)
+app.use(
+  "/mo2/*",
+  except(
+    ["/mo2/raw", (c) => c.req.header("x-skip-q") === "1"],
+    methodOverride({ app, query: "_method" })
+  )
+);
+app.post("/mo2/item", (c) => c.text("posted-2"));
+app.put("/mo2/item", (c) => c.text("put-2"));
+app.post("/mo2/raw", (c) => c.text("raw-post-2"));
+app.put("/mo2/raw", (c) => c.text("raw-put-2"));
+
+// 4. Predicate except + methodOverride (form)
+app.use(
+  "/mo3/*",
+  except(
+    (c) => c.req.header("x-skip-form") === "1",
+    methodOverride({ app, form: "_method" })
+  )
+);
+app.post("/mo3/item", (c) => c.text("posted-3"));
+app.delete("/mo3/item", (c) => c.text("deleted-3"));
+
+export default app;
+`;
+      const appPath = `${dir}/app.ts`;
+      const outJsPath = `${dir}/app.compiled.js`;
+      writeFileSync(appPath, appSrc);
+
+      const pyrisBin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+      const buildProc = Bun.spawnSync(
+        [pyrisBin, "build", appPath, "--fail-on-fallback", "-o", outJsPath],
+        { cwd: process.cwd() },
+      );
+      if (buildProc.exitCode !== 0) {
+        throw new Error(
+          `pyris build --fail-on-fallback failed:\n${buildProc.stdout.toString()}\n${buildProc.stderr.toString()}`,
+        );
+      }
+
+      const compiledCode = readFileSync(outJsPath, "utf8");
+      expect(compiledCode).not.toContain("__PyrisContext");
+      expect(compiledCode).not.toContain('"hono/combine"');
+      expect(compiledCode).not.toContain('"hono/cache"');
+      expect(compiledCode).not.toContain('"hono/method-override"');
+
+      // 1. Cache parity (separate mock CacheStorage per runtime; install before importing Hono cache())
+      const hCaches = makeMockCaches();
+      const pCaches = makeMockCaches();
+      (globalThis as any).caches = hCaches;
+      const hMod = await import(`${appPath}?t=${Date.now()}`);
+      const pMod = await import(`${outJsPath}?t=${Date.now()}`);
+      const runCachePair = async (label: string, req: Request) => {
+        (globalThis as any).caches = hCaches;
+        const hRes = await hMod.default.fetch(req.clone());
+        const hBody = await hRes.text();
+        (globalThis as any).caches = pCaches;
+        const pRes = await pMod.default.fetch(req.clone());
+        const pBody = await pRes.text();
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(pBody, `${label} body`).toBe(hBody);
+        expect(pRes.headers.get("cache-control"), `${label} cache-control`).toBe(
+          hRes.headers.get("cache-control"),
+        );
+        expect(pMod.getHits(), `${label} hits`).toBe(hMod.getHits());
+        return { hRes, hBody };
+      };
+
+      hMod.resetHits();
+      pMod.resetHits();
+      const c1 = await runCachePair("ca miss", new Request("http://localhost/ca/item"));
+      expect(c1.hBody).toBe("v-1");
+      expect(c1.hRes.headers.get("cache-control")).toBe("max-age=60");
+
+      const c2 = await runCachePair("ca hit", new Request("http://localhost/ca/item"));
+      expect(c2.hBody).toBe("v-1");
+      expect(pMod.getHits()).toBe(1);
+
+      const c3 = await runCachePair(
+        "ca pred bypass",
+        new Request("http://localhost/ca/item", { headers: { "x-nocache": "1" } }),
+      );
+      expect(c3.hBody).toBe("v-2");
+      expect(c3.hRes.headers.get("cache-control")).toBeNull();
+      expect(pMod.getHits()).toBe(2);
+
+      const c4 = await runCachePair("ca path bypass 1", new Request("http://localhost/ca/live"));
+      expect(c4.hBody).toBe("live-3");
+      expect(c4.hRes.headers.get("cache-control")).toBeNull();
+      const c5 = await runCachePair("ca path bypass 2", new Request("http://localhost/ca/live"));
+      expect(c5.hBody).toBe("live-4");
+
+      // 2-4. methodOverride parity
+      const checkMo = async (label: string, req: Request) => {
+        const [hRes, pRes] = await Promise.all([
+          hMod.default.fetch(req.clone()),
+          pMod.default.fetch(req.clone()),
+        ]);
+        const [hBody, pBody] = await Promise.all([hRes.text(), pRes.text()]);
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(pBody, `${label} body`).toBe(hBody);
+        return hBody;
+      };
+
+      expect(
+        await checkMo(
+          "mo1 header active",
+          new Request("http://localhost/mo1/item", {
+            method: "POST",
+            headers: { "X-HTTP-Method-Override": "DELETE", "x-req": "1" },
+          }),
+        ),
+      ).toBe("deleted-1");
+      expect(
+        await checkMo(
+          "mo1 header bypass",
+          new Request("http://localhost/mo1/item", {
+            method: "POST",
+            headers: { "X-HTTP-Method-Override": "DELETE", "x-no-override": "1" },
+          }),
+        ),
+      ).toBe("posted-1");
+
+      expect(
+        await checkMo(
+          "mo2 query active",
+          new Request("http://localhost/mo2/item?_method=PUT", { method: "POST" }),
+        ),
+      ).toBe("put-2");
+      expect(
+        await checkMo(
+          "mo2 query path bypass",
+          new Request("http://localhost/mo2/raw?_method=PUT", { method: "POST" }),
+        ),
+      ).toBe("raw-post-2");
+      expect(
+        await checkMo(
+          "mo2 query pred bypass",
+          new Request("http://localhost/mo2/item?_method=PUT", {
+            method: "POST",
+            headers: { "x-skip-q": "1" },
+          }),
+        ),
+      ).toBe("posted-2");
+
+      expect(
+        await checkMo(
+          "mo3 form active",
+          new Request("http://localhost/mo3/item", {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body: "_method=DELETE",
+          }),
+        ),
+      ).toBe("deleted-3");
+      expect(
+        await checkMo(
+          "mo3 form bypass",
+          new Request("http://localhost/mo3/item", {
+            method: "POST",
+            headers: {
+              "content-type": "application/x-www-form-urlencoded",
+              "x-skip-form": "1",
+            },
+            body: "_method=DELETE",
+          }),
+        ),
+      ).toBe("posted-3");
+    } finally {
+      (globalThis as any).caches = prevCaches;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use super::FusedHeaderPool;
 use super::middleware_fusion::{
     CsrfGuard, Ip4Rule, IpRestrictionGuard, JwtAuthGuard, JwtAuthKind, MethodOverrideMode,
-    MountMw, RequestIdMw, SomeBranch, StaticHeaderMw, TrailingSlashKind, TrailingSlashMw,
+    MethodOverrideMw, MountMw, RequestIdMw, SomeBranch, StaticHeaderMw, TrailingSlashKind,
+    TrailingSlashMw,
 };
 
 pub(super) fn emit_request_id_stmt(rid: &RequestIdMw) -> String {
@@ -590,17 +591,20 @@ pub(super) fn emit_some_guard_js_with_jwt(
 }
 
 pub(super) fn emit_method_override_guard_parts(
-    mo: &MethodOverrideMode,
+    mo: &MethodOverrideMw,
     uid: usize,
     skip_get_check: bool,
 ) -> (Option<String>, Option<String>) {
-    let not_get_prefix = if skip_get_check {
-        ""
-    } else {
-        "if (method !== \"GET\") { "
+    let (not_get_prefix, not_get_suffix) = match (skip_get_check, &mo.skip_cond) {
+        (true, None) => (String::new(), ""),
+        (false, None) => ("if (method !== \"GET\") { ".to_string(), " }"),
+        (true, Some(cond)) => (format!("if (!(({cond}) === true)) {{ "), " }"),
+        (false, Some(cond)) => (
+            format!("if (method !== \"GET\" && !(({cond}) === true)) {{ "),
+            " }",
+        ),
     };
-    let not_get_suffix = if skip_get_check { "" } else { " }" };
-    match mo {
+    match &mo.mode {
         MethodOverrideMode::Header { header_name } => {
             let v = format!("__pyris_mo_{uid}");
             let h = format!("__pyris_mh_{uid}");

@@ -1267,7 +1267,7 @@ pub(super) fn emit_inlined_response_with_mws(
             Logger(String, bool),
             Etag(&'static str, String, Option<String>),
             Compress(String, u64, Option<String>),
-            Cache(&'static str, String),
+            Cache(&'static str, String, Option<String>),
             PrettyJson(u64, String, bool, Option<String>),
             CustomPost {
                 body_js: String,
@@ -1342,7 +1342,7 @@ pub(super) fn emit_inlined_response_with_mws(
         }
         if let Some((ca_idx, _, ca)) = cache_info {
             let (fn_name, ca_args) = format_cache_call_args(ca);
-            wraps.push((ca_idx, AsyncWrap::Cache(fn_name, ca_args)));
+            wraps.push((ca_idx, AsyncWrap::Cache(fn_name, ca_args, ca.skip_cond.clone())));
         }
         if let Some((pj_idx, _, pj)) = pretty_json_info {
             wraps.push((
@@ -1399,10 +1399,16 @@ pub(super) fn emit_inlined_response_with_mws(
                         );
                     }
                 }
-                AsyncWrap::Cache(fn_name, ca_args) => {
-                    promise_expr = format!(
-                        "{fn_name}(request, executionCtx, {ca_args}, () => {promise_expr})"
-                    );
+                AsyncWrap::Cache(fn_name, ca_args, skip_cond) => {
+                    if let Some(cond) = skip_cond {
+                        promise_expr = format!(
+                            "(({cond}) === true ? {promise_expr} : {fn_name}(request, executionCtx, {ca_args}, () => {promise_expr}))"
+                        );
+                    } else {
+                        promise_expr = format!(
+                            "{fn_name}(request, executionCtx, {ca_args}, () => {promise_expr})"
+                        );
+                    }
                 }
                 AsyncWrap::PrettyJson(space, query, force, skip_cond) => {
                     let inner_pj = if force {
@@ -1542,9 +1548,15 @@ pub(super) fn emit_inlined_response_with_mws(
             format!("() => {{ {} }}", inner.join(" "))
         };
         let mut parts = pre_guards;
-        parts.push(format!(
-            "return {fn_name}(request, executionCtx, {ca_args}, {next_fn});"
-        ));
+        if let Some(cond) = &ca.skip_cond {
+            parts.push(format!(
+                "return ({cond}) === true ? ({next_fn})() : {fn_name}(request, executionCtx, {ca_args}, {next_fn});"
+            ));
+        } else {
+            parts.push(format!(
+                "return {fn_name}(request, executionCtx, {ca_args}, {next_fn});"
+            ));
+        }
         if parts.len() == 1 {
             out.push_str(&format!("{indent}{}\n", parts[0]));
         } else {

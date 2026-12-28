@@ -417,3 +417,44 @@ export default app;
         out_async.code
     );
 }
+
+#[test]
+fn combine_except_cache_and_method_override_fuses_zero_context() {
+    let src = r#"
+import { Hono } from "hono";
+import { except } from "hono/combine";
+import { cache } from "hono/cache";
+import { methodOverride } from "hono/method-override";
+
+const app = new Hono();
+app.use(
+  "/ca/*",
+  except(
+    ["/ca/live", (c) => c.req.header("x-nocache") === "1"],
+    cache({ cacheName: "my-cache", cacheControl: "max-age=60" })
+  )
+);
+app.use(
+  "/mo/*",
+  except(
+    (c) => c.req.header("x-skip-mo") === "1",
+    methodOverride({ app, header: "X-HTTP-Method-Override" })
+  )
+);
+app.get("/ca/item", (c) => c.text("cached"));
+app.get("/ca/live", (c) => c.text("live"));
+app.post("/mo/item", (c) => c.text("post"));
+app.delete("/mo/item", (c) => c.text("del"));
+export default app;
+"#;
+    let out = compile_source(src, "combine_except_cache_mo.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context fusion for except(cond, cache) and except(cond, methodOverride):\n{}",
+        out.code
+    );
+    assert!(!out.code.contains("\"hono/combine\""));
+    assert!(!out.code.contains("\"hono/cache\""));
+    assert!(!out.code.contains("\"hono/method-override\""));
+}

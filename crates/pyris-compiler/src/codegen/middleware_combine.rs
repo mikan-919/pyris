@@ -284,7 +284,7 @@ pub(super) fn extract_except_guard_mw(
             let span = arg_expr.span();
             let arg_src = &wrapped[span.start as usize..span.end as usize];
             if let Some(mut m) = extract_static_header_middleware(arg_src, official) {
-                let core_no_cors_empty = m.pre.is_empty()
+                let core_base_empty = m.pre.is_empty()
                     && m.pre_dyn.is_empty()
                     && m.bearer_tokens.is_empty()
                     && m.basic_auths.is_empty()
@@ -296,10 +296,10 @@ pub(super) fn extract_except_guard_mw(
                     && m.hono_validators.is_empty()
                     && !m.has_method_not_allowed
                     && m.some_guards.is_empty()
-                    && m.method_overrides.is_empty()
-                    && m.caches.is_empty()
                     && m.mounts.is_empty()
                     && m.custom_steps.is_empty();
+                let core_no_cors_empty =
+                    core_base_empty && m.method_overrides.is_empty() && m.caches.is_empty();
                 let core_empty = core_no_cors_empty && m.cors.is_none();
                 let post_empty =
                     m.post.is_empty() && m.post_delete.is_empty() && m.custom_post_steps.is_empty();
@@ -394,6 +394,42 @@ pub(super) fn extract_except_guard_mw(
                         .filter(|x| x.skip_cond.is_none())
                     {
                         ld.skip_cond = Some(pred_js);
+                        return Some(m);
+                    }
+                }
+                if core_base_empty
+                    && m.cors.is_none()
+                    && m.method_overrides.is_empty()
+                    && m.trailing_slashes.is_empty()
+                    && m.language_detectors.is_empty()
+                    && post_empty
+                    && m.request_ids.is_empty()
+                    && post_count == 0
+                    && m.caches.len() == 1
+                {
+                    if let Some(ca) = m.caches.first_mut() {
+                        ca.skip_cond = Some(match ca.skip_cond.take() {
+                            Some(prev) => format!("(({pred_js}) === true || ({prev}) === true)"),
+                            None => pred_js,
+                        });
+                        return Some(m);
+                    }
+                }
+                if core_base_empty
+                    && m.cors.is_none()
+                    && m.caches.is_empty()
+                    && m.trailing_slashes.is_empty()
+                    && m.language_detectors.is_empty()
+                    && post_empty
+                    && m.request_ids.is_empty()
+                    && post_count == 0
+                    && m.method_overrides.len() == 1
+                {
+                    if let Some(mo) = m.method_overrides.first_mut() {
+                        mo.skip_cond = Some(match mo.skip_cond.take() {
+                            Some(prev) => format!("(({pred_js}) === true || ({prev}) === true)"),
+                            None => pred_js,
+                        });
                         return Some(m);
                     }
                 }
@@ -820,6 +856,7 @@ pub(super) fn normalize_combine_middlewares(app: &AppIR) -> std::borrow::Cow<'_,
                                                 || !m.timings.is_empty()
                                                 || !m.etags.is_empty()
                                                 || !m.compresses.is_empty()
+                                                || !m.caches.is_empty()
                                                 || !m.pretty_jsons.is_empty()
                                             {
                                                 saw_dynamic_post = true;

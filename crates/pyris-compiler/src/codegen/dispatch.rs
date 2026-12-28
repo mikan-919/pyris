@@ -659,10 +659,14 @@ pub(super) fn emit_fetch_function(
             out.push_str(&format!("    {setup}\n"));
         }
         if let Some(ca) = &global_cache {
-            let (fn_name, ca_args) = format_cache_call_args(ca);
-            out.push_str(&format!(
-                "    return {fn_name}(request, executionCtx, {ca_args}, () => {{\n"
-            ));
+            if ca.skip_cond.is_some() {
+                out.push_str("    const __pyris_ca_fn = () => {\n");
+            } else {
+                let (fn_name, ca_args) = format_cache_call_args(ca);
+                out.push_str(&format!(
+                    "    return {fn_name}(request, executionCtx, {ca_args}, () => {{\n"
+                ));
+            }
         } else if global_logger.is_some() || global_timing.is_some() || global_compress.is_some() {
             let rv = if global_compress.is_some() {
                 "__cr"
@@ -1013,8 +1017,13 @@ pub(super) fn emit_fetch_function(
                     guards.push(js);
                 }
                 if let Some(js) = async_js {
+                    let outer_cond = if let Some(cond) = &mo.skip_cond {
+                        format!("method !== \"GET\" && !(({cond}) === true)")
+                    } else {
+                        "method !== \"GET\"".to_string()
+                    };
                     guards.push(format!(
-                        "if (method !== \"GET\") {{ const __mct_nf{i}_{mi} = request.headers.get(\"content-type\"); if (__mct_nf{i}_{mi} && (__mct_nf{i}_{mi}.startsWith(\"multipart/form-data\") || __mct_nf{i}_{mi}.startsWith(\"application/x-www-form-urlencoded\"))) return (async () => {{ try {{ {js} {global_404_ret_stmt} }} catch (err) {{ {async_catch} }} }})(); }}"
+                        "if ({outer_cond}) {{ const __mct_nf{i}_{mi} = request.headers.get(\"content-type\"); if (__mct_nf{i}_{mi} && (__mct_nf{i}_{mi}.startsWith(\"multipart/form-data\") || __mct_nf{i}_{mi}.startsWith(\"application/x-www-form-urlencoded\"))) return (async () => {{ try {{ {js} {global_404_ret_stmt} }} catch (err) {{ {async_catch} }} }})(); }}"
                     ));
                 }
             }
@@ -1513,8 +1522,13 @@ pub(super) fn emit_fetch_function(
                 } else {
                     format!("() => {{ {global_404_ret_stmt} }}")
                 };
-                let ret_call =
-                    format!("return {fn_name}(request, executionCtx, {ca_args}, {next_fn});");
+                let ret_call = if let Some(cond) = &ca.skip_cond {
+                    format!(
+                        "return ({cond}) === true ? ({next_fn})() : {fn_name}(request, executionCtx, {ca_args}, {next_fn});"
+                    )
+                } else {
+                    format!("return {fn_name}(request, executionCtx, {ca_args}, {next_fn});")
+                };
                 if let Some(prefix) = ca_path.strip_suffix("/*") {
                     let prefix_slash = format!("{prefix}/");
                     out.push_str(&format!(
@@ -1673,8 +1687,15 @@ pub(super) fn emit_fetch_function(
                 out.push_str(&format!("    {bare}\n"));
             }
         }
-        if global_cache.is_some() {
-            out.push_str("    });\n");
+        if let Some(ca) = &global_cache {
+            if let Some(cond) = &ca.skip_cond {
+                let (fn_name, ca_args) = format_cache_call_args(ca);
+                out.push_str(&format!(
+                    "    }};\n    return ({cond}) === true ? __pyris_ca_fn() : {fn_name}(request, executionCtx, {ca_args}, __pyris_ca_fn);\n"
+                ));
+            } else {
+                out.push_str("    });\n");
+            }
         } else if let Some(cp) = global_compress {
             let enc_s = match &cp.encoding {
                 Some(e) => format!("{e:?}"),

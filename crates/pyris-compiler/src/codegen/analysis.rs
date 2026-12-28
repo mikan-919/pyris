@@ -394,7 +394,7 @@ pub(super) fn can_fuse_404_middlewares(
                     || !m.mounts.is_empty()
                     || m.method_overrides
                         .iter()
-                        .any(|mo| matches!(mo, super::middleware_fusion::MethodOverrideMode::Form { .. }))
+                        .any(|mo| matches!(mo.mode, super::middleware_fusion::MethodOverrideMode::Form { .. }))
                 {
                     if !super::dispatch::is_simple_static_mw_path(&mw.path.raw) {
                         return false;
@@ -746,6 +746,7 @@ pub(super) fn find_disjoint_fusable_404_mws(
         let mut has_logger = false;
         let mut has_timing = false;
         let mut has_compress = false;
+        let mut has_cache = false;
         let mut is_pure_sync_guard_or_setvar = true;
         let mut is_sync_hdr_or_guard = true;
         let all_fusable = mw.handlers.iter().all(|h| {
@@ -760,7 +761,6 @@ pub(super) fn find_disjoint_fusable_404_mws(
             };
             if !m.z_validators.is_empty()
                 || !m.hono_validators.is_empty()
-                || !m.caches.is_empty()
                 || !m.mounts.is_empty()
                 || m.custom_steps_use_var_placeholders()
             {
@@ -771,6 +771,7 @@ pub(super) fn find_disjoint_fusable_404_mws(
                 || !m.loggers.is_empty()
                 || !m.timings.is_empty()
                 || !m.compresses.is_empty()
+                || !m.caches.is_empty()
                 || !m.jwt_auths.is_empty()
                 || m.has_async_some_guard()
                 || m.custom_steps_is_async
@@ -800,6 +801,12 @@ pub(super) fn find_disjoint_fusable_404_mws(
                     return false;
                 }
                 has_compress = true;
+            }
+            if !m.caches.is_empty() {
+                if overlaps_other || has_cache || m.caches.len() > 1 {
+                    return false;
+                }
+                has_cache = true;
             }
             if m.cors.is_some() {
                 if has_cors {
@@ -1198,6 +1205,18 @@ pub(super) fn analyze_runtime_features(
                     }
                     for ld in &m.language_detectors {
                         if let Some(cond) = &ld.skip_cond {
+                            mw_404_expr.push(' ');
+                            mw_404_expr.push_str(cond);
+                        }
+                    }
+                    for ca in &m.caches {
+                        if let Some(cond) = &ca.skip_cond {
+                            mw_404_expr.push(' ');
+                            mw_404_expr.push_str(cond);
+                        }
+                    }
+                    for mo in &m.method_overrides {
+                        if let Some(cond) = &mo.skip_cond {
                             mw_404_expr.push(' ');
                             mw_404_expr.push_str(cond);
                         }

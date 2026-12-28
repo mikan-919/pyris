@@ -1029,6 +1029,7 @@ pub(super) fn extract_static_header_middleware(
                         vary,
                         cacheable_status_codes,
                         log_not_available,
+                        skip_cond: None,
                     }],
                     ..Default::default()
                 });
@@ -1704,7 +1705,10 @@ pub(super) fn extract_static_header_middleware(
                     }
                 };
                 return Some(StaticHeaderMw {
-                    method_overrides: vec![mode],
+                    method_overrides: vec![MethodOverrideMw {
+                        mode,
+                        skip_cond: None,
+                    }],
                     ..Default::default()
                 });
             }

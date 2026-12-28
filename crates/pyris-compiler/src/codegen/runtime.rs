@@ -1414,8 +1414,8 @@ async function __pyris_cache_async(req, executionCtx, cacheName, wait, ccDirs, v
     }
   }
   const ck = cu.href;
-  const cache = await globalThis.caches.open(cacheName);
-  const hit = await cache.match(ck);
+  const cs = await globalThis.caches.open(cacheName);
+  const hit = await cs.match(ck);
   if (hit) return new Response(hit.body, hit);
   let res = await nextFn();
   if (statusCodes ? !statusCodes.includes(res.status) : res.status !== 200) return res;
@@ -1453,10 +1453,10 @@ async function __pyris_cache_async(req, executionCtx, cacheName, wait, ccDirs, v
   }
   const putRes = res.clone();
   if (wait) {
-    await cache.put(ck, putRes);
+    await cs.put(ck, putRes);
   } else {
     if (!executionCtx) throw new Error("This context has no ExecutionContext");
-    executionCtx.waitUntil(cache.put(ck, putRes));
+    executionCtx.waitUntil(cs.put(ck, putRes));
   }
   return res;
 }

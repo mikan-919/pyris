@@ -452,6 +452,12 @@ pub(super) enum MethodOverrideMode {
 }
 
 #[derive(Clone)]
+pub(super) struct MethodOverrideMw {
+    pub(super) mode: MethodOverrideMode,
+    pub(super) skip_cond: Option<String>,
+}
+
+#[derive(Clone)]
 pub(super) enum SomeBranch {
     Bearer(String),
     Basic(BasicAuthGuard),
@@ -497,6 +503,7 @@ pub(super) struct CacheMw {
     pub(super) vary: Vec<String>,
     pub(super) cacheable_status_codes: Vec<u16>,
     pub(super) log_not_available: bool,
+    pub(super) skip_cond: Option<String>,
 }
 
 #[derive(Default, Clone)]
@@ -526,7 +533,7 @@ pub(super) struct StaticHeaderMw {
     pub(super) has_method_not_allowed: bool,
     pub(super) ip_restrictions: Vec<IpRestrictionGuard>,
     pub(super) some_guards: Vec<Vec<SomeBranch>>,
-    pub(super) method_overrides: Vec<MethodOverrideMode>,
+    pub(super) method_overrides: Vec<MethodOverrideMw>,
     pub(super) caches: Vec<CacheMw>,
     pub(super) mounts: Vec<MountMw>,
     pub(super) custom_steps: Vec<CustomMwStep>,
