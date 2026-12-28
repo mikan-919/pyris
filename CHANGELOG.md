@@ -2,6 +2,18 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.25] - 2026-12-28
+
+### Added
+- **Zero-Context AOT fusion for `hono/combine` `except()` with `hono/powered-by`, `hono/secure-headers`, `hono/request-id`, and pure post-`next()` custom middlewares (`codegen/middleware_combine.rs`, `codegen/middleware_types.rs`, `codegen/dispatch_guards.rs`, `codegen/dispatch_chain.rs`, `codegen/dispatch_not_found.rs`, `codegen/dispatch_return.rs`, `codegen/define_handler.rs`, `codegen/dispatch_cors.rs`, `codegen/dispatch.rs`, `codegen/analysis.rs`)**:
+  - Extended `extract_except_guard_mw()` to lower `except(pred, poweredBy(...))`, `except([path, pred], secureHeaders(...))`, and `except(pred, customPostMw)` into conditional `CustomPostStep::If` steps, preserving exact Hono v5 onion unwind order across sync, async, and 404 paths with full import pruning.
+  - Added `RequestIdMw::skip_cond` and an optional `__pyris_req_id_opt` binding (`RequestIdMw::var_name()`) so conditional `except(cond, requestId(...))` avoids the non-null string assumption in `json_aot.rs` / `inliner.rs`, preserves `c.get("requestId") === undefined` JSON key omission parity when bypassed, and guards response header emission (`if (__pyris_req_id_opt !== undefined)`) across standard routes, CORS, `defineHandler`, and 404 handlers.
+  - Added Differential E2E parity suite (`--fail-on-fallback` + live `hono@5.0.0`, verifying `poweredBy`, `secureHeaders`, `requestId` default & custom `headerName` + `c.get("requestId")` undefined/JSON parity, custom post-`next()` middlewares, and stacked `except()` combinations across sync/async/mixed routes) in `tests/e2e/combine-except.test.ts` and compiler tests in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
+### Changed
+- **Modularized dead JSX/middleware import pruning (`codegen/analysis_prune.rs`)**:
+  - Extracted `KnownImportFeatures`, `extract_import_source`, `apply_known_import_features`, `JsxPrunePlan`, `compute_jsx_prune_plan`, and `hono_validator_needs_cookie_obj` out of `crates/pyris-compiler/src/codegen/analysis.rs` (`2,714 → 2,430` lines, `-284` lines net, permanently below 2,500 lines) into `crates/pyris-compiler/src/codegen/analysis_prune.rs` (`306` lines), and simplified `RequestIdMw` clones in `crates/pyris-compiler/src/codegen/dispatch.rs` (`4,138 → 4,111` lines, `-27` lines) while maintaining `@karikomi` `0` dead symbols and `0` structural clones across all 51 modules.
+
 ## [1.1.24] - 2026-12-28
 
 ### Added
