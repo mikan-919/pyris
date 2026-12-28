@@ -2,6 +2,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+pub(super) use super::middleware_combine::normalize_combine_middlewares;
+use super::middleware_custom::{parse_custom_post_stmt, parse_hono_validator_fn};
+
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
@@ -626,6 +629,8 @@ pub(super) struct OfficialMwBindings {
     pub(super) http_exception_class: Option<String>,
     pub(super) schema_defs: std::collections::HashMap<String, String>,
     pub(super) const_strings: std::collections::HashMap<String, String>,
+    pub(super) const_nums: std::collections::HashMap<String, u64>,
+    pub(super) const_str_arrays: std::collections::HashMap<String, Vec<String>>,
     pub(super) form2_handlers: std::collections::HashMap<String, crate::ir::DefineHandlerForm2>,
 }
 
@@ -649,32 +654,129 @@ impl OfficialMwBindings {
             _ => None,
         }
     }
+
+    /// Resolve a non-negative integer literal, constant arithmetic expression, or top-level
+    /// immutable `const` numeric identifier (recursively unwrapping parens and TS `as`/`satisfies`).
+    pub(super) fn resolve_const_u64(&self, expr: &oxc_ast::ast::Expression<'_>) -> Option<u64> {
+        use oxc_ast::ast::{BinaryOperator, Expression};
+        match expr {
+            Expression::NumericLiteral(n) => {
+                if n.value >= 0.0 && n.value.fract() == 0.0 && n.value <= (u64::MAX as f64) {
+                    Some(n.value as u64)
+                } else {
+                    None
+                }
+            }
+            Expression::Identifier(id) => self.const_nums.get(id.name.as_str()).copied(),
+            Expression::ParenthesizedExpression(p) => self.resolve_const_u64(&p.expression),
+            Expression::TSAsExpression(t) => self.resolve_const_u64(&t.expression),
+            Expression::TSSatisfiesExpression(t) => self.resolve_const_u64(&t.expression),
+            Expression::BinaryExpression(b) => {
+                let l = self.resolve_const_u64(&b.left)?;
+                let r = self.resolve_const_u64(&b.right)?;
+                match b.operator {
+                    BinaryOperator::Multiplication => l.checked_mul(r),
+                    BinaryOperator::Addition => l.checked_add(r),
+                    BinaryOperator::Subtraction => l.checked_sub(r),
+                    BinaryOperator::Division if r != 0 && l % r == 0 => Some(l / r),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolve a string-array literal (whose elements are constant strings) or an unmutated
+    /// top-level immutable `const` string-array identifier.
+    pub(super) fn resolve_const_str_array(
+        &self,
+        expr: &oxc_ast::ast::Expression<'_>,
+    ) -> Option<Vec<String>> {
+        use oxc_ast::ast::Expression;
+        match expr {
+            Expression::ArrayExpression(arr) => {
+                let mut list = Vec::with_capacity(arr.elements.len());
+                for el in &arr.elements {
+                    let v = self.resolve_const_str(el.as_expression()?)?;
+                    list.push(v.to_string());
+                }
+                Some(list)
+            }
+            Expression::Identifier(id) => self.const_str_arrays.get(id.name.as_str()).cloned(),
+            Expression::ParenthesizedExpression(p) => self.resolve_const_str_array(&p.expression),
+            Expression::TSAsExpression(t) => self.resolve_const_str_array(&t.expression),
+            Expression::TSSatisfiesExpression(t) => self.resolve_const_str_array(&t.expression),
+            _ => None,
+        }
+    }
 }
 
-fn eval_const_u64_expr(expr: &oxc_ast::ast::Expression<'_>) -> Option<u64> {
-    use oxc_ast::ast::{BinaryOperator, Expression};
-    match expr {
-        Expression::NumericLiteral(n) => {
-            if n.value >= 0.0 && n.value.fract() == 0.0 && n.value <= (u64::MAX as f64) {
-                Some(n.value as u64)
-            } else {
-                None
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// Conservative syntactic check for in-place JS array mutation on `name`
+/// (e.g. `ARR.push(...)`, `ARR.splice(...)`, `ARR[0] = ...`, `ARR.length = ...`).
+fn source_mutates_const_array(src: &str, name: &str) -> bool {
+    const MUT_METHODS: &[&str] = &[
+        "push",
+        "pop",
+        "splice",
+        "shift",
+        "unshift",
+        "sort",
+        "reverse",
+        "fill",
+        "copyWithin",
+    ];
+    let bytes = src.as_bytes();
+    let nlen = name.len();
+    let mut start = 0;
+    while let Some(rel) = src[start..].find(name) {
+        let pos = start + rel;
+        let end = pos + nlen;
+        let prev_ok = pos == 0 || !is_ident_char(bytes[pos - 1]);
+        let next_ok = end == bytes.len() || !is_ident_char(bytes[end]);
+        if prev_ok && next_ok {
+            let after = src[end..].trim_start();
+            if let Some(rest) = after.strip_prefix('.') {
+                let rest = rest.trim_start();
+                for m in MUT_METHODS {
+                    if let Some(after_m) = rest.strip_prefix(m) {
+                        if after_m.is_empty() || !is_ident_char(after_m.as_bytes()[0]) {
+                            return true;
+                        }
+                    }
+                }
+                if let Some(after_len) = rest.strip_prefix("length") {
+                    let after_len = after_len.trim_start();
+                    if after_len.starts_with('=') && !after_len.starts_with("==") {
+                        return true;
+                    }
+                    if after_len.starts_with("++") || after_len.starts_with("--") {
+                        return true;
+                    }
+                }
+            } else if after.starts_with('[') {
+                // Any indexed access followed by `=` (not `==`), `++`, `--`, or preceded by `delete`
+                if let Some(close) = after.find(']') {
+                    let after_idx = after[close + 1..].trim_start();
+                    if (after_idx.starts_with('=') && !after_idx.starts_with("=="))
+                        || after_idx.starts_with("++")
+                        || after_idx.starts_with("--")
+                    {
+                        return true;
+                    }
+                }
+                let before = src[..pos].trim_end();
+                if before.ends_with("delete") {
+                    return true;
+                }
             }
         }
-        Expression::ParenthesizedExpression(p) => eval_const_u64_expr(&p.expression),
-        Expression::BinaryExpression(b) => {
-            let l = eval_const_u64_expr(&b.left)?;
-            let r = eval_const_u64_expr(&b.right)?;
-            match b.operator {
-                BinaryOperator::Multiplication => l.checked_mul(r),
-                BinaryOperator::Addition => l.checked_add(r),
-                BinaryOperator::Subtraction => l.checked_sub(r),
-                BinaryOperator::Division if r != 0 && l % r == 0 => Some(l / r),
-                _ => None,
-            }
-        }
-        _ => None,
+        start = end;
     }
+    false
 }
 
 fn encode_base64(input: &[u8]) -> String {
@@ -1092,6 +1194,8 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                             }
                             if is_const && !ambiguous_consts.contains(name) {
                                 if let Some(val) = out.resolve_const_str(init).map(|s| s.to_string()) {
+                                    out.const_nums.remove(name);
+                                    out.const_str_arrays.remove(name);
                                     if let Some(prev) = out.const_strings.get(name) {
                                         if prev != &val {
                                             out.const_strings.remove(name);
@@ -1100,21 +1204,70 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                                     } else {
                                         out.const_strings.insert(name.to_string(), val);
                                     }
+                                } else if let Some(val) = out.resolve_const_u64(init) {
+                                    out.const_strings.remove(name);
+                                    out.const_str_arrays.remove(name);
+                                    if let Some(&prev) = out.const_nums.get(name) {
+                                        if prev != val {
+                                            out.const_nums.remove(name);
+                                            ambiguous_consts.insert(name.to_string());
+                                        }
+                                    } else {
+                                        out.const_nums.insert(name.to_string(), val);
+                                    }
+                                } else if let Some(val) = out.resolve_const_str_array(init) {
+                                    out.const_strings.remove(name);
+                                    out.const_nums.remove(name);
+                                    if let Some(prev) = out.const_str_arrays.get(name) {
+                                        if prev != &val {
+                                            out.const_str_arrays.remove(name);
+                                            ambiguous_consts.insert(name.to_string());
+                                        }
+                                    } else {
+                                        out.const_str_arrays.insert(name.to_string(), val);
+                                    }
                                 } else {
                                     out.const_strings.remove(name);
+                                    out.const_nums.remove(name);
+                                    out.const_str_arrays.remove(name);
                                     ambiguous_consts.insert(name.to_string());
                                 }
                             } else {
                                 out.const_strings.remove(name);
+                                out.const_nums.remove(name);
+                                out.const_str_arrays.remove(name);
                                 ambiguous_consts.insert(name.to_string());
                             }
                         } else {
                             out.const_strings.remove(name);
+                            out.const_nums.remove(name);
+                            out.const_str_arrays.remove(name);
                             ambiguous_consts.insert(name.to_string());
                         }
                     }
                 }
             }
+        }
+    }
+    // Evict any `const` string array whose contents are mutated in-place anywhere in the app.
+    if !out.const_str_arrays.is_empty() {
+        let mut mutated: Vec<String> = Vec::new();
+        for name in out.const_str_arrays.keys() {
+            let is_mut = app
+                .passthrough_stmts
+                .iter()
+                .chain(app.module_scopes.iter().flat_map(|s| s.stmts.iter()))
+                .chain(app.middlewares.iter().flat_map(|m| m.handlers.iter().map(|h| &h.js_code)))
+                .chain(app.routes.iter().flat_map(|r| r.handlers.iter().map(|h| &h.js_code)))
+                .chain(app.not_found.iter().map(|h| &h.js_code))
+                .chain(app.on_error.iter().map(|h| &h.js_code))
+                .any(|src| source_mutates_const_array(src, name));
+            if is_mut {
+                mutated.push(name.clone());
+            }
+        }
+        for name in mutated {
+            out.const_str_arrays.remove(&name);
         }
     }
     out.has_on_error = app.on_error.is_some();
@@ -1386,22 +1539,7 @@ pub(super) fn extract_static_header_middleware(
                                         } else {
                                             CorsOrigin::Single(v.to_string())
                                         };
-                                    } else if let Expression::ArrayExpression(arr) = &p.value {
-                                        let mut list = Vec::with_capacity(arr.elements.len());
-                                        for el in &arr.elements {
-                                            if let Some(v) = el
-                                                .as_expression()
-                                                .and_then(|e| official.resolve_const_str(e))
-                                            {
-                                                list.push(v.to_string());
-                                            } else {
-                                                valid = false;
-                                                break;
-                                            }
-                                        }
-                                        if !valid {
-                                            break;
-                                        }
+                                    } else if let Some(list) = official.resolve_const_str_array(&p.value) {
                                         origin = CorsOrigin::List(list);
                                     } else if let Some(cb) = super::inliner::rewrite_mw_callback_fn(
                                         &p.value,
@@ -1420,26 +1558,7 @@ pub(super) fn extract_static_header_middleware(
                                     }
                                 }
                                 "allowMethods" => {
-                                    if let Expression::ArrayExpression(arr) = &p.value {
-                                        let mut list = Vec::with_capacity(arr.elements.len());
-                                        for el in &arr.elements {
-                                            if let Some(Expression::StringLiteral(s)) =
-                                                el.as_expression()
-                                            {
-                                                if let Some(v) = s.value.as_str() {
-                                                    list.push(v.to_string());
-                                                } else {
-                                                    valid = false;
-                                                    break;
-                                                }
-                                            } else {
-                                                valid = false;
-                                                break;
-                                            }
-                                        }
-                                        if !valid {
-                                            break;
-                                        }
+                                    if let Some(list) = official.resolve_const_str_array(&p.value) {
                                         allow_methods = list.join(",");
                                     } else {
                                         valid = false;
@@ -1447,26 +1566,7 @@ pub(super) fn extract_static_header_middleware(
                                     }
                                 }
                                 "allowHeaders" => {
-                                    if let Expression::ArrayExpression(arr) = &p.value {
-                                        let mut list = Vec::with_capacity(arr.elements.len());
-                                        for el in &arr.elements {
-                                            if let Some(Expression::StringLiteral(s)) =
-                                                el.as_expression()
-                                            {
-                                                if let Some(v) = s.value.as_str() {
-                                                    list.push(v.to_string());
-                                                } else {
-                                                    valid = false;
-                                                    break;
-                                                }
-                                            } else {
-                                                valid = false;
-                                                break;
-                                            }
-                                        }
-                                        if !valid {
-                                            break;
-                                        }
+                                    if let Some(list) = official.resolve_const_str_array(&p.value) {
                                         allow_headers = if list.is_empty() {
                                             None
                                         } else {
@@ -1478,26 +1578,7 @@ pub(super) fn extract_static_header_middleware(
                                     }
                                 }
                                 "exposeHeaders" => {
-                                    if let Expression::ArrayExpression(arr) = &p.value {
-                                        let mut list = Vec::with_capacity(arr.elements.len());
-                                        for el in &arr.elements {
-                                            if let Some(Expression::StringLiteral(s)) =
-                                                el.as_expression()
-                                            {
-                                                if let Some(v) = s.value.as_str() {
-                                                    list.push(v.to_string());
-                                                } else {
-                                                    valid = false;
-                                                    break;
-                                                }
-                                            } else {
-                                                valid = false;
-                                                break;
-                                            }
-                                        }
-                                        if !valid {
-                                            break;
-                                        }
+                                    if let Some(list) = official.resolve_const_str_array(&p.value) {
                                         expose_headers = if list.is_empty() {
                                             None
                                         } else {
@@ -1517,9 +1598,9 @@ pub(super) fn extract_static_header_middleware(
                                     }
                                 }
                                 "maxAge" => {
-                                    if let Expression::NumericLiteral(n) = &p.value {
-                                        if n.value >= 0.0 && n.value.fract() == 0.0 {
-                                            max_age = Some(n.value as i64);
+                                    if let Some(v) = official.resolve_const_u64(&p.value) {
+                                        if let Ok(iv) = i64::try_from(v) {
+                                            max_age = Some(iv);
                                         } else {
                                             valid = false;
                                             break;
@@ -1769,19 +1850,11 @@ pub(super) fn extract_static_header_middleware(
                         };
                         match key {
                             "limitLength" => {
-                                let Expression::NumericLiteral(n) = &p.value else {
-                                    return None;
-                                };
-                                if n.value < 0.0 || n.value.fract() != 0.0 {
-                                    return None;
-                                }
-                                limit_length = n.value as usize;
+                                let v = official.resolve_const_u64(&p.value)?;
+                                limit_length = usize::try_from(v).ok()?;
                             }
                             "headerName" => {
-                                let Expression::StringLiteral(s) = &p.value else {
-                                    return None;
-                                };
-                                let v = s.value.as_str()?;
+                                let v = official.resolve_const_str(&p.value)?;
                                 header_name = if v.is_empty() {
                                     None
                                 } else {
@@ -1870,7 +1943,7 @@ pub(super) fn extract_static_header_middleware(
                     };
                     match key {
                         "maxSize" => {
-                            max_size = eval_const_u64_expr(&p.value);
+                            max_size = official.resolve_const_u64(&p.value);
                             if max_size.is_none() {
                                 return None;
                             }
@@ -1906,7 +1979,7 @@ pub(super) fn extract_static_header_middleware(
                     return None;
                 }
                 let arg_expr = call.arguments[0].as_expression()?;
-                let duration_ms = eval_const_u64_expr(arg_expr)?;
+                let duration_ms = official.resolve_const_u64(arg_expr)?;
                 if duration_ms == 0 {
                     return None;
                 }
@@ -2069,7 +2142,7 @@ pub(super) fn extract_static_header_middleware(
                                 encoding = Some(v.to_string());
                             }
                             "threshold" => {
-                                threshold = eval_const_u64_expr(&p.value)?;
+                                threshold = official.resolve_const_u64(&p.value)?;
                             }
                             _ => return None,
                         }
@@ -2173,7 +2246,7 @@ pub(super) fn extract_static_header_middleware(
                             Expression::ArrayExpression(arr) => {
                                 let mut codes = Vec::with_capacity(arr.elements.len());
                                 for el in &arr.elements {
-                                    let v = eval_const_u64_expr(el.as_expression()?)?;
+                                    let v = official.resolve_const_u64(el.as_expression()?)?;
                                     if v > 999 {
                                         return None;
                                     }
@@ -2197,7 +2270,7 @@ pub(super) fn extract_static_header_middleware(
                             _ => return None,
                         },
                         "maxQueryBodySize" => {
-                            let _ = eval_const_u64_expr(&p.value)?;
+                            let _ = official.resolve_const_u64(&p.value)?;
                         }
                         _ => return None,
                     }
@@ -2293,7 +2366,7 @@ pub(super) fn extract_static_header_middleware(
                         };
                         match key {
                             "space" => {
-                                space = eval_const_u64_expr(&p.value)?;
+                                space = official.resolve_const_u64(&p.value)?;
                             }
                             "query" => {
                                 let Expression::StringLiteral(s) = &p.value else {
@@ -2416,7 +2489,7 @@ pub(super) fn extract_static_header_middleware(
                                 lookup_header = s.value.as_str()?.to_string();
                             }
                             "lookupFromPathIndex" => {
-                                let v = eval_const_u64_expr(&p.value)?;
+                                let v = official.resolve_const_u64(&p.value)?;
                                 lookup_path_index = u32::try_from(v).ok()?;
                             }
                             "ignoreCase" => {
@@ -2468,7 +2541,7 @@ pub(super) fn extract_static_header_middleware(
                                     };
                                     match ckey {
                                         "maxAge" => {
-                                            c_max_age = Some(eval_const_u64_expr(&cp.value)?);
+                                            c_max_age = Some(official.resolve_const_u64(&cp.value)?);
                                         }
                                         "domain" => {
                                             let Expression::StringLiteral(s) = &cp.value else {
@@ -2763,25 +2836,15 @@ pub(super) fn extract_static_header_middleware(
                     };
                     match key {
                         "denyList" => {
-                            let Expression::ArrayExpression(arr) = &p.value else {
-                                return None;
-                            };
-                            for el in &arr.elements {
-                                let Expression::StringLiteral(s) = el.as_expression()? else {
-                                    return None;
-                                };
-                                deny_rules.push(parse_ip4_rule(s.value.as_str()?)?);
+                            let list = official.resolve_const_str_array(&p.value)?;
+                            for s in list {
+                                deny_rules.push(parse_ip4_rule(&s)?);
                             }
                         }
                         "allowList" => {
-                            let Expression::ArrayExpression(arr) = &p.value else {
-                                return None;
-                            };
-                            for el in &arr.elements {
-                                let Expression::StringLiteral(s) = el.as_expression()? else {
-                                    return None;
-                                };
-                                allow_rules.push(parse_ip4_rule(s.value.as_str()?)?);
+                            let list = official.resolve_const_str_array(&p.value)?;
+                            for s in list {
+                                allow_rules.push(parse_ip4_rule(&s)?);
                             }
                             has_allow_list = !allow_rules.is_empty();
                         }
@@ -3228,271 +3291,6 @@ pub(super) fn extract_static_header_middleware(
     })
 }
 
-fn expr_mentions_ident(expr: &oxc_ast::ast::Expression<'_>, target: &str) -> bool {
-    use oxc_ast::ast::Expression;
-    match expr {
-        Expression::Identifier(id) => id.name.as_str() == target,
-        Expression::ParenthesizedExpression(p) => expr_mentions_ident(&p.expression, target),
-        Expression::AwaitExpression(a) => expr_mentions_ident(&a.argument, target),
-        Expression::CallExpression(c) => {
-            expr_mentions_ident(&c.callee, target)
-                || c.arguments
-                    .iter()
-                    .any(|a| a.as_expression().is_some_and(|e| expr_mentions_ident(e, target)))
-        }
-        Expression::StaticMemberExpression(m) => expr_mentions_ident(&m.object, target),
-        Expression::ComputedMemberExpression(m) => {
-            expr_mentions_ident(&m.object, target) || expr_mentions_ident(&m.expression, target)
-        }
-        Expression::UnaryExpression(u) => expr_mentions_ident(&u.argument, target),
-        Expression::BinaryExpression(b) => {
-            expr_mentions_ident(&b.left, target) || expr_mentions_ident(&b.right, target)
-        }
-        Expression::LogicalExpression(l) => {
-            expr_mentions_ident(&l.left, target) || expr_mentions_ident(&l.right, target)
-        }
-        Expression::ConditionalExpression(c) => {
-            expr_mentions_ident(&c.test, target)
-                || expr_mentions_ident(&c.consequent, target)
-                || expr_mentions_ident(&c.alternate, target)
-        }
-        _ => false,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn parse_custom_post_stmt(
-    stmt: &oxc_ast::ast::Statement<'_>,
-    c_name: &str,
-    next_name: &str,
-    is_async_fn: bool,
-    official: &OfficialMwBindings,
-    wrapped: &str,
-    local_renames: &mut Vec<(String, String)>,
-    post_local_counter: &mut usize,
-    out_steps: &mut Vec<CustomPostStep>,
-    has_user_call: &mut bool,
-    is_async: &mut bool,
-) -> Option<()> {
-    use oxc_ast::ast::{
-        BindingPattern, Expression, ObjectPropertyKind, PropertyKey, Statement,
-        VariableDeclarationKind,
-    };
-    match stmt {
-        Statement::VariableDeclaration(vd) => {
-            if vd.kind != VariableDeclarationKind::Const || vd.declarations.len() != 1 {
-                return None;
-            }
-            let decl = &vd.declarations[0];
-            let BindingPattern::BindingIdentifier(id) = &decl.id else {
-                return None;
-            };
-            let orig = id.name.as_str();
-            if orig == c_name || orig == next_name {
-                return None;
-            }
-            let init_expr = decl.init.as_ref()?;
-            if expr_mentions_ident(init_expr, next_name) {
-                return None;
-            }
-            let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_post_ctx_expr(
-                init_expr,
-                c_name,
-                local_renames,
-                is_async_fn,
-                Some(official),
-                wrapped,
-            )?;
-            *has_user_call |= used_call;
-            *is_async |= used_await;
-            let n = *post_local_counter;
-            *post_local_counter += 1;
-            let renamed = format!("__PYRIS_MW_p{n}_{orig}");
-            local_renames.push((orig.to_string(), renamed.clone()));
-            out_steps.push(CustomPostStep::LocalConst {
-                ident: renamed,
-                expr: rewritten,
-            });
-            Some(())
-        }
-        Statement::IfStatement(ifs) => {
-            if expr_mentions_ident(&ifs.test, next_name) {
-                return None;
-            }
-            let (cond_js, cond_call, cond_await) = super::inliner::rewrite_safe_post_ctx_expr(
-                &ifs.test,
-                c_name,
-                local_renames,
-                is_async_fn,
-                Some(official),
-                wrapped,
-            )?;
-            *has_user_call |= cond_call;
-            *is_async |= cond_await;
-
-            let mut then_steps = Vec::new();
-            let mut then_renames = local_renames.clone();
-            match &ifs.consequent {
-                Statement::BlockStatement(blk) => {
-                    for s in &blk.body {
-                        parse_custom_post_stmt(
-                            s,
-                            c_name,
-                            next_name,
-                            is_async_fn,
-                            official,
-                            wrapped,
-                            &mut then_renames,
-                            post_local_counter,
-                            &mut then_steps,
-                            has_user_call,
-                            is_async,
-                        )?;
-                    }
-                }
-                other => {
-                    parse_custom_post_stmt(
-                        other,
-                        c_name,
-                        next_name,
-                        is_async_fn,
-                        official,
-                        wrapped,
-                        &mut then_renames,
-                        post_local_counter,
-                        &mut then_steps,
-                        has_user_call,
-                        is_async,
-                    )?;
-                }
-            }
-
-            let mut else_steps = Vec::new();
-            if let Some(alt) = &ifs.alternate {
-                let mut else_renames = local_renames.clone();
-                match alt {
-                    Statement::BlockStatement(blk) => {
-                        for s in &blk.body {
-                            parse_custom_post_stmt(
-                                s,
-                                c_name,
-                                next_name,
-                                is_async_fn,
-                                official,
-                                wrapped,
-                                &mut else_renames,
-                                post_local_counter,
-                                &mut else_steps,
-                                has_user_call,
-                                is_async,
-                            )?;
-                        }
-                    }
-                    other => {
-                        parse_custom_post_stmt(
-                            other,
-                            c_name,
-                            next_name,
-                            is_async_fn,
-                            official,
-                            wrapped,
-                            &mut else_renames,
-                            post_local_counter,
-                            &mut else_steps,
-                            has_user_call,
-                            is_async,
-                        )?;
-                    }
-                }
-            }
-            out_steps.push(CustomPostStep::If {
-                cond: cond_js,
-                then_steps,
-                else_steps,
-            });
-            Some(())
-        }
-        Statement::ExpressionStatement(es) => {
-            if expr_mentions_ident(&es.expression, next_name) {
-                return None;
-            }
-            if let Expression::CallExpression(call) = &es.expression {
-                if let Expression::StaticMemberExpression(mem) = &call.callee {
-                    if matches!(&mem.object, Expression::Identifier(id) if id.name.as_str() == c_name)
-                    {
-                        if mem.property.name.as_str() != "header"
-                            || !(2..=3).contains(&call.arguments.len())
-                        {
-                            return None;
-                        }
-                        let mut append = false;
-                        if let Some(arg2) = call.arguments.get(2) {
-                            let Expression::ObjectExpression(obj) = arg2.as_expression()? else {
-                                return None;
-                            };
-                            for prop in &obj.properties {
-                                let ObjectPropertyKind::ObjectProperty(p) = prop else {
-                                    return None;
-                                };
-                                let k = match &p.key {
-                                    PropertyKey::StaticIdentifier(id) => id.name.as_str(),
-                                    PropertyKey::StaticStringLiteral(s)
-                                    | PropertyKey::StringLiteral(s) => s.value.as_str()?,
-                                    _ => return None,
-                                };
-                                if k != "append" {
-                                    return None;
-                                }
-                                let Expression::BooleanLiteral(b) = &p.value else {
-                                    return None;
-                                };
-                                append = b.value;
-                            }
-                        }
-                        let (k_js, k_call, k_await) = super::inliner::rewrite_safe_post_ctx_expr(
-                            call.arguments[0].as_expression()?,
-                            c_name,
-                            local_renames,
-                            is_async_fn,
-                            Some(official),
-                            wrapped,
-                        )?;
-                        let (v_js, v_call, v_await) = super::inliner::rewrite_safe_post_ctx_expr(
-                            call.arguments[1].as_expression()?,
-                            c_name,
-                            local_renames,
-                            is_async_fn,
-                            Some(official),
-                            wrapped,
-                        )?;
-                        *has_user_call |= k_call | v_call;
-                        *is_async |= k_await | v_await;
-                        out_steps.push(CustomPostStep::SetHeader {
-                            key_expr: k_js,
-                            val_expr: v_js,
-                            append,
-                        });
-                        return Some(());
-                    }
-                }
-            }
-            let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_post_ctx_expr(
-                &es.expression,
-                c_name,
-                local_renames,
-                is_async_fn,
-                Some(official),
-                wrapped,
-            )?;
-            *has_user_call |= used_call;
-            *is_async |= used_await;
-            out_steps.push(CustomPostStep::Stmt(format!("{rewritten};")));
-            Some(())
-        }
-        _ => None,
-    }
-}
-
 pub(super) fn fuse_static_mws_headers(
     mws: &[StaticHeaderMw],
     default_ct: Option<&str>,
@@ -3519,255 +3317,3 @@ pub(super) fn fuse_static_mws_headers(
     headers
 }
 
-fn expr_cannot_be_response(e: &oxc_ast::ast::Expression<'_>, value_name: Option<&str>) -> bool {
-    use oxc_ast::ast::Expression;
-    match e {
-        Expression::ParenthesizedExpression(p) => expr_cannot_be_response(&p.expression, value_name),
-        Expression::ObjectExpression(_)
-        | Expression::ArrayExpression(_)
-        | Expression::StringLiteral(_)
-        | Expression::NumericLiteral(_)
-        | Expression::BooleanLiteral(_)
-        | Expression::NullLiteral(_)
-        | Expression::TemplateLiteral(_) => true,
-        Expression::Identifier(id) => value_name.is_some_and(|v| v == id.name.as_str()),
-        _ => false,
-    }
-}
-
-fn is_direct_response_expr(e: &oxc_ast::ast::Expression<'_>, c_name: &str) -> bool {
-    use oxc_ast::ast::Expression;
-    match e {
-        Expression::ParenthesizedExpression(p) => is_direct_response_expr(&p.expression, c_name),
-        Expression::NewExpression(ne) => {
-            matches!(&ne.callee, Expression::Identifier(id) if id.name.as_str() == "Response")
-        }
-        Expression::CallExpression(call) => {
-            if let Expression::StaticMemberExpression(mem) = &call.callee {
-                if let Expression::Identifier(obj) = &mem.object {
-                    return !c_name.is_empty()
-                        && obj.name.as_str() == c_name
-                        && matches!(
-                            mem.property.name.as_str(),
-                            "json" | "text" | "html" | "redirect" | "body" | "notFound"
-                        );
-                }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-fn parse_hono_validator_fn(
-    target: &str,
-    fn_expr: &oxc_ast::ast::Expression<'_>,
-    official: &OfficialMwBindings,
-    wrapped: &str,
-) -> Option<HonoValidatorGuard> {
-    use oxc_ast::ast::{ArrowFunctionBody, BindingPattern, Expression, Statement, VariableDeclarationKind};
-
-    let (is_async_fn, params, arrow_expr_opt, func_body_opt) = match fn_expr {
-        Expression::ArrowFunctionExpression(arrow) => {
-            if let Some(expr) = arrow.body.as_expression() {
-                (arrow.r#async, &arrow.params, Some(expr), None)
-            } else if let ArrowFunctionBody::FunctionBody(body) = &arrow.body {
-                (arrow.r#async, &arrow.params, None, Some(body.as_ref()))
-            } else {
-                return None;
-            }
-        }
-        Expression::FunctionExpression(func) => {
-            let body = func.body.as_ref()?;
-            (func.r#async, &func.params, None, Some(body.as_ref()))
-        }
-        _ => return None,
-    };
-
-    if params.rest.is_some() || params.items.len() > 2 {
-        return None;
-    }
-    let value_name = match params.items.first() {
-        Some(p) => {
-            let BindingPattern::BindingIdentifier(id) = &p.pattern else {
-                return None;
-            };
-            Some(id.name.as_str())
-        }
-        None => None,
-    };
-    let c_name = match params.items.get(1) {
-        Some(p) => {
-            let BindingPattern::BindingIdentifier(id) = &p.pattern else {
-                return None;
-            };
-            id.name.as_str()
-        }
-        None => "",
-    };
-    if let Some(vn) = value_name {
-        if vn == c_name {
-            return None;
-        }
-    }
-
-    let mut local_renames: Vec<(String, String)> = Vec::new();
-    let value_ident = value_name.map(|vn| {
-        let renamed = format!("__PYRIS_MW_{vn}");
-        local_renames.push((vn.to_string(), renamed.clone()));
-        renamed
-    });
-
-    if let Some(expr) = arrow_expr_opt {
-        if is_direct_response_expr(expr, c_name) {
-            return None;
-        }
-        let may_return_response = !expr_cannot_be_response(expr, value_name);
-        let (return_expr, has_user_call, used_await) = super::inliner::rewrite_safe_ctx_expr(
-            expr,
-            c_name,
-            &local_renames,
-            is_async_fn,
-            Some(official),
-            wrapped,
-        )?;
-        return Some(HonoValidatorGuard {
-            target: target.to_string(),
-            value_ident,
-            steps: Vec::new(),
-            return_expr,
-            may_return_response,
-            is_async: used_await,
-            has_user_call,
-        });
-    }
-
-    let body = func_body_opt?;
-    let (last_stmt, prefix_stmts) = body.statements.split_last()?;
-    let Statement::ReturnStatement(ret) = last_stmt else {
-        return None;
-    };
-    let ret_arg = ret.argument.as_ref()?;
-    if is_direct_response_expr(ret_arg, c_name) {
-        return None;
-    }
-
-    let mut steps = Vec::new();
-    let mut has_user_call = false;
-    let mut is_async = false;
-
-    for s in prefix_stmts {
-        match s {
-            Statement::VariableDeclaration(vd) => {
-                if vd.kind != VariableDeclarationKind::Const || vd.declarations.len() != 1 {
-                    return None;
-                }
-                let decl = &vd.declarations[0];
-                let BindingPattern::BindingIdentifier(id) = &decl.id else {
-                    return None;
-                };
-                let orig = id.name.as_str();
-                if orig == c_name || local_renames.iter().any(|(k, _)| k == orig) {
-                    return None;
-                }
-                let init_expr = decl.init.as_ref()?;
-                let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_ctx_expr(
-                    init_expr,
-                    c_name,
-                    &local_renames,
-                    is_async_fn,
-                    Some(official),
-                    wrapped,
-                )?;
-                has_user_call |= used_call;
-                is_async |= used_await;
-                if value_ident.as_deref() == Some(rewritten.as_str())
-                    || local_renames.iter().any(|(_, v)| v == &rewritten)
-                {
-                    local_renames.push((orig.to_string(), rewritten));
-                    continue;
-                }
-                let renamed = format!("__PYRIS_MW_{orig}");
-                local_renames.push((orig.to_string(), renamed.clone()));
-                steps.push(CustomMwStep::LocalConst {
-                    ident: renamed,
-                    expr: rewritten,
-                });
-            }
-            Statement::IfStatement(ifs) => {
-                if ifs.alternate.is_some() {
-                    return None;
-                }
-                let (cond_js, cond_call, cond_await) = super::inliner::rewrite_safe_ctx_expr(
-                    &ifs.test,
-                    c_name,
-                    &local_renames,
-                    is_async_fn,
-                    Some(official),
-                    wrapped,
-                )?;
-                has_user_call |= cond_call;
-                is_async |= cond_await;
-                let inner_stmt = match &ifs.consequent {
-                    Statement::BlockStatement(blk) if blk.body.len() == 1 => &blk.body[0],
-                    other => other,
-                };
-                let (guard_res, res_call, is_throw) = super::inliner::parse_mw_guard_response(
-                    inner_stmt,
-                    c_name,
-                    &local_renames,
-                    Vec::new(),
-                    Some(official),
-                    wrapped,
-                )?;
-                has_user_call |= res_call;
-                steps.push(CustomMwStep::Guard {
-                    cond: cond_js,
-                    res: guard_res,
-                    is_throw,
-                });
-            }
-            Statement::ExpressionStatement(es) => {
-                if !is_async_fn || !matches!(&es.expression, Expression::AwaitExpression(_)) {
-                    return None;
-                }
-                let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_ctx_expr(
-                    &es.expression,
-                    c_name,
-                    &local_renames,
-                    true,
-                    Some(official),
-                    wrapped,
-                )?;
-                has_user_call |= used_call;
-                is_async |= used_await;
-                steps.push(CustomMwStep::Stmt(format!("{rewritten};")));
-            }
-            _ => return None,
-        }
-    }
-
-    let may_return_response = !expr_cannot_be_response(ret_arg, value_name);
-    let (return_expr, ret_call, ret_await) = super::inliner::rewrite_safe_ctx_expr(
-        ret_arg,
-        c_name,
-        &local_renames,
-        is_async_fn,
-        Some(official),
-        wrapped,
-    )?;
-    has_user_call |= ret_call;
-    is_async |= ret_await;
-
-    Some(HonoValidatorGuard {
-        target: target.to_string(),
-        value_ident,
-        steps,
-        return_expr,
-        may_return_response,
-        is_async,
-        has_user_call,
-    })
-}
-
-pub(super) use super::middleware_combine::normalize_combine_middlewares;

@@ -245,15 +245,7 @@ pub(super) fn extract_bearer_auth_extended<'a>(
             "token" => {
                 if let Some(tok) = official.resolve_const_str(&p.value) {
                     tokens = Some(vec![tok.to_string()]);
-                } else if let Expression::ArrayExpression(arr) = &p.value {
-                    let mut list = Vec::with_capacity(arr.elements.len());
-                    for el in &arr.elements {
-                        let Some(el_expr) = el.as_expression() else {
-                            return None;
-                        };
-                        let tok = official.resolve_const_str(el_expr)?;
-                        list.push(tok.to_string());
-                    }
+                } else if let Some(list) = official.resolve_const_str_array(&p.value) {
                     tokens = Some(list);
                 } else {
                     return None;
@@ -672,14 +664,11 @@ pub(super) fn extract_jwt_or_jwk_mw<'a>(
                 }
             }
             "alg" if is_jwk => {
-                let Expression::ArrayExpression(arr) = &p.value else {
-                    return None;
-                };
-                let mut list = Vec::with_capacity(arr.elements.len());
-                for el in &arr.elements {
-                    let v = official.resolve_const_str(el.as_expression()?)?;
+                let raw_list = official.resolve_const_str_array(&p.value)?;
+                let mut list = Vec::with_capacity(raw_list.len());
+                for v in raw_list {
                     if !matches!(
-                        v,
+                        v.as_str(),
                         "RS256"
                             | "RS384"
                             | "RS512"
@@ -693,7 +682,7 @@ pub(super) fn extract_jwt_or_jwk_mw<'a>(
                     ) {
                         return None;
                     }
-                    list.push(v.to_string());
+                    list.push(v);
                 }
                 jwk_algs = Some(list);
             }

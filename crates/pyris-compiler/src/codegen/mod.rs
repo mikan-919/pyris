@@ -22,6 +22,7 @@ mod inliner_mw;
 mod json_aot;
 mod middleware_auth;
 mod middleware_combine;
+mod middleware_custom;
 mod middleware_fusion;
 mod runtime;
 mod zod_validator;
