@@ -2,6 +2,18 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.20] - 2026-12-28
+
+### Added
+- **Zero-Context AOT fusion for `hono/combine` with `hono/body-limit` and `hono/timeout` (`codegen/middleware_combine.rs`, `codegen/dispatch_guards.rs`, `codegen/dispatch.rs`, `codegen/middleware_fusion.rs`)**:
+  - Added `SomeBranch::BodyLimit(BodyLimitGuard)` (wired into `SomeBranch::has_async()`) so `except(pred, bodyLimit(...))`, `except([path, pred], bodyLimit(...), ...guards)`, `some(bodyLimit(...), bearerAuth(...))`, `some(bearerAuth(...), bodyLimit(...))`, and nested `every(...)` branches compile to 100% Zero-Context AOT with both `Content-Length` fast-path and streamed `__pyris_body_limit` fallback parity against Hono v5.
+  - Added `TimeoutMw::skip_cond` and conditional `AsyncWrap::Timeout` wrapping so `except(pred, timeout(ms))` and `except([path, pred], timeout(ms))` compile to 100% Zero-Context AOT with zero extra runtime helper bytes and full `hono/combine` / `hono/body-limit` / `hono/timeout` import pruning.
+  - Added 24-case Differential E2E parity suite (`--fail-on-fallback` + live `hono@5.0.0`, including chunked `ReadableStream` bodies, `Content-Length` fast path, multi-guard `except`, and conditional `timeout` bypass/504) in `tests/e2e/combine-except.test.ts`.
+
+### Changed
+- **Modularized Zero-Context handler chain inlining & fallback emission (`codegen/dispatch_chain.rs`)**:
+  - Extracted `build_ctx_ctor`, `emit_chain_return`, and `try_inline_chain` out of `crates/pyris-compiler/src/codegen/dispatch.rs` (`5,390 → 4,801` lines, `-589` lines) into `crates/pyris-compiler/src/codegen/dispatch_chain.rs` (`621` lines) while maintaining `@karikomi` `0` dead symbols and `0` structural clones across all 44 modules.
+
 ## [1.1.19] - 2026-12-28
 
 ### Added
