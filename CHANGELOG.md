@@ -2,6 +2,18 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.14] - 2026-12-28
+
+### Added
+- **Zero-Context AOT fusion for Hono v5 `hono/combine` `except(condition, ...guards)` predicate functions, mixed arrays, dynamic-route overlaps, and multi-guard chains (`codegen/middleware_combine.rs`, `codegen/dispatch_guards.rs`, `codegen/middleware_fusion.rs`)**:
+  - Fuse `except((c) => ..., guard)`, mixed `[string, predicate]` condition arrays, multi-guard `except(cond, g1, g2)` chains, and nested `except(cond, some(...))` / `every(...)` into Zero-Context AOT guard dispatch via `SomeBranch::Any` / `SomeBranch::All` while pruning the `hono/combine` import.
+  - Handle string-path `except("/dyn/public/*", guard)` overlapping dynamic routes (such as `/dyn/:section/:id`) with exact Hono v5.0.0 `except()` path-boundary semantics (`"/api/public/*"` matches `"/api/public"` and `"/api/public/..."` without matching `"/api/publicx"`), while safely falling back when `except()` wraps non-guard middlewares (e.g., `poweredBy()`).
+  - Added compiler integration tests in `crates/pyris-compiler/tests/combine_except_predicate.rs` and 19-case live Differential E2E tests against Hono v5 (`--fail-on-fallback`) in `tests/e2e/combine-except.test.ts`.
+
+### Changed
+- **Modularized `hono/combine` normalization & guard extraction (`codegen/middleware_combine.rs`)**:
+  - Extracted `extract_some_branch`, `unwrap_combine_exprs`, `parse_except_condition_paths`, and `normalize_combine_middlewares` out of `crates/pyris-compiler/src/codegen/middleware_fusion.rs` (`4,969 → 4,586` lines, `-383` lines) into a dedicated `crates/pyris-compiler/src/codegen/middleware_combine.rs` submodule.
+
 ## [1.1.13] - 2026-12-28
 
 ### Added
