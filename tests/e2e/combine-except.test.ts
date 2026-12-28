@@ -1742,4 +1742,231 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("fuses nested except(cond1, except(cond2, mw)) and some(except(cond, guard), guard) Zero-Context with Hono v5 parity", async () => {
+    const dir = mkdtempSync(new URL("./dist/combine-nested-except-", import.meta.url).pathname);
+    try {
+      const appSrc = `
+import { Hono } from "hono";
+import { except, every, some } from "hono/combine";
+import { poweredBy } from "hono/powered-by";
+import { secureHeaders } from "hono/secure-headers";
+import { cors } from "hono/cors";
+import { requestId } from "hono/request-id";
+import { bearerAuth } from "hono/bearer-auth";
+import { basicAuth } from "hono/basic-auth";
+
+const app = new Hono();
+
+// 1. Simple 2-level nested except(pred1, except(pred2, poweredBy()))
+app.use(
+  "/n1/*",
+  except(
+    (c) => c.req.header("x-outer") === "1",
+    except((c) => c.req.header("x-inner") === "1", poweredBy())
+  )
+);
+app.get("/n1/ok", (c) => c.text("n1"));
+
+// 2. 3-level nested except + mixed array + multi-middleware + every()
+app.use(
+  "/n2/*",
+  except(
+    ["/n2/pub", (c) => c.req.query("skip") === "1"],
+    cors({ origin: "*" }),
+    except(
+      (c) => c.req.header("x-no-id") === "1",
+      requestId(),
+      every(
+        poweredBy(),
+        except((c) => c.req.header("x-no-sec") === "1", secureHeaders())
+      )
+    )
+  )
+);
+app.get("/n2/pub", (c) => c.json({ id: c.get("requestId") }));
+app.get("/n2/api", (c) => c.json({ id: c.get("requestId") }));
+
+// 3. Nested except(pred, except(staticPath, bearerAuth))
+app.use(
+  "/n3/*",
+  except(
+    (c) => c.req.header("x-admin-bypass") === "1",
+    except("/n3/public", bearerAuth({ token: "nest-tok" }))
+  )
+);
+app.get("/n3/public", (c) => c.text("pub3"));
+app.get("/n3/secret", (c) => c.text("sec3"));
+
+// 4. except() nested inside some()
+app.use(
+  "/n4/*",
+  some(
+    except((c) => c.req.header("x-free") === "1", bearerAuth({ token: "tok4" })),
+    basicAuth({ username: "u4", password: "p4" })
+  )
+);
+app.get("/n4/data", (c) => c.text("data4"));
+
+export default app;
+`;
+      const appPath = `${dir}/app.ts`;
+      const outJsPath = `${dir}/app.compiled.js`;
+      writeFileSync(appPath, appSrc);
+
+      const pyrisBin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+      const buildProc = Bun.spawnSync(
+        [pyrisBin, "build", appPath, "--fail-on-fallback", "-o", outJsPath],
+        { cwd: process.cwd() },
+      );
+      if (buildProc.exitCode !== 0) {
+        throw new Error(
+          `pyris build --fail-on-fallback failed:\n${buildProc.stdout.toString()}\n${buildProc.stderr.toString()}`,
+        );
+      }
+
+      const compiledCode = readFileSync(outJsPath, "utf8");
+      expect(compiledCode).not.toContain("__PyrisContext");
+      expect(compiledCode).not.toContain("hono/combine");
+      expect(compiledCode).not.toContain("hono/powered-by");
+      expect(compiledCode).not.toContain("hono/secure-headers");
+      expect(compiledCode).not.toContain("hono/cors");
+      expect(compiledCode).not.toContain("hono/request-id");
+      expect(compiledCode).not.toContain("hono/bearer-auth");
+      expect(compiledCode).not.toContain("hono/basic-auth");
+
+      const hMod = await import(`${appPath}?t=${Date.now()}`);
+      const pMod = await import(`${outJsPath}?t=${Date.now()}`);
+
+      const check = async (label: string, req: Request) => {
+        const [hRes, pRes] = await Promise.all([
+          hMod.default.fetch(req.clone()),
+          pMod.default.fetch(req.clone()),
+        ]);
+        const [hBody, pBody] = await Promise.all([hRes.text(), pRes.text()]);
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(pBody, `${label} body`).toBe(hBody);
+        for (const hdr of [
+          "x-powered-by",
+          "x-content-type-options",
+          "access-control-allow-origin",
+          "x-request-id",
+          "www-authenticate",
+        ]) {
+          expect(pRes.headers.get(hdr), `${label} header ${hdr}`).toBe(hRes.headers.get(hdr));
+        }
+        return { hRes, hBody };
+      };
+
+      // 1. 2-level nested except
+      const n1On = await check("n1 active", new Request("http://localhost/n1/ok"));
+      expect(n1On.hRes.headers.get("x-powered-by")).toBe("Hono");
+      const n1Outer = await check(
+        "n1 outer skip",
+        new Request("http://localhost/n1/ok", { headers: { "x-outer": "1" } }),
+      );
+      expect(n1Outer.hRes.headers.get("x-powered-by")).toBeNull();
+      const n1Inner = await check(
+        "n1 inner skip",
+        new Request("http://localhost/n1/ok", { headers: { "x-inner": "1" } }),
+      );
+      expect(n1Inner.hRes.headers.get("x-powered-by")).toBeNull();
+      const n1Both = await check(
+        "n1 both skip",
+        new Request("http://localhost/n1/ok", { headers: { "x-outer": "1", "x-inner": "1" } }),
+      );
+      expect(n1Both.hRes.headers.get("x-powered-by")).toBeNull();
+
+      // 2. 3-level nested except + mixed array + multi-middleware + every
+      const n2Pub = await check(
+        "n2 pub path skip all",
+        new Request("http://localhost/n2/pub", { headers: { "x-request-id": "rid-1" } }),
+      );
+      expect(n2Pub.hRes.headers.get("access-control-allow-origin")).toBeNull();
+      expect(n2Pub.hRes.headers.get("x-request-id")).toBeNull();
+      expect(n2Pub.hRes.headers.get("x-powered-by")).toBeNull();
+      expect(n2Pub.hRes.headers.get("x-content-type-options")).toBeNull();
+      expect(n2Pub.hBody).toBe("{}");
+
+      const n2SkipQuery = await check(
+        "n2 query skip all",
+        new Request("http://localhost/n2/api?skip=1", { headers: { "x-request-id": "rid-2" } }),
+      );
+      expect(n2SkipQuery.hRes.headers.get("access-control-allow-origin")).toBeNull();
+      expect(n2SkipQuery.hRes.headers.get("x-request-id")).toBeNull();
+
+      const n2All = await check(
+        "n2 all active",
+        new Request("http://localhost/n2/api", { headers: { "x-request-id": "rid-3" } }),
+      );
+      expect(n2All.hRes.headers.get("access-control-allow-origin")).toBe("*");
+      expect(n2All.hRes.headers.get("x-request-id")).toBe("rid-3");
+      expect(n2All.hRes.headers.get("x-powered-by")).toBe("Hono");
+      expect(n2All.hRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(n2All.hBody).toBe('{"id":"rid-3"}');
+
+      const n2NoId = await check(
+        "n2 inner skip id+powered+sec",
+        new Request("http://localhost/n2/api", {
+          headers: { "x-request-id": "rid-4", "x-no-id": "1" },
+        }),
+      );
+      expect(n2NoId.hRes.headers.get("access-control-allow-origin")).toBe("*");
+      expect(n2NoId.hRes.headers.get("x-request-id")).toBeNull();
+      expect(n2NoId.hRes.headers.get("x-powered-by")).toBeNull();
+      expect(n2NoId.hRes.headers.get("x-content-type-options")).toBeNull();
+      expect(n2NoId.hBody).toBe("{}");
+
+      const n2NoSec = await check(
+        "n2 3rd-level skip sec only",
+        new Request("http://localhost/n2/api", {
+          headers: { "x-request-id": "rid-5", "x-no-sec": "1" },
+        }),
+      );
+      expect(n2NoSec.hRes.headers.get("access-control-allow-origin")).toBe("*");
+      expect(n2NoSec.hRes.headers.get("x-request-id")).toBe("rid-5");
+      expect(n2NoSec.hRes.headers.get("x-powered-by")).toBe("Hono");
+      expect(n2NoSec.hRes.headers.get("x-content-type-options")).toBeNull();
+
+      // 3. Nested except(pred, except(staticPath, bearerAuth))
+      const n3Pub = await check("n3 public path", new Request("http://localhost/n3/public"));
+      expect(n3Pub.hRes.status).toBe(200);
+      const n3Bypass = await check(
+        "n3 admin bypass",
+        new Request("http://localhost/n3/secret", { headers: { "x-admin-bypass": "1" } }),
+      );
+      expect(n3Bypass.hRes.status).toBe(200);
+      const n3Deny = await check("n3 unauth", new Request("http://localhost/n3/secret"));
+      expect(n3Deny.hRes.status).toBe(401);
+      const n3Ok = await check(
+        "n3 bearer ok",
+        new Request("http://localhost/n3/secret", {
+          headers: { authorization: "Bearer nest-tok" },
+        }),
+      );
+      expect(n3Ok.hRes.status).toBe(200);
+
+      // 4. some(except(cond, bearerAuth), basicAuth)
+      const basic4 = `Basic ${Buffer.from("u4:p4").toString("base64")}`;
+      const n4Free = await check(
+        "n4 free bypass",
+        new Request("http://localhost/n4/data", { headers: { "x-free": "1" } }),
+      );
+      expect(n4Free.hRes.status).toBe(200);
+      const n4Bearer = await check(
+        "n4 bearer ok",
+        new Request("http://localhost/n4/data", { headers: { authorization: "Bearer tok4" } }),
+      );
+      expect(n4Bearer.hRes.status).toBe(200);
+      const n4Basic = await check(
+        "n4 basic fallback ok",
+        new Request("http://localhost/n4/data", { headers: { authorization: basic4 } }),
+      );
+      expect(n4Basic.hRes.status).toBe(200);
+      const n4Deny = await check("n4 unauth", new Request("http://localhost/n4/data"));
+      expect(n4Deny.hRes.status).toBe(401);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

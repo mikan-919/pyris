@@ -367,8 +367,9 @@ export default app
         out.code
     );
     assert!(
-        out.code.contains("__pyris_some_0:") && out.code.contains("__pyris_some_1:"),
-        "nested some() at bi=0 must emit distinct loop labels __pyris_some_0 and __pyris_some_1:\n{}",
+        out.code.contains("if (request.headers.get(\"authorization\") === \"Bearer tok-a\") break __pyris_some_0;")
+            && !out.code.contains("__pyris_some_1:"),
+        "nested some() at bi=0 must flatten into outer __pyris_some_0 so inner match short-circuits outer branches:\n{}",
         out.code
     );
 }

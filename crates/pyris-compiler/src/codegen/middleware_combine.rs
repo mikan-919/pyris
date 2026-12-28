@@ -164,6 +164,15 @@ pub(super) fn extract_some_branch(
                     SomeBranch::Any(inner)
                 });
             }
+            if official.combine_except.contains(cname) && call.arguments.len() >= 2 {
+                let cond_expr = call.arguments[0].as_expression()?;
+                let pred_js = extract_except_condition_pred(cond_expr, wrapped, official)?;
+                let mut guards = Vec::with_capacity(call.arguments.len() - 1);
+                for arg in &call.arguments[1..] {
+                    guards.push(extract_some_branch(arg.as_expression()?, wrapped, official)?);
+                }
+                return Some(SomeBranch::Any(build_except_some_branches(pred_js, guards)?));
+            }
         }
     }
 
@@ -431,7 +440,17 @@ pub(super) fn extract_except_guard_mw(
     for arg in &call.arguments[1..] {
         guards.push(extract_some_branch(arg.as_expression()?, wrapped, official)?);
     }
-    let mut branches = Vec::new();
+    Some(StaticHeaderMw {
+        some_guards: vec![build_except_some_branches(pred_js, guards)?],
+        ..Default::default()
+    })
+}
+
+fn build_except_some_branches(
+    pred_js: String,
+    guards: Vec<SomeBranch>,
+) -> Option<Vec<SomeBranch>> {
+    let mut branches = Vec::with_capacity(2);
     branches.push(SomeBranch::Pred(pred_js));
     if guards.len() == 1 {
         match guards.into_iter().next()? {
@@ -441,10 +460,7 @@ pub(super) fn extract_except_guard_mw(
     } else {
         branches.push(SomeBranch::All(guards));
     }
-    Some(StaticHeaderMw {
-        some_guards: vec![branches],
-        ..Default::default()
-    })
+    Some(branches)
 }
 
 fn unwrap_combine_exprs(
@@ -526,28 +542,42 @@ fn unwrap_combine_exprs(
                     return true;
                 }
 
-                // 2) Otherwise, flatten multi-middleware `except(cond, mw1, mw2, ...)` and nested
-                //    `except(cond, every(mw1, mw2, ...))` into sequential `except(cond, leaf_mw)` items
-                //    when `cond` is a supported predicate/mixed condition and every leaf is fusable.
+                // 2) Otherwise, flatten multi-middleware `except(cond, mw1, mw2, ...)`, nested
+                //    `except(cond, every(mw1, mw2, ...))`, and nested
+                //    `except(cond1, except(cond2, mw))` into sequential `except([...conds], leaf_mw)`
+                //    items when every condition is supported and every leaf is fusable.
                 if extract_except_condition_pred(cond_expr, wrapped, official).is_some() {
-                    let cond_span = cond_expr.span();
-                    let cond_src = &wrapped[cond_span.start as usize..cond_span.end as usize];
-                    let mut leaf_spans = Vec::new();
+                    let mut base_conds = Vec::new();
+                    if !push_except_cond_srcs(cond_expr, wrapped, &mut base_conds) {
+                        return false;
+                    }
+                    let mut leaves = Vec::new();
                     for arg in &call.arguments[1..] {
                         let Some(arg_expr) = arg.as_expression() else {
                             return false;
                         };
-                        if !collect_every_leaf_spans(arg_expr, official, &mut leaf_spans) {
+                        if !collect_except_leaves(
+                            arg_expr,
+                            &base_conds,
+                            wrapped,
+                            official,
+                            &mut leaves,
+                        ) {
                             return false;
                         }
                     }
-                    if leaf_spans.is_empty() {
+                    if leaves.is_empty() {
                         return false;
                     }
-                    let mut rewritten_items = Vec::with_capacity(leaf_spans.len());
-                    for leaf_span in leaf_spans {
+                    let mut rewritten_items = Vec::with_capacity(leaves.len());
+                    for (leaf_conds, leaf_span) in leaves {
+                        let cond_arg = if leaf_conds.len() == 1 {
+                            leaf_conds[0].clone()
+                        } else {
+                            format!("[{}]", leaf_conds.join(", "))
+                        };
                         let leaf_js = &wrapped[leaf_span.start as usize..leaf_span.end as usize];
-                        let rewritten = format!("{cname}({cond_src}, {leaf_js})");
+                        let rewritten = format!("{cname}({cond_arg}, {leaf_js})");
                         if extract_static_header_middleware(&rewritten, official).is_none() {
                             return false;
                         }
@@ -570,10 +600,41 @@ fn unwrap_combine_exprs(
     }
 }
 
-fn collect_every_leaf_spans(
+fn push_except_cond_srcs(
+    cond_expr: &oxc_ast::ast::Expression<'_>,
+    wrapped: &str,
+    out: &mut Vec<String>,
+) -> bool {
+    use oxc_ast::ast::Expression;
+    use oxc_span::GetSpan;
+    let cond_expr = match cond_expr {
+        Expression::ParenthesizedExpression(p) => &p.expression,
+        other => other,
+    };
+    if let Expression::ArrayExpression(arr) = cond_expr {
+        if arr.elements.is_empty() {
+            return false;
+        }
+        for el in &arr.elements {
+            let Some(el_expr) = el.as_expression() else {
+                return false;
+            };
+            let span = el_expr.span();
+            out.push(wrapped[span.start as usize..span.end as usize].to_string());
+        }
+        return true;
+    }
+    let span = cond_expr.span();
+    out.push(wrapped[span.start as usize..span.end as usize].to_string());
+    true
+}
+
+fn collect_except_leaves(
     expr: &oxc_ast::ast::Expression<'_>,
+    current_conds: &[String],
+    wrapped: &str,
     official: &OfficialMwBindings,
-    out: &mut Vec<oxc_span::Span>,
+    out: &mut Vec<(Vec<String>, oxc_span::Span)>,
 ) -> bool {
     use oxc_ast::ast::Expression;
     use oxc_span::GetSpan;
@@ -583,7 +644,8 @@ fn collect_every_leaf_spans(
     };
     if let Expression::CallExpression(call) = expr {
         if let Expression::Identifier(callee) = &call.callee {
-            if official.combine_every.contains(callee.name.as_str()) {
+            let cname = callee.name.as_str();
+            if official.combine_every.contains(cname) {
                 if call.arguments.is_empty() {
                     return false;
                 }
@@ -591,7 +653,28 @@ fn collect_every_leaf_spans(
                     let Some(arg_expr) = arg.as_expression() else {
                         return false;
                     };
-                    if !collect_every_leaf_spans(arg_expr, official, out) {
+                    if !collect_except_leaves(arg_expr, current_conds, wrapped, official, out) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if official.combine_except.contains(cname) && call.arguments.len() >= 2 {
+                let Some(inner_cond) = call.arguments[0].as_expression() else {
+                    return false;
+                };
+                if extract_except_condition_pred(inner_cond, wrapped, official).is_none() {
+                    return false;
+                }
+                let mut next_conds = current_conds.to_vec();
+                if !push_except_cond_srcs(inner_cond, wrapped, &mut next_conds) {
+                    return false;
+                }
+                for arg in &call.arguments[1..] {
+                    let Some(arg_expr) = arg.as_expression() else {
+                        return false;
+                    };
+                    if !collect_except_leaves(arg_expr, &next_conds, wrapped, official, out) {
                         return false;
                     }
                 }
@@ -599,7 +682,7 @@ fn collect_every_leaf_spans(
             }
         }
     }
-    out.push(expr.span());
+    out.push((current_conds.to_vec(), expr.span()));
     true
 }
 

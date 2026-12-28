@@ -321,3 +321,99 @@ export default app;
         out_cors.code
     );
 }
+
+#[test]
+fn combine_nested_except_and_some_except_fuses_zero_context() {
+    let src = r#"
+import { Hono } from "hono";
+import { except, every, some } from "hono/combine";
+import { poweredBy } from "hono/powered-by";
+import { secureHeaders } from "hono/secure-headers";
+import { bearerAuth } from "hono/bearer-auth";
+import { basicAuth } from "hono/basic-auth";
+
+const app = new Hono();
+app.use(
+  "/a/*",
+  except(
+    (c) => c.req.header("x-outer") === "1",
+    except((c) => c.req.header("x-inner") === "1", poweredBy(), every(secureHeaders()))
+  )
+);
+app.use(
+  "/b/*",
+  some(
+    except((c) => c.req.header("x-free") === "1", bearerAuth({ token: "t" })),
+    basicAuth({ username: "u", password: "p" })
+  )
+);
+app.get("/a/1", (c) => c.text("a"));
+app.get("/b/1", (c) => c.text("b"));
+export default app;
+"#;
+    let out = compile_source(src, "combine_nested_except.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context fusion for nested except() and some(except(...)):\n{}",
+        out.code
+    );
+    assert!(!out.code.contains("hono/combine"));
+    assert!(!out.code.contains("hono/powered-by"));
+    assert!(!out.code.contains("hono/secure-headers"));
+    assert!(!out.code.contains("hono/bearer-auth"));
+    assert!(!out.code.contains("hono/basic-auth"));
+}
+
+#[test]
+fn combine_nested_except_unsound_or_async_falls_back_safely() {
+    let src_pbt = r#"
+import { Hono } from "hono";
+import { except } from "hono/combine";
+import { poweredBy } from "hono/powered-by";
+import { bearerAuth } from "hono/bearer-auth";
+
+const app = new Hono();
+app.use(
+  "/p/*",
+  except(
+    (c) => c.req.header("x-outer") === "1",
+    poweredBy(),
+    except((c) => c.req.header("x-inner") === "1", bearerAuth({ token: "t" }))
+  )
+);
+app.get("/p/1", (c) => c.text("p"));
+export default app;
+"#;
+    let out_pbt = compile_source(src_pbt, "combine_nested_pbt.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        !out_pbt.report.context_eliminated,
+        "expected safe fallback when post middleware precedes nested except(guard):\n{}",
+        out_pbt.code
+    );
+
+    let src_async = r#"
+import { Hono } from "hono";
+import { except } from "hono/combine";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono();
+app.use(
+  "/q/*",
+  except(
+    (c) => c.req.header("x-outer") === "1",
+    except(async (c) => c.req.header("x-inner") === "1", poweredBy())
+  )
+);
+app.get("/q/1", (c) => c.text("q"));
+export default app;
+"#;
+    let out_async = compile_source(src_async, "combine_nested_async.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        !out_async.report.context_eliminated,
+        "expected safe fallback when nested except has async predicate:\n{}",
+        out_async.code
+    );
+}

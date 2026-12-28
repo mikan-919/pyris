@@ -327,10 +327,22 @@ pub(super) fn emit_some_guard_js_with_jwt(
         }
     };
 
+    fn flatten_any<'a>(items: &'a [SomeBranch], out: &mut Vec<&'a SomeBranch>) {
+        for item in items {
+            if let SomeBranch::Any(sub) = item {
+                flatten_any(sub, out);
+            } else {
+                out.push(item);
+            }
+        }
+    }
+    let mut flat = Vec::with_capacity(branches.len());
+    flatten_any(branches, &mut flat);
+
     let lbl = format!("__pyris_some_{uid}");
-    let mut body = Vec::with_capacity(branches.len());
-    for (bi, b) in branches.iter().enumerate() {
-        let is_last = bi + 1 == branches.len();
+    let mut body = Vec::with_capacity(flat.len());
+    for (bi, b) in flat.iter().enumerate() {
+        let is_last = bi + 1 == flat.len();
         match b {
             SomeBranch::Bearer(tok) => {
                 let expected = format!("Bearer {tok}");
@@ -507,17 +519,7 @@ pub(super) fn emit_some_guard_js_with_jwt(
                     body.push(format!("if (({expr_js}) === true) break {lbl};"));
                 }
             }
-            SomeBranch::Any(sub_branches) => {
-                let sub_js = emit_some_guard_js_with_jwt(
-                    sub_branches,
-                    outer_refs,
-                    header_pool,
-                    uid * 16 + bi + 1,
-                    jwt_var,
-                    false,
-                );
-                body.push(sub_js);
-            }
+            SomeBranch::Any(_) => {}
             SomeBranch::All(sub_branches) => {
                 if is_last {
                     for (si, sub) in sub_branches.iter().enumerate() {
@@ -580,7 +582,7 @@ pub(super) fn emit_some_guard_js_with_jwt(
         Some(jv) if declare_jwt => format!("let {jv}; "),
         _ => String::new(),
     };
-    if branches.len() <= 1 {
+    if flat.len() <= 1 {
         format!("{decl_prefix}{}", body.join(" "))
     } else {
         format!("{decl_prefix}{lbl}: {{ {} }}", body.join(" "))
