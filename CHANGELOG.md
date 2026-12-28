@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.29] - 2026-12-29
+
+### Added
+- **Zero-Context AOT fusion for multi-middleware `hono/combine` `except(cond, mw1, mw2, ...)` and nested `except(cond, every(mw1, mw2, ...))` (`codegen/middleware_combine.rs`)**:
+  - Extended `unwrap_combine_exprs()` with `collect_every_leaf_spans()` so predicate, mixed `[path, pred]`, and dynamic-route-overlapping `except()` calls wrapping multiple middlewares (e.g. `timing()`, `etag()`, `poweredBy()`, `secureHeaders()`, `cors()`, `requestId()`, `prettyJSON()`, `bearerAuth()`, `logger()`) or nested `every(...)` flatten cleanly into sequential `except(cond, leaf_mw)` items while preserving directly fusable single-middleware and multi-guard `except()` fast paths.
+  - Strengthened `normalize_combine_middlewares()` soundness checks (`saw_dynamic_post` vs `can_throw` and `cors.is_some()`) so any `except()` where a dynamic/conditional post-`next()` middleware precedes a throwing guard or `cors()` preflight safely falls back to Hono `compose()`, preserving exact Hono v5 semantics.
+  - Added Differential E2E parity suite (`--fail-on-fallback` + live `hono@5.0.0`) in `tests/e2e/combine-except.test.ts` and compiler integration tests (`combine_except_predicate_multi_middleware_and_nested_every_fuses_zero_context`, `combine_except_predicate_post_before_throw_or_cors_falls_back_safely`) in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.28] - 2026-12-29
 
 ### Added
