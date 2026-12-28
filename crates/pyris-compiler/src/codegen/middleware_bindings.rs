@@ -744,3 +744,20 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::is_prunable_official_mw_import;
+
+    #[test]
+    fn non_single_or_malformed_import_is_never_pruned() {
+        assert!(!is_prunable_official_mw_import(
+            "import { poweredBy } from 'hono/powered-by'; const x = 1;",
+            ""
+        ));
+        assert!(!is_prunable_official_mw_import(
+            "import { broken from 'hono/powered-by';",
+            ""
+        ));
+    }
+}

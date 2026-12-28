@@ -19,6 +19,7 @@ mod dispatch_return;
 mod inliner;
 mod inliner_cookie;
 mod inliner_jsx;
+mod inliner_lift;
 mod inliner_mw;
 mod inliner_placeholder;
 mod json_aot;
