@@ -2,6 +2,18 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.23] - 2026-12-28
+
+### Added
+- **Zero-Context AOT fusion for `hono/combine` `except()` with `hono/etag` and `hono/compress` (`codegen/middleware_combine.rs`, `codegen/middleware_fusion.rs`, `codegen/dispatch.rs`, `codegen/analysis.rs`)**:
+  - Added `EtagMw::skip_cond` and `CompressMw::skip_cond` so `except(pred, etag(...))`, `except([path, pred], etag({ weak: true }))`, `except(pred, compress(...))`, `except([path, pred], compress({ encoding, threshold }))`, and combined `except(etag)` + `except(compress)` stacks compile to 100% Zero-Context AOT across sync, async, multi-wrap (`AsyncWrap::Etag` / `AsyncWrap::Compress`), and 404 paths with full `hono/combine`, `hono/etag`, and `hono/compress` import pruning.
+  - Guarded the compile-time static SHA-1 ETag fast path on `et.skip_cond.is_none()` and extended `analysis.rs` to scan `timeouts`/`etags`/`compresses` `skip_cond` predicates for `__pyris_query`, `__pyris_queries`, and `__pyris_get_cookie` runtime helpers.
+  - Added Differential E2E parity suite (`--fail-on-fallback` + live `hono@5.0.0`, verifying `ETag`, `304 Not Modified`, weak `W/"..."`, `Content-Encoding: gzip`, and independent bypass combinations across sync/async/mixed routes) in `tests/e2e/combine-except.test.ts`.
+
+### Changed
+- **Modularized route dispatch helpers (`codegen/dispatch_helpers.rs`)**:
+  - Extracted path regex/matcher helpers, validator static-access rewriters, and logger/timing emitters out of `crates/pyris-compiler/src/codegen/dispatch.rs` (`4,800 → 4,087` lines, `-713` lines net) into `crates/pyris-compiler/src/codegen/dispatch_helpers.rs` (`761` lines) while maintaining `@karikomi` `0` dead symbols and `0` structural clones across all 49 modules.
+
 ## [1.1.22] - 2026-12-28
 
 ### Changed
