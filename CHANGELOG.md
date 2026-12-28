@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.28] - 2026-12-29
+
+### Added
+- **Zero-Context AOT fusion for `hono/combine` `except()` with `hono/cors` (`codegen/middleware_types.rs`, `codegen/middleware_fusion.rs`, `codegen/middleware_combine.rs`, `codegen/dispatch_cors.rs`, `codegen/dispatch_inlined.rs`, `codegen/dispatch_return.rs`, `codegen/define_handler.rs`, `codegen/dispatch.rs`, `codegen/analysis.rs`)**:
+  - Added `CorsMw::skip_cond: Option<String>` and extended `extract_except_guard_mw()` so `except(cond, cors(...))` and `except([path, pred], cors(...))` across `origin: "*"`, single string, string list, and dynamic `(origin, c) => ...` callbacks fuse to 100% Zero-Context AOT with full `hono/combine` and `hono/cors` import pruning.
+  - Added shared `emit_conditional_cors_headers_js()` helper and `__pyris_cors_skip` guard so bypassed requests omit all CORS response headers (`Access-Control-Allow-Origin`, `Access-Control-Allow-Credentials`, `Access-Control-Expose-Headers`, `Vary: Origin`), skip `OPTIONS` preflight interception (falling through to route/404), and never invoke dynamic `origin` callbacks when bypassed, while generalizing 404 CORS dispatch in `dispatch.rs` to handle multiple disjoint scoped `cors()` entries.
+  - Extended `analysis.rs` to scan `cors.skip_cond` predicates for `__pyris_query`, `__pyris_queries`, and `__pyris_get_cookie` runtime helpers, and added Differential E2E (`--fail-on-fallback` + live `hono@5.0.0`) and compiler integration tests in `tests/e2e/combine-except.test.ts` and `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.27] - 2026-12-29
 
 ### Added
