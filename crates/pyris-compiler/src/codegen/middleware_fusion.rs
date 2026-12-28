@@ -625,7 +625,30 @@ pub(super) struct OfficialMwBindings {
     pub(super) http_exception: HashSet<String>,
     pub(super) http_exception_class: Option<String>,
     pub(super) schema_defs: std::collections::HashMap<String, String>,
+    pub(super) const_strings: std::collections::HashMap<String, String>,
     pub(super) form2_handlers: std::collections::HashMap<String, crate::ir::DefineHandlerForm2>,
+}
+
+impl OfficialMwBindings {
+    /// Resolve a string literal, static template literal, or top-level immutable `const`
+    /// string identifier (recursively unwrapping parens and TS `as`/`satisfies`).
+    pub(super) fn resolve_const_str<'a>(
+        &'a self,
+        expr: &'a oxc_ast::ast::Expression<'_>,
+    ) -> Option<&'a str> {
+        use oxc_ast::ast::Expression;
+        match expr {
+            Expression::StringLiteral(s) => s.value.as_str(),
+            Expression::TemplateLiteral(t) if t.expressions.is_empty() && t.quasis.len() == 1 => {
+                t.quasis[0].value.cooked.as_ref().and_then(|c| c.as_str())
+            }
+            Expression::Identifier(id) => self.const_strings.get(id.name.as_str()).map(|s| s.as_str()),
+            Expression::ParenthesizedExpression(p) => self.resolve_const_str(&p.expression),
+            Expression::TSAsExpression(t) => self.resolve_const_str(&t.expression),
+            Expression::TSSatisfiesExpression(t) => self.resolve_const_str(&t.expression),
+            _ => None,
+        }
+    }
 }
 
 fn eval_const_u64_expr(expr: &oxc_ast::ast::Expression<'_>) -> Option<u64> {
@@ -1040,6 +1063,7 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
             );
         }
     }
+    let mut ambiguous_consts: HashSet<String> = HashSet::new();
     for stmt_src in app
         .passthrough_stmts
         .iter()
@@ -1056,14 +1080,37 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
         }
         for st in &parsed.program.body {
             if let Statement::VariableDeclaration(vd) = st {
+                let is_const = matches!(vd.kind, oxc_ast::ast::VariableDeclarationKind::Const);
                 for d in &vd.declarations {
-                    if let (oxc_ast::ast::BindingPattern::BindingIdentifier(id), Some(init)) =
-                        (&d.id, &d.init)
-                    {
-                        let sp = init.span();
-                        if let Some(expr_src) = normalized.get(sp.start as usize..sp.end as usize) {
-                            out.schema_defs
-                                .insert(id.name.as_str().to_string(), expr_src.to_string());
+                    if let oxc_ast::ast::BindingPattern::BindingIdentifier(id) = &d.id {
+                        let name = id.name.as_str();
+                        if let Some(init) = &d.init {
+                            let sp = init.span();
+                            if let Some(expr_src) = normalized.get(sp.start as usize..sp.end as usize) {
+                                out.schema_defs
+                                    .insert(name.to_string(), expr_src.to_string());
+                            }
+                            if is_const && !ambiguous_consts.contains(name) {
+                                if let Some(val) = out.resolve_const_str(init).map(|s| s.to_string()) {
+                                    if let Some(prev) = out.const_strings.get(name) {
+                                        if prev != &val {
+                                            out.const_strings.remove(name);
+                                            ambiguous_consts.insert(name.to_string());
+                                        }
+                                    } else {
+                                        out.const_strings.insert(name.to_string(), val);
+                                    }
+                                } else {
+                                    out.const_strings.remove(name);
+                                    ambiguous_consts.insert(name.to_string());
+                                }
+                            } else {
+                                out.const_strings.remove(name);
+                                ambiguous_consts.insert(name.to_string());
+                            }
+                        } else {
+                            out.const_strings.remove(name);
+                            ambiguous_consts.insert(name.to_string());
                         }
                     }
                 }
@@ -1332,31 +1379,21 @@ pub(super) fn extract_static_header_middleware(
                                 _ => "",
                             };
                             match key {
-                                "origin" => match &p.value {
-                                    Expression::StringLiteral(s) => {
-                                        if let Some(v) = s.value.as_str() {
-                                            origin = if v == "*" {
-                                                CorsOrigin::Any
-                                            } else {
-                                                CorsOrigin::Single(v.to_string())
-                                            };
+                                "origin" => {
+                                    if let Some(v) = official.resolve_const_str(&p.value) {
+                                        origin = if v == "*" {
+                                            CorsOrigin::Any
                                         } else {
-                                            valid = false;
-                                            break;
-                                        }
-                                    }
-                                    Expression::ArrayExpression(arr) => {
+                                            CorsOrigin::Single(v.to_string())
+                                        };
+                                    } else if let Expression::ArrayExpression(arr) = &p.value {
                                         let mut list = Vec::with_capacity(arr.elements.len());
                                         for el in &arr.elements {
-                                            if let Some(Expression::StringLiteral(s)) =
-                                                el.as_expression()
+                                            if let Some(v) = el
+                                                .as_expression()
+                                                .and_then(|e| official.resolve_const_str(e))
                                             {
-                                                if let Some(v) = s.value.as_str() {
-                                                    list.push(v.to_string());
-                                                } else {
-                                                    valid = false;
-                                                    break;
-                                                }
+                                                list.push(v.to_string());
                                             } else {
                                                 valid = false;
                                                 break;
@@ -1366,25 +1403,22 @@ pub(super) fn extract_static_header_middleware(
                                             break;
                                         }
                                         origin = CorsOrigin::List(list);
+                                    } else if let Some(cb) = super::inliner::rewrite_mw_callback_fn(
+                                        &p.value,
+                                        &["__PYRIS_CORS_ORIGIN__"],
+                                        Some(official),
+                                        &wrapped,
+                                    ) {
+                                        origin = CorsOrigin::Dynamic {
+                                            expr_js: cb.expr_js,
+                                            is_async: cb.is_async,
+                                            has_user_call: cb.has_user_call,
+                                        };
+                                    } else {
+                                        valid = false;
+                                        break;
                                     }
-                                    other => {
-                                        if let Some(cb) = super::inliner::rewrite_mw_callback_fn(
-                                            other,
-                                            &["__PYRIS_CORS_ORIGIN__"],
-                                            Some(official),
-                                            &wrapped,
-                                        ) {
-                                            origin = CorsOrigin::Dynamic {
-                                                expr_js: cb.expr_js,
-                                                is_async: cb.is_async,
-                                                has_user_call: cb.has_user_call,
-                                            };
-                                        } else {
-                                            valid = false;
-                                            break;
-                                        }
-                                    }
-                                },
+                                }
                                 "allowMethods" => {
                                     if let Expression::ArrayExpression(arr) = &p.value {
                                         let mut list = Vec::with_capacity(arr.elements.len());
@@ -1532,13 +1566,11 @@ pub(super) fn extract_static_header_middleware(
                                 _ => "",
                             };
                             if key == "token" {
-                                if let Expression::StringLiteral(s) = &p.value {
-                                    if let Some(tok) = s.value.as_str() {
-                                        return Some(StaticHeaderMw {
-                                            bearer_tokens: vec![tok.to_string()],
-                                            ..Default::default()
-                                        });
-                                    }
+                                if let Some(tok) = official.resolve_const_str(&p.value) {
+                                    return Some(StaticHeaderMw {
+                                        bearer_tokens: vec![tok.to_string()],
+                                        ..Default::default()
+                                    });
                                 }
                             }
                         }
@@ -1570,11 +1602,7 @@ pub(super) fn extract_static_header_middleware(
                                 break;
                             }
                         };
-                        let Expression::StringLiteral(s) = &p.value else {
-                            valid_static = false;
-                            break;
-                        };
-                        let Some(val) = s.value.as_str() else {
+                        let Some(val) = official.resolve_const_str(&p.value) else {
                             valid_static = false;
                             break;
                         };
@@ -2239,248 +2267,9 @@ pub(super) fn extract_static_header_middleware(
                 let Expression::ObjectExpression(obj) = call.arguments[0].as_expression()? else {
                     return None;
                 };
-                let mut secret: Option<String> = None;
-                let mut alg: Option<String> = None;
-                let mut keys_expr: Option<String> = None;
-                let mut jwks_uri: Option<String> = None;
-                let mut jwk_algs: Option<Vec<String>> = None;
-                let mut allow_anon = false;
-                let mut header_name = "authorization".to_string();
-                let mut cookie: Option<String> = None;
-                let mut realm: Option<String> = None;
-                let mut nbf = true;
-                let mut exp = true;
-                let mut iat = true;
-                let mut iss: Option<String> = None;
-                let mut aud: Option<Vec<String>> = None;
-                let mut typ: Option<String> = None;
-                for prop in &obj.properties {
-                    let ObjectPropertyKind::ObjectProperty(p) = prop else {
-                        return None;
-                    };
-                    let key = match &p.key {
-                        PropertyKey::StaticIdentifier(id) => id.name.as_str(),
-                        PropertyKey::StringLiteral(s) => s.value.as_str()?,
-                        _ => return None,
-                    };
-                    match key {
-                        "secret" if is_jwt => {
-                            let Expression::StringLiteral(s) = &p.value else {
-                                return None;
-                            };
-                            let v = s.value.as_str()?;
-                            if v.is_empty() {
-                                return None;
-                            }
-                            secret = Some(v.to_string());
-                        }
-                        "alg" if is_jwt => {
-                            let Expression::StringLiteral(s) = &p.value else {
-                                return None;
-                            };
-                            let v = s.value.as_str()?;
-                            if !matches!(v, "HS256" | "HS384" | "HS512") {
-                                return None;
-                            }
-                            alg = Some(v.to_string());
-                        }
-                        "keys" if is_jwk => match &p.value {
-                            Expression::ArrayExpression(arr) => {
-                                let slice = wrapped.get(arr.span.start as usize..arr.span.end as usize)?;
-                                keys_expr = Some(slice.to_string());
-                            }
-                            Expression::Identifier(id) if id.name == "undefined" => {}
-                            _ => return None,
-                        },
-                        "jwks_uri" if is_jwk => match &p.value {
-                            Expression::StringLiteral(s) => {
-                                let v = s.value.as_str()?;
-                                if v.is_empty() {
-                                    return None;
-                                }
-                                jwks_uri = Some(v.to_string());
-                            }
-                            Expression::Identifier(id) if id.name == "undefined" => {}
-                            _ => return None,
-                        },
-                        "alg" if is_jwk => {
-                            let Expression::ArrayExpression(arr) = &p.value else {
-                                return None;
-                            };
-                            let mut list = Vec::with_capacity(arr.elements.len());
-                            for el in &arr.elements {
-                                let Expression::StringLiteral(s) = el.as_expression()? else {
-                                    return None;
-                                };
-                                let v = s.value.as_str()?;
-                                if !matches!(
-                                    v,
-                                    "RS256"
-                                        | "RS384"
-                                        | "RS512"
-                                        | "PS256"
-                                        | "PS384"
-                                        | "PS512"
-                                        | "ES256"
-                                        | "ES384"
-                                        | "ES512"
-                                        | "EdDSA"
-                                ) {
-                                    return None;
-                                }
-                                list.push(v.to_string());
-                            }
-                            jwk_algs = Some(list);
-                        }
-                        "allow_anon" if is_jwk => match &p.value {
-                            Expression::BooleanLiteral(b) => allow_anon = b.value,
-                            Expression::Identifier(id) if id.name == "undefined" => {
-                                allow_anon = false;
-                            }
-                            _ => return None,
-                        },
-                        "headerName" => {
-                            let Expression::StringLiteral(s) = &p.value else {
-                                return None;
-                            };
-                            let v = s.value.as_str()?;
-                            if v.is_empty() {
-                                return None;
-                            }
-                            header_name = v.to_ascii_lowercase();
-                        }
-                        "cookie" => {
-                            let Expression::StringLiteral(s) = &p.value else {
-                                return None;
-                            };
-                            let v = s.value.as_str()?;
-                            if v.is_empty() {
-                                return None;
-                            }
-                            cookie = Some(v.to_string());
-                        }
-                        "realm" => {
-                            let Expression::StringLiteral(s) = &p.value else {
-                                return None;
-                            };
-                            realm = Some(s.value.as_str()?.to_string());
-                        }
-                        "verification" => {
-                            let Expression::ObjectExpression(vobj) = &p.value else {
-                                return None;
-                            };
-                            for vp in &vobj.properties {
-                                let ObjectPropertyKind::ObjectProperty(vp) = vp else {
-                                    return None;
-                                };
-                                let vkey = match &vp.key {
-                                    PropertyKey::StaticIdentifier(id) => id.name.as_str(),
-                                    PropertyKey::StringLiteral(s) => s.value.as_str()?,
-                                    _ => return None,
-                                };
-                                match vkey {
-                                    "nbf" => {
-                                        let Expression::BooleanLiteral(b) = &vp.value else {
-                                            return None;
-                                        };
-                                        nbf = b.value;
-                                    }
-                                    "exp" => {
-                                        let Expression::BooleanLiteral(b) = &vp.value else {
-                                            return None;
-                                        };
-                                        exp = b.value;
-                                    }
-                                    "iat" => {
-                                        let Expression::BooleanLiteral(b) = &vp.value else {
-                                            return None;
-                                        };
-                                        iat = b.value;
-                                    }
-                                    "iss" => {
-                                        let Expression::StringLiteral(s) = &vp.value else {
-                                            return None;
-                                        };
-                                        iss = Some(s.value.as_str()?.to_string());
-                                    }
-                                    "typ" => {
-                                        let Expression::StringLiteral(s) = &vp.value else {
-                                            return None;
-                                        };
-                                        let raw = s.value.as_str()?.to_ascii_lowercase();
-                                        let norm = raw
-                                            .strip_prefix("application/")
-                                            .unwrap_or(&raw)
-                                            .to_string();
-                                        typ = Some(norm);
-                                    }
-                                    "aud" => match &vp.value {
-                                        Expression::StringLiteral(s) => {
-                                            aud = Some(vec![s.value.as_str()?.to_string()]);
-                                        }
-                                        Expression::ArrayExpression(arr) => {
-                                            let mut list = Vec::with_capacity(arr.elements.len());
-                                            for el in &arr.elements {
-                                                let Expression::StringLiteral(s) =
-                                                    el.as_expression()?
-                                                else {
-                                                    return None;
-                                                };
-                                                list.push(s.value.as_str()?.to_string());
-                                            }
-                                            aud = Some(list);
-                                        }
-                                        _ => return None,
-                                    },
-                                    _ => return None,
-                                }
-                            }
-                        }
-                        _ => return None,
-                    }
-                }
-                if is_jwt {
-                    if let (Some(secret), Some(alg)) = (secret, alg) {
-                        return Some(StaticHeaderMw {
-                            jwt_auths: vec![JwtAuthGuard {
-                                kind: JwtAuthKind::Hmac { secret, alg },
-                                header_name,
-                                cookie,
-                                realm,
-                                nbf,
-                                exp,
-                                iat,
-                                iss,
-                                aud,
-                                typ,
-                            }],
-                            ..Default::default()
-                        });
-                    }
-                } else if is_jwk {
-                    if (keys_expr.is_some() || jwks_uri.is_some()) && jwk_algs.is_some() {
-                        return Some(StaticHeaderMw {
-                            jwt_auths: vec![JwtAuthGuard {
-                                kind: JwtAuthKind::Jwk {
-                                    keys_expr,
-                                    jwks_uri,
-                                    algs: jwk_algs.unwrap(),
-                                    allow_anon,
-                                },
-                                header_name,
-                                cookie,
-                                realm,
-                                nbf,
-                                exp,
-                                iat,
-                                iss,
-                                aud,
-                                typ,
-                            }],
-                            ..Default::default()
-                        });
-                    }
-                }
+                return super::middleware_auth::extract_jwt_or_jwk_mw(
+                    obj, is_jwt, is_jwk, official, &wrapped,
+                );
             }
             if official.pretty_json.contains(name) {
                 if call.arguments.len() > 1 {
