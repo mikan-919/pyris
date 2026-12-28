@@ -72,23 +72,71 @@ export default app;
 }
 
 #[test]
-fn combine_except_predicate_with_non_guard_middleware_falls_back_safely() {
+fn combine_except_predicate_with_powered_by_secure_headers_request_id_and_custom_post_fuses_zero_context() {
     let src = r#"
 import { Hono } from "hono";
 import { except } from "hono/combine";
 import { poweredBy } from "hono/powered-by";
+import { secureHeaders } from "hono/secure-headers";
+import { requestId } from "hono/request-id";
 
 const app = new Hono();
-app.use("/hdr/*", except((c) => c.req.method === "POST", poweredBy()));
+app.use("/hdr/*", except((c) => c.req.method === "POST", poweredBy({ serverName: "Pyris" })));
+app.use("/sec/*", except(["/sec/raw", (c) => c.req.header("x-no-sec") === "1"], secureHeaders()));
+app.use("/rid/*", except((c) => c.req.header("x-no-rid") === "1", requestId()));
+app.use("/post/*", except((c) => c.req.method === "POST", async (c, next) => {
+  await next();
+  c.header("x-custom-post", "ok");
+}));
 app.get("/hdr/a", (c) => c.text("a"));
 app.post("/hdr/b", (c) => c.text("b"));
+app.get("/sec/raw", (c) => c.text("raw"));
+app.get("/sec/on", (c) => c.text("on"));
+app.get("/rid/info", (c) => c.json({ id: c.get("requestId") }));
+app.get("/post/a", (c) => c.text("a"));
+app.post("/post/b", (c) => c.text("b"));
+export default app;
+"#;
+    let out = compile_source(src, "combine_except_hdr_rid.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context for predicate except() with poweredBy/secureHeaders/requestId/customPost:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("hono/combine")
+            && !out.code.contains("hono/powered-by")
+            && !out.code.contains("hono/secure-headers")
+            && !out.code.contains("hono/request-id"),
+        "expected all fused middleware imports to be pruned:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("__pyris_req_id_opt"),
+        "expected optional requestId variable __pyris_req_id_opt for conditional requestId:\n{}",
+        out.code
+    );
+}
+
+#[test]
+fn combine_except_predicate_with_unsupported_middleware_falls_back_safely() {
+    let src = r#"
+import { Hono } from "hono";
+import { except } from "hono/combine";
+import { cors } from "hono/cors";
+
+const app = new Hono();
+app.use("/cors/*", except((c) => c.req.method === "POST", cors()));
+app.get("/cors/a", (c) => c.text("a"));
+app.post("/cors/b", (c) => c.text("b"));
 export default app;
 "#;
     let out = compile_source(src, "combine_except_fb.ts", &CompileOptions::default())
         .expect("compile_source should succeed");
     assert!(
         !out.report.context_eliminated,
-        "expected safe fallback for predicate except() wrapping non-guard header middleware:\n{}",
+        "expected safe fallback for predicate except() wrapping unsupported middleware:\n{}",
         out.code
     );
 }

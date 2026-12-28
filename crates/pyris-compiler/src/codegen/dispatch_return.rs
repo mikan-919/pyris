@@ -6,7 +6,18 @@ use std::collections::{BTreeMap, HashSet};
 use super::FusedHeaderPool;
 use super::dispatch::append_vary_header;
 use super::inliner::{InlineKind, InlineResponse};
-use super::middleware_fusion::{CorsOrigin, LanguageDetectorMw, RequestIdMw, StaticHeaderMw};
+use super::middleware_fusion::{CorsOrigin, LanguageDetectorMw, StaticHeaderMw};
+
+fn format_req_id_set_stmt(req_id: &(String, bool), res_var: &str) -> String {
+    let (key, is_opt) = req_id;
+    if *is_opt {
+        format!(
+            "if (__pyris_req_id_opt !== undefined) {res_var}.headers.set({key:?}, __pyris_req_id_opt);"
+        )
+    } else {
+        format!("{res_var}.headers.set({key:?}, __pyris_req_id);")
+    }
+}
 
 pub(super) fn emit_language_detect_call(ld: &LanguageDetectorMw) -> String {
     let sup_js = format!(
@@ -335,7 +346,7 @@ fn build_inlined_return_stmt_inner(
         return None;
     }
     let mut headers = BTreeMap::new();
-    let mut dyn_req_id_hdr: Option<String> = None;
+    let mut dyn_req_id_hdr: Option<(String, bool)> = None;
     let mut dyn_cors_origin: Option<&CorsOrigin> = None;
     for mw in mws {
         for (k, v) in &mw.pre {
@@ -366,7 +377,7 @@ fn build_inlined_return_stmt_inner(
             if let Some(hname) = &rid.header_name {
                 let low = hname.to_ascii_lowercase();
                 headers.remove(&low);
-                dyn_req_id_hdr = Some(low);
+                dyn_req_id_hdr = Some((low, rid.skip_cond.is_some()));
             }
         }
     }
@@ -440,7 +451,7 @@ fn build_inlined_return_stmt_inner(
     }
     for (k, v) in &res.extra_headers {
         let low = k.to_ascii_lowercase();
-        if dyn_req_id_hdr.as_deref() == Some(low.as_str()) {
+        if dyn_req_id_hdr.as_ref().is_some_and(|(rk, _)| rk == &low) {
             dyn_req_id_hdr = None;
         }
         headers.insert(low, v.clone());
@@ -453,14 +464,14 @@ fn build_inlined_return_stmt_inner(
         }
         for (k, v) in &mw.post {
             let low = k.to_ascii_lowercase();
-            if dyn_req_id_hdr.as_deref() == Some(low.as_str()) {
+            if dyn_req_id_hdr.as_ref().is_some_and(|(rk, _)| rk == &low) {
                 dyn_req_id_hdr = None;
             }
             headers.insert(low, v.clone());
         }
         for k in &mw.post_delete {
             let low = k.to_ascii_lowercase();
-            if dyn_req_id_hdr.as_deref() == Some(low.as_str()) {
+            if dyn_req_id_hdr.as_ref().is_some_and(|(rk, _)| rk == &low) {
                 dyn_req_id_hdr = None;
             }
             headers.remove(&low);
@@ -494,8 +505,8 @@ fn build_inlined_return_stmt_inner(
             format!("const __r = new Response({body_expr}, {init_js});")
         };
         let mut stmts = vec![mk_res];
-        if let Some(req_id_key) = &dyn_req_id_hdr {
-            stmts.push(format!("__r.headers.set({req_id_key:?}, __pyris_req_id);"));
+        if let Some(req_id) = &dyn_req_id_hdr {
+            stmts.push(format_req_id_set_stmt(req_id, "__r"));
         }
         if let Some(cors_origin) = dyn_cors_origin {
             match cors_origin {
@@ -537,9 +548,10 @@ fn build_inlined_return_stmt_inner(
                 } else {
                     format!("const __r = new Response({body_expr}, {base_hdr});")
                 };
-                if let Some(req_id_key) = req_id_opt {
+                if let Some(req_id) = req_id_opt {
+                    let rid_stmt = format_req_id_set_stmt(req_id, "__r");
                     return Some(format!(
-                        "{{ {mk_res} __r.headers.set({req_id_key:?}, __pyris_req_id); if (__pyris_co) __r.headers.set(\"access-control-allow-origin\", __pyris_co); return __r; }}"
+                        "{{ {mk_res} {rid_stmt} if (__pyris_co) __r.headers.set(\"access-control-allow-origin\", __pyris_co); return __r; }}"
                     ));
                 }
                 return Some(format!(
@@ -585,16 +597,17 @@ fn build_inlined_return_stmt_inner(
                         .join(" || "),
                     _ => "false".to_string(),
                 };
-                if !headers.is_empty() {
+                if !headers.is_empty() || req_id_opt.as_ref().is_some_and(|(_, opt)| *opt) {
                     let base_hdr = header_pool.intern(status, headers);
                     let mk_res = if head_aware && !is_null_body {
                         format!("const __r = __isHead ? new Response(null, {base_hdr}) : new Response({body_expr}, {base_hdr});")
                     } else {
                         format!("const __r = new Response({body_expr}, {base_hdr});")
                     };
-                    if let Some(req_id_key) = req_id_opt {
+                    if let Some(req_id) = req_id_opt {
+                        let rid_stmt = format_req_id_set_stmt(req_id, "__r");
                         return Some(format!(
-                            "{{ const __co = request.headers.get(\"origin\"); {mk_res} __r.headers.set({req_id_key:?}, __pyris_req_id); if ({cond}) __r.headers.set(\"access-control-allow-origin\", __co); return __r; }}"
+                            "{{ const __co = request.headers.get(\"origin\"); {mk_res} {rid_stmt} if ({cond}) __r.headers.set(\"access-control-allow-origin\", __co); return __r; }}"
                         ));
                     }
                     return Some(format!(
@@ -602,7 +615,7 @@ fn build_inlined_return_stmt_inner(
                     ));
                 }
                 let mut base_entries: Vec<String> = Vec::new();
-                if let Some(req_id_key) = req_id_opt {
+                if let Some((req_id_key, _)) = req_id_opt {
                     base_entries.push(format!("{req_id_key:?}: __pyris_req_id"));
                 }
                 let nomatch_init = if req_id_opt.is_some() {
@@ -630,16 +643,18 @@ fn build_inlined_return_stmt_inner(
             }
         }
     }
-    if let Some(req_id_key) = dyn_req_id_hdr {
-        if !headers.is_empty() {
+    if let Some(req_id) = &dyn_req_id_hdr {
+        let (req_id_key, is_opt) = req_id;
+        if !headers.is_empty() || *is_opt {
             let base_hdr = header_pool.intern(status, headers);
+            let rid_stmt = format_req_id_set_stmt(req_id, "__r");
             return Some(if head_aware && !is_null_body {
                 format!(
-                    "{{ const __r = __isHead ? new Response(null, {base_hdr}) : new Response({body_expr}, {base_hdr}); __r.headers.set({req_id_key:?}, __pyris_req_id); return __r; }}"
+                    "{{ const __r = __isHead ? new Response(null, {base_hdr}) : new Response({body_expr}, {base_hdr}); {rid_stmt} return __r; }}"
                 )
             } else {
                 format!(
-                    "{{ const __r = new Response({body_expr}, {base_hdr}); __r.headers.set({req_id_key:?}, __pyris_req_id); return __r; }}"
+                    "{{ const __r = new Response({body_expr}, {base_hdr}); {rid_stmt} return __r; }}"
                 )
             });
         }
@@ -685,14 +700,7 @@ pub(super) fn emit_custom_guard_return(
             post: outer.post.clone(),
             post_delete: outer.post_delete.clone(),
             cors: outer.cors.clone(),
-            request_ids: outer
-                .request_ids
-                .iter()
-                .map(|r| RequestIdMw {
-                    limit_length: r.limit_length,
-                    header_name: r.header_name.clone(),
-                })
-                .collect(),
+            request_ids: outer.request_ids.clone(),
             ..Default::default()
         })
         .collect();

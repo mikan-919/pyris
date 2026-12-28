@@ -9,6 +9,7 @@
 //! - `runtime`: Tree-shaken `__PyrisContext`, `__PyrisRequest` & HTML/compose helpers
 
 mod analysis;
+mod analysis_prune;
 mod define_handler;
 mod dispatch;
 mod dispatch_chain;
@@ -48,8 +49,8 @@ use crate::trie::match_inline_char_class;
 
 use analysis::{
     analyze_inlined_handlers_and_report, analyze_runtime_features, can_inline_on_error,
-    compute_jsx_prune_plan,
 };
+use analysis_prune::compute_jsx_prune_plan;
 use dispatch::emit_fetch_function;
 use runtime::{DYNAMIC_FALLBACK_RUNTIME_JS, emit_runtime};
 

@@ -840,4 +840,234 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("fuses except(cond, poweredBy / secureHeaders / requestId / customPost) Zero-Context with Hono v5 parity", async () => {
+    const dir = mkdtempSync(new URL("./dist/combine-hdr-rid-", import.meta.url).pathname);
+    try {
+      const appSrc = `
+import { Hono } from "hono";
+import { except } from "hono/combine";
+import { poweredBy } from "hono/powered-by";
+import { secureHeaders } from "hono/secure-headers";
+import { requestId } from "hono/request-id";
+
+const app = new Hono();
+
+// 1. except(pred, poweredBy) on sync & async routes
+app.use("/pb1/*", except((c) => c.req.header("x-hide-pb") === "1", poweredBy({ serverName: "PyrisTest" })));
+app.get("/pb1/sync", (c) => c.text("pb-sync"));
+app.get("/pb1/async", async (c) => {
+  await Promise.resolve();
+  return c.json({ ok: true });
+});
+
+// 2. except([path, pred], secureHeaders) with mixed condition array & inner poweredBy
+app.use("/sh1/*", except(["/sh1/raw", (c) => c.req.query("plain") === "1"], secureHeaders()));
+app.use("/sh1/*", poweredBy({ serverName: "InnerPB" }));
+app.get("/sh1/page", (c) => c.text("secured"));
+app.get("/sh1/raw", (c) => c.text("raw"));
+
+// 3. except(pred, requestId) with c.get("requestId") + JSON serialization parity
+app.use("/rid1/*", except((c) => c.req.header("x-no-rid") === "1", requestId()));
+app.get("/rid1/sync", (c) => c.json({ id: c.get("requestId"), fallback: c.get("requestId") ?? "none" }));
+app.get("/rid1/async", async (c) => {
+  await Promise.resolve();
+  return c.text(c.get("requestId") ?? "absent");
+});
+
+// 4. except([path, pred], requestId({ headerName }))
+app.use("/rid2/*", except(["/rid2/health", (c) => c.req.method === "POST"], requestId({ headerName: "X-Trace-Id" })));
+app.get("/rid2/health", (c) => c.text(c.get("requestId") ?? "no-trace"));
+app.get("/rid2/item", (c) => c.text(c.get("requestId") ?? "no-trace"));
+app.post("/rid2/item", (c) => c.text(c.get("requestId") ?? "no-trace"));
+
+// 5. except(pred, custom post-next header middleware)
+app.use(
+  "/cp1/*",
+  except(
+    (c) => c.req.header("x-skip-custom") === "1",
+    async (c, next) => {
+      await next();
+      c.header("x-custom-post", "applied");
+    },
+  ),
+);
+app.get("/cp1/data", (c) => c.text("custom-ok"));
+
+// 6. Combined except(requestId) + except(poweredBy) + except(secureHeaders)
+app.use("/combo/*", except((c) => c.req.header("x-no-rid") === "1", requestId()));
+app.use("/combo/*", except((c) => c.req.header("x-no-sh") === "1", secureHeaders()));
+app.use("/combo/*", except((c) => c.req.header("x-no-pb") === "1", poweredBy({ serverName: "ComboPB" })));
+app.get("/combo/item", (c) => c.json({ id: c.get("requestId") ?? null }));
+
+export default app;
+`;
+      const srcPath = `${dir}/app.ts`;
+      const outPath = `${dir}/app.pyris.js`;
+      writeFileSync(srcPath, appSrc);
+
+      const pyrisBin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+      const res = Bun.spawnSync(
+        [pyrisBin, "build", srcPath, "-o", outPath, "--fail-on-fallback"],
+        { cwd: process.cwd(), stdout: "pipe", stderr: "pipe" },
+      );
+      if (res.exitCode !== 0) {
+        throw new Error(
+          `pyris build --fail-on-fallback failed:\n${res.stdout.toString()}\n${res.stderr.toString()}`,
+        );
+      }
+
+      const outCode = readFileSync(outPath, "utf8");
+      expect(outCode).not.toContain("__PyrisContext");
+      expect(outCode).not.toContain("hono/combine");
+      expect(outCode).not.toContain("hono/powered-by");
+      expect(outCode).not.toContain("hono/secure-headers");
+      expect(outCode).not.toContain("hono/request-id");
+
+      const honoApp = (await import(`${srcPath}?t=${Date.now()}`)).default;
+      const pyrisApp = (await import(`${outPath}?t=${Date.now()}`)).default;
+
+      async function check(label: string, req: Request) {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label}: status`).toBe(hRes.status);
+        const hBody = await hRes.text();
+        const pBody = await pRes.text();
+        expect(pBody, `${label}: body`).toBe(hBody);
+        for (const hdr of [
+          "x-powered-by",
+          "x-content-type-options",
+          "x-frame-options",
+          "x-request-id",
+          "x-trace-id",
+          "x-custom-post",
+        ]) {
+          expect(pRes.headers.get(hdr), `${label}: header ${hdr}`).toBe(hRes.headers.get(hdr));
+        }
+        return { hRes, pRes, body: hBody };
+      }
+
+      // 1. poweredBy
+      const pbOn = await check("pb1 sync active", new Request("http://localhost/pb1/sync"));
+      expect(pbOn.hRes.headers.get("x-powered-by")).toBe("PyrisTest");
+      const pbOff = await check(
+        "pb1 sync bypassed",
+        new Request("http://localhost/pb1/sync", { headers: { "x-hide-pb": "1" } }),
+      );
+      expect(pbOff.hRes.headers.get("x-powered-by")).toBeNull();
+      const pbAsyncOn = await check("pb1 async active", new Request("http://localhost/pb1/async"));
+      expect(pbAsyncOn.hRes.headers.get("x-powered-by")).toBe("PyrisTest");
+      const pbAsyncOff = await check(
+        "pb1 async bypassed",
+        new Request("http://localhost/pb1/async", { headers: { "x-hide-pb": "1" } }),
+      );
+      expect(pbAsyncOff.hRes.headers.get("x-powered-by")).toBeNull();
+
+      // 2. secureHeaders (outer) + poweredBy (inner)
+      const shOn = await check("sh1 page active", new Request("http://localhost/sh1/page"));
+      expect(shOn.hRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(shOn.hRes.headers.get("x-powered-by")).toBeNull();
+      const shPathBypass = await check("sh1 raw path bypass", new Request("http://localhost/sh1/raw"));
+      expect(shPathBypass.hRes.headers.get("x-content-type-options")).toBeNull();
+      expect(shPathBypass.hRes.headers.get("x-powered-by")).toBe("InnerPB");
+      const shQueryBypass = await check(
+        "sh1 page query bypass",
+        new Request("http://localhost/sh1/page?plain=1"),
+      );
+      expect(shQueryBypass.hRes.headers.get("x-content-type-options")).toBeNull();
+      expect(shQueryBypass.hRes.headers.get("x-powered-by")).toBe("InnerPB");
+
+      // 3. requestId with forwarded header + bypassed undefined JSON parity
+      const ridOn = await check(
+        "rid1 sync active",
+        new Request("http://localhost/rid1/sync", { headers: { "x-request-id": "req-abc-123" } }),
+      );
+      expect(ridOn.hRes.headers.get("x-request-id")).toBe("req-abc-123");
+      expect(ridOn.body).toBe('{"id":"req-abc-123","fallback":"req-abc-123"}');
+      const ridOff = await check(
+        "rid1 sync bypassed",
+        new Request("http://localhost/rid1/sync", {
+          headers: { "x-request-id": "req-abc-123", "x-no-rid": "1" },
+        }),
+      );
+      expect(ridOff.hRes.headers.get("x-request-id")).toBeNull();
+      expect(ridOff.body).toBe('{"fallback":"none"}');
+      const ridAsyncOn = await check(
+        "rid1 async active",
+        new Request("http://localhost/rid1/async", { headers: { "x-request-id": "req-async-9" } }),
+      );
+      expect(ridAsyncOn.hRes.headers.get("x-request-id")).toBe("req-async-9");
+      expect(ridAsyncOn.body).toBe("req-async-9");
+      const ridAsyncOff = await check(
+        "rid1 async bypassed",
+        new Request("http://localhost/rid1/async", {
+          headers: { "x-request-id": "req-async-9", "x-no-rid": "1" },
+        }),
+      );
+      expect(ridAsyncOff.hRes.headers.get("x-request-id")).toBeNull();
+      expect(ridAsyncOff.body).toBe("absent");
+
+      // 4. requestId with [path, pred]
+      const rid2Health = await check(
+        "rid2 health path bypass",
+        new Request("http://localhost/rid2/health", { headers: { "x-trace-id": "tr-1" } }),
+      );
+      expect(rid2Health.hRes.headers.get("x-trace-id")).toBeNull();
+      expect(rid2Health.body).toBe("no-trace");
+      const rid2Get = await check(
+        "rid2 item GET active",
+        new Request("http://localhost/rid2/item", { headers: { "x-trace-id": "tr-2" } }),
+      );
+      expect(rid2Get.hRes.headers.get("x-trace-id")).toBe("tr-2");
+      expect(rid2Get.body).toBe("tr-2");
+      const rid2Post = await check(
+        "rid2 item POST bypass",
+        new Request("http://localhost/rid2/item", {
+          method: "POST",
+          headers: { "x-trace-id": "tr-3" },
+        }),
+      );
+      expect(rid2Post.hRes.headers.get("x-trace-id")).toBeNull();
+      expect(rid2Post.body).toBe("no-trace");
+
+      // 5. custom post-next middleware
+      const cpOn = await check("cp1 active", new Request("http://localhost/cp1/data"));
+      expect(cpOn.hRes.headers.get("x-custom-post")).toBe("applied");
+      const cpOff = await check(
+        "cp1 bypassed",
+        new Request("http://localhost/cp1/data", { headers: { "x-skip-custom": "1" } }),
+      );
+      expect(cpOff.hRes.headers.get("x-custom-post")).toBeNull();
+
+      // 6. Combined requestId + secureHeaders + poweredBy
+      const comboAll = await check(
+        "combo all active",
+        new Request("http://localhost/combo/item", { headers: { "x-request-id": "cmb-1" } }),
+      );
+      expect(comboAll.hRes.headers.get("x-request-id")).toBe("cmb-1");
+      expect(comboAll.hRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(comboAll.hRes.headers.get("x-powered-by")).toBeNull();
+      const comboNoSh = await check(
+        "combo no-sh",
+        new Request("http://localhost/combo/item", {
+          headers: { "x-request-id": "cmb-2", "x-no-sh": "1" },
+        }),
+      );
+      expect(comboNoSh.hRes.headers.get("x-request-id")).toBe("cmb-2");
+      expect(comboNoSh.hRes.headers.get("x-content-type-options")).toBeNull();
+      expect(comboNoSh.hRes.headers.get("x-powered-by")).toBe("ComboPB");
+      const comboOff = await check(
+        "combo all bypassed",
+        new Request("http://localhost/combo/item", {
+          headers: { "x-request-id": "cmb-3", "x-no-rid": "1", "x-no-sh": "1", "x-no-pb": "1" },
+        }),
+      );
+      expect(comboOff.hRes.headers.get("x-request-id")).toBeNull();
+      expect(comboOff.hRes.headers.get("x-content-type-options")).toBeNull();
+      expect(comboOff.hRes.headers.get("x-powered-by")).toBeNull();
+      expect(comboOff.body).toBe('{"id":null}');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

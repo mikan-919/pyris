@@ -9,6 +9,18 @@ use super::middleware_fusion::{
 };
 
 pub(super) fn emit_request_id_stmt(rid: &RequestIdMw) -> String {
+    if let Some(cond) = &rid.skip_cond {
+        let body = if let Some(hname) = &rid.header_name {
+            let hname_lower = hname.to_ascii_lowercase();
+            let limit = rid.limit_length;
+            format!(
+                "__pyris_req_id_opt = request.headers.get({hname_lower:?}); if (!__pyris_req_id_opt || __pyris_req_id_opt.length > {limit} || __REQ_ID_RE.test(__pyris_req_id_opt)) __pyris_req_id_opt = crypto.randomUUID();"
+            )
+        } else {
+            "__pyris_req_id_opt = crypto.randomUUID();".to_string()
+        };
+        return format!("let __pyris_req_id_opt; if (!(({cond}) === true)) {{ {body} }}");
+    }
     if let Some(hname) = &rid.header_name {
         let hname_lower = hname.to_ascii_lowercase();
         let limit = rid.limit_length;

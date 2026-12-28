@@ -2481,28 +2481,21 @@ pub(super) fn emit_fetch_function(
             out.push_str(&format!("    const {rv} = (() => {{\n"));
         }
 
-        let global_req_id: Option<(String, Option<String>)> = parsed_entries
+        let global_req_id: Option<(String, RequestIdMw)> = parsed_entries
             .iter()
             .filter(|(p, _)| *p == "*" || *p == "/*")
             .find_map(|(_, m)| {
-                m.request_ids.first().map(|rid| {
-                    (
-                        emit_request_id_stmt(rid),
-                        rid.header_name.as_ref().map(|h| h.to_ascii_lowercase()),
-                    )
-                })
+                m.request_ids
+                    .first()
+                    .map(|rid| (emit_request_id_stmt(rid), rid.clone()))
             });
-        let scoped_req_id: Option<(&str, String, Option<String>)> = parsed_entries
+        let scoped_req_id: Option<(&str, String, RequestIdMw)> = parsed_entries
             .iter()
             .filter(|(p, _)| *p != "*" && *p != "/*")
             .find_map(|(p, m)| {
-                m.request_ids.first().map(|rid| {
-                    (
-                        *p,
-                        emit_request_id_stmt(rid),
-                        rid.header_name.as_ref().map(|h| h.to_ascii_lowercase()),
-                    )
-                })
+                m.request_ids
+                    .first()
+                    .map(|rid| (*p, emit_request_id_stmt(rid), rid.clone()))
             });
         if let Some((rid_stmt, _)) = &global_req_id {
             out.push_str(&format!("    {rid_stmt}\n"));
@@ -3022,14 +3015,7 @@ pub(super) fn emit_fetch_function(
                         post: om.post.clone(),
                         post_delete: om.post_delete.clone(),
                         cors: om.cors.clone(),
-                        request_ids: om
-                            .request_ids
-                            .iter()
-                            .map(|r| RequestIdMw {
-                                limit_length: r.limit_length,
-                                header_name: r.header_name.clone(),
-                            })
-                            .collect(),
+                        request_ids: om.request_ids.clone(),
                         ..Default::default()
                     })
                     .collect();
@@ -3187,14 +3173,7 @@ pub(super) fn emit_fetch_function(
                     pre: m.pre.clone(),
                     post: m.post.clone(),
                     post_delete: m.post_delete.clone(),
-                    request_ids: m
-                        .request_ids
-                        .iter()
-                        .map(|r| RequestIdMw {
-                            limit_length: r.limit_length,
-                            header_name: r.header_name.clone(),
-                        })
-                        .collect(),
+                    request_ids: m.request_ids.clone(),
                     ..Default::default()
                 })
                 .collect();
@@ -3342,14 +3321,11 @@ pub(super) fn emit_fetch_function(
                     ));
                 }
             }
-            if let Some((rid_path, rid_stmt, rid_hdr)) = scoped_req_id {
-                if let Some(hdr_key) = rid_hdr {
+            if let Some((rid_path, rid_stmt, rid_mw)) = scoped_req_id {
+                if rid_mw.header_name.is_some() {
                     let mut scoped_mws = global_hdr_mws_for_404;
                     scoped_mws.push(StaticHeaderMw {
-                        request_ids: vec![RequestIdMw {
-                            limit_length: 0,
-                            header_name: Some(hdr_key),
-                        }],
+                        request_ids: vec![rid_mw],
                         ..Default::default()
                     });
                     if let Some(ret) =
@@ -3426,18 +3402,15 @@ pub(super) fn emit_fetch_function(
             out.push_str("    return __lr;\n");
         } else if emitted_unconditional_404 {
             // Already emitted global CORS 404 response
-        } else if let Some((_, rid_hdr)) = global_req_id {
+        } else if let Some((_, rid_mw)) = global_req_id {
             let mut owned_hdr_mws: Vec<StaticHeaderMw> = parsed_entries
                 .into_iter()
                 .filter(|(_, m)| !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty())
                 .map(|(_, m)| m)
                 .collect();
-            if let Some(hdr_key) = rid_hdr {
+            if rid_mw.header_name.is_some() {
                 owned_hdr_mws.push(StaticHeaderMw {
-                    request_ids: vec![RequestIdMw {
-                        limit_length: 0,
-                        header_name: Some(hdr_key),
-                    }],
+                    request_ids: vec![rid_mw],
                     ..Default::default()
                 });
                 if let Some(ret) =

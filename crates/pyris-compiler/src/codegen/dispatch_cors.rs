@@ -69,9 +69,19 @@ pub(super) fn emit_cors_preflight_return_ex(
     let rid_set_js = outer_mws
         .iter()
         .flat_map(|o| &o.request_ids)
-        .filter_map(|r| r.header_name.as_ref().map(|h| h.to_ascii_lowercase()))
+        .filter_map(|r| {
+            r.header_name
+                .as_ref()
+                .map(|h| (h.to_ascii_lowercase(), r.skip_cond.is_some()))
+        })
         .next_back()
-        .map(|rk| format!("__r.headers.set({rk:?}, __pyris_req_id); "))
+        .map(|(rk, is_opt)| {
+            if is_opt {
+                format!("if (__pyris_req_id_opt !== undefined) __r.headers.set({rk:?}, __pyris_req_id_opt); ")
+            } else {
+                format!("__r.headers.set({rk:?}, __pyris_req_id); ")
+            }
+        })
         .unwrap_or_default();
 
     if let CorsOrigin::Dynamic {

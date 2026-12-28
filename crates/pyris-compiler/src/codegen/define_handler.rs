@@ -59,7 +59,7 @@ fn emit_dh_response_return(
 ) -> String {
     let mut ops: Vec<String> = Vec::new();
     let mut dyn_cors_origin: Option<&CorsOrigin> = None;
-    let mut dyn_req_id_hdr: Option<String> = None;
+    let mut dyn_req_id_hdr: Option<(String, bool)> = None;
     let mut add_vary_origin = false;
 
     for outer in outer_refs {
@@ -87,12 +87,18 @@ fn emit_dh_response_return(
         }
         for rid in &outer.request_ids {
             if let Some(hname) = &rid.header_name {
-                dyn_req_id_hdr = Some(hname.to_ascii_lowercase());
+                dyn_req_id_hdr = Some((hname.to_ascii_lowercase(), rid.skip_cond.is_some()));
             }
         }
     }
-    if let Some(req_id_key) = &dyn_req_id_hdr {
-        ops.push(format!("__dh_h.set({req_id_key:?}, __pyris_req_id);"));
+    if let Some((req_id_key, is_opt)) = &dyn_req_id_hdr {
+        if *is_opt {
+            ops.push(format!(
+                "if (__pyris_req_id_opt !== undefined) __dh_h.set({req_id_key:?}, __pyris_req_id_opt);"
+            ));
+        } else {
+            ops.push(format!("__dh_h.set({req_id_key:?}, __pyris_req_id);"));
+        }
     }
     if let Some(cors_origin) = dyn_cors_origin {
         match cors_origin {

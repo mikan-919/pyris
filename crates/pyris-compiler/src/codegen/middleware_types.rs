@@ -50,6 +50,17 @@ impl CsrfGuard {
 pub(super) struct RequestIdMw {
     pub(super) limit_length: usize,
     pub(super) header_name: Option<String>,
+    pub(super) skip_cond: Option<String>,
+}
+
+impl RequestIdMw {
+    pub(super) fn var_name(&self) -> &'static str {
+        if self.skip_cond.is_some() {
+            "__pyris_req_id_opt"
+        } else {
+            "__pyris_req_id"
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

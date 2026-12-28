@@ -253,9 +253,9 @@ pub(super) fn try_inline_chain(
                 }
             }
         }
-        for _ in &mw.request_ids {
+        for rid in &mw.request_ids {
             request_id_count += 1;
-            promoted_vars.push(("requestId".to_string(), "__pyris_req_id".to_string()));
+            promoted_vars.push(("requestId".to_string(), rid.var_name().to_string()));
         }
         for _ in &mw.language_detectors {
             promoted_vars.push(("language".to_string(), "__pyris_lang".to_string()));

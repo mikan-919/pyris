@@ -603,6 +603,7 @@ pub(super) fn extract_static_header_middleware(
                     request_ids: vec![RequestIdMw {
                         limit_length,
                         header_name,
+                        skip_cond: None,
                     }],
                     ..Default::default()
                 });

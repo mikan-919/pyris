@@ -275,9 +275,8 @@ pub(super) fn extract_except_guard_mw(
             let span = arg_expr.span();
             let arg_src = &wrapped[span.start as usize..span.end as usize];
             if let Some(mut m) = extract_static_header_middleware(arg_src, official) {
-                let base_empty = m.pre.is_empty()
-                    && m.post.is_empty()
-                    && m.post_delete.is_empty()
+                let core_empty = m.pre.is_empty()
+                    && m.pre_dyn.is_empty()
                     && m.cors.is_none()
                     && m.bearer_tokens.is_empty()
                     && m.basic_auths.is_empty()
@@ -287,7 +286,6 @@ pub(super) fn extract_except_guard_mw(
                     && m.body_limits.is_empty()
                     && m.z_validators.is_empty()
                     && m.hono_validators.is_empty()
-                    && m.request_ids.is_empty()
                     && m.trailing_slashes.is_empty()
                     && m.language_detectors.is_empty()
                     && !m.has_method_not_allowed
@@ -295,15 +293,16 @@ pub(super) fn extract_except_guard_mw(
                     && m.method_overrides.is_empty()
                     && m.caches.is_empty()
                     && m.mounts.is_empty()
-                    && m.custom_steps.is_empty()
-                    && m.custom_post_steps.is_empty();
+                    && m.custom_steps.is_empty();
+                let post_empty =
+                    m.post.is_empty() && m.post_delete.is_empty() && m.custom_post_steps.is_empty();
                 let post_count = m.timeouts.len()
                     + m.etags.len()
                     + m.compresses.len()
                     + m.loggers.len()
                     + m.timings.len()
                     + m.pretty_jsons.len();
-                if base_empty && post_count == 1 {
+                if core_empty && post_empty && m.request_ids.is_empty() && post_count == 1 {
                     if let Some(to) = m.timeouts.first_mut().filter(|x| x.skip_cond.is_none()) {
                         to.skip_cond = Some(pred_js);
                         return Some(m);
@@ -328,6 +327,42 @@ pub(super) fn extract_except_guard_mw(
                         pj.skip_cond = Some(pred_js);
                         return Some(m);
                     }
+                }
+                if core_empty && post_empty && post_count == 0 && m.request_ids.len() == 1 {
+                    if let Some(rid) = m.request_ids.first_mut().filter(|x| x.skip_cond.is_none()) {
+                        rid.skip_cond = Some(pred_js);
+                        return Some(m);
+                    }
+                }
+                if core_empty && m.request_ids.is_empty() && post_count == 0 && !post_empty {
+                    let mut then_steps = Vec::with_capacity(
+                        m.post.len() + m.post_delete.len() + m.custom_post_steps.len(),
+                    );
+                    for (k, v) in m.post {
+                        then_steps.push(super::middleware_types::CustomPostStep::SetHeader {
+                            key_expr: format!("{:?}", k.to_ascii_lowercase()),
+                            val_expr: format!("{v:?}"),
+                            append: false,
+                        });
+                    }
+                    for k in m.post_delete {
+                        then_steps.push(super::middleware_types::CustomPostStep::SetHeader {
+                            key_expr: format!("{:?}", k.to_ascii_lowercase()),
+                            val_expr: "void 0".to_string(),
+                            append: false,
+                        });
+                    }
+                    then_steps.extend(m.custom_post_steps);
+                    return Some(StaticHeaderMw {
+                        custom_post_steps: vec![super::middleware_types::CustomPostStep::If {
+                            cond: format!("!(({pred_js}) === true)"),
+                            then_steps,
+                            else_steps: Vec::new(),
+                        }],
+                        custom_post_has_user_call: m.custom_post_has_user_call,
+                        custom_post_is_async: m.custom_post_is_async,
+                        ..Default::default()
+                    });
                 }
             }
         }
