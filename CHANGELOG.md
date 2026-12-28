@@ -2,6 +2,17 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.17] - 2026-12-28
+
+### Added
+- **Top-level immutable `const` string folding for auth & CORS Zero-Context middlewares (`codegen/middleware_fusion.rs`, `codegen/middleware_auth.rs`)**:
+  - Added `OfficialMwBindings::const_strings` and `OfficialMwBindings::resolve_const_str()` to resolve top-level `const` string literals, static template literals, and chained `const` aliases (while strictly excluding `let`/`var` and cross-module ambiguous bindings) across `jwt({ secret, alg, headerName, cookie, realm, verification })`, `jwk({ jwks_uri, alg, ... })`, `bearerAuth({ token, realm, prefix, headerName, ... })`, `basicAuth({ username, password, realm, invalidUserMessage })`, `cors({ origin })`, and `hono/combine` (`some`/`except`) wrappers.
+  - Added live Differential E2E tests against Hono v5 (`--fail-on-fallback` + mutable `let` safety guard) in `tests/e2e/const-auth-fusion.test.ts` and registered them in `test:e2e`.
+
+### Changed
+- **Modularized `jwt` / `jwk` middleware extraction (`codegen/middleware_auth.rs`)**:
+  - Extracted `extract_jwt_or_jwk_mw` out of `crates/pyris-compiler/src/codegen/middleware_fusion.rs` (`3,984 → 3,773` lines, `-211` lines) into `crates/pyris-compiler/src/codegen/middleware_auth.rs` (`833` lines) while maintaining `@karikomi` `0` dead symbols and `0` structural clones across all 40 modules.
+
 ## [1.1.16] - 2026-12-28
 
 ### Added
