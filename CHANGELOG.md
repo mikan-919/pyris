@@ -2,6 +2,17 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.26] - 2026-12-29
+
+### Changed
+- **Modularized inlined Zero-Context route/middleware codegen (`codegen/dispatch_inlined.rs`)**:
+  - Extracted `emit_inlined_response_with_mws` and `emit_custom_post_steps_js` out of `crates/pyris-compiler/src/codegen/dispatch.rs` (`4,111 → 2,248` lines, `-1,863` lines net) into `crates/pyris-compiler/src/codegen/dispatch_inlined.rs` (`1,886` lines), bringing both dispatch modules cleanly below 2,500 lines while maintaining `@karikomi` `0` dead symbols and `0` structural clones across all 53 modules.
+
+### Tests
+- **Hardened mutation-tested oracles for `codegen/middleware_types.rs` and `codegen/analysis_prune.rs` (`@yusaburi` surgical micro-mutation audit)**:
+  - Added integration and unit test coverage in `crates/pyris-compiler/tests/yusaburi_middleware_types_and_prune.rs`, `crates/pyris-compiler/src/codegen/middleware_types.rs`, and `crates/pyris-compiler/src/codegen/analysis_prune.rs` covering `CsrfGuard` `secFetchSite`-only callbacks (`has_callback`, `is_async`, `has_user_call`), `CorsOrigin::expr_uses_placeholders` route-param placeholders, `parse_ip4_rule` CIDR prefix length boundaries (`/032`, `/0032`, empty, `/33`), `StaticHeaderMw::custom_steps_use_var_placeholders` (`pre_dyn` / `custom_post_steps`), single-quoted/malformed import source parsing, and `hono_validator_needs_cookie_obj` target/value discrimination.
+  - Raised `@yusaburi` surgical micro-mutation kill rate on `middleware_types.rs` + `analysis_prune.rs` from `41.7%` (`10/24`) to `95.8%` (`23/24` killed; `267/267` strong tests, `0` weak, `0` hollow).
+
 ## [1.1.25] - 2026-12-28
 
 ### Added
