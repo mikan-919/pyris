@@ -651,6 +651,7 @@ pub(super) fn extract_static_header_middleware(
                     trailing_slashes: vec![TrailingSlashMw {
                         kind,
                         always_redirect,
+                        skip_cond: None,
                     }],
                     ..Default::default()
                 });
@@ -1470,6 +1471,7 @@ pub(super) fn extract_static_header_middleware(
                         lookup_path_index,
                         ignore_case,
                         cache_cookie,
+                        skip_cond: None,
                     }],
                     ..Default::default()
                 });

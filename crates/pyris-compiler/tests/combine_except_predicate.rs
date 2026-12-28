@@ -140,3 +140,44 @@ export default app;
         out.code
     );
 }
+
+#[test]
+fn combine_except_predicate_with_trailing_slash_and_language_detector_fuses_zero_context() {
+    let src = r#"
+import { Hono } from "hono";
+import { except } from "hono/combine";
+import { trimTrailingSlash, appendTrailingSlash } from "hono/trailing-slash";
+import { languageDetector } from "hono/language";
+
+const app = new Hono();
+app.use("/t1/*", except((c) => c.req.header("x-keep") === "1", trimTrailingSlash()));
+app.use("/t2/*", except(["/t2/raw", (c) => c.req.query("no") === "1"], appendTrailingSlash({ alwaysRedirect: true })));
+app.use(
+  "/l1/*",
+  except(
+    (c) => c.req.header("x-no-lang") === "1",
+    languageDetector({ supportedLanguages: ["en", "ja"], fallbackLanguage: "en", caches: ["cookie"] })
+  )
+);
+app.get("/t1/a", (c) => c.text("a"));
+app.get("/t2/b/", (c) => c.text("b"));
+app.get("/t2/raw", (c) => c.text("raw"));
+app.get("/l1/hi", (c) => c.json({ lang: c.get("language") }));
+export default app;
+"#;
+    let out = compile_source(src, "combine_except_ts_lang.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context fusion for except() + trailingSlash/languageDetector:\n{}",
+        out.code
+    );
+    assert!(!out.code.contains("hono/combine"));
+    assert!(!out.code.contains("hono/trailing-slash"));
+    assert!(!out.code.contains("hono/language"));
+    assert!(
+        out.code.contains("__pyris_lang_opt"),
+        "expected optional __pyris_lang_opt binding for conditional languageDetector:\n{}",
+        out.code
+    );
+}

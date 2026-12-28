@@ -69,10 +69,11 @@ pub(super) enum TrailingSlashKind {
     Append,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct TrailingSlashMw {
     pub(super) kind: TrailingSlashKind,
     pub(super) always_redirect: bool,
+    pub(super) skip_cond: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -366,6 +367,17 @@ pub(super) struct LanguageDetectorMw {
     pub(super) ignore_case: bool,
     /// If Some((prefix, suffix, needs_encode)), appends Set-Cookie when a language is detected.
     pub(super) cache_cookie: Option<(String, String, bool)>,
+    pub(super) skip_cond: Option<String>,
+}
+
+impl LanguageDetectorMw {
+    pub(super) fn var_name(&self) -> &'static str {
+        if self.skip_cond.is_some() {
+            "__pyris_lang_opt"
+        } else {
+            "__pyris_lang"
+        }
+    }
 }
 
 #[derive(Clone)]

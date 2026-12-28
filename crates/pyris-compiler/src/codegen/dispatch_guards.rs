@@ -66,10 +66,14 @@ pub(super) fn emit_trailing_slash_guard_js(
             h.remove(&k.to_ascii_lowercase());
         }
     }
+    let skip_cond_prefix = match &ts.skip_cond {
+        Some(cond) => format!("!(({cond}) === true) && "),
+        None => String::new(),
+    };
     h.remove("location");
     if h.is_empty() {
         format!(
-            "if ({method_cond}{path_cond}) return new Response(null, {{ status: 301, headers: {{ location: {loc_expr} }} }});"
+            "if ({skip_cond_prefix}{method_cond}{path_cond}) return new Response(null, {{ status: 301, headers: {{ location: {loc_expr} }} }});"
         )
     } else {
         let mut pairs = Vec::with_capacity(h.len() + 1);
@@ -78,7 +82,7 @@ pub(super) fn emit_trailing_slash_guard_js(
         }
         pairs.push(format!("location: {loc_expr}"));
         format!(
-            "if ({method_cond}{path_cond}) return new Response(null, {{ status: 301, headers: {{ {} }} }});",
+            "if ({skip_cond_prefix}{method_cond}{path_cond}) return new Response(null, {{ status: 301, headers: {{ {} }} }});",
             pairs.join(", ")
         )
     }

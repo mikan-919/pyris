@@ -1579,7 +1579,15 @@ pub(super) fn emit_fetch_function(
                 if let Some((prefix, suffix, needs_encode)) = &ld.cache_cookie {
                     let call = emit_language_detect_call(ld);
                     let val_expr = format_lang_cookie_expr(prefix, suffix, *needs_encode, "__ld");
-                    let body = format!("{{ const __ld = {call}; if (__ld) __lr.headers.append(\"set-cookie\", {val_expr}); }}");
+                    let body = if let Some(cond) = &ld.skip_cond {
+                        format!(
+                            "if (!(({cond}) === true)) {{ const __ld = {call}; if (__ld) __lr.headers.append(\"set-cookie\", {val_expr}); }}"
+                        )
+                    } else {
+                        format!(
+                            "{{ const __ld = {call}; if (__ld) __lr.headers.append(\"set-cookie\", {val_expr}); }}"
+                        )
+                    };
                     if lp == "*" || lp == "/*" {
                         out.push_str(&format!("    {body}\n"));
                     } else if let Some(pfx) = lp.strip_suffix("/*") {

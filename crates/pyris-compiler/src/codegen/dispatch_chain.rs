@@ -257,9 +257,11 @@ pub(super) fn try_inline_chain(
             request_id_count += 1;
             promoted_vars.push(("requestId".to_string(), rid.var_name().to_string()));
         }
-        for _ in &mw.language_detectors {
-            promoted_vars.push(("language".to_string(), "__pyris_lang".to_string()));
-            known_string_vars.push("__pyris_lang".to_string());
+        for ld in &mw.language_detectors {
+            promoted_vars.push(("language".to_string(), ld.var_name().to_string()));
+            if ld.skip_cond.is_none() {
+                known_string_vars.push("__pyris_lang".to_string());
+            }
         }
         for (ji, _) in mw.jwt_auths.iter().enumerate() {
             let var_name = if mw.jwt_auths.len() == 1 {

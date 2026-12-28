@@ -1070,4 +1070,202 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("fuses except(cond, trimTrailingSlash / appendTrailingSlash / languageDetector) Zero-Context with Hono v5 parity", async () => {
+    const dir = mkdtempSync(new URL("./dist/combine-ts-lang-", import.meta.url).pathname);
+    try {
+      const entry = `${dir}/app.ts`;
+      const outFile = `${dir}/app.out.js`;
+      const src = `
+import { Hono } from "hono";
+import { except } from "hono/combine";
+import { trimTrailingSlash, appendTrailingSlash } from "hono/trailing-slash";
+import { languageDetector } from "hono/language";
+
+const app = new Hono();
+
+// 1. except(pred, trimTrailingSlash()) — default post-404 redirect mode
+app.use("/ts1/*", except((c) => c.req.header("x-keep-slash") === "1", trimTrailingSlash()));
+app.get("/ts1/page", (c) => c.text("ts1-page"));
+
+// 2. except([path, pred], appendTrailingSlash({ alwaysRedirect: true })) — pre-route redirect mode
+app.use(
+  "/ts2/*",
+  except(["/ts2/raw", (c) => c.req.query("no_slash") === "1"], appendTrailingSlash({ alwaysRedirect: true }))
+);
+app.get("/ts2/doc/", (c) => c.text("ts2-doc-slash"));
+app.get("/ts2/doc", (c) => c.text("ts2-doc-noslash"));
+app.get("/ts2/raw", (c) => c.text("ts2-raw"));
+
+// 3. except(pred, languageDetector({ caches: ["cookie"] })) — c.get("language") undefined/JSON parity + Set-Cookie guard
+app.use(
+  "/i1/*",
+  except(
+    (c) => c.req.header("x-no-lang") === "1",
+    languageDetector({
+      supportedLanguages: ["en", "ja"],
+      fallbackLanguage: "en",
+      caches: ["cookie"],
+    })
+  )
+);
+app.get("/i1/sync", (c) => c.json({ lang: c.get("language") }));
+app.get("/i1/async", async (c) => {
+  await Promise.resolve();
+  return c.json({ lang: c.get("language") ?? null });
+});
+
+// 4. except([path, pred], languageDetector({ caches: false }))
+app.use(
+  "/i2/*",
+  except(
+    ["/i2/plain", (c) => c.req.query("skip_lang") === "1"],
+    languageDetector({
+      supportedLanguages: ["en", "fr"],
+      fallbackLanguage: "en",
+      caches: false,
+    })
+  )
+);
+app.get("/i2/plain", (c) => c.text(c.get("language") ?? "none"));
+app.get("/i2/greet", (c) => c.text(c.get("language") ?? "none"));
+
+export default app;
+`;
+      writeFileSync(entry, src);
+      const pyrisBin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+      const proc = Bun.spawnSync(
+        [pyrisBin, "build", entry, "--fail-on-fallback", "-o", outFile],
+        { cwd: process.cwd(), stderr: "pipe", stdout: "pipe" },
+      );
+      if (proc.exitCode !== 0) {
+        throw new Error(
+          `pyris build --fail-on-fallback failed:\n${proc.stdout.toString()}\n${proc.stderr.toString()}`,
+        );
+      }
+
+      const compiled = readFileSync(outFile, "utf-8");
+      expect(compiled).not.toContain("__PyrisContext");
+      expect(compiled).not.toContain("hono/combine");
+      expect(compiled).not.toContain("hono/trailing-slash");
+      expect(compiled).not.toContain("hono/language");
+
+      const honoMod = await import(`${entry}?hono=${Date.now()}`);
+      const pyrisMod = await import(`${outFile}?pyris=${Date.now()}`);
+      const honoApp = honoMod.default;
+      const pyrisApp = pyrisMod.default;
+
+      const check = async (label: string, req: Request) => {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hBody = await hRes.text();
+        const pBody = await pRes.text();
+        expect(pRes.status, `${label}: status`).toBe(hRes.status);
+        expect(pBody, `${label}: body`).toBe(hBody);
+        expect(pRes.headers.get("location"), `${label}: location`).toBe(
+          hRes.headers.get("location"),
+        );
+        expect(pRes.headers.get("set-cookie"), `${label}: set-cookie`).toBe(
+          hRes.headers.get("set-cookie"),
+        );
+        return { hRes, pRes, body: pBody };
+      };
+
+      // 1. trimTrailingSlash default post-404 mode
+      const ts1Ok = await check("ts1 exact", new Request("http://localhost/ts1/page"));
+      expect(ts1Ok.hRes.status).toBe(200);
+      const ts1Redir = await check("ts1 trailing redirect", new Request("http://localhost/ts1/page/"));
+      expect(ts1Redir.hRes.status).toBe(301);
+      expect(ts1Redir.hRes.headers.get("location")).toBe("http://localhost/ts1/page");
+      const ts1Bypass = await check(
+        "ts1 trailing bypassed -> 404",
+        new Request("http://localhost/ts1/page/", { headers: { "x-keep-slash": "1" } }),
+      );
+      expect(ts1Bypass.hRes.status).toBe(404);
+      expect(ts1Bypass.hRes.headers.get("location")).toBeNull();
+
+      // 2. appendTrailingSlash alwaysRedirect: true mode
+      const ts2Redir = await check("ts2 doc redirect", new Request("http://localhost/ts2/doc"));
+      expect(ts2Redir.hRes.status).toBe(301);
+      expect(ts2Redir.hRes.headers.get("location")).toBe("http://localhost/ts2/doc/");
+      const ts2Slash = await check("ts2 doc/", new Request("http://localhost/ts2/doc/"));
+      expect(ts2Slash.hRes.status).toBe(200);
+      const ts2Raw = await check("ts2 raw path bypass", new Request("http://localhost/ts2/raw"));
+      expect(ts2Raw.hRes.status).toBe(200);
+      const ts2QueryBypass = await check(
+        "ts2 doc query bypass",
+        new Request("http://localhost/ts2/doc?no_slash=1"),
+      );
+      expect(ts2QueryBypass.hRes.status).toBe(200);
+      expect(ts2QueryBypass.body).toBe("ts2-doc-noslash");
+
+      // 3. languageDetector with cookie cache
+      const i1Ja = await check(
+        "i1 sync ja",
+        new Request("http://localhost/i1/sync", { headers: { "accept-language": "ja" } }),
+      );
+      expect(i1Ja.body).toBe('{"lang":"ja"}');
+      expect(i1Ja.hRes.headers.get("set-cookie")).toContain("language=ja");
+
+      const i1Bypass = await check(
+        "i1 sync bypassed -> undefined JSON omitted & no set-cookie",
+        new Request("http://localhost/i1/sync", {
+          headers: { "accept-language": "ja", "x-no-lang": "1" },
+        }),
+      );
+      expect(i1Bypass.body).toBe("{}");
+      expect(i1Bypass.hRes.headers.get("set-cookie")).toBeNull();
+
+      const i1Async = await check(
+        "i1 async ja",
+        new Request("http://localhost/i1/async", { headers: { "accept-language": "ja" } }),
+      );
+      expect(i1Async.body).toBe('{"lang":"ja"}');
+      const i1AsyncBypass = await check(
+        "i1 async bypassed",
+        new Request("http://localhost/i1/async", {
+          headers: { "accept-language": "ja", "x-no-lang": "1" },
+        }),
+      );
+      expect(i1AsyncBypass.body).toBe('{"lang":null}');
+      expect(i1AsyncBypass.hRes.headers.get("set-cookie")).toBeNull();
+
+      // 404 path cookie parity
+      const i1NfOn = await check(
+        "i1 404 active sets cookie",
+        new Request("http://localhost/i1/missing", { headers: { "accept-language": "ja" } }),
+      );
+      expect(i1NfOn.hRes.status).toBe(404);
+      expect(i1NfOn.hRes.headers.get("set-cookie")).toContain("language=ja");
+      const i1NfOff = await check(
+        "i1 404 bypassed skips cookie",
+        new Request("http://localhost/i1/missing", {
+          headers: { "accept-language": "ja", "x-no-lang": "1" },
+        }),
+      );
+      expect(i1NfOff.hRes.status).toBe(404);
+      expect(i1NfOff.hRes.headers.get("set-cookie")).toBeNull();
+
+      // 4. languageDetector mixed [path, pred] without cookie cache
+      const i2Plain = await check(
+        "i2 plain path bypass",
+        new Request("http://localhost/i2/plain", { headers: { "accept-language": "fr" } }),
+      );
+      expect(i2Plain.body).toBe("none");
+      const i2Greet = await check(
+        "i2 greet active",
+        new Request("http://localhost/i2/greet", { headers: { "accept-language": "fr" } }),
+      );
+      expect(i2Greet.body).toBe("fr");
+      const i2GreetBypass = await check(
+        "i2 greet query bypass",
+        new Request("http://localhost/i2/greet?skip_lang=1", {
+          headers: { "accept-language": "fr" },
+        }),
+      );
+      expect(i2GreetBypass.body).toBe("none");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

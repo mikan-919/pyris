@@ -58,7 +58,19 @@ pub(super) fn emit_language_detect_call(ld: &LanguageDetectorMw) -> String {
 
 pub(super) fn emit_language_detect_stmt(ld: &LanguageDetectorMw) -> String {
     let call = emit_language_detect_call(ld);
-    if ld.cache_cookie.is_some() {
+    if let Some(cond) = &ld.skip_cond {
+        if ld.cache_cookie.is_some() {
+            format!(
+                "const __pyris_lang_skip = ({cond}) === true; const __pyris_lang_d = __pyris_lang_skip ? null : {call}; const __pyris_lang_opt = __pyris_lang_skip ? void 0 : (__pyris_lang_d || {:?});",
+                ld.fallback
+            )
+        } else {
+            format!(
+                "const __pyris_lang_opt = (({cond}) === true) ? void 0 : ({call} || {:?});",
+                ld.fallback
+            )
+        }
+    } else if ld.cache_cookie.is_some() {
         format!(
             "const __pyris_lang_d = {call}; const __pyris_lang = __pyris_lang_d || {:?};",
             ld.fallback

@@ -1184,6 +1184,18 @@ pub(super) fn analyze_runtime_features(
                             mw_404_expr.push_str(cond);
                         }
                     }
+                    for ts in &m.trailing_slashes {
+                        if let Some(cond) = &ts.skip_cond {
+                            mw_404_expr.push(' ');
+                            mw_404_expr.push_str(cond);
+                        }
+                    }
+                    for ld in &m.language_detectors {
+                        if let Some(cond) = &ld.skip_cond {
+                            mw_404_expr.push(' ');
+                            mw_404_expr.push_str(cond);
+                        }
+                    }
                     if mw_404_expr.contains("__pyris_get_cookie(") {
                         needs_cookie_helper = true;
                     }

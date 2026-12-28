@@ -286,8 +286,6 @@ pub(super) fn extract_except_guard_mw(
                     && m.body_limits.is_empty()
                     && m.z_validators.is_empty()
                     && m.hono_validators.is_empty()
-                    && m.trailing_slashes.is_empty()
-                    && m.language_detectors.is_empty()
                     && !m.has_method_not_allowed
                     && m.some_guards.is_empty()
                     && m.method_overrides.is_empty()
@@ -302,7 +300,13 @@ pub(super) fn extract_except_guard_mw(
                     + m.loggers.len()
                     + m.timings.len()
                     + m.pretty_jsons.len();
-                if core_empty && post_empty && m.request_ids.is_empty() && post_count == 1 {
+                if core_empty
+                    && m.trailing_slashes.is_empty()
+                    && m.language_detectors.is_empty()
+                    && post_empty
+                    && m.request_ids.is_empty()
+                    && post_count == 1
+                {
                     if let Some(to) = m.timeouts.first_mut().filter(|x| x.skip_cond.is_none()) {
                         to.skip_cond = Some(pred_js);
                         return Some(m);
@@ -328,13 +332,57 @@ pub(super) fn extract_except_guard_mw(
                         return Some(m);
                     }
                 }
-                if core_empty && post_empty && post_count == 0 && m.request_ids.len() == 1 {
+                if core_empty
+                    && m.trailing_slashes.is_empty()
+                    && m.language_detectors.is_empty()
+                    && post_empty
+                    && post_count == 0
+                    && m.request_ids.len() == 1
+                {
                     if let Some(rid) = m.request_ids.first_mut().filter(|x| x.skip_cond.is_none()) {
                         rid.skip_cond = Some(pred_js);
                         return Some(m);
                     }
                 }
-                if core_empty && m.request_ids.is_empty() && post_count == 0 && !post_empty {
+                if core_empty
+                    && m.language_detectors.is_empty()
+                    && post_empty
+                    && post_count == 0
+                    && m.request_ids.is_empty()
+                    && m.trailing_slashes.len() == 1
+                {
+                    if let Some(ts) = m
+                        .trailing_slashes
+                        .first_mut()
+                        .filter(|x| x.skip_cond.is_none())
+                    {
+                        ts.skip_cond = Some(pred_js);
+                        return Some(m);
+                    }
+                }
+                if core_empty
+                    && m.trailing_slashes.is_empty()
+                    && post_empty
+                    && post_count == 0
+                    && m.request_ids.is_empty()
+                    && m.language_detectors.len() == 1
+                {
+                    if let Some(ld) = m
+                        .language_detectors
+                        .first_mut()
+                        .filter(|x| x.skip_cond.is_none())
+                    {
+                        ld.skip_cond = Some(pred_js);
+                        return Some(m);
+                    }
+                }
+                if core_empty
+                    && m.trailing_slashes.is_empty()
+                    && m.language_detectors.is_empty()
+                    && m.request_ids.is_empty()
+                    && post_count == 0
+                    && !post_empty
+                {
                     let mut then_steps = Vec::with_capacity(
                         m.post.len() + m.post_delete.len() + m.custom_post_steps.len(),
                     );
