@@ -2,6 +2,18 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.16] - 2026-12-28
+
+### Added
+- **Zero-Context AOT fusion for Hono v5 `hono/combine` async JWT guards (`codegen/middleware_fusion.rs`, `codegen/middleware_combine.rs`, `codegen/dispatch_guards.rs`, `codegen/dispatch.rs`, `codegen/dispatch_not_found.rs`, `codegen/analysis.rs`)**:
+  - Added `SomeBranch::Jwt(JwtAuthGuard)`, `SomeBranch::has_async()`, and `StaticHeaderMw::has_async_some_guard()` so `except(pred, jwt(...))`, `except([path, pred], jwt(...))`, `some(bearerAuth(...), jwt(...))`, and `some(jwt(...), bearerAuth(...))` fuse into Zero-Context async dispatch chains while pruning `hono/combine` and `hono/jwt` imports.
+  - Promoted `c.get("jwtPayload")` directly to local variables (`__pyris_sjwt_{mw_idx}_{si}`) across both non-last and final `some()` / `except()` branches, returning `undefined` on bypassed or non-JWT-authenticated branches and populating the verified payload on JWT-authenticated branches.
+  - Added 17-case live Differential E2E tests against Hono v5 (`--fail-on-fallback`) in `tests/e2e/combine-except.test.ts` and registered it in the `test:e2e` suite (`package.json`).
+
+### Fixed
+- **Exact Hono v5 `WWW-Authenticate` / `400` / `401` parity for terminal `SomeBranch::Bearer` guards (`codegen/dispatch_guards.rs`)**:
+  - Distinguished missing `Authorization` (`401`, `Bearer realm=""`), malformed non-Bearer headers (`400`, `Bearer error="invalid_request"`), and mismatched Bearer tokens (`401`, `Bearer error="invalid_token"`) in terminal `some(..., bearerAuth(...))` branches to match Hono v5.0.0 verbatim.
+
 ## [1.1.15] - 2026-12-28
 
 ### Changed
