@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.15] - 2026-12-28
+
+### Changed
+- **Hardened `middleware_combine.rs` & `define_handler.rs` test suite via `@yusaburi` static oracle & surgical micro-mutation audit (`37.5% → 81.2%` kill rate)**:
+  - Verified `236/236` strong test oracles (`0` hollow, `0` weak) across the workspace and added targeted compiler integration tests in `crates/pyris-compiler/tests/yusaburi_combine_and_define_handler.rs` covering mixed `[string, predicate]` `except()` branch retention, multi-guard `except()` & nested `every()` credential emission, dynamic-overlap path-boundary guards, safe fallbacks for empty `every()` / `async` predicate arrows, fn-only Form 2 `__dh_fail` omission, and `mark_dh_resp_throw_on_error` preamble isolation (`6/16 → 13/16` viable mutants killed).
+- **Modularized extended `bearerAuth` / `basicAuth` extraction (`codegen/middleware_auth.rs`)**:
+  - Extracted `make_auth_error_res`, `try_extract_auth_verify_steps`, `extract_nested_message_opt`, `extract_bearer_auth_extended`, and `extract_basic_auth_extended` out of `crates/pyris-compiler/src/codegen/middleware_fusion.rs` (`4,586 → 3,965` lines, `-621` lines) into `crates/pyris-compiler/src/codegen/middleware_auth.rs` (`625` lines) while maintaining `@karikomi` `0` dead symbols and `0` structural clones across all 40 modules.
+
 ## [1.1.14] - 2026-12-28
 
 ### Added
