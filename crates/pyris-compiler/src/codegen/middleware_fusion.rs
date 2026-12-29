@@ -2174,3 +2174,33 @@ pub(super) fn fuse_static_mws_headers(
     headers
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_static_header_mw_rejects_multi_stmt_and_malformed_snippets() {
+        let mut official = OfficialMwBindings::default();
+        official.powered_by.insert("poweredBy".to_string());
+
+        let valid = extract_static_header_middleware("poweredBy()", &official)
+            .expect("valid poweredBy() must fuse");
+        assert_eq!(
+            valid.post,
+            vec![("x-powered-by".to_string(), "Hono".to_string())]
+        );
+
+        // Two top-level statements with zero parse diagnostics (`body.len() == 2`) must return None.
+        assert!(
+            extract_static_header_middleware("poweredBy()); (extra", &official).is_none(),
+            "multi-statement snippet must be rejected"
+        );
+        // Syntax error with non-empty diagnostics must also return None.
+        assert!(
+            extract_static_header_middleware("poweredBy(", &official).is_none(),
+            "syntax-error snippet must be rejected"
+        );
+    }
+}
+
+

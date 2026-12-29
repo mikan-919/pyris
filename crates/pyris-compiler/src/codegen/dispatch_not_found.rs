@@ -718,3 +718,43 @@ pub(super) fn emit_unified_404_middlewares(
     out.push_str(&staged_out);
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::middleware_types::BasicAuthGuard;
+
+    #[test]
+    fn emit_sync_404_guards_names_first_and_subsequent_basic_auth_vars_distinctly() {
+        let mw = StaticHeaderMw {
+            basic_auths: vec![
+                BasicAuthGuard {
+                    expected_b64: "dTE6cDE=".to_string(),
+                    realm: "Area1".to_string(),
+                    invalid_message: "Unauthorized".to_string(),
+                },
+                BasicAuthGuard {
+                    expected_b64: "dTI6cDI=".to_string(),
+                    realm: "Area2".to_string(),
+                    invalid_message: "Unauthorized".to_string(),
+                },
+            ],
+            ..Default::default()
+        };
+        let mut pool = FusedHeaderPool::default();
+        let mut guards = Vec::new();
+        emit_sync_404_guards(&mw, &[], "__pyris_nf0_", "__ba0", &mut pool, &mut guards);
+        assert_eq!(guards.len(), 2);
+        assert!(
+            guards[0].starts_with("const __ba0 = request.headers.get(\"authorization\");"),
+            "first basicAuth guard (bi == 0) must use base var __ba0, got: {}",
+            guards[0]
+        );
+        assert!(
+            guards[1].starts_with("const __ba0_1 = request.headers.get(\"authorization\");"),
+            "second basicAuth guard (bi == 1) must use suffixed var __ba0_1, got: {}",
+            guards[1]
+        );
+    }
+}
+
