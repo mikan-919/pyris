@@ -1061,3 +1061,22 @@ pub(super) fn parse_inline_return_expr<'a>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::inline_fast_decode_calls;
+
+    #[test]
+    fn inline_fast_decode_calls_requires_at_least_one_digit_after_prefix() {
+        // Exact boundary: "__s" has len == 3 (no trailing digits) and must NOT be rewritten.
+        assert_eq!(
+            inline_fast_decode_calls("const x = __pyris_decode(__s);"),
+            "const x = __pyris_decode(__s);"
+        );
+        // Valid "__s0" (len == 4) must be rewritten to the fast `%` indexOf check.
+        assert_eq!(
+            inline_fast_decode_calls("const x = __pyris_decode(__s0);"),
+            "const x = __s0.indexOf(\"%\") === -1 ? __s0 : __pyris_decode(__s0);"
+        );
+    }
+}
