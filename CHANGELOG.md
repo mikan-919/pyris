@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.35] - 2026-12-29
+
+### Added
+- **Zero-Context AOT fusion for `hono/combine` `some()` with callback `bearerAuth` / `basicAuth` / `csrf` and custom sync/async guards (`codegen/middleware_types.rs`, `codegen/middleware_combine.rs`, `codegen/dispatch_guards.rs`, `codegen/dispatch_chain.rs`, `codegen/dispatch_inlined.rs`, `codegen/dispatch_not_found.rs`, `codegen/analysis.rs`)**:
+  - Added `SomeBranch::CustomSteps { steps, is_async, has_user_call }` and enabled callback-backed `SomeBranch::Csrf` (`origin` / `secFetchSite` callbacks) inside `some()`, `every()`-within-`some()`, and `except()`-within-`some()` trees, enabling multi-strategy auth pipelines such as `some(bearerAuth({ verifyToken }), basicAuth({ verifyUser }))`, `some(bearerAuth({ verifyToken }), customAsyncGuard)`, and `some(csrf({ origin: fn }), bearerAuth({ verifyToken }))` to fuse to 100% Zero-Context across routes and 404 paths with full `hono/combine`, `hono/bearer-auth`, `hono/basic-auth`, `hono/csrf`, and `hono/http-exception` import pruning.
+  - Preserved exact Hono v5 `some()` semantics via shared `emit_custom_steps_in_some_branch()`: throwing guards (`HTTPException`) and unexpected callback throws in non-last branches fall through to subsequent branches, non-throw early `Response` returns short-circuit immediately without falling through, and custom branches containing `c.set()` safely fall back.
+  - Refined `SomeBranch::has_jwt()` so async `some()` guards without a `Jwt` branch avoid declaring unused `__pyris_sjwt_*` variables, and scanned `some_guards` expressions and `has_some_guard_user_call()` in `analysis.rs` so referenced helpers and error wrappers are emitted accurately.
+  - Added Differential E2E parity suite (`--fail-on-fallback` + live `hono@5.0.0`, 90 assertions covering sync/async callback auth, throwing callback fallthrough, 404, non-throw early-return short-circuiting, callback `csrf` + `bearerAuth`, and nested `except`/`every` inside `some()`) in `tests/e2e/combine-except.test.ts` and compiler integration tests in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.34] - 2026-12-29
 
 ### Changed
