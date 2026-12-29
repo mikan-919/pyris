@@ -304,15 +304,15 @@ fn custom_post_middleware_next_in_call_arg_and_let_decl_fallback() {
         next_arg.code
     );
 
-    // 2) `let` declaration in post-next block must fall back (only `const` single-decl is fused)
-    let let_decl = compile(
+    // 2) `var` declaration in post-next block must fall back (only `const`/`let` single-decl is fused)
+    let var_decl = compile(
         r#"
         import { Hono } from "hono";
 
         const app = new Hono();
         app.use("*", async (c, next) => {
             await next();
-            let v = "1";
+            var v = "1";
             v = "2";
             c.header("x-v", v);
         });
@@ -321,8 +321,8 @@ fn custom_post_middleware_next_in_call_arg_and_let_decl_fallback() {
         "#,
     );
     assert!(
-        let_decl.code.contains("__PyrisContext"),
-        "post-next mutable let declaration must safely fall back:\n{}",
-        let_decl.code
+        var_decl.code.contains("__PyrisContext"),
+        "post-next var declaration must safely fall back:\n{}",
+        var_decl.code
     );
 }

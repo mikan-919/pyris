@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 
 pub(super) use super::middleware_combine::normalize_combine_middlewares;
-use super::middleware_custom::{parse_custom_post_stmt, parse_hono_validator_fn};
+use super::middleware_custom::{
+    parse_custom_post_stmt, parse_hono_validator_fn, rewrite_mutable_local_mutation,
+};
 
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
@@ -21,6 +23,7 @@ pub(super) use super::middleware_bindings::{
 /// 2. Official `secureHeaders()` (default options) from `hono/secure-headers`
 /// 3. Inline `async (c, next) => { [c.header("k", "v");]* await next(); [c.header("k", "v");]* }`
 /// so they can be fused into pre-allocated ResponseInit objects at compile time.
+#[allow(clippy::too_many_arguments)]
 fn parse_custom_pre_branch_stmts<'a>(
     stmt: &'a oxc_ast::ast::Statement<'a>,
     c_name: &str,
@@ -30,6 +33,7 @@ fn parse_custom_pre_branch_stmts<'a>(
     wrapped: &str,
     pre: &[(String, String)],
     parent_renames: &[(String, String)],
+    parent_mutable: &[String],
     local_counter: &mut usize,
     has_user_call: &mut bool,
     is_async: &mut bool,
@@ -40,11 +44,16 @@ fn parse_custom_pre_branch_stmts<'a>(
         other => std::slice::from_ref(other),
     };
     let mut local_renames = parent_renames.to_vec();
+    let mut mutable_locals = parent_mutable.to_vec();
     let mut steps = Vec::with_capacity(slice.len());
     for s in slice {
         match s {
             Statement::VariableDeclaration(vd) => {
-                if vd.kind != VariableDeclarationKind::Const || vd.declarations.len() != 1 {
+                if !matches!(
+                    vd.kind,
+                    VariableDeclarationKind::Const | VariableDeclarationKind::Let
+                ) || vd.declarations.len() != 1
+                {
                     return None;
                 }
                 let decl = &vd.declarations[0];
@@ -58,25 +67,47 @@ fn parse_custom_pre_branch_stmts<'a>(
                 {
                     return None;
                 }
-                let init_expr = decl.init.as_ref()?;
-                let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_ctx_expr(
-                    init_expr,
-                    c_name,
-                    &local_renames,
-                    is_async_fn,
-                    Some(official),
-                    wrapped,
-                )?;
-                *has_user_call |= used_call;
-                *is_async |= used_await;
                 let idx = *local_counter;
                 *local_counter += 1;
                 let renamed = format!("__PYRIS_MW_b{idx}_{orig}");
-                local_renames.push((orig.to_string(), renamed.clone()));
-                steps.push(CustomMwStep::LocalConst {
-                    ident: renamed,
-                    expr: rewritten,
-                });
+                if vd.kind == VariableDeclarationKind::Const {
+                    let init_expr = decl.init.as_ref()?;
+                    let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_ctx_expr(
+                        init_expr,
+                        c_name,
+                        &local_renames,
+                        is_async_fn,
+                        Some(official),
+                        wrapped,
+                    )?;
+                    *has_user_call |= used_call;
+                    *is_async |= used_await;
+                    local_renames.push((orig.to_string(), renamed.clone()));
+                    steps.push(CustomMwStep::LocalConst {
+                        ident: renamed,
+                        expr: rewritten,
+                    });
+                } else {
+                    let stmt_js = if let Some(init_expr) = decl.init.as_ref() {
+                        let (rewritten, used_call, used_await) =
+                            super::inliner::rewrite_safe_ctx_expr(
+                                init_expr,
+                                c_name,
+                                &local_renames,
+                                is_async_fn,
+                                Some(official),
+                                wrapped,
+                            )?;
+                        *has_user_call |= used_call;
+                        *is_async |= used_await;
+                        format!("let {renamed} = {rewritten};")
+                    } else {
+                        format!("let {renamed};")
+                    };
+                    mutable_locals.push(orig.to_string());
+                    local_renames.push((orig.to_string(), renamed));
+                    steps.push(CustomMwStep::Stmt(stmt_js));
+                }
             }
             Statement::IfStatement(ifs) => {
                 steps.push(parse_custom_pre_if_stmt(
@@ -88,6 +119,7 @@ fn parse_custom_pre_branch_stmts<'a>(
                     wrapped,
                     pre,
                     &local_renames,
+                    &mutable_locals,
                     local_counter,
                     has_user_call,
                     is_async,
@@ -181,6 +213,21 @@ fn parse_custom_pre_branch_stmts<'a>(
                     *is_async |= used_await;
                     steps.push(CustomMwStep::Stmt(format!("{rewritten};")));
                 }
+                Expression::AssignmentExpression(_) | Expression::UpdateExpression(_) => {
+                    let (rewritten, used_call, used_await) = rewrite_mutable_local_mutation(
+                        &es.expression,
+                        false,
+                        c_name,
+                        &local_renames,
+                        &mutable_locals,
+                        is_async_fn,
+                        official,
+                        wrapped,
+                    )?;
+                    *has_user_call |= used_call;
+                    *is_async |= used_await;
+                    steps.push(CustomMwStep::Stmt(format!("{rewritten};")));
+                }
                 _ => return None,
             },
             _ => return None,
@@ -189,6 +236,7 @@ fn parse_custom_pre_branch_stmts<'a>(
     Some(steps)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_custom_pre_if_stmt<'a>(
     ifs: &'a oxc_ast::ast::IfStatement<'a>,
     c_name: &str,
@@ -198,6 +246,7 @@ fn parse_custom_pre_if_stmt<'a>(
     wrapped: &str,
     pre: &[(String, String)],
     local_renames: &[(String, String)],
+    mutable_locals: &[String],
     local_counter: &mut usize,
     has_user_call: &mut bool,
     is_async: &mut bool,
@@ -243,6 +292,7 @@ fn parse_custom_pre_if_stmt<'a>(
         wrapped,
         pre,
         local_renames,
+        mutable_locals,
         local_counter,
         has_user_call,
         is_async,
@@ -257,6 +307,7 @@ fn parse_custom_pre_if_stmt<'a>(
             wrapped,
             pre,
             local_renames,
+            mutable_locals,
             local_counter,
             has_user_call,
             is_async,
@@ -2011,6 +2062,7 @@ pub(super) fn extract_static_header_middleware(
     let mut custom_post_is_async = false;
     let mut post_local_counter: usize = 0;
     let mut local_renames: Vec<(String, String)> = Vec::new();
+    let mut mutable_locals: Vec<String> = Vec::new();
     let mut seen_next = false;
 
     for s in &body.statements {
@@ -2061,6 +2113,7 @@ pub(super) fn extract_static_header_middleware(
                 official,
                 &wrapped,
                 &mut local_renames,
+                &mut mutable_locals,
                 &mut post_local_counter,
                 &mut custom_post_steps,
                 &mut custom_post_has_user_call,
@@ -2069,10 +2122,14 @@ pub(super) fn extract_static_header_middleware(
             continue;
         }
         match s {
-            // Round 24 & 26: Middleware-local `const <ident> = <safe_expr>;` (sync or async `await`) before `await next()`
+            // Round 24, 26 & Cycle 41: Middleware-local `const`/`let <ident> [= <safe_expr>];` before `await next()`
             Statement::VariableDeclaration(vd) if !seen_next => {
                 use oxc_ast::ast::VariableDeclarationKind;
-                if vd.kind != VariableDeclarationKind::Const || vd.declarations.len() != 1 {
+                if !matches!(
+                    vd.kind,
+                    VariableDeclarationKind::Const | VariableDeclarationKind::Let
+                ) || vd.declarations.len() != 1
+                {
                     return None;
                 }
                 let decl = &vd.declarations[0];
@@ -2086,28 +2143,55 @@ pub(super) fn extract_static_header_middleware(
                 {
                     return None;
                 }
-                let init_expr = decl.init.as_ref()?;
-                let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_ctx_expr(
-                    init_expr,
-                    c_name,
-                    &local_renames,
-                    is_async_fn,
-                    Some(official),
-                    &wrapped,
-                )?;
-                if (used_await || (is_async_fn && used_call))
-                    && custom_steps_first_async_idx.is_none()
-                {
-                    custom_steps_first_async_idx = Some(custom_steps.len());
-                }
-                custom_steps_has_user_call |= used_call;
-                custom_steps_is_async |= used_await;
                 let renamed = format!("__PYRIS_MW_{orig}");
-                local_renames.push((orig.to_string(), renamed.clone()));
-                custom_steps.push(CustomMwStep::LocalConst {
-                    ident: renamed,
-                    expr: rewritten,
-                });
+                if vd.kind == VariableDeclarationKind::Const {
+                    let init_expr = decl.init.as_ref()?;
+                    let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_ctx_expr(
+                        init_expr,
+                        c_name,
+                        &local_renames,
+                        is_async_fn,
+                        Some(official),
+                        &wrapped,
+                    )?;
+                    if (used_await || (is_async_fn && used_call))
+                        && custom_steps_first_async_idx.is_none()
+                    {
+                        custom_steps_first_async_idx = Some(custom_steps.len());
+                    }
+                    custom_steps_has_user_call |= used_call;
+                    custom_steps_is_async |= used_await;
+                    local_renames.push((orig.to_string(), renamed.clone()));
+                    custom_steps.push(CustomMwStep::LocalConst {
+                        ident: renamed,
+                        expr: rewritten,
+                    });
+                } else {
+                    let stmt_js = if let Some(init_expr) = decl.init.as_ref() {
+                        let (rewritten, used_call, used_await) =
+                            super::inliner::rewrite_safe_ctx_expr(
+                                init_expr,
+                                c_name,
+                                &local_renames,
+                                is_async_fn,
+                                Some(official),
+                                &wrapped,
+                            )?;
+                        if (used_await || (is_async_fn && used_call))
+                            && custom_steps_first_async_idx.is_none()
+                        {
+                            custom_steps_first_async_idx = Some(custom_steps.len());
+                        }
+                        custom_steps_has_user_call |= used_call;
+                        custom_steps_is_async |= used_await;
+                        format!("let {renamed} = {rewritten};")
+                    } else {
+                        format!("let {renamed};")
+                    };
+                    mutable_locals.push(orig.to_string());
+                    local_renames.push((orig.to_string(), renamed));
+                    custom_steps.push(CustomMwStep::Stmt(stmt_js));
+                }
             }
             // Round 24, 26 & Cycle 39: Middleware early-return/throw guard or conditional pre-`next()` if/else block
             Statement::IfStatement(ifs) if !seen_next => {
@@ -2122,6 +2206,7 @@ pub(super) fn extract_static_header_middleware(
                     &wrapped,
                     &pre,
                     &local_renames,
+                    &mutable_locals,
                     &mut post_local_counter,
                     &mut if_call,
                     &mut if_await,
@@ -2260,6 +2345,28 @@ pub(super) fn extract_static_header_middleware(
                         }
                         _ => return None,
                     }
+                }
+                Expression::AssignmentExpression(_) | Expression::UpdateExpression(_)
+                    if !seen_next =>
+                {
+                    let (rewritten, used_call, used_await) = rewrite_mutable_local_mutation(
+                        &es.expression,
+                        false,
+                        c_name,
+                        &local_renames,
+                        &mutable_locals,
+                        is_async_fn,
+                        official,
+                        &wrapped,
+                    )?;
+                    if (used_await || (is_async_fn && used_call))
+                        && custom_steps_first_async_idx.is_none()
+                    {
+                        custom_steps_first_async_idx = Some(custom_steps.len());
+                    }
+                    custom_steps_has_user_call |= used_call;
+                    custom_steps_is_async |= used_await;
+                    custom_steps.push(CustomMwStep::Stmt(format!("{rewritten};")));
                 }
                 _ => return None,
             },

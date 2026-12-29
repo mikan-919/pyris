@@ -666,3 +666,82 @@ export default app;
         out_bad.code
     );
 }
+
+#[test]
+fn custom_pre_post_let_fusion_and_soundness_fallbacks() {
+    // 1. Pre-next + post-next mutable `let` with c.set() snapshot and shared hoisting fuses Zero-Context
+    let src_ok = r#"
+import { Hono } from "hono";
+const app = new Hono<{ Variables: { tier: string } }>();
+app.use("/a/*", async (c, next) => {
+  let tier = "free";
+  if (c.req.header("x-pro") === "1") {
+    tier = "pro";
+  }
+  c.set("tier", tier);
+  tier += ":done";
+  await next();
+  let tag = "ok";
+  if (c.res.status >= 400) tag = "err";
+  c.header("x-tier", tier);
+  c.header("x-tag", tag);
+});
+app.get("/a/1", (c) => c.json({ tier: c.get("tier") }));
+export default app;
+"#;
+    let out_ok = compile_source(src_ok, "custom_let_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out_ok.report.context_eliminated,
+        "expected Zero-Context fusion for pre/post mutable let:\n{}",
+        out_ok.code
+    );
+    assert!(
+        out_ok.code.contains("const __pyris_var_0 = __pyris_m0_tier;"),
+        "c.set() must snapshot mutable let into __pyris_var_0 instead of aliasing:\n{}",
+        out_ok.code
+    );
+
+    // 2. Soundness: mutating a `const` local or outer global or using `var` must safely fall back
+    for (name, src_bad) in [
+        (
+            "outer_global",
+            r#"
+import { Hono } from "hono";
+let hits = 0;
+const app = new Hono();
+app.use("/b/*", async (c, next) => { hits++; await next(); });
+app.get("/b/1", (c) => c.text(String(hits)));
+export default app;
+"#,
+        ),
+        (
+            "const_reassign",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/c/*", async (c, next) => { const x = "a"; x = "b"; await next(); });
+app.get("/c/1", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "var_decl",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/d/*", async (c, next) => { var x = "a"; await next(); });
+app.get("/d/1", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}

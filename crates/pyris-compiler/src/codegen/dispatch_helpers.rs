@@ -306,7 +306,9 @@ pub(super) fn compute_const_folded_setvars(steps: &[CustomMwStep]) -> (Vec<bool>
             }
             CustomMwStep::Guard { cond, .. } => {
                 if let Some((id, lit)) = super::json_aot::extract_guarded_string_eq(cond) {
-                    const_strings.insert(id, lit);
+                    if local_consts.contains(&id) {
+                        const_strings.insert(id, lit);
+                    }
                 }
             }
             CustomMwStep::SetVar { expr, .. } => {

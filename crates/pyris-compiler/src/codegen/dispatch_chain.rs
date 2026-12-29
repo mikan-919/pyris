@@ -341,8 +341,10 @@ pub(super) fn try_inline_chain(
                     *cond = resolve_mw_var_placeholders(cond, &promoted_vars, params);
                     resolve_mw_var_placeholders_in_response(res, &promoted_vars, params);
                     if let Some((id, lit)) = super::json_aot::extract_guarded_string_eq(cond) {
-                        mw_const_strings.insert(id.clone(), lit);
-                        mw_known_strings.insert(id);
+                        if mw_local_consts.contains(&id) {
+                            mw_const_strings.insert(id.clone(), lit);
+                            mw_known_strings.insert(id);
+                        }
                     }
                 }
                 CustomMwStep::SetVar { key, expr } => {

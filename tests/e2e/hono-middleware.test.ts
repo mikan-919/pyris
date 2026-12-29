@@ -494,4 +494,175 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Zero-Context AOT fuses mutable let declarations and reassignments in pre/post-next custom middlewares (Differential vs Hono v5)", async () => {
+    const dir = mkdtempSync(new URL("./dist/custom-let-mw-", import.meta.url).pathname);
+    try {
+      const srcPath = `${dir}/app.ts`;
+      const outPath = `${dir}/app.pyris.js`;
+      writeFileSync(
+        srcPath,
+        `import { Hono } from "hono";
+import { except } from "hono/combine";
+
+async function lookupUser(token: string): Promise<string | null> {
+  if (token === "good") return "alice";
+  return null;
+}
+
+const app = new Hono<{ Variables: { tier?: string; user?: string; role?: string } }>();
+
+// 1. Pre-next mutable let + if/else if/else reassignment + c.set snapshot + post-c.set mutation read in post-next
+app.use("/t1/*", async (c, next) => {
+  let tier = "free";
+  const plan = c.req.header("x-plan");
+  if (plan === "pro") {
+    tier = "pro";
+  } else if (plan === "plus") {
+    tier = "plus";
+  }
+  c.set("tier", tier);
+  tier += ":post";
+  await next();
+  c.header("x-final-tier", tier);
+});
+app.get("/t1/info", (c) => c.json({ tier: c.get("tier") }));
+
+// 2. Pre-next uninitialized let + async await in if/else + early guard + c.set
+app.use("/t2/*", async (c, next) => {
+  let user;
+  const tok = c.req.header("x-token");
+  if (tok) {
+    const resolved = await lookupUser(tok);
+    if (!resolved) return c.text("unauthorized", 401);
+    user = resolved;
+  } else {
+    user = "anon";
+  }
+  c.set("user", user);
+  await next();
+});
+app.get("/t2/whoami", (c) => c.json({ user: c.get("user") }));
+
+// 3. Post-next mutable let + if/else if/else on c.res.status + compound += and ++
+app.use("/t3/*", async (c, next) => {
+  let tag = "base";
+  if (c.req.header("x-mark") === "1") {
+    tag += "-marked";
+  }
+  await next();
+  let level = "ok";
+  let steps = 0;
+  steps++;
+  if (c.res.status >= 500) {
+    level = "err";
+    steps++;
+  } else if (c.res.status >= 400) {
+    level = "warn";
+    steps += 2;
+  }
+  level += ":" + String(steps);
+  c.header("x-tag", tag);
+  c.header("x-level", level);
+});
+app.get("/t3/ok", (c) => c.text("ok"));
+app.get("/t3/bad", (c) => c.text("bad", 400));
+app.get("/t3/err", (c) => c.text("err", 500));
+
+// 4. except(cond, customLetMw) with pre-to-post shared let hoisting
+app.use("/t4/*", async (c, next) => {
+  c.set("role", "outer");
+  await next();
+});
+app.use(
+  "/t4/*",
+  except(
+    (c) => c.req.header("x-bypass") === "1",
+    async (c, next) => {
+      let role = "guest";
+      if (c.req.header("x-staff") === "1") {
+        role = "staff";
+      }
+      c.set("role", role);
+      await next();
+      c.header("x-mw-role", role);
+    },
+  ),
+);
+app.get("/t4/check", (c) => c.json({ role: c.get("role") }));
+
+export default app;
+`,
+        "utf8",
+      );
+
+      const pyrisBin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+      const res = Bun.spawnSync(
+        [pyrisBin, "build", srcPath, "-o", outPath, "--fail-on-fallback"],
+        { cwd: process.cwd(), stdout: "pipe", stderr: "pipe" },
+      );
+      expect(res.exitCode, `pyris build failed:\n${res.stderr.toString()}`).toBe(0);
+
+      const compiled = readFileSync(outPath, "utf8");
+      expect(compiled).not.toContain("class __PyrisContext");
+      expect(compiled).not.toContain('from "hono/combine"');
+
+      const honoMod = await import(`${srcPath}?t=${Date.now()}`);
+      const pyrisMod = await import(`${outPath}?t=${Date.now()}`);
+
+      const check = async (label: string, req: Request, hdrs: string[] = []) => {
+        const [hRes, pRes] = await Promise.all([
+          honoMod.default.fetch(req.clone()),
+          pyrisMod.default.fetch(req.clone()),
+        ]);
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        for (const h of hdrs) {
+          expect(pRes.headers.get(h), `${label} ${h}`).toBe(hRes.headers.get(h));
+        }
+        const hBody = await hRes.text();
+        const pBody = await pRes.text();
+        expect(pBody, `${label} body`).toBe(hBody);
+        return { status: pRes.status, body: pBody, headers: pRes.headers };
+      };
+
+      // 1. t1: snapshot semantics (c.set sees pre-mutation value; post-next sees mutated value)
+      const t1Pro = await check("t1 pro", new Request("http://localhost/t1/info", { headers: { "x-plan": "pro" } }), ["x-final-tier"]);
+      expect(t1Pro.body).toBe('{"tier":"pro"}');
+      expect(t1Pro.headers.get("x-final-tier")).toBe("pro:post");
+      const t1Plus = await check("t1 plus", new Request("http://localhost/t1/info", { headers: { "x-plan": "plus" } }), ["x-final-tier"]);
+      expect(t1Plus.body).toBe('{"tier":"plus"}');
+      expect(t1Plus.headers.get("x-final-tier")).toBe("plus:post");
+      const t1Free = await check("t1 free", new Request("http://localhost/t1/info"), ["x-final-tier"]);
+      expect(t1Free.body).toBe('{"tier":"free"}');
+      expect(t1Free.headers.get("x-final-tier")).toBe("free:post");
+
+      // 2. t2: uninitialized let + async await + guard
+      expect((await check("t2 anon", new Request("http://localhost/t2/whoami"))).body).toBe('{"user":"anon"}');
+      expect((await check("t2 good", new Request("http://localhost/t2/whoami", { headers: { "x-token": "good" } }))).body).toBe('{"user":"alice"}');
+      expect((await check("t2 bad", new Request("http://localhost/t2/whoami", { headers: { "x-token": "bad" } }))).status).toBe(401);
+
+      // 3. t3: post-next let + status branches + += / ++
+      const t3Ok = await check("t3 ok", new Request("http://localhost/t3/ok", { headers: { "x-mark": "1" } }), ["x-tag", "x-level"]);
+      expect(t3Ok.headers.get("x-tag")).toBe("base-marked");
+      expect(t3Ok.headers.get("x-level")).toBe("ok:1");
+      const t3Bad = await check("t3 bad", new Request("http://localhost/t3/bad"), ["x-tag", "x-level"]);
+      expect(t3Bad.headers.get("x-tag")).toBe("base");
+      expect(t3Bad.headers.get("x-level")).toBe("warn:3");
+      const t3Err = await check("t3 err", new Request("http://localhost/t3/err"), ["x-tag", "x-level"]);
+      expect(t3Err.headers.get("x-level")).toBe("err:2");
+
+      // 4. t4: except(cond, customLetMw)
+      const t4Bypass = await check("t4 bypass", new Request("http://localhost/t4/check", { headers: { "x-bypass": "1" } }), ["x-mw-role"]);
+      expect(t4Bypass.body).toBe('{"role":"outer"}');
+      expect(t4Bypass.headers.get("x-mw-role")).toBeNull();
+      const t4Staff = await check("t4 staff", new Request("http://localhost/t4/check", { headers: { "x-staff": "1" } }), ["x-mw-role"]);
+      expect(t4Staff.body).toBe('{"role":"staff"}');
+      expect(t4Staff.headers.get("x-mw-role")).toBe("staff");
+      const t4Guest = await check("t4 guest", new Request("http://localhost/t4/check"), ["x-mw-role"]);
+      expect(t4Guest.body).toBe('{"role":"guest"}');
+      expect(t4Guest.headers.get("x-mw-role")).toBe("guest");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

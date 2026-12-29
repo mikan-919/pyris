@@ -32,7 +32,77 @@ fn expr_mentions_ident(expr: &oxc_ast::ast::Expression<'_>, target: &str) -> boo
                 || expr_mentions_ident(&c.consequent, target)
                 || expr_mentions_ident(&c.alternate, target)
         }
+        Expression::AssignmentExpression(a) => expr_mentions_ident(&a.right, target),
         _ => false,
+    }
+}
+
+/// Rewrites an assignment (`x = rhs`, `x += rhs`, ...) or update (`x++`, `--x`)
+/// targeting a middleware-local mutable `let` variable into alpha-renamed JS.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rewrite_mutable_local_mutation(
+    expr: &oxc_ast::ast::Expression<'_>,
+    is_post: bool,
+    c_name: &str,
+    local_renames: &[(String, String)],
+    mutable_locals: &[String],
+    is_async_fn: bool,
+    official: &OfficialMwBindings,
+    wrapped: &str,
+) -> Option<(String, bool, bool)> {
+    use oxc_ast::ast::{AssignmentTarget, Expression, SimpleAssignmentTarget};
+    match expr {
+        Expression::AssignmentExpression(assign) => {
+            let AssignmentTarget::AssignmentTargetIdentifier(id) = &assign.left else {
+                return None;
+            };
+            let orig = id.name.as_str();
+            if !mutable_locals.iter().any(|m| m == orig) {
+                return None;
+            }
+            let (_, renamed) = local_renames.iter().rev().find(|(k, _)| k == orig)?;
+            let (rhs, used_call, used_await) = if is_post {
+                super::inliner::rewrite_safe_post_ctx_expr(
+                    &assign.right,
+                    c_name,
+                    local_renames,
+                    is_async_fn,
+                    Some(official),
+                    wrapped,
+                )?
+            } else {
+                super::inliner::rewrite_safe_ctx_expr(
+                    &assign.right,
+                    c_name,
+                    local_renames,
+                    is_async_fn,
+                    Some(official),
+                    wrapped,
+                )?
+            };
+            Some((
+                format!("{renamed} {} {rhs}", assign.operator.as_str()),
+                used_call,
+                used_await,
+            ))
+        }
+        Expression::UpdateExpression(upd) => {
+            let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &upd.argument else {
+                return None;
+            };
+            let orig = id.name.as_str();
+            if !mutable_locals.iter().any(|m| m == orig) {
+                return None;
+            }
+            let (_, renamed) = local_renames.iter().rev().find(|(k, _)| k == orig)?;
+            let js = if upd.prefix {
+                format!("{}{renamed}", upd.operator.as_str())
+            } else {
+                format!("{renamed}{}", upd.operator.as_str())
+            };
+            Some((js, false, false))
+        }
+        _ => None,
     }
 }
 
@@ -45,6 +115,7 @@ pub(super) fn parse_custom_post_stmt(
     official: &OfficialMwBindings,
     wrapped: &str,
     local_renames: &mut Vec<(String, String)>,
+    mutable_locals: &mut Vec<String>,
     post_local_counter: &mut usize,
     out_steps: &mut Vec<CustomPostStep>,
     has_user_call: &mut bool,
@@ -56,7 +127,11 @@ pub(super) fn parse_custom_post_stmt(
     };
     match stmt {
         Statement::VariableDeclaration(vd) => {
-            if vd.kind != VariableDeclarationKind::Const || vd.declarations.len() != 1 {
+            if !matches!(
+                vd.kind,
+                VariableDeclarationKind::Const | VariableDeclarationKind::Let
+            ) || vd.declarations.len() != 1
+            {
                 return None;
             }
             let decl = &vd.declarations[0];
@@ -67,28 +142,57 @@ pub(super) fn parse_custom_post_stmt(
             if orig == c_name || orig == next_name {
                 return None;
             }
-            let init_expr = decl.init.as_ref()?;
-            if expr_mentions_ident(init_expr, next_name) {
-                return None;
-            }
-            let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_post_ctx_expr(
-                init_expr,
-                c_name,
-                local_renames,
-                is_async_fn,
-                Some(official),
-                wrapped,
-            )?;
-            *has_user_call |= used_call;
-            *is_async |= used_await;
             let n = *post_local_counter;
             *post_local_counter += 1;
             let renamed = format!("__PYRIS_MW_p{n}_{orig}");
-            local_renames.push((orig.to_string(), renamed.clone()));
-            out_steps.push(CustomPostStep::LocalConst {
-                ident: renamed,
-                expr: rewritten,
-            });
+            if vd.kind == VariableDeclarationKind::Const {
+                let init_expr = decl.init.as_ref()?;
+                if expr_mentions_ident(init_expr, next_name) {
+                    return None;
+                }
+                let (rewritten, used_call, used_await) =
+                    super::inliner::rewrite_safe_post_ctx_expr(
+                        init_expr,
+                        c_name,
+                        local_renames,
+                        is_async_fn,
+                        Some(official),
+                        wrapped,
+                    )?;
+                *has_user_call |= used_call;
+                *is_async |= used_await;
+                mutable_locals.retain(|m| m != orig);
+                local_renames.push((orig.to_string(), renamed.clone()));
+                out_steps.push(CustomPostStep::LocalConst {
+                    ident: renamed,
+                    expr: rewritten,
+                });
+            } else {
+                let stmt_js = if let Some(init_expr) = decl.init.as_ref() {
+                    if expr_mentions_ident(init_expr, next_name) {
+                        return None;
+                    }
+                    let (rewritten, used_call, used_await) =
+                        super::inliner::rewrite_safe_post_ctx_expr(
+                            init_expr,
+                            c_name,
+                            local_renames,
+                            is_async_fn,
+                            Some(official),
+                            wrapped,
+                        )?;
+                    *has_user_call |= used_call;
+                    *is_async |= used_await;
+                    format!("let {renamed} = {rewritten};")
+                } else {
+                    format!("let {renamed};")
+                };
+                if !mutable_locals.iter().any(|m| m == orig) {
+                    mutable_locals.push(orig.to_string());
+                }
+                local_renames.push((orig.to_string(), renamed));
+                out_steps.push(CustomPostStep::Stmt(stmt_js));
+            }
             Some(())
         }
         Statement::IfStatement(ifs) => {
@@ -108,6 +212,7 @@ pub(super) fn parse_custom_post_stmt(
 
             let mut then_steps = Vec::new();
             let mut then_renames = local_renames.clone();
+            let mut then_mutable = mutable_locals.clone();
             match &ifs.consequent {
                 Statement::BlockStatement(blk) => {
                     for s in &blk.body {
@@ -119,6 +224,7 @@ pub(super) fn parse_custom_post_stmt(
                             official,
                             wrapped,
                             &mut then_renames,
+                            &mut then_mutable,
                             post_local_counter,
                             &mut then_steps,
                             has_user_call,
@@ -135,6 +241,7 @@ pub(super) fn parse_custom_post_stmt(
                         official,
                         wrapped,
                         &mut then_renames,
+                        &mut then_mutable,
                         post_local_counter,
                         &mut then_steps,
                         has_user_call,
@@ -146,6 +253,7 @@ pub(super) fn parse_custom_post_stmt(
             let mut else_steps = Vec::new();
             if let Some(alt) = &ifs.alternate {
                 let mut else_renames = local_renames.clone();
+                let mut else_mutable = mutable_locals.clone();
                 match alt {
                     Statement::BlockStatement(blk) => {
                         for s in &blk.body {
@@ -157,6 +265,7 @@ pub(super) fn parse_custom_post_stmt(
                                 official,
                                 wrapped,
                                 &mut else_renames,
+                                &mut else_mutable,
                                 post_local_counter,
                                 &mut else_steps,
                                 has_user_call,
@@ -173,6 +282,7 @@ pub(super) fn parse_custom_post_stmt(
                             official,
                             wrapped,
                             &mut else_renames,
+                            &mut else_mutable,
                             post_local_counter,
                             &mut else_steps,
                             has_user_call,
@@ -251,6 +361,21 @@ pub(super) fn parse_custom_post_stmt(
                         return Some(());
                     }
                 }
+            }
+            if let Some((rewritten, used_call, used_await)) = rewrite_mutable_local_mutation(
+                &es.expression,
+                true,
+                c_name,
+                local_renames,
+                mutable_locals,
+                is_async_fn,
+                official,
+                wrapped,
+            ) {
+                *has_user_call |= used_call;
+                *is_async |= used_await;
+                out_steps.push(CustomPostStep::Stmt(format!("{rewritten};")));
+                return Some(());
             }
             let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_post_ctx_expr(
                 &es.expression,
