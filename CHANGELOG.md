@@ -2,6 +2,17 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.42] - 2026-12-30
+
+### Added
+- **Seismic mutation-testing coverage (`@yusaburi`) for `codegen/dispatch_return.rs`, `codegen/dispatch_not_found.rs`, and `codegen/middleware_fusion.rs` (`17/22 = 77.3% → 22/22 = 100.0%` viable mutant kill rate, `308/308` strong tests, `0` hollow / `0` weak / `0` survived / `0` waivers)**:
+  - Added compiler integration suite `crates/pyris-compiler/tests/yusaburi_dispatch_return_not_found_fusion.rs` covering:
+    - Dynamic-status `HEAD`-aware branching in `build_inlined_return_stmt_inner` (emits `return __isHead ? new Response(null, ...) : new Response(...)` for body-bearing `c.text(..., st)` while omitting redundant `__isHead` ternaries for `c.redirect(..., st)`).
+    - `languageDetector` `comp_js` generation in `emit_language_detect_call` (verifying both `ignoreCase: true` and uppercase characters in `supportedLanguages` are required before emitting a lowercased comparison array).
+    - Compile-time `undefined` / `void 0` dynamic header deletion fast path in `wrap_return_with_dyn_headers` (asserting direct `__r.headers.delete(...)` without runtime `__hv` set/else branches).
+    - Prefix-scoped 404 `basicAuth` guard variable binding (`dispatch_not_found.rs`).
+  - Added unit tests `codegen::middleware_fusion::tests::extract_static_header_mw_rejects_multi_stmt_and_malformed_snippets` (rejecting multi-statement and syntax-error middleware snippets in `extract_static_header_middleware`) and `codegen::dispatch_not_found::tests::emit_sync_404_guards_names_first_and_subsequent_basic_auth_vars_distinctly` (verifying `bi == 0` vs `bi > 0` `basicAuth` guard variable naming in `emit_sync_404_guards`).
+
 ## [1.1.41] - 2026-12-29
 
 ### Added
