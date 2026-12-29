@@ -665,4 +665,150 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Zero-Context AOT fuses try/catch/finally wrapping await next() and post-next try/catch/finally", async () => {
+    const dir = mkdtempSync(new URL("./dist/custom-try-finally-", import.meta.url).pathname);
+    try {
+      const srcPath = `${dir}/app.ts`;
+      const outPath = `${dir}/app.pyris.js`;
+      writeFileSync(
+        srcPath,
+        `import { Hono } from "hono";
+import { except } from "hono/combine";
+
+function maybeFail(flag: string | undefined, status: number): string {
+  if (flag === "1") throw new Error("audit-fail:" + String(status));
+  return "ok:" + String(status);
+}
+
+const app = new Hono();
+
+// 1. try { await next(); ... } finally { ... } with pre-to-post const/let hoisting + trailing stmt
+app.use("/t1/*", async (c, next) => {
+  const tag = c.req.header("x-tag") ?? "def";
+  let outcome = "pending";
+  try {
+    await next();
+    outcome = c.res.status < 400 ? "pass" : "fail";
+  } finally {
+    c.header("x-outcome", tag + ":" + outcome);
+  }
+  c.header("x-after-try", "done");
+});
+app.get("/t1/ok", (c) => c.text("ok"));
+app.get("/t1/bad", (c) => c.text("bad", 400));
+
+// 2. try { await next(); maybeFail(...); } catch (err) { ... } finally { ... }
+app.use("/t2/*", async (c, next) => {
+  let state = "init";
+  try {
+    await next();
+    state = maybeFail(c.req.header("x-boom"), c.res.status);
+  } catch (err) {
+    state = "caught:" + (err instanceof Error ? err.message : String(err));
+  } finally {
+    c.header("x-state", state);
+    c.header("x-finally", "ran");
+  }
+});
+app.get("/t2/check", (c) => c.text("checked"));
+
+// 3. Post-next try/catch/finally with bare ES2019 catch
+app.use("/t3/*", async (c, next) => {
+  await next();
+  let note = "clean";
+  try {
+    maybeFail(c.req.header("x-boom"), c.res.status);
+  } catch {
+    note = "bare-caught";
+  } finally {
+    c.header("x-note", note);
+  }
+});
+app.get("/t3/item", (c) => c.text("item"));
+
+// 4. except(cond, customTryFinallyMw)
+app.use(
+  "/t4/*",
+  except(
+    (c) => c.req.header("x-skip") === "1",
+    async (c, next) => {
+      const prefix = c.req.header("x-prefix") ?? "p";
+      try {
+        await next();
+      } finally {
+        c.header("x-wrapped", prefix + ":" + String(c.res.status));
+      }
+    },
+  ),
+);
+app.get("/t4/ping", (c) => c.text("pong"));
+
+export default app;
+`,
+        "utf8",
+      );
+
+      const pyrisBin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+      const res = Bun.spawnSync(
+        [pyrisBin, "build", srcPath, "-o", outPath, "--fail-on-fallback"],
+        { cwd: process.cwd(), stdout: "pipe", stderr: "pipe" },
+      );
+      expect(res.exitCode, `pyris build failed:\n${res.stderr.toString()}`).toBe(0);
+
+      const compiled = readFileSync(outPath, "utf8");
+      expect(compiled).not.toContain("class __PyrisContext");
+      expect(compiled).not.toContain('from "hono/combine"');
+
+      const honoMod = await import(`${srcPath}?t=${Date.now()}`);
+      const pyrisMod = await import(`${outPath}?t=${Date.now()}`);
+
+      const check = async (label: string, req: Request, hdrs: string[] = []) => {
+        const [hRes, pRes] = await Promise.all([
+          honoMod.default.fetch(req.clone()),
+          pyrisMod.default.fetch(req.clone()),
+        ]);
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        for (const h of hdrs) {
+          expect(pRes.headers.get(h), `${label} ${h}`).toBe(hRes.headers.get(h));
+        }
+        const hBody = await hRes.text();
+        const pBody = await pRes.text();
+        expect(pBody, `${label} body`).toBe(hBody);
+        return { status: pRes.status, body: pBody, headers: pRes.headers };
+      };
+
+      // 1. t1: try { await next(); } finally { ... } + trailing stmt + 404
+      const t1Ok = await check("t1 ok", new Request("http://localhost/t1/ok", { headers: { "x-tag": "api" } }), ["x-outcome", "x-after-try"]);
+      expect(t1Ok.headers.get("x-outcome")).toBe("api:pass");
+      expect(t1Ok.headers.get("x-after-try")).toBe("done");
+      const t1Bad = await check("t1 bad", new Request("http://localhost/t1/bad"), ["x-outcome", "x-after-try"]);
+      expect(t1Bad.headers.get("x-outcome")).toBe("def:fail");
+      const t1Nf = await check("t1 404", new Request("http://localhost/t1/missing"), ["x-outcome", "x-after-try"]);
+      expect(t1Nf.status).toBe(404);
+      expect(t1Nf.headers.get("x-outcome")).toBe("def:fail");
+
+      // 2. t2: try { await next(); maybeFail(); } catch (err) { ... } finally { ... }
+      const t2Ok = await check("t2 ok", new Request("http://localhost/t2/check"), ["x-state", "x-finally"]);
+      expect(t2Ok.headers.get("x-state")).toBe("ok:200");
+      expect(t2Ok.headers.get("x-finally")).toBe("ran");
+      const t2Boom = await check("t2 boom", new Request("http://localhost/t2/check", { headers: { "x-boom": "1" } }), ["x-state", "x-finally"]);
+      expect(t2Boom.headers.get("x-state")).toBe("caught:audit-fail:200");
+      expect(t2Boom.headers.get("x-finally")).toBe("ran");
+
+      // 3. t3: post-next try/catch/finally with bare catch
+      const t3Ok = await check("t3 ok", new Request("http://localhost/t3/item"), ["x-note"]);
+      expect(t3Ok.headers.get("x-note")).toBe("clean");
+      const t3Boom = await check("t3 boom", new Request("http://localhost/t3/item", { headers: { "x-boom": "1" } }), ["x-note"]);
+      expect(t3Boom.headers.get("x-note")).toBe("bare-caught");
+
+      // 4. t4: except(cond, customTryFinallyMw)
+      const t4Skip = await check("t4 skip", new Request("http://localhost/t4/ping", { headers: { "x-skip": "1" } }), ["x-wrapped"]);
+      expect(t4Skip.headers.get("x-wrapped")).toBeNull();
+      const t4Run = await check("t4 run", new Request("http://localhost/t4/ping", { headers: { "x-prefix": "go" } }), ["x-wrapped"]);
+      expect(t4Run.headers.get("x-wrapped")).toBe("go:200");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -390,8 +390,151 @@ pub(super) fn parse_custom_post_stmt(
             out_steps.push(CustomPostStep::Stmt(format!("{rewritten};")));
             Some(())
         }
+        Statement::TryStatement(ts) => parse_custom_post_try_stmt(
+            ts,
+            false,
+            c_name,
+            next_name,
+            is_async_fn,
+            official,
+            wrapped,
+            local_renames,
+            mutable_locals,
+            post_local_counter,
+            out_steps,
+            has_user_call,
+            is_async,
+        ),
         _ => None,
     }
+}
+
+/// Returns true iff `stmt` is an exact `await <next_name>();` expression statement.
+pub(super) fn is_await_next_stmt(stmt: &oxc_ast::ast::Statement<'_>, next_name: &str) -> bool {
+    use oxc_ast::ast::{Expression, Statement};
+    let Statement::ExpressionStatement(es) = stmt else {
+        return false;
+    };
+    let Expression::AwaitExpression(aw) = &es.expression else {
+        return false;
+    };
+    let Expression::CallExpression(call) = &aw.argument else {
+        return false;
+    };
+    matches!(&call.callee, Expression::Identifier(id) if id.name.as_str() == next_name)
+        && call.arguments.is_empty()
+}
+
+/// Parses a `try { ... } [catch [(param)] { ... }] [finally { ... }]` statement in a custom
+/// middleware — either wrapping `await next()` as the first statement of `try`
+/// (`skip_first_try_stmt = true`) or appearing after `await next()` (`skip_first_try_stmt = false`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn parse_custom_post_try_stmt(
+    ts: &oxc_ast::ast::TryStatement<'_>,
+    skip_first_try_stmt: bool,
+    c_name: &str,
+    next_name: &str,
+    is_async_fn: bool,
+    official: &OfficialMwBindings,
+    wrapped: &str,
+    local_renames: &[(String, String)],
+    mutable_locals: &[String],
+    post_local_counter: &mut usize,
+    out_steps: &mut Vec<CustomPostStep>,
+    has_user_call: &mut bool,
+    is_async: &mut bool,
+) -> Option<()> {
+    use oxc_ast::ast::BindingPattern;
+    let start_idx = usize::from(skip_first_try_stmt);
+    let mut try_steps = Vec::new();
+    let mut try_renames = local_renames.to_vec();
+    let mut try_mutable = mutable_locals.to_vec();
+    for s in ts.block.body.iter().skip(start_idx) {
+        parse_custom_post_stmt(
+            s,
+            c_name,
+            next_name,
+            is_async_fn,
+            official,
+            wrapped,
+            &mut try_renames,
+            &mut try_mutable,
+            post_local_counter,
+            &mut try_steps,
+            has_user_call,
+            is_async,
+        )?;
+    }
+
+    let catch_clause = if let Some(handler) = &ts.handler {
+        let mut catch_renames = local_renames.to_vec();
+        let mut catch_mutable = mutable_locals.to_vec();
+        let param_ident = if let Some(cp) = &handler.param {
+            let BindingPattern::BindingIdentifier(id) = &cp.pattern else {
+                return None;
+            };
+            let orig = id.name.as_str();
+            if orig == c_name || orig == next_name {
+                return None;
+            }
+            let n = *post_local_counter;
+            *post_local_counter += 1;
+            let renamed = format!("__PYRIS_MW_p{n}_{orig}");
+            catch_renames.push((orig.to_string(), renamed.clone()));
+            Some(renamed)
+        } else {
+            None
+        };
+        let mut catch_steps = Vec::new();
+        for s in &handler.body.body {
+            parse_custom_post_stmt(
+                s,
+                c_name,
+                next_name,
+                is_async_fn,
+                official,
+                wrapped,
+                &mut catch_renames,
+                &mut catch_mutable,
+                post_local_counter,
+                &mut catch_steps,
+                has_user_call,
+                is_async,
+            )?;
+        }
+        Some((param_ident, catch_steps))
+    } else {
+        None
+    };
+
+    let mut finally_steps = Vec::new();
+    if let Some(fin) = &ts.finalizer {
+        let mut fin_renames = local_renames.to_vec();
+        let mut fin_mutable = mutable_locals.to_vec();
+        for s in &fin.body {
+            parse_custom_post_stmt(
+                s,
+                c_name,
+                next_name,
+                is_async_fn,
+                official,
+                wrapped,
+                &mut fin_renames,
+                &mut fin_mutable,
+                post_local_counter,
+                &mut finally_steps,
+                has_user_call,
+                is_async,
+            )?;
+        }
+    }
+
+    out_steps.push(CustomPostStep::Try {
+        try_steps,
+        catch_clause,
+        finally_steps,
+    });
+    Some(())
 }
 
 

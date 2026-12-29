@@ -2019,6 +2019,39 @@ fn emit_custom_post_steps_js(
                     parts.push(format!("if ({c}) {{ {tb} }} else {{ {eb} }}"));
                 }
             }
+            CustomPostStep::Try {
+                try_steps,
+                catch_clause,
+                finally_steps,
+            } => {
+                let tb = emit_custom_post_steps_js(try_steps, mw_prefix, res_var);
+                if try_steps.is_empty() && catch_clause.is_none() {
+                    let fb = emit_custom_post_steps_js(finally_steps, mw_prefix, res_var);
+                    if !fb.is_empty() {
+                        parts.push(fb);
+                    }
+                } else if catch_clause.is_none() && finally_steps.is_empty() {
+                    if !tb.is_empty() {
+                        parts.push(tb);
+                    }
+                } else {
+                    let mut s = format!("try {{ {tb} }}");
+                    if let Some((param, csteps)) = catch_clause {
+                        let cb = emit_custom_post_steps_js(csteps, mw_prefix, res_var);
+                        if let Some(p) = param {
+                            let pid = p.replace("__PYRIS_MW_", mw_prefix);
+                            s.push_str(&format!(" catch ({pid}) {{ {cb} }}"));
+                        } else {
+                            s.push_str(&format!(" catch {{ {cb} }}"));
+                        }
+                    }
+                    if !finally_steps.is_empty() {
+                        let fb = emit_custom_post_steps_js(finally_steps, mw_prefix, res_var);
+                        s.push_str(&format!(" finally {{ {fb} }}"));
+                    }
+                    parts.push(s);
+                }
+            }
         }
     }
     parts.join(" ")

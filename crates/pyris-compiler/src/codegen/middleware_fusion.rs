@@ -2220,6 +2220,29 @@ pub(super) fn extract_static_header_middleware(
                 custom_steps_is_async |= if_await;
                 custom_steps.push(step);
             }
+            // Cycle 42: `try { await next(); ... } [catch [(e)] { ... }] [finally { ... }]`
+            Statement::TryStatement(ts) if !seen_next => {
+                if !super::middleware_custom::is_await_next_stmt(ts.block.body.first()?, next_name)
+                {
+                    return None;
+                }
+                seen_next = true;
+                super::middleware_custom::parse_custom_post_try_stmt(
+                    ts,
+                    true,
+                    c_name,
+                    next_name,
+                    is_async_fn,
+                    official,
+                    &wrapped,
+                    &local_renames,
+                    &mutable_locals,
+                    &mut post_local_counter,
+                    &mut custom_post_steps,
+                    &mut custom_post_has_user_call,
+                    &mut custom_post_is_async,
+                )?;
+            }
             Statement::ExpressionStatement(es) => match &es.expression {
                 Expression::AwaitExpression(aw) => {
                     if let Expression::CallExpression(call) = &aw.argument {

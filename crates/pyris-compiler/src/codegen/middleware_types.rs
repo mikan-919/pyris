@@ -439,6 +439,14 @@ pub(super) enum CustomPostStep {
         then_steps: Vec<CustomPostStep>,
         else_steps: Vec<CustomPostStep>,
     },
+    /// `try { ... } [catch [(param)] { ... }] [finally { ... }]` after `await next()`
+    Try {
+        try_steps: Vec<CustomPostStep>,
+        /// `None` = no `catch`; `Some((None, steps))` = bare `catch {}`;
+        /// `Some((Some(ident), steps))` = `catch (ident) {}` (alpha-renamed with `__PYRIS_MW_`)
+        catch_clause: Option<(Option<String>, Vec<CustomPostStep>)>,
+        finally_steps: Vec<CustomPostStep>,
+    },
 }
 
 impl CustomPostStep {
@@ -467,6 +475,23 @@ impl CustomPostStep {
                     s.push_all_exprs(buf);
                 }
                 for s in else_steps {
+                    s.push_all_exprs(buf);
+                }
+            }
+            Self::Try {
+                try_steps,
+                catch_clause,
+                finally_steps,
+            } => {
+                for s in try_steps {
+                    s.push_all_exprs(buf);
+                }
+                if let Some((_, csteps)) = catch_clause {
+                    for s in csteps {
+                        s.push_all_exprs(buf);
+                    }
+                }
+                for s in finally_steps {
                     s.push_all_exprs(buf);
                 }
             }
@@ -500,6 +525,23 @@ impl CustomPostStep {
                     s.resolve_placeholders(promoted_vars, params);
                 }
                 for s in else_steps {
+                    s.resolve_placeholders(promoted_vars, params);
+                }
+            }
+            Self::Try {
+                try_steps,
+                catch_clause,
+                finally_steps,
+            } => {
+                for s in try_steps {
+                    s.resolve_placeholders(promoted_vars, params);
+                }
+                if let Some((_, csteps)) = catch_clause {
+                    for s in csteps {
+                        s.resolve_placeholders(promoted_vars, params);
+                    }
+                }
+                for s in finally_steps {
                     s.resolve_placeholders(promoted_vars, params);
                 }
             }

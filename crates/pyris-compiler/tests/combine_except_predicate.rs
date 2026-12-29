@@ -745,3 +745,134 @@ export default app;
         );
     }
 }
+
+#[test]
+fn custom_try_catch_finally_fusion_and_soundness_fallbacks() {
+    // 1. Positive: try/finally wrapping await next() (with c.get in finally), try/catch/finally,
+    //    bare catch, and empty finally all fuse to 100% Zero-Context.
+    let src_ok = r#"
+import { Hono } from "hono";
+function audit(s: number) { return String(s); }
+const app = new Hono<{ Variables: { reqId: string } }>();
+app.use("/a/*", async (c, next) => {
+  c.set("reqId", c.req.header("x-id") ?? "none");
+  try {
+    await next();
+  } finally {
+    c.header("x-fin", c.get("reqId"));
+  }
+});
+app.use("/b/*", async (c, next) => {
+  try {
+    await next();
+    audit(c.res.status);
+  } catch (err) {
+    c.header("x-err", String(err));
+  } finally {
+    c.header("x-done", "1");
+  }
+});
+app.use("/c/*", async (c, next) => {
+  try {
+    await next();
+    c.header("x-in", "1");
+  } finally {}
+});
+app.use("/d/*", async (c, next) => {
+  await next();
+  try {
+    audit(c.res.status);
+  } catch {
+    c.header("x-bare", "1");
+  }
+});
+app.get("/a/1", (c) => c.text("a"));
+app.get("/b/1", (c) => c.text("b"));
+app.get("/c/1", (c) => c.text("c"));
+app.get("/d/1", (c) => c.text("d"));
+export default app;
+"#;
+    let out_ok = compile_source(src_ok, "custom_try_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out_ok.report.context_eliminated,
+        "expected Zero-Context fusion for try/catch/finally custom middlewares:\n{}",
+        out_ok.code
+    );
+    assert!(
+        out_ok.code.contains("catch (__pyris_m"),
+        "expected alpha-renamed catch binding in /b/*:\n{}",
+        out_ok.code
+    );
+    assert!(
+        out_ok.code.contains("catch {"),
+        "expected bare catch block in /d/*:\n{}",
+        out_ok.code
+    );
+    assert!(
+        !out_ok.code.contains("try {  } finally"),
+        "pure try {{ await next(); }} finally {{ ... }} should emit finally body directly:\n{}",
+        out_ok.code
+    );
+
+    // 2. Soundness: pre-next statements inside try, destructured catch param, or duplicate next()
+    //    must safely fall back to __PyrisContext.
+    for (name, src_bad) in [
+        (
+            "pre_stmt_in_try",
+            r#"
+import { Hono } from "hono";
+function setup() {}
+const app = new Hono();
+app.use("/s/*", async (c, next) => { try { setup(); await next(); } finally { c.header("x-f", "1"); } });
+app.get("/s/1", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "early_return_in_try",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/r/*", async (c, next) => {
+  try {
+    if (c.req.header("x-b") === "1") return c.text("no", 403);
+    await next();
+  } finally {
+    c.header("x-f", "1");
+  }
+});
+app.get("/r/1", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "destructured_catch",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/dc/*", async (c, next) => { try { await next(); } catch ({ message }) { c.header("x-e", String(message)); } });
+app.get("/dc/1", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "next_in_finally",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/nf/*", async (c, next) => { try { await next(); } finally { await next(); } });
+app.get("/nf/1", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}
