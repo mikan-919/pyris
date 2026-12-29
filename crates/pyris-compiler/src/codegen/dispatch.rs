@@ -1018,6 +1018,7 @@ pub(super) fn emit_fetch_function(
                         header_pool,
                         i * 16 + si,
                         None,
+                        &mw_val.some_guard_vars,
                         true,
                     );
                     guards.push(format!(

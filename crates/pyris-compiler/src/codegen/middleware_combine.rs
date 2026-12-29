@@ -232,14 +232,6 @@ pub(super) fn extract_some_branch(
                 return Some(SomeBranch::Ip(m.ip_restrictions.into_iter().next()?));
             }
             if m.csrf_guards.len() == 1
-                && m.csrf_guards[0]
-                    .origin_cb
-                    .as_ref()
-                    .is_none_or(|cb| !cb.expr_js.contains("__PYRIS_MW_"))
-                && m.csrf_guards[0]
-                    .sec_fetch_site_cb
-                    .as_ref()
-                    .is_none_or(|cb| !cb.expr_js.contains("__PYRIS_MW_"))
                 && m.bearer_tokens.is_empty()
                 && m.basic_auths.is_empty()
                 && m.ip_restrictions.is_empty()
@@ -274,9 +266,7 @@ pub(super) fn extract_some_branch(
             && m.csrf_guards.is_empty()
             && m.jwt_auths.is_empty()
             && m.body_limits.is_empty()
-            && !m.custom_steps_use_var_placeholders()
             && m.custom_steps.iter().all(|s| match s {
-                CustomMwStep::SetVar { .. } => false,
                 CustomMwStep::Guard { res, .. } => res.preamble.is_empty() && res.steps.is_empty(),
                 _ => true,
             })

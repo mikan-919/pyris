@@ -10,7 +10,7 @@ use super::analysis::{can_inline_not_found_body, can_inline_on_error};
 use super::dispatch::*;
 use super::dispatch_inlined::emit_inlined_response_with_mws;
 use super::dispatch_guards::{
-    emit_csrf_guard_js, emit_ip_restriction_guard_js, emit_some_guard_js,
+    emit_csrf_guard_js, emit_ip_restriction_guard_js, emit_some_guard_js_with_jwt,
 };
 use super::inliner::{
     InlineKind, InlineResponse, resolve_mw_var_placeholders,
@@ -196,7 +196,15 @@ pub(super) fn emit_sync_404_guards(
         guards.push(emit_ip_restriction_guard_js(ir, &hdr, ii));
     }
     for (si, branches) in mw_val.some_guards.iter().enumerate() {
-        guards.push(emit_some_guard_js(branches, outer_refs, header_pool, si));
+        guards.push(emit_some_guard_js_with_jwt(
+            branches,
+            outer_refs,
+            header_pool,
+            si,
+            None,
+            &mw_val.some_guard_vars,
+            true,
+        ));
     }
 }
 
@@ -307,12 +315,33 @@ fn prepare_mws_for_404(
             };
             promoted_vars.push(("jwtPayload".to_string(), var_name));
         }
-        for (si, branches) in mw.some_guards.iter().enumerate() {
+        for (si, branches) in mw.some_guards.iter_mut().enumerate() {
             if branches.iter().any(|b| b.has_jwt()) {
                 promoted_vars.push((
                     "jwtPayload".to_string(),
                     format!("__pyris_sjwt_{mw_idx}_{si}"),
                 ));
+            }
+            let mut sv_keys: Vec<String> = Vec::new();
+            for b in branches.iter() {
+                b.collect_set_var_keys(&mut sv_keys);
+            }
+            for key in sv_keys {
+                if !mw.some_guard_vars.iter().any(|(k, _, _)| k == &key) {
+                    let prev_expr = promoted_vars
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == &key)
+                        .map(|(_, v)| v.clone());
+                    let var_name = format!("__pyris_var_{var_idx}");
+                    var_idx += 1;
+                    mw.some_guard_vars
+                        .push((key.clone(), var_name.clone(), prev_expr));
+                    promoted_vars.push((key, var_name));
+                }
+            }
+            for b in branches.iter_mut() {
+                b.resolve_placeholders(&promoted_vars, &[]);
             }
         }
         let mw_prefix = format!("__pyris_m{mw_idx}_");

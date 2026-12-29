@@ -2740,4 +2740,255 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("fuses some() branches with c.set() and outer c.get() Zero-Context with Hono v5 parity", async () => {
+    const dir = mkdtempSync(new URL("./dist/combine-some-setvar-", import.meta.url).pathname);
+    const srcPath = `${dir}/app.ts`;
+    const outPath = `${dir}/app.pyris.js`;
+
+    const src = `
+import { Hono } from "hono";
+import { some, except } from "hono/combine";
+import { bearerAuth } from "hono/bearer-auth";
+import { basicAuth } from "hono/basic-auth";
+import { HTTPException } from "hono/http-exception";
+
+const app = new Hono<{
+  Variables: {
+    role?: string;
+    token?: string;
+    actor?: string;
+    tenant?: string;
+    trace?: string;
+  };
+}>();
+
+// 1. Custom throwing guard with c.set() + bearerAuth({ verifyToken: (t, c) => { c.set(...); return ...; } })
+app.use(
+  "/sv1/*",
+  some(
+    async (c, next) => {
+      const k = c.req.header("x-api-key");
+      if (k !== "k-123") throw new HTTPException(401, { message: "bad-key" });
+      c.set("role", "apikey");
+      await next();
+    },
+    bearerAuth({
+      verifyToken: (t, c) => {
+        if (t !== "tok-ok") return false;
+        c.set("role", "bearer");
+        c.set("token", t);
+        return true;
+      },
+    }),
+  ),
+);
+app.get("/sv1/whoami", (c) => c.json({ role: c.get("role"), token: c.get("token") }));
+
+// 2. basicAuth({ verifyUser, onAuthSuccess: (c, user) => c.set(...) }) + custom guard with c.set()
+app.use(
+  "/sv2/*",
+  some(
+    basicAuth({
+      verifyUser: (u, p) => u === "alice" && p === "secret",
+      onAuthSuccess: (c, user) => {
+        c.set("actor", \`basic:\${user}\`);
+      },
+    }),
+    async (c, next) => {
+      const k = c.req.header("x-key");
+      if (k !== "k2") throw new HTTPException(401, { message: "need-key" });
+      c.set("actor", "key:k2");
+      await next();
+    },
+  ),
+);
+app.get("/sv2/me", (c) => c.json({ actor: c.get("actor") }));
+
+// 3. Outer c.set() shadowing + reading outer c.get() inside some() + partial c.set() before throw parity
+app.use("/sv3/*", async (c, next) => {
+  c.set("tenant", c.req.header("x-tenant") ?? "public");
+  c.set("role", "base");
+  await next();
+});
+app.use(
+  "/sv3/*",
+  some(
+    async (c, next) => {
+      const t = c.get("tenant");
+      c.set("trace", \`tried:\${t}\`);
+      if (c.req.header("x-admin") !== t) {
+        throw new HTTPException(401, { message: "not-admin" });
+      }
+      c.set("role", \`admin:\${t}\`);
+      await next();
+    },
+    async (c, next) => {
+      if (c.req.header("x-guest") !== "1") {
+        throw new HTTPException(401, { message: "not-guest" });
+      }
+      await next();
+    },
+  ),
+);
+app.get("/sv3/info", (c) =>
+  c.json({ tenant: c.get("tenant"), role: c.get("role"), trace: c.get("trace") }),
+);
+
+// 4. Nested except() inside some() with c.set()
+app.use(
+  "/sv4/*",
+  some(
+    except(
+      (c) => c.req.header("x-anon") === "1",
+      async (c, next) => {
+        if (c.req.header("x-secret") !== "s4") {
+          throw new HTTPException(401, { message: "no-s4" });
+        }
+        c.set("role", "secret");
+        await next();
+      },
+    ),
+    bearerAuth({ token: "fallback-s4" }),
+  ),
+);
+app.get("/sv4/check", (c) => c.json({ role: c.get("role") }));
+
+export default app;
+`;
+
+    try {
+      writeFileSync(srcPath, src);
+      const pyrisBin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+      const buildProc = Bun.spawnSync(
+        [pyrisBin, "build", srcPath, "--fail-on-fallback", "-o", outPath],
+        { cwd: process.cwd() },
+      );
+      if (buildProc.exitCode !== 0) {
+        throw new Error(
+          `pyris build --fail-on-fallback failed:\n${buildProc.stdout.toString()}\n${buildProc.stderr.toString()}`,
+        );
+      }
+
+      const compiled = readFileSync(outPath, "utf8");
+      expect(compiled).not.toContain('from "hono/combine"');
+      expect(compiled).not.toContain('from "hono/bearer-auth"');
+      expect(compiled).not.toContain('from "hono/basic-auth"');
+
+      const honoMod = await import(`${srcPath}?t=${Date.now()}`);
+      const pyrisMod = await import(`${outPath}?t=${Date.now()}`);
+
+      const check = async (label: string, req: Request) => {
+        const [hRes, pRes] = await Promise.all([
+          honoMod.default.fetch(req.clone()),
+          pyrisMod.default.fetch(req.clone()),
+        ]);
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(pRes.headers.get("www-authenticate"), `${label} www-authenticate`).toBe(
+          hRes.headers.get("www-authenticate"),
+        );
+        const hBody = await hRes.text();
+        const pBody = await pRes.text();
+        expect(pBody, `${label} body`).toBe(hBody);
+        return { status: pRes.status, body: pBody };
+      };
+
+      // 1. sv1
+      expect(
+        (
+          await check(
+            "sv1 apikey ok",
+            new Request("http://localhost/sv1/whoami", { headers: { "x-api-key": "k-123" } }),
+          )
+        ).body,
+      ).toBe('{"role":"apikey"}');
+      expect(
+        (
+          await check(
+            "sv1 bearer ok",
+            new Request("http://localhost/sv1/whoami", {
+              headers: { authorization: "Bearer tok-ok" },
+            }),
+          )
+        ).body,
+      ).toBe('{"role":"bearer","token":"tok-ok"}');
+      expect(
+        (await check("sv1 deny", new Request("http://localhost/sv1/whoami"))).status,
+      ).toBe(401);
+
+      // 2. sv2
+      const goodBasic = `Basic ${Buffer.from("alice:secret").toString("base64")}`;
+      expect(
+        (
+          await check(
+            "sv2 basic ok",
+            new Request("http://localhost/sv2/me", { headers: { authorization: goodBasic } }),
+          )
+        ).body,
+      ).toBe('{"actor":"basic:alice"}');
+      expect(
+        (
+          await check(
+            "sv2 key ok",
+            new Request("http://localhost/sv2/me", { headers: { "x-key": "k2" } }),
+          )
+        ).body,
+      ).toBe('{"actor":"key:k2"}');
+      expect((await check("sv2 deny", new Request("http://localhost/sv2/me"))).status).toBe(401);
+
+      // 3. sv3
+      expect(
+        (
+          await check(
+            "sv3 admin ok",
+            new Request("http://localhost/sv3/info", {
+              headers: { "x-tenant": "acme", "x-admin": "acme" },
+            }),
+          )
+        ).body,
+      ).toBe('{"tenant":"acme","role":"admin:acme","trace":"tried:acme"}');
+      expect(
+        (
+          await check(
+            "sv3 guest ok preserves outer role and branch1 trace",
+            new Request("http://localhost/sv3/info", {
+              headers: { "x-tenant": "acme", "x-guest": "1" },
+            }),
+          )
+        ).body,
+      ).toBe('{"tenant":"acme","role":"base","trace":"tried:acme"}');
+      expect((await check("sv3 deny", new Request("http://localhost/sv3/info"))).status).toBe(401);
+
+      // 4. sv4
+      expect(
+        (
+          await check(
+            "sv4 anon bypass",
+            new Request("http://localhost/sv4/check", { headers: { "x-anon": "1" } }),
+          )
+        ).body,
+      ).toBe("{}");
+      expect(
+        (
+          await check(
+            "sv4 secret ok",
+            new Request("http://localhost/sv4/check", { headers: { "x-secret": "s4" } }),
+          )
+        ).body,
+      ).toBe('{"role":"secret"}');
+      expect(
+        (
+          await check(
+            "sv4 bearer fallback ok",
+            new Request("http://localhost/sv4/check", {
+              headers: { authorization: "Bearer fallback-s4" },
+            }),
+          )
+        ).body,
+      ).toBe("{}");
+      expect((await check("sv4 deny", new Request("http://localhost/sv4/check"))).status).toBe(401);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

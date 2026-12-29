@@ -271,12 +271,33 @@ pub(super) fn try_inline_chain(
             };
             promoted_vars.push(("jwtPayload".to_string(), var_name));
         }
-        for (si, branches) in mw.some_guards.iter().enumerate() {
+        for (si, branches) in mw.some_guards.iter_mut().enumerate() {
             if branches.iter().any(SomeBranch::has_jwt) {
                 promoted_vars.push((
                     "jwtPayload".to_string(),
                     format!("__pyris_sjwt_{mw_idx}_{si}"),
                 ));
+            }
+            let mut sv_keys: Vec<String> = Vec::new();
+            for b in branches.iter() {
+                b.collect_set_var_keys(&mut sv_keys);
+            }
+            for key in sv_keys {
+                if !mw.some_guard_vars.iter().any(|(k, _, _)| k == &key) {
+                    let prev_expr = promoted_vars
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == &key)
+                        .map(|(_, v)| v.clone());
+                    let var_name = format!("__pyris_var_{var_idx}");
+                    var_idx += 1;
+                    mw.some_guard_vars
+                        .push((key.clone(), var_name.clone(), prev_expr));
+                    promoted_vars.push((key, var_name));
+                }
+            }
+            for b in branches.iter_mut() {
+                b.resolve_placeholders(&promoted_vars, params);
             }
         }
         let mw_prefix = format!("__pyris_m{mw_idx}_");

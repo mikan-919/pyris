@@ -585,7 +585,7 @@ export default app;
     assert!(!out.code.contains("\"hono/csrf\""));
     assert!(!out.code.contains("__pyris_sjwt_"), "should not emit unused jwt var:\n{}", out.code);
 
-    // Soundness: custom middleware inside some() that uses c.set() safely falls back
+    // Cycle 38: custom middleware inside some() that uses c.set() now fuses Zero-Context with promoted variables
     let src_setvar = r#"
 import { Hono } from "hono";
 import { some } from "hono/combine";
@@ -608,8 +608,15 @@ export default app;
     let out_sv = compile_source(src_setvar, "combine_some_setvar.ts", &CompileOptions::default())
         .expect("compile_source should succeed");
     assert!(
-        !out_sv.report.context_eliminated,
-        "expected safe fallback when some() branch contains c.set():\n{}",
+        out_sv.report.context_eliminated,
+        "expected Zero-Context fusion when some() branch contains c.set():\n{}",
         out_sv.code
     );
+    assert!(
+        out_sv.code.contains("__pyris_var_"),
+        "expected promoted variable for c.set() inside some():\n{}",
+        out_sv.code
+    );
+    assert!(!out_sv.code.contains("\"hono/combine\""));
+    assert!(!out_sv.code.contains("\"hono/bearer-auth\""));
 }

@@ -304,6 +304,7 @@ fn emit_custom_steps_in_some_branch(
     outer_refs: &[&StaticHeaderMw],
     header_pool: &mut FusedHeaderPool,
     mw_prefix: &str,
+    some_guard_vars: &[(String, String, Option<String>)],
 ) -> String {
     let mut parts = Vec::with_capacity(steps.len() + 1);
     for step in steps {
@@ -331,7 +332,14 @@ fn emit_custom_steps_in_some_branch(
                     parts.push(format!("if ({c}) {ret_stmt}"));
                 }
             }
-            CustomMwStep::SetVar { .. } => {}
+            CustomMwStep::SetVar { key, expr } => {
+                let val = expr.replace("__PYRIS_MW_", mw_prefix);
+                if let Some((_, var_name, _)) = some_guard_vars.iter().find(|(k, _, _)| k == key) {
+                    parts.push(format!("{var_name} = {val};"));
+                } else {
+                    parts.push(format!("{val};"));
+                }
+            }
         }
     }
     if let Some(ok_lbl) = success_break_lbl {
@@ -356,7 +364,7 @@ pub(super) fn emit_some_guard_js(
     header_pool: &mut FusedHeaderPool,
     uid: usize,
 ) -> String {
-    emit_some_guard_js_with_jwt(branches, outer_refs, header_pool, uid, None, true)
+    emit_some_guard_js_with_jwt(branches, outer_refs, header_pool, uid, None, &[], true)
 }
 
 pub(super) fn emit_some_guard_js_with_jwt(
@@ -365,7 +373,8 @@ pub(super) fn emit_some_guard_js_with_jwt(
     header_pool: &mut FusedHeaderPool,
     uid: usize,
     jwt_var: Option<&str>,
-    declare_jwt: bool,
+    some_guard_vars: &[(String, String, Option<String>)],
+    declare_vars: bool,
 ) -> String {
     let apply_outer_headers = |h: &mut BTreeMap<String, String>| {
         for outer in outer_refs {
@@ -551,6 +560,7 @@ pub(super) fn emit_some_guard_js_with_jwt(
                     outer_refs,
                     header_pool,
                     &mw_prefix,
+                    some_guard_vars,
                 ));
             }
             SomeBranch::Jwt(jg) => {
@@ -616,6 +626,7 @@ pub(super) fn emit_some_guard_js_with_jwt(
                             header_pool,
                             uid * 32 + bi * 8 + si + 1,
                             jwt_var,
+                            some_guard_vars,
                             false,
                         ));
                     }
@@ -673,6 +684,7 @@ pub(super) fn emit_some_guard_js_with_jwt(
                                     outer_refs,
                                     header_pool,
                                     &mw_prefix,
+                                    some_guard_vars,
                                 ));
                             }
                             SomeBranch::BodyLimit(bl) => {
@@ -698,10 +710,27 @@ pub(super) fn emit_some_guard_js_with_jwt(
             }
         }
     }
-    let decl_prefix = match jwt_var {
-        Some(jv) if declare_jwt => format!("let {jv}; "),
-        _ => String::new(),
-    };
+    let mut decl_prefix = String::new();
+    if declare_vars {
+        if let Some(jv) = jwt_var {
+            decl_prefix.push_str(&format!("let {jv}; "));
+        }
+        if !some_guard_vars.is_empty() {
+            let mut branch_keys: Vec<String> = Vec::new();
+            for b in branches {
+                b.collect_set_var_keys(&mut branch_keys);
+            }
+            for (key, var_name, init_opt) in some_guard_vars {
+                if branch_keys.iter().any(|k| k == key) {
+                    if let Some(init) = init_opt {
+                        decl_prefix.push_str(&format!("let {var_name} = {init}; "));
+                    } else {
+                        decl_prefix.push_str(&format!("let {var_name}; "));
+                    }
+                }
+            }
+        }
+    }
     if flat.len() <= 1 {
         format!("{decl_prefix}{}", body.join(" "))
     } else {

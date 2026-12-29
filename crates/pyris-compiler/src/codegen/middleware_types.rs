@@ -503,6 +503,104 @@ impl SomeBranch {
         }
     }
 
+    pub(super) fn collect_set_var_keys(&self, out: &mut Vec<String>) {
+        match self {
+            Self::CustomSteps { steps, .. } => {
+                for step in steps {
+                    if let CustomMwStep::SetVar { key, .. } = step {
+                        if !out.iter().any(|k| k == key) {
+                            out.push(key.clone());
+                        }
+                    }
+                }
+            }
+            Self::Any(list) | Self::All(list) => {
+                for b in list {
+                    b.collect_set_var_keys(out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn has_var_placeholders(&self) -> bool {
+        let has_any_ph = |s: &str| {
+            s.contains("__PYRIS_MW_GET_")
+                || s.contains("__PYRIS_MW_PARAM_")
+                || s.contains("__PYRIS_MW_ALL_PARAMS__")
+        };
+        match self {
+            Self::Pred(expr_js) => has_any_ph(expr_js),
+            Self::Csrf(cg) => {
+                cg.origin_cb.as_ref().is_some_and(|c| has_any_ph(&c.expr_js))
+                    || cg
+                        .sec_fetch_site_cb
+                        .as_ref()
+                        .is_some_and(|c| has_any_ph(&c.expr_js))
+            }
+            Self::CustomSteps { steps, .. } => steps.iter().any(|s| match s {
+                CustomMwStep::LocalConst { expr, .. }
+                | CustomMwStep::SetVar { expr, .. }
+                | CustomMwStep::Stmt(expr) => has_any_ph(expr),
+                CustomMwStep::Guard { cond, res, .. } => {
+                    has_any_ph(cond)
+                        || super::inliner::inline_response_contains_token(res, "__PYRIS_MW_GET_")
+                        || super::inliner::inline_response_contains_token(res, "__PYRIS_MW_PARAM_")
+                        || super::inliner::inline_response_contains_token(
+                            res,
+                            "__PYRIS_MW_ALL_PARAMS__",
+                        )
+                }
+            }),
+            Self::Any(list) | Self::All(list) => list.iter().any(Self::has_var_placeholders),
+            _ => false,
+        }
+    }
+
+    pub(super) fn resolve_placeholders(
+        &mut self,
+        promoted_vars: &[(String, String)],
+        params: &[crate::trie::TrieParam],
+    ) {
+        use super::inliner::{
+            resolve_mw_var_placeholders, resolve_mw_var_placeholders_in_response,
+        };
+        match self {
+            Self::Pred(expr_js) => {
+                *expr_js = resolve_mw_var_placeholders(expr_js, promoted_vars, params);
+            }
+            Self::Csrf(cg) => {
+                if let Some(cb) = &mut cg.origin_cb {
+                    cb.expr_js = resolve_mw_var_placeholders(&cb.expr_js, promoted_vars, params);
+                }
+                if let Some(cb) = &mut cg.sec_fetch_site_cb {
+                    cb.expr_js = resolve_mw_var_placeholders(&cb.expr_js, promoted_vars, params);
+                }
+            }
+            Self::CustomSteps { steps, .. } => {
+                for step in steps {
+                    match step {
+                        CustomMwStep::LocalConst { expr, .. }
+                        | CustomMwStep::SetVar { expr, .. }
+                        | CustomMwStep::Stmt(expr) => {
+                            *expr = resolve_mw_var_placeholders(expr, promoted_vars, params);
+                        }
+                        CustomMwStep::Guard { cond, res, .. } => {
+                            *cond = resolve_mw_var_placeholders(cond, promoted_vars, params);
+                            resolve_mw_var_placeholders_in_response(res, promoted_vars, params);
+                        }
+                    }
+                }
+            }
+            Self::Any(list) | Self::All(list) => {
+                for b in list {
+                    b.resolve_placeholders(promoted_vars, params);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn push_all_exprs(&self, buf: &mut String) {
         match self {
             Self::Pred(expr_js) => {
@@ -618,6 +716,9 @@ pub(super) struct StaticHeaderMw {
     pub(super) has_method_not_allowed: bool,
     pub(super) ip_restrictions: Vec<IpRestrictionGuard>,
     pub(super) some_guards: Vec<Vec<SomeBranch>>,
+    /// Promoted `(key, var_name, outer_init_expr)` bindings for `SetVar` steps inside
+    /// `some_guards`, resolved per-route during middleware chain preparation.
+    pub(super) some_guard_vars: Vec<(String, String, Option<String>)>,
     pub(super) method_overrides: Vec<MethodOverrideMw>,
     pub(super) caches: Vec<CacheMw>,
     pub(super) mounts: Vec<MountMw>,
@@ -671,6 +772,13 @@ impl StaticHeaderMw {
             .custom_steps_skip_cond
             .as_deref()
             .is_some_and(has_any_ph)
+        {
+            return true;
+        }
+        if self
+            .some_guards
+            .iter()
+            .any(|branches| branches.iter().any(SomeBranch::has_var_placeholders))
         {
             return true;
         }

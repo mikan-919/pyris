@@ -9,7 +9,7 @@ use super::dispatch_cors::emit_cors_preflight_return_ex;
 use super::dispatch_guards::{
     emit_csrf_guard_js_with_ret, emit_ip_restriction_guard_js, emit_jwt_guard_parts,
     emit_method_override_guard_parts, emit_mount_guard_js, emit_plain_text_status_hdr,
-    emit_request_id_stmt, emit_some_guard_js, emit_some_guard_js_with_jwt,
+    emit_request_id_stmt, emit_some_guard_js_with_jwt,
     emit_trailing_slash_guard_js,
 };
 use super::dispatch_helpers::{
@@ -469,7 +469,8 @@ pub(super) fn emit_inlined_response_with_mws(
                     header_pool,
                     uid,
                     has_jwt.then_some(jwt_var.as_str()),
-                    has_jwt,
+                    &mw.some_guard_vars,
+                    true,
                 ));
             } else {
                 let dst = if entered_async {
@@ -477,7 +478,15 @@ pub(super) fn emit_inlined_response_with_mws(
                 } else {
                     &mut auth_guards
                 };
-                dst.push(emit_some_guard_js(branches, &outer_refs, header_pool, uid));
+                dst.push(emit_some_guard_js_with_jwt(
+                    branches,
+                    &outer_refs,
+                    header_pool,
+                    uid,
+                    None,
+                    &mw.some_guard_vars,
+                    true,
+                ));
             }
         }
         let target_guards = if entered_async {
