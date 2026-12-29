@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.39] - 2026-12-29
+
+### Added
+- **Zero-Context AOT fusion for mutable `let` declarations and local reassignments in pre-`next()` and post-`next()` custom middlewares (`codegen/middleware_custom.rs`, `codegen/middleware_fusion.rs`, `codegen/dispatch_inlined.rs`, `codegen/dispatch_helpers.rs`, `codegen/dispatch_chain.rs`)**:
+  - Extended pre-`next()` (`extract_static_header_middleware`, `parse_custom_pre_branch_stmts`) and post-`next()` (`parse_custom_post_stmt`) custom middleware extraction to fuse initialized and uninitialized `let` declarations (`let x = expr;`, `let x;`) along with verified local mutations (`=`, `+=`, `-=`, `??=`, `||=`, `&&=`, `++`, `--`) via shared `rewrite_mutable_local_mutation()` — including inside `if` / `else if` / `else` branches and `hono/combine` `except(cond, customLetMw)` wrappers.
+  - Preserved exact Hono v5 semantics by emitting `let` bindings as `CustomMwStep::Stmt` / `CustomPostStep::Stmt` (preventing `c.set()` alias/const folding so post-`c.set()` mutations never corrupt route `c.get()` snapshots), hoisting pre-to-post shared `let` declarations into `hoisted_let_decls` in `dispatch_inlined.rs` (including across `except()` skip blocks), checking `AssignmentExpression` RHS in `expr_mentions_ident`, and safely falling back on `var`, `const` reassignment, or outer-scope variable mutation.
+  - Added Differential E2E parity suite (`--fail-on-fallback` + live `hono@5.0.0`, 59 assertions covering pre-`next()` `let` + `c.set()` snapshot + post-`c.set()` mutation read in post-`next()`, uninitialized `let` + async `await` + early guard, post-`next()` `let` + `c.res.status` branches + `+=` / `++`, and `except(cond, customLetMw)` pre-to-post hoisting) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `custom_pre_post_let_fusion_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.38] - 2026-12-29
 
 ### Tests
