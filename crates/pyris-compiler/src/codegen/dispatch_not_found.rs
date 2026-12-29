@@ -10,7 +10,7 @@ use super::analysis::{can_inline_not_found_body, can_inline_on_error};
 use super::dispatch::*;
 use super::dispatch_inlined::emit_inlined_response_with_mws;
 use super::dispatch_guards::{
-    emit_csrf_guard_js, emit_custom_if_step_js, emit_ip_restriction_guard_js,
+    emit_csrf_guard_js, emit_custom_control_step_js, emit_ip_restriction_guard_js,
     emit_some_guard_js_with_jwt,
 };
 use super::inliner::{
@@ -89,16 +89,16 @@ pub(super) fn emit_sync_404_guards(
                     }
                 }
                 CustomMwStep::SetVar { .. } => {}
-                CustomMwStep::If {
-                    cond,
-                    then_steps,
-                    else_steps,
-                    hoisted_vars,
-                } => {
-                    if let Some(if_js) = emit_custom_if_step_js(
-                        cond,
-                        then_steps,
-                        else_steps,
+                CustomMwStep::If { hoisted_vars, .. } | CustomMwStep::Try { hoisted_vars, .. } => {
+                    for (_, var_name, prev_opt) in hoisted_vars {
+                        let decl = match prev_opt {
+                            Some(prev_expr) => format!("let {var_name} = {prev_expr};"),
+                            None => format!("let {var_name};"),
+                        };
+                        target.push(decl);
+                    }
+                    if let Some(ctrl_js) = emit_custom_control_step_js(
+                        step,
                         hoisted_vars,
                         None,
                         outer_refs,
@@ -106,7 +106,7 @@ pub(super) fn emit_sync_404_guards(
                         nf_prefix,
                         false,
                     ) {
-                        target.push(if_js);
+                        target.push(ctrl_js);
                     }
                 }
             }
@@ -420,17 +420,10 @@ fn prepare_mws_for_404(
                 CustomMwStep::Stmt(s) => {
                     *s = resolve_mw_var_placeholders(s, &promoted_vars, &[]);
                 }
-                CustomMwStep::If {
-                    cond,
-                    then_steps,
-                    else_steps,
-                    hoisted_vars,
-                } => {
-                    *cond = resolve_mw_var_placeholders(cond, &promoted_vars, &[]);
+                CustomMwStep::If { .. } | CustomMwStep::Try { .. } => {
                     let mut sv_keys: Vec<String> = Vec::new();
-                    for s in then_steps.iter().chain(else_steps.iter()) {
-                        s.collect_set_var_keys(&mut sv_keys);
-                    }
+                    step.collect_set_var_keys(&mut sv_keys);
+                    let mut new_hoisted = Vec::with_capacity(sv_keys.len());
                     for key in sv_keys {
                         let prev_expr = promoted_vars
                             .iter()
@@ -439,12 +432,15 @@ fn prepare_mws_for_404(
                             .map(|(_, v)| v.clone());
                         let var_name = format!("__pyris_var_{var_idx}");
                         var_idx += 1;
-                        hoisted_vars.push((key.clone(), var_name.clone(), prev_expr));
+                        new_hoisted.push((key.clone(), var_name.clone(), prev_expr));
                         promoted_vars.push((key, var_name));
                     }
-                    for s in then_steps.iter_mut().chain(else_steps.iter_mut()) {
-                        s.resolve_placeholders(&promoted_vars, &[]);
+                    if let CustomMwStep::If { hoisted_vars, .. }
+                    | CustomMwStep::Try { hoisted_vars, .. } = step
+                    {
+                        *hoisted_vars = new_hoisted;
                     }
+                    step.resolve_placeholders(&promoted_vars, &[]);
                 }
             }
         }

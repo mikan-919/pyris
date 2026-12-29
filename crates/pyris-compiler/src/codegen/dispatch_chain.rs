@@ -226,7 +226,9 @@ pub(super) fn try_inline_chain(
                         CustomMwStep::Stmt(stmt) => {
                             *stmt = resolve_mw_var_placeholders(stmt, &promoted_vars, params);
                         }
-                        CustomMwStep::SetVar { .. } | CustomMwStep::If { .. } => {}
+                        CustomMwStep::SetVar { .. }
+                        | CustomMwStep::If { .. }
+                        | CustomMwStep::Try { .. } => {}
                     }
                 }
                 if let Some((tail_res, _)) = &mut hook.tail_return {
@@ -386,17 +388,10 @@ pub(super) fn try_inline_chain(
                 CustomMwStep::Stmt(s) => {
                     *s = resolve_mw_var_placeholders(s, &promoted_vars, params);
                 }
-                CustomMwStep::If {
-                    cond,
-                    then_steps,
-                    else_steps,
-                    hoisted_vars,
-                } => {
-                    *cond = resolve_mw_var_placeholders(cond, &promoted_vars, params);
+                CustomMwStep::If { .. } | CustomMwStep::Try { .. } => {
                     let mut sv_keys: Vec<String> = Vec::new();
-                    for s in then_steps.iter().chain(else_steps.iter()) {
-                        s.collect_set_var_keys(&mut sv_keys);
-                    }
+                    step.collect_set_var_keys(&mut sv_keys);
+                    let mut new_hoisted = Vec::with_capacity(sv_keys.len());
                     for key in sv_keys {
                         let prev_expr = promoted_vars
                             .iter()
@@ -405,12 +400,15 @@ pub(super) fn try_inline_chain(
                             .map(|(_, v)| v.clone());
                         let var_name = format!("__pyris_var_{var_idx}");
                         var_idx += 1;
-                        hoisted_vars.push((key.clone(), var_name.clone(), prev_expr));
+                        new_hoisted.push((key.clone(), var_name.clone(), prev_expr));
                         promoted_vars.push((key, var_name));
                     }
-                    for s in then_steps.iter_mut().chain(else_steps.iter_mut()) {
-                        s.resolve_placeholders(&promoted_vars, params);
+                    if let CustomMwStep::If { hoisted_vars, .. }
+                    | CustomMwStep::Try { hoisted_vars, .. } = step
+                    {
+                        *hoisted_vars = new_hoisted;
                     }
+                    step.resolve_placeholders(&promoted_vars, params);
                 }
             }
         }

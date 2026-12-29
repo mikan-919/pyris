@@ -296,12 +296,10 @@ pub(super) fn emit_ip_restriction_guard_js(
     parts.join(" ")
 }
 
-/// Shared emitter for conditional pre-`next()` `CustomMwStep::If` blocks across route handlers,
-/// 404 guards, and `some()` branches.
-pub(super) fn emit_custom_if_step_js(
-    cond: &str,
-    then_steps: &[CustomMwStep],
-    else_steps: &[CustomMwStep],
+/// Shared emitter for structured pre-`next()` control-flow steps (`CustomMwStep::If` and
+/// `CustomMwStep::Try`) across route handlers, 404 guards, and `some()` branches.
+pub(super) fn emit_custom_control_step_js(
+    step: &CustomMwStep,
     active_vars: &[(String, String, Option<String>)],
     fail_break_lbl: Option<&str>,
     outer_refs: &[&StaticHeaderMw],
@@ -363,16 +361,9 @@ pub(super) fn emit_custom_if_step_js(
                         parts.push(format!("{val};"));
                     }
                 }
-                CustomMwStep::If {
-                    cond,
-                    then_steps,
-                    else_steps,
-                    ..
-                } => {
-                    parts.push(emit_custom_if_step_js(
-                        cond,
-                        then_steps,
-                        else_steps,
+                CustomMwStep::If { .. } | CustomMwStep::Try { .. } => {
+                    parts.push(emit_custom_control_step_js(
+                        step,
                         active_vars,
                         fail_break_lbl,
                         outer_refs,
@@ -386,29 +377,89 @@ pub(super) fn emit_custom_if_step_js(
         Some(parts.join(" "))
     }
 
-    let cond_js = cond.replace("__PYRIS_MW_", mw_prefix);
-    let then_js = emit_branch(
-        then_steps,
-        active_vars,
-        fail_break_lbl,
-        outer_refs,
-        header_pool,
-        mw_prefix,
-        head_aware,
-    )?;
-    if else_steps.is_empty() {
-        Some(format!("if ({cond_js}) {{ {then_js} }}"))
-    } else {
-        let else_js = emit_branch(
+    match step {
+        CustomMwStep::If {
+            cond,
+            then_steps,
             else_steps,
-            active_vars,
-            fail_break_lbl,
-            outer_refs,
-            header_pool,
-            mw_prefix,
-            head_aware,
-        )?;
-        Some(format!("if ({cond_js}) {{ {then_js} }} else {{ {else_js} }}"))
+            ..
+        } => {
+            let cond_js = cond.replace("__PYRIS_MW_", mw_prefix);
+            let then_js = emit_branch(
+                then_steps,
+                active_vars,
+                fail_break_lbl,
+                outer_refs,
+                header_pool,
+                mw_prefix,
+                head_aware,
+            )?;
+            if else_steps.is_empty() {
+                Some(format!("if ({cond_js}) {{ {then_js} }}"))
+            } else {
+                let else_js = emit_branch(
+                    else_steps,
+                    active_vars,
+                    fail_break_lbl,
+                    outer_refs,
+                    header_pool,
+                    mw_prefix,
+                    head_aware,
+                )?;
+                Some(format!("if ({cond_js}) {{ {then_js} }} else {{ {else_js} }}"))
+            }
+        }
+        CustomMwStep::Try {
+            try_steps,
+            catch_clause,
+            finally_steps,
+            ..
+        } => {
+            let try_js = emit_branch(
+                try_steps,
+                active_vars,
+                fail_break_lbl,
+                outer_refs,
+                header_pool,
+                mw_prefix,
+                head_aware,
+            )?;
+            if catch_clause.is_none() && finally_steps.is_empty() {
+                return Some(try_js);
+            }
+            let mut s = format!("try {{ {try_js} }}");
+            if let Some((param, csteps)) = catch_clause {
+                let catch_js = emit_branch(
+                    csteps,
+                    active_vars,
+                    fail_break_lbl,
+                    outer_refs,
+                    header_pool,
+                    mw_prefix,
+                    head_aware,
+                )?;
+                if let Some(p) = param {
+                    let pid = p.replace("__PYRIS_MW_", mw_prefix);
+                    s.push_str(&format!(" catch ({pid}) {{ {catch_js} }}"));
+                } else {
+                    s.push_str(&format!(" catch {{ {catch_js} }}"));
+                }
+            }
+            if !finally_steps.is_empty() {
+                let fin_js = emit_branch(
+                    finally_steps,
+                    active_vars,
+                    fail_break_lbl,
+                    outer_refs,
+                    header_pool,
+                    mw_prefix,
+                    head_aware,
+                )?;
+                s.push_str(&format!(" finally {{ {fin_js} }}"));
+            }
+            Some(s)
+        }
+        _ => None,
     }
 }
 
@@ -456,16 +507,9 @@ fn emit_custom_steps_in_some_branch(
                     parts.push(format!("{val};"));
                 }
             }
-            CustomMwStep::If {
-                cond,
-                then_steps,
-                else_steps,
-                ..
-            } => {
-                if let Some(if_js) = emit_custom_if_step_js(
-                    cond,
-                    then_steps,
-                    else_steps,
+            CustomMwStep::If { .. } | CustomMwStep::Try { .. } => {
+                if let Some(ctrl_js) = emit_custom_control_step_js(
+                    step,
                     some_guard_vars,
                     fail_break_lbl,
                     outer_refs,
@@ -473,7 +517,7 @@ fn emit_custom_steps_in_some_branch(
                     mw_prefix,
                     false,
                 ) {
-                    parts.push(if_js);
+                    parts.push(ctrl_js);
                 }
             }
         }

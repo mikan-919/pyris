@@ -876,3 +876,138 @@ export default app;
         );
     }
 }
+
+#[test]
+fn custom_pre_next_try_catch_finally_and_soundness_fallbacks() {
+    // 1. Positive: async pre-next try/catch with c.set + early return, nested try/catch in if,
+    //    and try/finally (without catch) containing throw new HTTPException all fuse to Zero-Context.
+    let src_ok = r#"
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+async function verify(t: string): Promise<string> {
+  if (t === "ok") return "alice";
+  throw new Error("bad");
+}
+const app = new Hono<{ Variables: { user?: string; theme?: string } }>();
+app.use("/a/*", async (c, next) => {
+  try {
+    const u = await verify(c.req.header("x-t") ?? "");
+    c.set("user", u);
+  } catch (err) {
+    return c.json({ err: String(err) }, 401);
+  }
+  await next();
+});
+app.use("/b/*", async (c, next) => {
+  let theme = "light";
+  const raw = c.req.header("x-p");
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.theme === "string") theme = parsed.theme;
+    } catch {
+      theme = "def";
+    }
+  }
+  c.set("theme", theme);
+  await next();
+});
+app.use("/c/*", async (c, next) => {
+  let cleaned = false;
+  try {
+    if (!c.req.header("x-key")) throw new HTTPException(401, { message: "no-key" });
+  } finally {
+    cleaned = true;
+  }
+  await next();
+  c.header("x-clean", String(cleaned));
+});
+app.get("/a/1", (c) => c.json({ user: c.get("user") }));
+app.get("/b/1", (c) => c.json({ theme: c.get("theme") }));
+app.get("/c/1", (c) => c.text("ok"));
+export default app;
+"#;
+    let out_ok = compile_source(src_ok, "custom_pre_try_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out_ok.report.context_eliminated,
+        "expected Zero-Context fusion for pre-next try/catch/finally:\n{}",
+        out_ok.code
+    );
+    assert!(
+        out_ok.code.contains("catch (__pyris_m"),
+        "expected alpha-renamed catch binding in /a/*:\n{}",
+        out_ok.code
+    );
+    assert!(
+        out_ok.code.contains("catch {"),
+        "expected bare catch block in /b/*:\n{}",
+        out_ok.code
+    );
+
+    // 2. Soundness: throw HTTPException inside try WITH catch, destructured catch param,
+    //    or await next() inside catch must safely fall back.
+    for (name, src_bad) in [
+        (
+            "throw_in_try_with_catch",
+            r#"
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+const app = new Hono<{ Variables: { u?: string } }>();
+app.use("/x/*", async (c, next) => {
+  try {
+    if (c.req.header("x-f") === "1") throw new HTTPException(401, { message: "no" });
+    c.set("u", "ok");
+  } catch (e) {
+    c.set("u", "caught");
+  }
+  await next();
+});
+app.get("/x/1", (c) => c.json({ u: c.get("u") }));
+export default app;
+"#,
+        ),
+        (
+            "destructured_pre_catch",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/y/*", async (c, next) => {
+  try {
+    JSON.parse(c.req.header("x-j") ?? "");
+  } catch ({ message }) {
+    return c.text(String(message), 400);
+  }
+  await next();
+});
+app.get("/y/1", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "next_in_pre_catch",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/z/*", async (c, next) => {
+  try {
+    JSON.parse(c.req.header("x-j") ?? "");
+  } catch {
+    await next();
+  }
+  await next();
+});
+app.get("/z/1", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}

@@ -811,4 +811,156 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Zero-Context AOT fuses pre-next try/catch/finally with async c.set, early-return catch, nested JSON.parse, and except()", async () => {
+    const dir = mkdtempSync(new URL("./dist/custom-pre-try-", import.meta.url).pathname);
+    try {
+      const srcPath = `${dir}/app.ts`;
+      const outPath = `${dir}/app.pyris.js`;
+      writeFileSync(
+        srcPath,
+        `import { Hono } from "hono";
+import { except } from "hono/combine";
+
+async function verifySession(tok: string): Promise<string> {
+  if (tok === "good") return "alice";
+  throw new Error("bad-token:" + tok);
+}
+
+const app = new Hono<{ Variables: { user?: string; theme?: string; stage?: string } }>();
+
+// 1. Async pre-next try/catch with c.set() in try and early return c.json() in catch
+app.use("/t1/*", async (c, next) => {
+  const tok = c.req.header("x-token") ?? "";
+  try {
+    const user = await verifySession(tok);
+    c.set("user", user);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 401);
+  }
+  await next();
+});
+app.get("/t1/me", (c) => c.json({ user: c.get("user") }));
+
+// 2. Nested pre-next try { JSON.parse } catch {} inside if with let mutation
+app.use("/t2/*", async (c, next) => {
+  let theme = "light";
+  const raw = c.req.header("x-prefs");
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.theme === "string") {
+        theme = parsed.theme;
+      }
+    } catch {
+      theme = "fallback";
+    }
+  }
+  c.set("theme", theme);
+  await next();
+});
+app.get("/t2/prefs", (c) => c.json({ theme: c.get("theme") }));
+
+// 3. Pre-next try/catch/finally with c.set() in try/catch and let update in finally read post-next
+app.use("/t3/*", async (c, next) => {
+  let fin = "no";
+  const tok = c.req.header("x-token") ?? "";
+  try {
+    const u = await verifySession(tok);
+    c.set("stage", "ok:" + u);
+  } catch (e) {
+    c.set("stage", "err:" + (e instanceof Error ? e.message : String(e)));
+  } finally {
+    fin = "yes";
+  }
+  await next();
+  c.header("x-fin", fin);
+});
+app.get("/t3/check", (c) => c.json({ stage: c.get("stage") }));
+
+// 4. except(cond, customPreTryMw) with outer c.set() shadowing
+app.use("/t4/*", async (c, next) => {
+  c.set("user", "outer");
+  await next();
+});
+app.use(
+  "/t4/*",
+  except(
+    (c) => c.req.header("x-bypass") === "1",
+    async (c, next) => {
+      try {
+        const u = await verifySession(c.req.header("x-token") ?? "");
+        c.set("user", u);
+      } catch {
+        return c.text("denied", 403);
+      }
+      await next();
+    },
+  ),
+);
+app.get("/t4/who", (c) => c.json({ user: c.get("user") }));
+
+export default app;
+`,
+        "utf8",
+      );
+
+      const pyrisBin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+      const res = Bun.spawnSync(
+        [pyrisBin, "build", srcPath, "-o", outPath, "--fail-on-fallback"],
+        { cwd: process.cwd(), stdout: "pipe", stderr: "pipe" },
+      );
+      expect(res.exitCode, `pyris build failed:\n${res.stderr.toString()}`).toBe(0);
+
+      const compiled = readFileSync(outPath, "utf8");
+      expect(compiled).not.toContain("class __PyrisContext");
+      expect(compiled).not.toContain('from "hono/combine"');
+
+      const honoMod = await import(`${srcPath}?t=${Date.now()}`);
+      const pyrisMod = await import(`${outPath}?t=${Date.now()}`);
+
+      const check = async (label: string, req: Request, hdrs: string[] = []) => {
+        const [hRes, pRes] = await Promise.all([
+          honoMod.default.fetch(req.clone()),
+          pyrisMod.default.fetch(req.clone()),
+        ]);
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        for (const h of hdrs) {
+          expect(pRes.headers.get(h), `${label} ${h}`).toBe(hRes.headers.get(h));
+        }
+        const hBody = await hRes.text();
+        const pBody = await pRes.text();
+        expect(pBody, `${label} body`).toBe(hBody);
+        return { status: pRes.status, body: pBody, headers: pRes.headers };
+      };
+
+      // 1. t1: async try/catch auth + 404
+      expect((await check("t1 good", new Request("http://localhost/t1/me", { headers: { "x-token": "good" } }))).body).toBe('{"user":"alice"}');
+      const t1Bad = await check("t1 bad", new Request("http://localhost/t1/me", { headers: { "x-token": "nope" } }));
+      expect(t1Bad.status).toBe(401);
+      expect(t1Bad.body).toBe('{"error":"bad-token:nope"}');
+      expect((await check("t1 404 bad", new Request("http://localhost/t1/missing", { headers: { "x-token": "x" } }))).status).toBe(401);
+      expect((await check("t1 404 good", new Request("http://localhost/t1/missing", { headers: { "x-token": "good" } }))).status).toBe(404);
+
+      // 2. t2: nested JSON.parse try/catch
+      expect((await check("t2 none", new Request("http://localhost/t2/prefs"))).body).toBe('{"theme":"light"}');
+      expect((await check("t2 valid", new Request("http://localhost/t2/prefs", { headers: { "x-prefs": '{"theme":"dark"}' } }))).body).toBe('{"theme":"dark"}');
+      expect((await check("t2 invalid", new Request("http://localhost/t2/prefs", { headers: { "x-prefs": "{bad" } }))).body).toBe('{"theme":"fallback"}');
+
+      // 3. t3: try/catch/finally + post-next header
+      const t3Ok = await check("t3 ok", new Request("http://localhost/t3/check", { headers: { "x-token": "good" } }), ["x-fin"]);
+      expect(t3Ok.body).toBe('{"stage":"ok:alice"}');
+      expect(t3Ok.headers.get("x-fin")).toBe("yes");
+      const t3Err = await check("t3 err", new Request("http://localhost/t3/check", { headers: { "x-token": "z" } }), ["x-fin"]);
+      expect(t3Err.body).toBe('{"stage":"err:bad-token:z"}');
+      expect(t3Err.headers.get("x-fin")).toBe("yes");
+
+      // 4. t4: except(cond, customPreTryMw)
+      expect((await check("t4 bypass", new Request("http://localhost/t4/who", { headers: { "x-bypass": "1" } }))).body).toBe('{"user":"outer"}');
+      expect((await check("t4 good", new Request("http://localhost/t4/who", { headers: { "x-token": "good" } }))).body).toBe('{"user":"alice"}');
+      expect((await check("t4 denied", new Request("http://localhost/t4/who", { headers: { "x-token": "bad" } }))).status).toBe(403);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

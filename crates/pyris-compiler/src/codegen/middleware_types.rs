@@ -226,9 +226,44 @@ pub(super) enum CustomMwStep {
         else_steps: Vec<CustomMwStep>,
         hoisted_vars: Vec<(String, String, Option<String>)>,
     },
+    /// Pre-`next()` `try { ... } [catch [(param)] { ... }] [finally { ... }]` block with hoisted
+    /// `SetVar` bindings resolved during middleware chain preparation.
+    Try {
+        try_steps: Vec<CustomMwStep>,
+        catch_clause: Option<(Option<String>, Vec<CustomMwStep>)>,
+        finally_steps: Vec<CustomMwStep>,
+        hoisted_vars: Vec<(String, String, Option<String>)>,
+    },
 }
 
 impl CustomMwStep {
+    pub(super) fn has_throw_guard(&self) -> bool {
+        match self {
+            Self::Guard { is_throw, .. } => *is_throw,
+            Self::If {
+                then_steps,
+                else_steps,
+                ..
+            } => then_steps
+                .iter()
+                .chain(else_steps.iter())
+                .any(Self::has_throw_guard),
+            Self::Try {
+                try_steps,
+                catch_clause,
+                finally_steps,
+                ..
+            } => {
+                try_steps.iter().any(Self::has_throw_guard)
+                    || catch_clause
+                        .as_ref()
+                        .is_some_and(|(_, cs)| cs.iter().any(Self::has_throw_guard))
+                    || finally_steps.iter().any(Self::has_throw_guard)
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn push_all_exprs(&self, buf: &mut String) {
         match self {
             Self::LocalConst { expr, .. } | Self::SetVar { expr, .. } | Self::Stmt(expr) => {
@@ -253,6 +288,24 @@ impl CustomMwStep {
                     s.push_all_exprs(buf);
                 }
             }
+            Self::Try {
+                try_steps,
+                catch_clause,
+                finally_steps,
+                ..
+            } => {
+                for s in try_steps {
+                    s.push_all_exprs(buf);
+                }
+                if let Some((_, csteps)) = catch_clause {
+                    for s in csteps {
+                        s.push_all_exprs(buf);
+                    }
+                }
+                for s in finally_steps {
+                    s.push_all_exprs(buf);
+                }
+            }
         }
     }
 
@@ -269,6 +322,24 @@ impl CustomMwStep {
                 ..
             } => {
                 for s in then_steps.iter().chain(else_steps.iter()) {
+                    s.collect_set_var_keys(out);
+                }
+            }
+            Self::Try {
+                try_steps,
+                catch_clause,
+                finally_steps,
+                ..
+            } => {
+                for s in try_steps {
+                    s.collect_set_var_keys(out);
+                }
+                if let Some((_, csteps)) = catch_clause {
+                    for s in csteps {
+                        s.collect_set_var_keys(out);
+                    }
+                }
+                for s in finally_steps {
                     s.collect_set_var_keys(out);
                 }
             }
@@ -311,6 +382,18 @@ impl CustomMwStep {
                         .chain(else_steps.iter())
                         .any(|s| s.has_var_placeholders(true))
             }
+            Self::Try {
+                try_steps,
+                catch_clause,
+                finally_steps,
+                ..
+            } => {
+                try_steps.iter().any(|s| s.has_var_placeholders(true))
+                    || catch_clause
+                        .as_ref()
+                        .is_some_and(|(_, cs)| cs.iter().any(|s| s.has_var_placeholders(true)))
+                    || finally_steps.iter().any(|s| s.has_var_placeholders(true))
+            }
         }
     }
 
@@ -341,6 +424,24 @@ impl CustomMwStep {
                     s.resolve_placeholders(promoted_vars, params);
                 }
             }
+            Self::Try {
+                try_steps,
+                catch_clause,
+                finally_steps,
+                ..
+            } => {
+                for s in try_steps {
+                    s.resolve_placeholders(promoted_vars, params);
+                }
+                if let Some((_, csteps)) = catch_clause {
+                    for s in csteps {
+                        s.resolve_placeholders(promoted_vars, params);
+                    }
+                }
+                for s in finally_steps {
+                    s.resolve_placeholders(promoted_vars, params);
+                }
+            }
         }
     }
 
@@ -355,6 +456,18 @@ impl CustomMwStep {
                 .iter()
                 .chain(else_steps.iter())
                 .all(Self::all_guards_simple),
+            Self::Try {
+                try_steps,
+                catch_clause,
+                finally_steps,
+                ..
+            } => {
+                try_steps.iter().all(Self::all_guards_simple)
+                    && catch_clause
+                        .as_ref()
+                        .is_none_or(|(_, cs)| cs.iter().all(Self::all_guards_simple))
+                    && finally_steps.iter().all(Self::all_guards_simple)
+            }
             _ => true,
         }
     }
@@ -381,6 +494,24 @@ impl CustomMwStep {
                 ..
             } => {
                 for s in then_steps.iter().chain(else_steps.iter()) {
+                    s.check_guard_consts(mw_idx, needs_json_const, needs_html_const);
+                }
+            }
+            Self::Try {
+                try_steps,
+                catch_clause,
+                finally_steps,
+                ..
+            } => {
+                for s in try_steps {
+                    s.check_guard_consts(mw_idx, needs_json_const, needs_html_const);
+                }
+                if let Some((_, csteps)) = catch_clause {
+                    for s in csteps {
+                        s.check_guard_consts(mw_idx, needs_json_const, needs_html_const);
+                    }
+                }
+                for s in finally_steps {
                     s.check_guard_consts(mw_idx, needs_json_const, needs_html_const);
                 }
             }
@@ -413,6 +544,24 @@ impl CustomMwStep {
                 ..
             } => {
                 for s in then_steps.iter().chain(else_steps.iter()) {
+                    s.check_404_guard_helpers(needs_jstr, needs_jnum, needs_jkv);
+                }
+            }
+            Self::Try {
+                try_steps,
+                catch_clause,
+                finally_steps,
+                ..
+            } => {
+                for s in try_steps {
+                    s.check_404_guard_helpers(needs_jstr, needs_jnum, needs_jkv);
+                }
+                if let Some((_, csteps)) = catch_clause {
+                    for s in csteps {
+                        s.check_404_guard_helpers(needs_jstr, needs_jnum, needs_jkv);
+                    }
+                }
+                for s in finally_steps {
                     s.check_404_guard_helpers(needs_jstr, needs_jnum, needs_jkv);
                 }
             }
