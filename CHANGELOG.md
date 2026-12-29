@@ -2,6 +2,19 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.48] - 2026-12-30
+
+### Added
+- **Zero-Context AOT fusion for post-`next()` `c.res.headers.{set, append, delete}` mutators in custom middlewares (`codegen/middleware_custom.rs`)**:
+  - Added statement-level fusion for `c.res.headers.set(k, v)`, `c.res.headers.append(k, v)` (including multi-value `Set-Cookie`), and `c.res.headers.delete(k)` in post-`next()` custom middleware bodies (including `if`/`else`, loops, combined with `c.res = new Response(...)`, 404 paths, `c.redirect()`, and `hono/combine` `except(cond, mw)`), lowering directly to `CustomPostStep::SetHeader` via the existing `__pyris_res_hdr` helper with zero new runtime helpers and 0 B bloat on unused apps.
+  - Preserves Fetch API `Headers.set` / `Headers.append` `undefined`-to-`"undefined"` stringification semantics by wrapping dynamic non-string value expressions in `String(...)`, preventing accidental header deletion.
+  - Preserves soundness by safely falling back to `__PyrisContext` on pre-`next()` `c.res.headers.*`, invalid arities, spread arguments, or sub-expression usage.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 83 assertions) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `custom_post_next_c_res_headers_mutators_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
+### Refactored
+- **Codegen modularity (`codegen/middleware_patterns.rs`, `codegen/middleware_custom.rs`, `codegen/middleware_fusion.rs`, `codegen/mod.rs`)**:
+  - Extracted JS destructuring pattern collection and alpha-renaming (`collect_binding_pattern_names`, `collect_array_elem_names`, `rewrite_custom_binding_pattern`) from `middleware_custom.rs` (2,469 -> 2,262 lines) into a cohesive `middleware_patterns.rs` submodule, keeping all `codegen/*.rs` files well under the 2,500-line ceiling with zero dead symbols or clones.
+
 ## [1.1.47] - 2026-12-30
 
 ### Added
