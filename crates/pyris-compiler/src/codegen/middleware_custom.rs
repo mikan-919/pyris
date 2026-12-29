@@ -109,6 +109,7 @@ pub(super) fn rewrite_mutable_local_mutation(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn parse_custom_post_stmt(
     stmt: &oxc_ast::ast::Statement<'_>,
+    in_loop: bool,
     c_name: &str,
     next_name: &str,
     is_async_fn: bool,
@@ -218,6 +219,7 @@ pub(super) fn parse_custom_post_stmt(
                     for s in &blk.body {
                         parse_custom_post_stmt(
                             s,
+                            in_loop,
                             c_name,
                             next_name,
                             is_async_fn,
@@ -235,6 +237,7 @@ pub(super) fn parse_custom_post_stmt(
                 other => {
                     parse_custom_post_stmt(
                         other,
+                        in_loop,
                         c_name,
                         next_name,
                         is_async_fn,
@@ -259,6 +262,7 @@ pub(super) fn parse_custom_post_stmt(
                         for s in &blk.body {
                             parse_custom_post_stmt(
                                 s,
+                                in_loop,
                                 c_name,
                                 next_name,
                                 is_async_fn,
@@ -276,6 +280,7 @@ pub(super) fn parse_custom_post_stmt(
                     other => {
                         parse_custom_post_stmt(
                             other,
+                            in_loop,
                             c_name,
                             next_name,
                             is_async_fn,
@@ -420,6 +425,7 @@ pub(super) fn parse_custom_post_stmt(
         Statement::TryStatement(ts) => parse_custom_post_try_stmt(
             ts,
             false,
+            in_loop,
             c_name,
             next_name,
             is_async_fn,
@@ -446,6 +452,32 @@ pub(super) fn parse_custom_post_stmt(
             has_user_call,
             is_async,
         ),
+        Statement::ForStatement(_)
+        | Statement::ForOfStatement(_)
+        | Statement::ForInStatement(_)
+        | Statement::WhileStatement(_)
+        | Statement::DoWhileStatement(_) => parse_custom_post_loop_stmt(
+            stmt,
+            c_name,
+            next_name,
+            is_async_fn,
+            official,
+            wrapped,
+            local_renames,
+            mutable_locals,
+            post_local_counter,
+            out_steps,
+            has_user_call,
+            is_async,
+        ),
+        Statement::BreakStatement(b) if in_loop && b.label.is_none() => {
+            out_steps.push(CustomPostStep::Stmt("break;".to_string()));
+            Some(())
+        }
+        Statement::ContinueStatement(c) if in_loop && c.label.is_none() => {
+            out_steps.push(CustomPostStep::Stmt("continue;".to_string()));
+            Some(())
+        }
         _ => None,
     }
 }
@@ -473,6 +505,7 @@ pub(super) fn is_await_next_stmt(stmt: &oxc_ast::ast::Statement<'_>, next_name: 
 pub(super) fn parse_custom_post_try_stmt(
     ts: &oxc_ast::ast::TryStatement<'_>,
     skip_first_try_stmt: bool,
+    in_loop: bool,
     c_name: &str,
     next_name: &str,
     is_async_fn: bool,
@@ -493,6 +526,7 @@ pub(super) fn parse_custom_post_try_stmt(
     for s in ts.block.body.iter().skip(start_idx) {
         parse_custom_post_stmt(
             s,
+            in_loop,
             c_name,
             next_name,
             is_async_fn,
@@ -530,6 +564,7 @@ pub(super) fn parse_custom_post_try_stmt(
         for s in &handler.body.body {
             parse_custom_post_stmt(
                 s,
+                in_loop,
                 c_name,
                 next_name,
                 is_async_fn,
@@ -555,6 +590,7 @@ pub(super) fn parse_custom_post_try_stmt(
         for s in &fin.body {
             parse_custom_post_stmt(
                 s,
+                in_loop,
                 c_name,
                 next_name,
                 is_async_fn,
@@ -581,6 +617,7 @@ pub(super) fn parse_custom_post_try_stmt(
 #[allow(clippy::too_many_arguments)]
 fn parse_custom_pre_branch_stmts<'a>(
     stmt: &'a oxc_ast::ast::Statement<'a>,
+    in_loop: bool,
     c_name: &str,
     next_name: &str,
     is_async_fn: bool,
@@ -600,6 +637,7 @@ fn parse_custom_pre_branch_stmts<'a>(
     };
     parse_custom_pre_slice_stmts(
         slice,
+        in_loop,
         c_name,
         next_name,
         is_async_fn,
@@ -617,6 +655,7 @@ fn parse_custom_pre_branch_stmts<'a>(
 #[allow(clippy::too_many_arguments)]
 fn parse_custom_pre_slice_stmts<'a>(
     slice: &'a [oxc_ast::ast::Statement<'a>],
+    in_loop: bool,
     c_name: &str,
     next_name: &str,
     is_async_fn: bool,
@@ -699,6 +738,7 @@ fn parse_custom_pre_slice_stmts<'a>(
             Statement::IfStatement(ifs) => {
                 steps.push(parse_custom_pre_if_stmt(
                     ifs,
+                    in_loop,
                     c_name,
                     next_name,
                     is_async_fn,
@@ -715,6 +755,7 @@ fn parse_custom_pre_slice_stmts<'a>(
             Statement::TryStatement(ts) => {
                 steps.push(parse_custom_pre_try_stmt(
                     ts,
+                    in_loop,
                     c_name,
                     next_name,
                     is_async_fn,
@@ -743,6 +784,32 @@ fn parse_custom_pre_slice_stmts<'a>(
                     has_user_call,
                     is_async,
                 )?);
+            }
+            Statement::ForStatement(_)
+            | Statement::ForOfStatement(_)
+            | Statement::ForInStatement(_)
+            | Statement::WhileStatement(_)
+            | Statement::DoWhileStatement(_) => {
+                steps.push(parse_custom_pre_loop_stmt(
+                    s,
+                    c_name,
+                    next_name,
+                    is_async_fn,
+                    official,
+                    wrapped,
+                    pre,
+                    &local_renames,
+                    &mutable_locals,
+                    local_counter,
+                    has_user_call,
+                    is_async,
+                )?);
+            }
+            Statement::BreakStatement(b) if in_loop && b.label.is_none() => {
+                steps.push(CustomMwStep::Stmt("break;".to_string()));
+            }
+            Statement::ContinueStatement(c) if in_loop && c.label.is_none() => {
+                steps.push(CustomMwStep::Stmt("continue;".to_string()));
             }
             Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => {
                 let (guard_res, res_call, is_throw) = super::inliner::parse_mw_guard_response(
@@ -858,6 +925,7 @@ fn parse_custom_pre_slice_stmts<'a>(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn parse_custom_pre_if_stmt<'a>(
     ifs: &'a oxc_ast::ast::IfStatement<'a>,
+    in_loop: bool,
     c_name: &str,
     next_name: &str,
     is_async_fn: bool,
@@ -904,6 +972,7 @@ pub(super) fn parse_custom_pre_if_stmt<'a>(
     }
     let then_steps = parse_custom_pre_branch_stmts(
         &ifs.consequent,
+        in_loop,
         c_name,
         next_name,
         is_async_fn,
@@ -919,6 +988,7 @@ pub(super) fn parse_custom_pre_if_stmt<'a>(
     let else_steps = if let Some(alt) = &ifs.alternate {
         parse_custom_pre_branch_stmts(
             alt,
+            in_loop,
             c_name,
             next_name,
             is_async_fn,
@@ -949,6 +1019,7 @@ pub(super) fn parse_custom_pre_if_stmt<'a>(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn parse_custom_pre_try_stmt(
     ts: &oxc_ast::ast::TryStatement<'_>,
+    in_loop: bool,
     c_name: &str,
     next_name: &str,
     is_async_fn: bool,
@@ -964,6 +1035,7 @@ pub(super) fn parse_custom_pre_try_stmt(
     use oxc_ast::ast::BindingPattern;
     let try_steps = parse_custom_pre_slice_stmts(
         ts.block.body.as_slice(),
+        in_loop,
         c_name,
         next_name,
         is_async_fn,
@@ -1000,6 +1072,7 @@ pub(super) fn parse_custom_pre_try_stmt(
         };
         let catch_steps = parse_custom_pre_slice_stmts(
             handler.body.body.as_slice(),
+            in_loop,
             c_name,
             next_name,
             is_async_fn,
@@ -1020,6 +1093,7 @@ pub(super) fn parse_custom_pre_try_stmt(
     let finally_steps = if let Some(fin) = &ts.finalizer {
         parse_custom_pre_slice_stmts(
             fin.body.as_slice(),
+            in_loop,
             c_name,
             next_name,
             is_async_fn,
@@ -1069,6 +1143,63 @@ fn split_switch_case_consequent<'a>(
     }
 }
 
+/// Shared `switch` discriminant + case-header rewriter for pre-`next()` and post-`next()`
+/// custom middlewares.
+#[allow(clippy::too_many_arguments)]
+fn parse_custom_switch_header<'a, T>(
+    sw: &'a oxc_ast::ast::SwitchStatement<'a>,
+    is_post: bool,
+    c_name: &str,
+    is_async_fn: bool,
+    official: &OfficialMwBindings,
+    wrapped: &str,
+    renames: &[(String, String)],
+    has_user_call: &mut bool,
+    is_async: &mut bool,
+    mut parse_case_body: impl FnMut(
+        &'a [oxc_ast::ast::Statement<'a>],
+        &mut bool,
+        &mut bool,
+    ) -> Option<Vec<T>>,
+) -> Option<(String, Vec<(Option<String>, Vec<T>, bool)>)> {
+    let rewrite = |expr: &oxc_ast::ast::Expression<'_>, c: &mut bool, a: &mut bool| -> Option<String> {
+        let (js, uc, ua) = if is_post {
+            super::inliner::rewrite_safe_post_ctx_expr(
+                expr,
+                c_name,
+                renames,
+                is_async_fn,
+                Some(official),
+                wrapped,
+            )?
+        } else {
+            super::inliner::rewrite_safe_ctx_expr(
+                expr,
+                c_name,
+                renames,
+                is_async_fn,
+                Some(official),
+                wrapped,
+            )?
+        };
+        *c |= uc;
+        *a |= ua;
+        Some(js)
+    };
+    let disc_js = rewrite(&sw.discriminant, has_user_call, is_async)?;
+    let mut cases = Vec::with_capacity(sw.cases.len());
+    for case in &sw.cases {
+        let test_js = match &case.test {
+            Some(te) => Some(rewrite(te, has_user_call, is_async)?),
+            None => None,
+        };
+        let (slice, ends_with_break) = split_switch_case_consequent(case.consequent.as_slice())?;
+        let steps = parse_case_body(slice, has_user_call, is_async)?;
+        cases.push((test_js, steps, ends_with_break));
+    }
+    Some((disc_js, cases))
+}
+
 /// Parses a pre-`next()` `switch (expr) { case ...: ... [break;] default: ... }` statement into
 /// `CustomMwStep::Switch`. Rejects `await next()`, labeled `break`, and unsafe expressions.
 #[allow(clippy::too_many_arguments)]
@@ -1086,54 +1217,36 @@ pub(super) fn parse_custom_pre_switch_stmt(
     has_user_call: &mut bool,
     is_async: &mut bool,
 ) -> Option<CustomMwStep> {
-    let (disc_js, disc_call, disc_await) = super::inliner::rewrite_safe_ctx_expr(
-        &sw.discriminant,
+    let (discriminant, cases) = parse_custom_switch_header(
+        sw,
+        false,
         c_name,
-        parent_renames,
         is_async_fn,
-        Some(official),
+        official,
         wrapped,
-    )?;
-    *has_user_call |= disc_call;
-    *is_async |= disc_await;
-
-    let mut cases = Vec::with_capacity(sw.cases.len());
-    for case in &sw.cases {
-        let test_js = if let Some(test_expr) = &case.test {
-            let (t_js, t_call, t_await) = super::inliner::rewrite_safe_ctx_expr(
-                test_expr,
+        parent_renames,
+        has_user_call,
+        is_async,
+        |slice, hc, ia| {
+            parse_custom_pre_slice_stmts(
+                slice,
+                false,
                 c_name,
-                parent_renames,
+                next_name,
                 is_async_fn,
-                Some(official),
+                official,
                 wrapped,
-            )?;
-            *has_user_call |= t_call;
-            *is_async |= t_await;
-            Some(t_js)
-        } else {
-            None
-        };
-        let (slice, ends_with_break) = split_switch_case_consequent(case.consequent.as_slice())?;
-        let steps = parse_custom_pre_slice_stmts(
-            slice,
-            c_name,
-            next_name,
-            is_async_fn,
-            official,
-            wrapped,
-            pre,
-            parent_renames,
-            parent_mutable,
-            local_counter,
-            has_user_call,
-            is_async,
-        )?;
-        cases.push((test_js, steps, ends_with_break));
-    }
-
+                pre,
+                parent_renames,
+                parent_mutable,
+                local_counter,
+                hc,
+                ia,
+            )
+        },
+    )?;
     Some(CustomMwStep::Switch {
-        discriminant: disc_js,
+        discriminant,
         cases,
         hoisted_vars: Vec::new(),
     })
@@ -1156,60 +1269,440 @@ fn parse_custom_post_switch_stmt(
     has_user_call: &mut bool,
     is_async: &mut bool,
 ) -> Option<()> {
-    let (disc_js, disc_call, disc_await) = super::inliner::rewrite_safe_post_ctx_expr(
-        &sw.discriminant,
+    let (discriminant, cases) = parse_custom_switch_header(
+        sw,
+        true,
         c_name,
-        local_renames,
         is_async_fn,
-        Some(official),
+        official,
         wrapped,
+        local_renames,
+        has_user_call,
+        is_async,
+        |slice, hc, ia| {
+            let mut case_renames = local_renames.to_vec();
+            let mut case_mutable = mutable_locals.to_vec();
+            let mut case_steps = Vec::new();
+            for s in slice {
+                parse_custom_post_stmt(
+                    s,
+                    false,
+                    c_name,
+                    next_name,
+                    is_async_fn,
+                    official,
+                    wrapped,
+                    &mut case_renames,
+                    &mut case_mutable,
+                    post_local_counter,
+                    &mut case_steps,
+                    hc,
+                    ia,
+                )?;
+            }
+            Some(case_steps)
+        },
     )?;
-    *has_user_call |= disc_call;
-    *is_async |= disc_await;
+    out_steps.push(CustomPostStep::Switch {
+        discriminant,
+        cases,
+    });
+    Some(())
+}
 
-    let mut cases = Vec::with_capacity(sw.cases.len());
-    for case in &sw.cases {
-        let test_js = if let Some(test_expr) = &case.test {
-            let (t_js, t_call, t_await) = super::inliner::rewrite_safe_post_ctx_expr(
-                test_expr,
+/// Parses the left-hand side of a `for..of` / `for..in` loop (`const`/`let` binding or mutable
+/// outer `let` identifier) and appends any new binding to `loop_renames` / `loop_mutable`.
+fn parse_for_in_of_left(
+    left: &oxc_ast::ast::ForStatementLeft<'_>,
+    c_name: &str,
+    next_name: &str,
+    loop_renames: &mut Vec<(String, String)>,
+    loop_mutable: &mut Vec<String>,
+    local_counter: &mut usize,
+) -> Option<String> {
+    use oxc_ast::ast::{BindingPattern, ForStatementLeft, VariableDeclarationKind};
+    match left {
+        ForStatementLeft::VariableDeclaration(vd) => {
+            if !matches!(
+                vd.kind,
+                VariableDeclarationKind::Const | VariableDeclarationKind::Let
+            ) || vd.declarations.len() != 1
+            {
+                return None;
+            }
+            let decl = &vd.declarations[0];
+            if decl.init.is_some() {
+                return None;
+            }
+            let BindingPattern::BindingIdentifier(id) = &decl.id else {
+                return None;
+            };
+            let orig = id.name.as_str();
+            if orig == c_name || orig == next_name {
+                return None;
+            }
+            let idx = *local_counter;
+            *local_counter += 1;
+            let renamed = format!("__PYRIS_MW_l{idx}_{orig}");
+            loop_renames.push((orig.to_string(), renamed.clone()));
+            if vd.kind == VariableDeclarationKind::Let {
+                loop_mutable.push(orig.to_string());
+            }
+            let kw = if vd.kind == VariableDeclarationKind::Const {
+                "const"
+            } else {
+                "let"
+            };
+            Some(format!("{kw} {renamed}"))
+        }
+        ForStatementLeft::AssignmentTargetIdentifier(id) => {
+            let orig = id.name.as_str();
+            if !loop_mutable.iter().any(|m| m == orig) {
+                return None;
+            }
+            let (_, renamed) = loop_renames.iter().rev().find(|(k, _)| k == orig)?;
+            Some(renamed.clone())
+        }
+        _ => None,
+    }
+}
+
+/// Shared header parser for `for`, `for..of`, `for..in`, `while`, and `do..while` loops in both
+/// pre-`next()` (`is_post = false`) and post-`next()` (`is_post = true`) custom middlewares.
+#[allow(clippy::too_many_arguments)]
+fn parse_custom_loop_header<'a>(
+    stmt: &'a oxc_ast::ast::Statement<'a>,
+    is_post: bool,
+    c_name: &str,
+    next_name: &str,
+    is_async_fn: bool,
+    official: &OfficialMwBindings,
+    wrapped: &str,
+    parent_renames: &[(String, String)],
+    parent_mutable: &[String],
+    local_counter: &mut usize,
+    has_user_call: &mut bool,
+    is_async: &mut bool,
+) -> Option<(
+    String,
+    String,
+    Vec<(String, String)>,
+    Vec<String>,
+    &'a oxc_ast::ast::Statement<'a>,
+)> {
+    use oxc_ast::ast::{BindingPattern, ForStatementInit, Statement, VariableDeclarationKind};
+    let rewrite_expr = |expr: &oxc_ast::ast::Expression<'_>,
+                        renames: &[(String, String)],
+                        has_call: &mut bool,
+                        has_await: &mut bool|
+     -> Option<String> {
+        if expr_mentions_ident(expr, next_name) {
+            return None;
+        }
+        let (js, c, a) = if is_post {
+            super::inliner::rewrite_safe_post_ctx_expr(
+                expr,
                 c_name,
-                local_renames,
+                renames,
                 is_async_fn,
                 Some(official),
                 wrapped,
-            )?;
-            *has_user_call |= t_call;
-            *is_async |= t_await;
-            Some(t_js)
+            )?
         } else {
-            None
+            super::inliner::rewrite_safe_ctx_expr(
+                expr,
+                c_name,
+                renames,
+                is_async_fn,
+                Some(official),
+                wrapped,
+            )?
         };
-        let (slice, ends_with_break) = split_switch_case_consequent(case.consequent.as_slice())?;
-        let mut case_renames = local_renames.to_vec();
-        let mut case_mutable = mutable_locals.to_vec();
-        let mut case_steps = Vec::new();
-        for s in slice {
-            parse_custom_post_stmt(
-                s,
+        *has_call |= c;
+        *has_await |= a;
+        Some(js)
+    };
+
+    let mut loop_renames = parent_renames.to_vec();
+    let mut loop_mutable = parent_mutable.to_vec();
+    match stmt {
+        Statement::ForStatement(f) => {
+            let init_js = match &f.init {
+                None => String::new(),
+                Some(ForStatementInit::VariableDeclaration(vd)) => {
+                    if !matches!(
+                        vd.kind,
+                        VariableDeclarationKind::Const | VariableDeclarationKind::Let
+                    ) || vd.declarations.is_empty()
+                    {
+                        return None;
+                    }
+                    let kw = if vd.kind == VariableDeclarationKind::Const {
+                        "const"
+                    } else {
+                        "let"
+                    };
+                    let mut parts = Vec::with_capacity(vd.declarations.len());
+                    for decl in &vd.declarations {
+                        let BindingPattern::BindingIdentifier(id) = &decl.id else {
+                            return None;
+                        };
+                        let orig = id.name.as_str();
+                        if orig == c_name || orig == next_name {
+                            return None;
+                        }
+                        let init_part = if let Some(ie) = &decl.init {
+                            Some(rewrite_expr(ie, &loop_renames, has_user_call, is_async)?)
+                        } else if vd.kind == VariableDeclarationKind::Const {
+                            return None;
+                        } else {
+                            None
+                        };
+                        let idx = *local_counter;
+                        *local_counter += 1;
+                        let renamed = format!("__PYRIS_MW_l{idx}_{orig}");
+                        loop_renames.push((orig.to_string(), renamed.clone()));
+                        if vd.kind == VariableDeclarationKind::Let {
+                            loop_mutable.push(orig.to_string());
+                        }
+                        if let Some(iv) = init_part {
+                            parts.push(format!("{renamed} = {iv}"));
+                        } else {
+                            parts.push(renamed);
+                        }
+                    }
+                    format!("{kw} {}", parts.join(", "))
+                }
+                Some(other) => {
+                    let expr = other.as_expression()?;
+                    if let Some((js, c, a)) = rewrite_mutable_local_mutation(
+                        expr,
+                        is_post,
+                        c_name,
+                        &loop_renames,
+                        &loop_mutable,
+                        is_async_fn,
+                        official,
+                        wrapped,
+                    ) {
+                        *has_user_call |= c;
+                        *is_async |= a;
+                        js
+                    } else {
+                        rewrite_expr(expr, &loop_renames, has_user_call, is_async)?
+                    }
+                }
+            };
+            let test_js = match &f.test {
+                Some(t) => rewrite_expr(t, &loop_renames, has_user_call, is_async)?,
+                None => String::new(),
+            };
+            let upd_js = match &f.update {
+                Some(u) => {
+                    if let Some((js, c, a)) = rewrite_mutable_local_mutation(
+                        u,
+                        is_post,
+                        c_name,
+                        &loop_renames,
+                        &loop_mutable,
+                        is_async_fn,
+                        official,
+                        wrapped,
+                    ) {
+                        *has_user_call |= c;
+                        *is_async |= a;
+                        js
+                    } else {
+                        rewrite_expr(u, &loop_renames, has_user_call, is_async)?
+                    }
+                }
+                None => String::new(),
+            };
+            Some((
+                format!("for ({init_js}; {test_js}; {upd_js})"),
+                String::new(),
+                loop_renames,
+                loop_mutable,
+                &f.body,
+            ))
+        }
+        Statement::ForOfStatement(f) => {
+            if f.r#await {
+                return None;
+            }
+            let right_js = rewrite_expr(&f.right, parent_renames, has_user_call, is_async)?;
+            let left_js = parse_for_in_of_left(
+                &f.left,
                 c_name,
                 next_name,
-                is_async_fn,
-                official,
-                wrapped,
-                &mut case_renames,
-                &mut case_mutable,
-                post_local_counter,
-                &mut case_steps,
-                has_user_call,
-                is_async,
+                &mut loop_renames,
+                &mut loop_mutable,
+                local_counter,
             )?;
+            Some((
+                format!("for ({left_js} of {right_js})"),
+                String::new(),
+                loop_renames,
+                loop_mutable,
+                &f.body,
+            ))
         }
-        cases.push((test_js, case_steps, ends_with_break));
+        Statement::ForInStatement(f) => {
+            let right_js = rewrite_expr(&f.right, parent_renames, has_user_call, is_async)?;
+            let left_js = parse_for_in_of_left(
+                &f.left,
+                c_name,
+                next_name,
+                &mut loop_renames,
+                &mut loop_mutable,
+                local_counter,
+            )?;
+            Some((
+                format!("for ({left_js} in {right_js})"),
+                String::new(),
+                loop_renames,
+                loop_mutable,
+                &f.body,
+            ))
+        }
+        Statement::WhileStatement(w) => {
+            let test_js = rewrite_expr(&w.test, parent_renames, has_user_call, is_async)?;
+            Some((
+                format!("while ({test_js})"),
+                String::new(),
+                loop_renames,
+                loop_mutable,
+                &w.body,
+            ))
+        }
+        Statement::DoWhileStatement(dw) => {
+            let test_js = rewrite_expr(&dw.test, parent_renames, has_user_call, is_async)?;
+            Some((
+                "do".to_string(),
+                format!("while ({test_js});"),
+                loop_renames,
+                loop_mutable,
+                &dw.body,
+            ))
+        }
+        _ => None,
     }
+}
 
-    out_steps.push(CustomPostStep::Switch {
-        discriminant: disc_js,
-        cases,
+/// Parses a pre-`next()` loop (`for`, `for..of`, `for..in`, `while`, `do..while`) into
+/// `CustomMwStep::Loop`. Rejects `await next()`, `for await`, `var`, and labeled `break`/`continue`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn parse_custom_pre_loop_stmt<'a>(
+    stmt: &'a oxc_ast::ast::Statement<'a>,
+    c_name: &str,
+    next_name: &str,
+    is_async_fn: bool,
+    official: &OfficialMwBindings,
+    wrapped: &str,
+    pre: &[(String, String)],
+    parent_renames: &[(String, String)],
+    parent_mutable: &[String],
+    local_counter: &mut usize,
+    has_user_call: &mut bool,
+    is_async: &mut bool,
+) -> Option<CustomMwStep> {
+    let (header_prefix, footer_suffix, loop_renames, loop_mutable, body) =
+        parse_custom_loop_header(
+            stmt,
+            false,
+            c_name,
+            next_name,
+            is_async_fn,
+            official,
+            wrapped,
+            parent_renames,
+            parent_mutable,
+            local_counter,
+            has_user_call,
+            is_async,
+        )?;
+    let body_steps = parse_custom_pre_branch_stmts(
+        body,
+        true,
+        c_name,
+        next_name,
+        is_async_fn,
+        official,
+        wrapped,
+        pre,
+        &loop_renames,
+        &loop_mutable,
+        local_counter,
+        has_user_call,
+        is_async,
+    )?;
+    Some(CustomMwStep::Loop {
+        header_prefix,
+        body_steps,
+        footer_suffix,
+        hoisted_vars: Vec::new(),
+    })
+}
+
+/// Parses a post-`next()` loop (`for`, `for..of`, `for..in`, `while`, `do..while`) into
+/// `CustomPostStep::Loop`.
+#[allow(clippy::too_many_arguments)]
+fn parse_custom_post_loop_stmt(
+    stmt: &oxc_ast::ast::Statement<'_>,
+    c_name: &str,
+    next_name: &str,
+    is_async_fn: bool,
+    official: &OfficialMwBindings,
+    wrapped: &str,
+    local_renames: &[(String, String)],
+    mutable_locals: &[String],
+    post_local_counter: &mut usize,
+    out_steps: &mut Vec<CustomPostStep>,
+    has_user_call: &mut bool,
+    is_async: &mut bool,
+) -> Option<()> {
+    use oxc_ast::ast::Statement;
+    let (header_prefix, footer_suffix, mut loop_renames, mut loop_mutable, body) =
+        parse_custom_loop_header(
+            stmt,
+            true,
+            c_name,
+            next_name,
+            is_async_fn,
+            official,
+            wrapped,
+            local_renames,
+            mutable_locals,
+            post_local_counter,
+            has_user_call,
+            is_async,
+        )?;
+    let slice: &[Statement<'_>] = match body {
+        Statement::BlockStatement(blk) => blk.body.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let mut body_steps = Vec::with_capacity(slice.len());
+    for s in slice {
+        parse_custom_post_stmt(
+            s,
+            true,
+            c_name,
+            next_name,
+            is_async_fn,
+            official,
+            wrapped,
+            &mut loop_renames,
+            &mut loop_mutable,
+            post_local_counter,
+            &mut body_steps,
+            has_user_call,
+            is_async,
+        )?;
+    }
+    out_steps.push(CustomPostStep::Loop {
+        header_prefix,
+        body_steps,
+        footer_suffix,
     });
     Some(())
 }

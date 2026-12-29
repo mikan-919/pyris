@@ -308,7 +308,8 @@ pub(super) fn emit_inlined_response_with_mws(
                 }
                 CustomMwStep::If { hoisted_vars, .. }
                 | CustomMwStep::Try { hoisted_vars, .. }
-                | CustomMwStep::Switch { hoisted_vars, .. } => {
+                | CustomMwStep::Switch { hoisted_vars, .. }
+                | CustomMwStep::Loop { hoisted_vars, .. } => {
                     for (_, var_name, prev_opt) in hoisted_vars {
                         let decl = match prev_opt {
                             Some(prev_expr) => format!("let {var_name} = {prev_expr};"),
@@ -755,7 +756,8 @@ pub(super) fn emit_inlined_response_with_mws(
                     CustomMwStep::SetVar { .. }
                     | CustomMwStep::If { .. }
                     | CustomMwStep::Try { .. }
-                    | CustomMwStep::Switch { .. } => return false,
+                    | CustomMwStep::Switch { .. }
+                    | CustomMwStep::Loop { .. } => return false,
                 }
             }
 
@@ -2012,6 +2014,7 @@ fn custom_post_uses_set_res(steps: &[CustomPostStep]) -> bool {
         CustomPostStep::Switch { cases, .. } => cases
             .iter()
             .any(|(_, cs, _)| custom_post_uses_set_res(cs)),
+        CustomPostStep::Loop { body_steps, .. } => custom_post_uses_set_res(body_steps),
         CustomPostStep::LocalConst { .. } | CustomPostStep::SetHeader { .. } => false,
     })
 }
@@ -2130,6 +2133,24 @@ fn emit_custom_post_steps_js(
                     case_parts.push(arm);
                 }
                 parts.push(format!("switch ({disc}) {{ {} }}", case_parts.join(" ")));
+            }
+            CustomPostStep::Loop {
+                header_prefix,
+                body_steps,
+                footer_suffix,
+            } => {
+                let hdr = header_prefix
+                    .replace("__PYRIS_MW_", mw_prefix)
+                    .replace("__PYRIS_POST_RES__", res_var);
+                let body = emit_custom_post_steps_js(body_steps, mw_prefix, res_var);
+                if footer_suffix.is_empty() {
+                    parts.push(format!("{hdr} {{ {body} }}"));
+                } else {
+                    let ftr = footer_suffix
+                        .replace("__PYRIS_MW_", mw_prefix)
+                        .replace("__PYRIS_POST_RES__", res_var);
+                    parts.push(format!("{hdr} {{ {body} }} {ftr}"));
+                }
             }
         }
     }

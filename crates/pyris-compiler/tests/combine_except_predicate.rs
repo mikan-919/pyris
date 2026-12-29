@@ -1189,3 +1189,104 @@ export default app;
         );
     }
 }
+
+#[test]
+fn custom_pre_and_post_loop_fusion_and_soundness_fallbacks() {
+    let src_ok = r#"
+import { Hono } from "hono";
+const app = new Hono<{ Variables: { role: string } }>();
+app.use("/a/*", async (c, next) => {
+  let role = "guest";
+  for (const part of (c.req.header("x-r") ?? "").split(",")) {
+    if (!part) continue;
+    if (part === "bad") return c.text("no", 403);
+    if (part === "admin") { role = "admin"; break; }
+  }
+  c.set("role", role);
+  await next();
+  for (let i = 0; i < 2; i++) {
+    c.header(`x-i-${i}`, role);
+  }
+});
+app.get("/a/1", (c) => c.text(c.get("role")));
+export default app;
+"#;
+    let out = compile_source(src_ok, "loop_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context fusion for pre/post loop middleware:\n{}",
+        out.code
+    );
+
+    for (name, src_bad) in [
+        (
+            "await_next_in_loop",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/n/*", async (c, next) => {
+  for (let i = 0; i < 1; i++) {
+    await next();
+  }
+});
+app.get("/n/1", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "labeled_break_in_loop",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/l/*", async (c, next) => {
+  outer: for (let i = 0; i < 2; i++) {
+    break outer;
+  }
+  await next();
+});
+app.get("/l/1", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "var_in_for_init",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/v/*", async (c, next) => {
+  for (var i = 0; i < 2; i++) {
+    c.header("x-i", String(i));
+  }
+  await next();
+});
+app.get("/v/1", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "for_await_loop",
+            r#"
+import { Hono } from "hono";
+async function* gen() { yield "a"; }
+const app = new Hono();
+app.use("/fa/*", async (c, next) => {
+  for await (const x of gen()) {
+    c.header("x-x", x);
+  }
+  await next();
+});
+app.get("/fa/1", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}

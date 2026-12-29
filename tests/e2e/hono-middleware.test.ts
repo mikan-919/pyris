@@ -1275,4 +1275,136 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("custom pre-next & post-next loop fusion (for, for..of, for..in, while, do..while + break/continue/return/async + except) matches Hono v5 with Zero-Context", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./dist/custom-mw-loop-parity", import.meta.url).pathname;
+    const srcPath = `${dir}/app.ts`;
+    const outPath = `${dir}/app.out.js`;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    const src = `import { Hono } from "hono";
+import { except } from "hono/combine";
+
+async function lookupScore(tag: string): Promise<number> {
+  return tag.length;
+}
+
+const app = new Hono<{ Variables: { role: string; score: number } }>();
+
+// 1. Pre-next for..of (continue, early return, mutable let + break, pre->post let hoisting) + post-next for & for..of
+app.use("/lp/*", async (c, next) => {
+  const raw = c.req.header("x-tags") ?? "";
+  let role = "guest";
+  let seen = 0;
+  for (const part of raw.split(",")) {
+    const t = part.trim();
+    if (!t) continue;
+    if (t === "banned") {
+      return c.json({ error: "banned" }, 403);
+    }
+    seen++;
+    if (t === "admin") {
+      role = "admin";
+      break;
+    }
+  }
+  c.set("role", role);
+  await next();
+  for (let i = 0; i < 2; i++) {
+    c.header(\`x-loop-\${i}\`, \`\${role}:\${seen}\`);
+  }
+  const extra = { a: "1", b: "2" };
+  for (const k in extra) {
+    c.header(\`x-in-\${k}\`, extra[k as keyof typeof extra]);
+  }
+});
+
+// 2. Pre-next classic for (async await) + while + do..while
+app.use("/calc/*", async (c, next) => {
+  const n = Number(c.req.header("x-n") ?? "3");
+  let sum = 0;
+  for (let i = 0; i < n; i++) {
+    sum += await lookupScore(\`k\${i}\`);
+  }
+  let w = 0;
+  while (w < 2) {
+    sum += 1;
+    w++;
+  }
+  let d = 0;
+  do {
+    sum += 10;
+    d++;
+  } while (d < 1);
+  c.set("score", sum);
+  await next();
+});
+
+// 3. except() wrapping a loop middleware
+app.use(
+  "/ex/*",
+  except(
+    (c) => c.req.header("x-skip") === "1",
+    async (c, next) => {
+      const list = (c.req.header("x-deny") ?? "").split(",");
+      for (const item of list) {
+        if (item.trim() === "block") return c.text("blocked", 403);
+      }
+      await next();
+      for (const h of ["x-a", "x-b"]) {
+        c.header(h, "on");
+      }
+    },
+  ),
+);
+
+app.get("/lp/me", (c) => c.json({ role: c.get("role") }));
+app.get("/calc/sum", (c) => c.json({ score: c.get("score") }));
+app.get("/ex/ping", (c) => c.text("pong"));
+
+export default app;
+`;
+    writeFileSync(srcPath, src);
+    try {
+      const proc = Bun.spawnSync([bin, "build", srcPath, "--fail-on-fallback", "-o", outPath], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(proc.exitCode).toBe(0);
+      const compiled = readFileSync(outPath, "utf8");
+      expect(compiled).not.toContain("__PyrisContext");
+
+      const honoMod = await import(`${srcPath}?t=${Date.now()}`);
+      const pyrisMod = await import(`${outPath}?t=${Date.now()}`);
+      const honoApp = honoMod.default;
+      const pyrisApp = pyrisMod.default;
+
+      const check = async (label: string, req: Request, hdrs: string[]) => {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+        for (const h of hdrs) {
+          expect(pRes.headers.get(h), `${label} header ${h}`).toBe(hRes.headers.get(h));
+        }
+      };
+
+      const lpHdrs = ["x-loop-0", "x-loop-1", "x-in-a", "x-in-b"];
+      await check("lp admin break", new Request("http://localhost/lp/me", { headers: { "x-tags": ", user, admin, extra" } }), lpHdrs);
+      await check("lp banned early return", new Request("http://localhost/lp/me", { headers: { "x-tags": "ok, banned, admin" } }), lpHdrs);
+      await check("lp guest", new Request("http://localhost/lp/me", { headers: { "x-tags": "a, b" } }), lpHdrs);
+      await check("lp 404 post-loop", new Request("http://localhost/lp/missing", { headers: { "x-tags": "admin" } }), lpHdrs);
+
+      await check("calc n=3", new Request("http://localhost/calc/sum", { headers: { "x-n": "3" } }), []);
+      await check("calc n=0", new Request("http://localhost/calc/sum", { headers: { "x-n": "0" } }), []);
+
+      const exHdrs = ["x-a", "x-b"];
+      await check("ex active", new Request("http://localhost/ex/ping"), exHdrs);
+      await check("ex blocked", new Request("http://localhost/ex/ping", { headers: { "x-deny": "ok,block" } }), exHdrs);
+      await check("ex bypass", new Request("http://localhost/ex/ping", { headers: { "x-skip": "1", "x-deny": "block" } }), exHdrs);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

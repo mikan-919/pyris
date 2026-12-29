@@ -363,7 +363,8 @@ pub(super) fn emit_custom_control_step_js(
                 }
                 CustomMwStep::If { .. }
                 | CustomMwStep::Try { .. }
-                | CustomMwStep::Switch { .. } => {
+                | CustomMwStep::Switch { .. }
+                | CustomMwStep::Loop { .. } => {
                     parts.push(emit_custom_control_step_js(
                         step,
                         active_vars,
@@ -498,6 +499,29 @@ pub(super) fn emit_custom_control_step_js(
             s.push_str(" }");
             Some(s)
         }
+        CustomMwStep::Loop {
+            header_prefix,
+            body_steps,
+            footer_suffix,
+            ..
+        } => {
+            let hdr = header_prefix.replace("__PYRIS_MW_", mw_prefix);
+            let body_js = emit_branch(
+                body_steps,
+                active_vars,
+                fail_break_lbl,
+                outer_refs,
+                header_pool,
+                mw_prefix,
+                head_aware,
+            )?;
+            if footer_suffix.is_empty() {
+                Some(format!("{hdr} {{ {body_js} }}"))
+            } else {
+                let ftr = footer_suffix.replace("__PYRIS_MW_", mw_prefix);
+                Some(format!("{hdr} {{ {body_js} }} {ftr}"))
+            }
+        }
         _ => None,
     }
 }
@@ -548,7 +572,8 @@ fn emit_custom_steps_in_some_branch(
             }
             CustomMwStep::If { .. }
             | CustomMwStep::Try { .. }
-            | CustomMwStep::Switch { .. } => {
+            | CustomMwStep::Switch { .. }
+            | CustomMwStep::Loop { .. } => {
                 if let Some(ctrl_js) = emit_custom_control_step_js(
                     step,
                     some_guard_vars,

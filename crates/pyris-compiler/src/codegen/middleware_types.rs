@@ -242,6 +242,14 @@ pub(super) enum CustomMwStep {
         cases: Vec<(Option<String>, Vec<CustomMwStep>, bool)>,
         hoisted_vars: Vec<(String, String, Option<String>)>,
     },
+    /// Pre-`next()` loop (`for`, `for..of`, `for..in`, `while`, `do..while`) with hoisted `SetVar`
+    /// bindings resolved during middleware chain preparation.
+    Loop {
+        header_prefix: String,
+        body_steps: Vec<CustomMwStep>,
+        footer_suffix: String,
+        hoisted_vars: Vec<(String, String, Option<String>)>,
+    },
 }
 
 impl CustomMwStep {
@@ -271,6 +279,7 @@ impl CustomMwStep {
             Self::Switch { cases, .. } => cases
                 .iter()
                 .any(|(_, cs, _)| cs.iter().any(Self::has_throw_guard)),
+            Self::Loop { body_steps, .. } => body_steps.iter().any(Self::has_throw_guard),
             _ => false,
         }
     }
@@ -334,6 +343,22 @@ impl CustomMwStep {
                     }
                 }
             }
+            Self::Loop {
+                header_prefix,
+                body_steps,
+                footer_suffix,
+                ..
+            } => {
+                buf.push(' ');
+                buf.push_str(header_prefix);
+                for s in body_steps {
+                    s.push_all_exprs(buf);
+                }
+                if !footer_suffix.is_empty() {
+                    buf.push(' ');
+                    buf.push_str(footer_suffix);
+                }
+            }
         }
     }
 
@@ -376,6 +401,11 @@ impl CustomMwStep {
                     for s in csteps {
                         s.collect_set_var_keys(out);
                     }
+                }
+            }
+            Self::Loop { body_steps, .. } => {
+                for s in body_steps {
+                    s.collect_set_var_keys(out);
                 }
             }
             _ => {}
@@ -440,6 +470,16 @@ impl CustomMwStep {
                             || csteps.iter().any(|s| s.has_var_placeholders(true))
                     })
             }
+            Self::Loop {
+                header_prefix,
+                body_steps,
+                footer_suffix,
+                ..
+            } => {
+                has_any_ph(header_prefix)
+                    || has_any_ph(footer_suffix)
+                    || body_steps.iter().any(|s| s.has_var_placeholders(true))
+            }
         }
     }
 
@@ -503,6 +543,18 @@ impl CustomMwStep {
                     }
                 }
             }
+            Self::Loop {
+                header_prefix,
+                body_steps,
+                footer_suffix,
+                ..
+            } => {
+                *header_prefix = resolve_mw_var_placeholders(header_prefix, promoted_vars, params);
+                *footer_suffix = resolve_mw_var_placeholders(footer_suffix, promoted_vars, params);
+                for s in body_steps {
+                    s.resolve_placeholders(promoted_vars, params);
+                }
+            }
         }
     }
 
@@ -532,6 +584,7 @@ impl CustomMwStep {
             Self::Switch { cases, .. } => cases
                 .iter()
                 .all(|(_, cs, _)| cs.iter().all(Self::all_guards_simple)),
+            Self::Loop { body_steps, .. } => body_steps.iter().all(Self::all_guards_simple),
             _ => true,
         }
     }
@@ -584,6 +637,11 @@ impl CustomMwStep {
                     for s in csteps {
                         s.check_guard_consts(mw_idx, needs_json_const, needs_html_const);
                     }
+                }
+            }
+            Self::Loop { body_steps, .. } => {
+                for s in body_steps {
+                    s.check_guard_consts(mw_idx, needs_json_const, needs_html_const);
                 }
             }
             _ => {}
@@ -643,6 +701,11 @@ impl CustomMwStep {
                     }
                 }
             }
+            Self::Loop { body_steps, .. } => {
+                for s in body_steps {
+                    s.check_404_guard_helpers(needs_jstr, needs_jnum, needs_jkv);
+                }
+            }
             _ => {}
         }
     }
@@ -678,6 +741,12 @@ pub(super) enum CustomPostStep {
     Switch {
         discriminant: String,
         cases: Vec<(Option<String>, Vec<CustomPostStep>, bool)>,
+    },
+    /// Loop (`for`, `for..of`, `for..in`, `while`, `do..while`) after `await next()`
+    Loop {
+        header_prefix: String,
+        body_steps: Vec<CustomPostStep>,
+        footer_suffix: String,
     },
 }
 
@@ -743,6 +812,21 @@ impl CustomPostStep {
                     }
                 }
             }
+            Self::Loop {
+                header_prefix,
+                body_steps,
+                footer_suffix,
+            } => {
+                buf.push(' ');
+                buf.push_str(header_prefix);
+                for s in body_steps {
+                    s.push_all_exprs(buf);
+                }
+                if !footer_suffix.is_empty() {
+                    buf.push(' ');
+                    buf.push_str(footer_suffix);
+                }
+            }
         }
     }
 
@@ -806,6 +890,25 @@ impl CustomPostStep {
                     for s in csteps {
                         s.resolve_placeholders(promoted_vars, params);
                     }
+                }
+            }
+            Self::Loop {
+                header_prefix,
+                body_steps,
+                footer_suffix,
+            } => {
+                *header_prefix = super::inliner::resolve_mw_var_placeholders(
+                    header_prefix,
+                    promoted_vars,
+                    params,
+                );
+                *footer_suffix = super::inliner::resolve_mw_var_placeholders(
+                    footer_suffix,
+                    promoted_vars,
+                    params,
+                );
+                for s in body_steps {
+                    s.resolve_placeholders(promoted_vars, params);
                 }
             }
         }

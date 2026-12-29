@@ -1808,6 +1808,7 @@ pub(super) fn extract_static_header_middleware(
             }
             parse_custom_post_stmt(
                 s,
+                false,
                 c_name,
                 next_name,
                 is_async_fn,
@@ -1900,6 +1901,7 @@ pub(super) fn extract_static_header_middleware(
                 let mut if_await = false;
                 let step = parse_custom_pre_if_stmt(
                     ifs,
+                    false,
                     c_name,
                     next_name,
                     is_async_fn,
@@ -1933,6 +1935,7 @@ pub(super) fn extract_static_header_middleware(
                     super::middleware_custom::parse_custom_post_try_stmt(
                         ts,
                         true,
+                        false,
                         c_name,
                         next_name,
                         is_async_fn,
@@ -1950,6 +1953,7 @@ pub(super) fn extract_static_header_middleware(
                     let mut try_await = false;
                     let step = super::middleware_custom::parse_custom_pre_try_stmt(
                         ts,
+                        false,
                         c_name,
                         next_name,
                         is_async_fn,
@@ -1994,6 +1998,38 @@ pub(super) fn extract_static_header_middleware(
                 }
                 custom_steps_has_user_call |= sw_call;
                 custom_steps_is_async |= sw_await;
+                custom_steps.push(step);
+            }
+            Statement::ForStatement(_)
+            | Statement::ForOfStatement(_)
+            | Statement::ForInStatement(_)
+            | Statement::WhileStatement(_)
+            | Statement::DoWhileStatement(_)
+                if !seen_next =>
+            {
+                let mut lp_call = false;
+                let mut lp_await = false;
+                let step = super::middleware_custom::parse_custom_pre_loop_stmt(
+                    s,
+                    c_name,
+                    next_name,
+                    is_async_fn,
+                    official,
+                    &wrapped,
+                    &pre,
+                    &local_renames,
+                    &mutable_locals,
+                    &mut post_local_counter,
+                    &mut lp_call,
+                    &mut lp_await,
+                )?;
+                if (lp_await || (is_async_fn && lp_call))
+                    && custom_steps_first_async_idx.is_none()
+                {
+                    custom_steps_first_async_idx = Some(custom_steps.len());
+                }
+                custom_steps_has_user_call |= lp_call;
+                custom_steps_is_async |= lp_await;
                 custom_steps.push(step);
             }
             Statement::ExpressionStatement(es) => match &es.expression {
