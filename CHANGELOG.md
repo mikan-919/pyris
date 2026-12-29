@@ -2,6 +2,16 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.45] - 2026-12-30
+
+### Added
+- **Zero-Context AOT fusion for pre-`next()` and post-`next()` loops (`for`, `for..of`, `for..in`, `while`, `do..while`) in custom middlewares (`codegen/middleware_types.rs`, `codegen/middleware_custom.rs`, `codegen/middleware_fusion.rs`, `codegen/dispatch_guards.rs`, `codegen/dispatch_inlined.rs`, `codegen/dispatch_not_found.rs`, `codegen/dispatch.rs`, `codegen/dispatch_chain.rs`, `codegen/dispatch_helpers.rs`, `codegen/analysis_prune.rs`, `codegen/zod_validator.rs`)**:
+  - Added `CustomMwStep::Loop` and `CustomPostStep::Loop` alongside shared loop header parsing (`parse_custom_loop_header`, `parse_for_in_of_left`) to fuse `for`, `for..of`, `for..in`, `while`, and `do..while` loops in both pre-`next()` and post-`next()` custom middlewares into 100% Zero-Context AOT JS with zero new runtime helpers.
+  - Supports unlabeled `break;` / `continue;`, early `return c.json(...)` guards, mutable `let` updates and pre-to-post `let` hoisting, `c.set()` / `c.header()`, async `await` inside loops, 404 paths, and `hono/combine` `except(cond, customLoopMw)` wrappers.
+  - Preserves soundness by safely falling back to `__PyrisContext` when `await next()` appears inside a loop, when labeled `break`/`continue` is used, when `var` declarations appear in loop headers, or when `for await` is used.
+  - Deduplicated `switch` header parsing via `parse_custom_switch_header` to keep `@karikomi` structural clones at 0.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 42 assertions) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `custom_pre_and_post_loop_fusion_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.44] - 2026-12-30
 
 ### Added
