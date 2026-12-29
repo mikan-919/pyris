@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.40] - 2026-12-29
+
+### Added
+- **Zero-Context AOT fusion for `try / catch / finally` wrapping `await next()` and post-`next()` `try / catch / finally` blocks in custom middlewares (`codegen/middleware_types.rs`, `codegen/middleware_custom.rs`, `codegen/middleware_fusion.rs`, `codegen/dispatch_inlined.rs`)**:
+  - Added `CustomPostStep::Try { try_steps, catch_clause, finally_steps }` with `is_await_next_stmt()` and `parse_custom_post_try_stmt()` to fuse both top-level `try { await next(); ... } [catch [(e)] { ... }] [finally { ... }]` (the standard timing/tracing/cleanup pattern) and post-`next()` `try { ... } [catch [(e)] { ... }] [finally { ... }]` blocks (including ES2019 bare `catch {}` and alpha-renamed `catch (err) {}` bindings) into 100% Zero-Context AOT — including pre-to-post `const`/`let` hoisting, `c.get()` / `c.req.param()` placeholder resolution, trailing post-`try` statements, 404 paths, and `hono/combine` `except(cond, customTryFinallyMw)` wrappers.
+  - Emitted pure `try { await next(); } finally { ... }` directly without empty `try {} finally {}` wrapper overhead while preserving full JS `try / catch / finally` exception semantics whenever `try_steps` or `catch_clause` is present, and safely falling back to `__PyrisContext` on pre-`next()` statements inside `try`, early returns inside `try`, destructured `catch` parameters, or `await next()` inside `catch`/`finally`.
+  - Added Differential E2E parity suite (`--fail-on-fallback` + live `hono@5.0.0`, 48 assertions covering `try { await next(); } finally { ... }` + pre-to-post hoisting + 404, `try { await next(); maybeFail(); } catch (err) { ... } finally { ... }`, post-`next()` bare `catch {}`, and `except(cond, customTryFinallyMw)`) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `custom_try_catch_finally_fusion_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.39] - 2026-12-29
 
 ### Added
