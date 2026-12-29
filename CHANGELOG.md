@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.43] - 2026-12-30
+
+### Added
+- **Zero-Context AOT fusion for pre-`next()` and post-`next()` `switch` statements in custom middlewares (`codegen/middleware_types.rs`, `codegen/middleware_custom.rs`, `codegen/middleware_fusion.rs`, `codegen/dispatch_guards.rs`, `codegen/dispatch_inlined.rs`, `codegen/dispatch_not_found.rs`, `codegen/dispatch.rs`, `codegen/dispatch_chain.rs`, `codegen/dispatch_helpers.rs`, `codegen/analysis_prune.rs`, `codegen/zod_validator.rs`)**:
+  - Added `CustomMwStep::Switch { discriminant, cases, hoisted_vars }` and `CustomPostStep::Switch { discriminant, cases }` alongside `split_switch_case_consequent()`, `parse_custom_pre_switch_stmt()`, and `parse_custom_post_switch_stmt()` to fuse `switch (expr) { case ...: ... [break;] default: ... }` in both pre-`next()` and post-`next()` custom middlewares into 100% Zero-Context AOT.
+  - Supports multi-label fall-through (`case "a": case "b":`), block-scoped `case "vip": { ... break; }`, early `return c.json(...)` guards, mutable `let` reassignments and pre-to-post `let` hoisting, `c.set()` / `c.header()` / `c.res.status` dispatch, async `await` inside `case` clauses, 404 paths, and `hono/combine` `except(cond, customSwitchMw)` wrappers, with per-case `{ ... }` lexical scoping in emitted JS.
+  - Preserves soundness by safely falling back to `__PyrisContext` when `await next()` appears inside a `switch`, when labeled `break <label>;` is used, or when `var` declarations appear inside a post-`next()` `switch`.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 61 assertions) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `custom_pre_and_post_switch_fusion_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.42] - 2026-12-30
 
 ### Added
