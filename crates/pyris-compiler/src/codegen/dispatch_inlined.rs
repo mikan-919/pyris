@@ -239,6 +239,30 @@ pub(super) fn emit_inlined_response_with_mws(
                         target_guards.push(format!("const {local_id} = {local_expr};"));
                     }
                 }
+                CustomMwStep::DestructDecl {
+                    is_const,
+                    pattern_js,
+                    expr,
+                    idents,
+                } => {
+                    let pat_js = pattern_js.replace("__PYRIS_MW_", &mw_prefix);
+                    let local_expr = expr.replace("__PYRIS_MW_", &mw_prefix);
+                    let local_ids: Vec<String> = idents
+                        .iter()
+                        .map(|id| id.replace("__PYRIS_MW_", &mw_prefix))
+                        .collect();
+                    let used_in_post = !mw.custom_post_steps.is_empty()
+                        && local_ids
+                            .iter()
+                            .any(|id| crate::jsx_aot::contains_ident(&post_expr_renamed, id));
+                    if used_in_post && !local_ids.is_empty() {
+                        hoisted_let_decls.push(format!("let {};", local_ids.join(", ")));
+                        target_guards.push(format!("({pat_js} = {local_expr});"));
+                    } else {
+                        let kw = if *is_const { "const" } else { "let" };
+                        target_guards.push(format!("{kw} {pat_js} = {local_expr};"));
+                    }
+                }
                 CustomMwStep::Stmt(s) => {
                     let stmt_js = s.replace("__PYRIS_MW_", &mw_prefix);
                     if let Some(rest) = stmt_js.strip_prefix("let ") {
@@ -735,6 +759,17 @@ pub(super) fn emit_inlined_response_with_mws(
                         let local_id = ident.replace("__PYRIS_MW_", &hv_prefix);
                         let local_expr = expr.replace("__PYRIS_MW_", &hv_prefix);
                         inner_stmts.push(format!("const {local_id} = {local_expr};"));
+                    }
+                    CustomMwStep::DestructDecl {
+                        is_const,
+                        pattern_js,
+                        expr,
+                        ..
+                    } => {
+                        let kw = if *is_const { "const" } else { "let" };
+                        let pat_js = pattern_js.replace("__PYRIS_MW_", &hv_prefix);
+                        let local_expr = expr.replace("__PYRIS_MW_", &hv_prefix);
+                        inner_stmts.push(format!("{kw} {pat_js} = {local_expr};"));
                     }
                     CustomMwStep::Stmt(stmt) => {
                         inner_stmts.push(stmt.replace("__PYRIS_MW_", &hv_prefix));

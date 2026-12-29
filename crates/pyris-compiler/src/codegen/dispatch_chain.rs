@@ -219,6 +219,13 @@ pub(super) fn try_inline_chain(
                         CustomMwStep::LocalConst { expr, .. } => {
                             *expr = resolve_mw_var_placeholders(expr, &promoted_vars, params);
                         }
+                        CustomMwStep::DestructDecl {
+                            pattern_js, expr, ..
+                        } => {
+                            *pattern_js =
+                                resolve_mw_var_placeholders(pattern_js, &promoted_vars, params);
+                            *expr = resolve_mw_var_placeholders(expr, &promoted_vars, params);
+                        }
                         CustomMwStep::Guard { cond, res, .. } => {
                             *cond = resolve_mw_var_placeholders(cond, &promoted_vars, params);
                             resolve_mw_var_placeholders_in_response(res, &promoted_vars, params);
@@ -340,6 +347,12 @@ pub(super) fn try_inline_chain(
                     } else if super::json_aot::is_guaranteed_string_expr(expr, &mw_known_strings) {
                         mw_known_strings.insert(ident.clone());
                     }
+                }
+                CustomMwStep::DestructDecl {
+                    pattern_js, expr, ..
+                } => {
+                    *pattern_js = resolve_mw_var_placeholders(pattern_js, &promoted_vars, params);
+                    *expr = resolve_mw_var_placeholders(expr, &promoted_vars, params);
                 }
                 CustomMwStep::Guard { cond, res, .. } => {
                     *cond = resolve_mw_var_placeholders(cond, &promoted_vars, params);

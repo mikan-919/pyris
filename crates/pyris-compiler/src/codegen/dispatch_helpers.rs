@@ -322,6 +322,7 @@ pub(super) fn compute_const_folded_setvars(steps: &[CustomMwStep]) -> (Vec<bool>
                 }
             }
             CustomMwStep::Stmt(_)
+            | CustomMwStep::DestructDecl { .. }
             | CustomMwStep::If { .. }
             | CustomMwStep::Try { .. }
             | CustomMwStep::Switch { .. }
@@ -354,6 +355,9 @@ pub(super) fn can_inline_header_const_into_next_guard(
             CustomMwStep::LocalConst { expr, .. } | CustomMwStep::Stmt(expr) => {
                 contains_js_ident(expr, ident)
             }
+            CustomMwStep::DestructDecl {
+                pattern_js, expr, ..
+            } => contains_js_ident(pattern_js, ident) || contains_js_ident(expr, ident),
             CustomMwStep::SetVar { expr, .. } => {
                 !skip_setvars[j] && contains_js_ident(expr, ident)
             }

@@ -822,6 +822,17 @@ pub(super) fn emit_fetch_function(
                             let local_expr = expr.replace("__PYRIS_MW_", &nf_prefix);
                             target.push(format!("const {local_id} = {local_expr};"));
                         }
+                        CustomMwStep::DestructDecl {
+                            is_const,
+                            pattern_js,
+                            expr,
+                            ..
+                        } => {
+                            let kw = if *is_const { "const" } else { "let" };
+                            let pat = pattern_js.replace("__PYRIS_MW_", &nf_prefix);
+                            let val = expr.replace("__PYRIS_MW_", &nf_prefix);
+                            target.push(format!("{kw} {pat} = {val};"));
+                        }
                         CustomMwStep::Stmt(stmt) => {
                             target.push(stmt.replace("__PYRIS_MW_", &nf_prefix));
                         }

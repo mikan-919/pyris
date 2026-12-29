@@ -290,6 +290,17 @@ pub(super) fn hono_validator_needs_cookie_obj(hv: &HonoValidatorGuard) -> bool {
                 let lexpr = expr.replace("__PYRIS_MW_", hv_prefix);
                 stmts.push(format!("const {lid} = {lexpr};"));
             }
+            CustomMwStep::DestructDecl {
+                is_const,
+                pattern_js,
+                expr,
+                ..
+            } => {
+                let kw = if *is_const { "const" } else { "let" };
+                let pat = pattern_js.replace("__PYRIS_MW_", hv_prefix);
+                let lexpr = expr.replace("__PYRIS_MW_", hv_prefix);
+                stmts.push(format!("{kw} {pat} = {lexpr};"));
+            }
             CustomMwStep::Stmt(s) => stmts.push(s.replace("__PYRIS_MW_", hv_prefix)),
             CustomMwStep::Guard { cond, res, .. } => {
                 let cjs = cond.replace("__PYRIS_MW_", hv_prefix);

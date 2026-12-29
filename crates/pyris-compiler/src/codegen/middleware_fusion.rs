@@ -1824,7 +1824,7 @@ pub(super) fn extract_static_header_middleware(
             continue;
         }
         match s {
-            // Round 24, 26 & Cycle 41: Middleware-local `const`/`let <ident> [= <safe_expr>];` before `await next()`
+            // Round 24, 26, Cycle 41 & Cycle 49: Middleware-local `const`/`let <ident | pattern> [= <safe_expr>];` before `await next()`
             Statement::VariableDeclaration(vd) if !seen_next => {
                 use oxc_ast::ast::VariableDeclarationKind;
                 if !matches!(
@@ -1835,41 +1835,17 @@ pub(super) fn extract_static_header_middleware(
                     return None;
                 }
                 let decl = &vd.declarations[0];
-                let BindingPattern::BindingIdentifier(id) = &decl.id else {
-                    return None;
-                };
-                let orig = id.name.as_str();
-                if orig == c_name
-                    || orig == next_name
-                    || local_renames.iter().any(|(k, _)| k == orig)
-                {
-                    return None;
-                }
-                let renamed = format!("__PYRIS_MW_{orig}");
-                if vd.kind == VariableDeclarationKind::Const {
-                    let init_expr = decl.init.as_ref()?;
-                    let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_ctx_expr(
-                        init_expr,
-                        c_name,
-                        &local_renames,
-                        is_async_fn,
-                        Some(official),
-                        &wrapped,
-                    )?;
-                    if (used_await || (is_async_fn && used_call))
-                        && custom_steps_first_async_idx.is_none()
+                if let BindingPattern::BindingIdentifier(id) = &decl.id {
+                    let orig = id.name.as_str();
+                    if orig == c_name
+                        || orig == next_name
+                        || local_renames.iter().any(|(k, _)| k == orig)
                     {
-                        custom_steps_first_async_idx = Some(custom_steps.len());
+                        return None;
                     }
-                    custom_steps_has_user_call |= used_call;
-                    custom_steps_is_async |= used_await;
-                    local_renames.push((orig.to_string(), renamed.clone()));
-                    custom_steps.push(CustomMwStep::LocalConst {
-                        ident: renamed,
-                        expr: rewritten,
-                    });
-                } else {
-                    let stmt_js = if let Some(init_expr) = decl.init.as_ref() {
+                    let renamed = format!("__PYRIS_MW_{orig}");
+                    if vd.kind == VariableDeclarationKind::Const {
+                        let init_expr = decl.init.as_ref()?;
                         let (rewritten, used_call, used_await) =
                             super::inliner::rewrite_safe_ctx_expr(
                                 init_expr,
@@ -1886,13 +1862,85 @@ pub(super) fn extract_static_header_middleware(
                         }
                         custom_steps_has_user_call |= used_call;
                         custom_steps_is_async |= used_await;
-                        format!("let {renamed} = {rewritten};")
+                        local_renames.push((orig.to_string(), renamed.clone()));
+                        custom_steps.push(CustomMwStep::LocalConst {
+                            ident: renamed,
+                            expr: rewritten,
+                        });
                     } else {
-                        format!("let {renamed};")
-                    };
-                    mutable_locals.push(orig.to_string());
-                    local_renames.push((orig.to_string(), renamed));
-                    custom_steps.push(CustomMwStep::Stmt(stmt_js));
+                        let stmt_js = if let Some(init_expr) = decl.init.as_ref() {
+                            let (rewritten, used_call, used_await) =
+                                super::inliner::rewrite_safe_ctx_expr(
+                                    init_expr,
+                                    c_name,
+                                    &local_renames,
+                                    is_async_fn,
+                                    Some(official),
+                                    &wrapped,
+                                )?;
+                            if (used_await || (is_async_fn && used_call))
+                                && custom_steps_first_async_idx.is_none()
+                            {
+                                custom_steps_first_async_idx = Some(custom_steps.len());
+                            }
+                            custom_steps_has_user_call |= used_call;
+                            custom_steps_is_async |= used_await;
+                            format!("let {renamed} = {rewritten};")
+                        } else {
+                            format!("let {renamed};")
+                        };
+                        mutable_locals.push(orig.to_string());
+                        local_renames.push((orig.to_string(), renamed));
+                        custom_steps.push(CustomMwStep::Stmt(stmt_js));
+                    }
+                } else {
+                    let init_expr = decl.init.as_ref()?;
+                    let (rewritten, mut used_call, mut used_await) =
+                        super::inliner::rewrite_safe_ctx_expr(
+                            init_expr,
+                            c_name,
+                            &local_renames,
+                            is_async_fn,
+                            Some(official),
+                            &wrapped,
+                        )?;
+                    let (pattern_js, new_bindings) =
+                        super::middleware_custom::rewrite_custom_binding_pattern(
+                            &decl.id,
+                            false,
+                            "",
+                            true,
+                            c_name,
+                            next_name,
+                            is_async_fn,
+                            official,
+                            &wrapped,
+                            &local_renames,
+                            None,
+                            &mut used_call,
+                            &mut used_await,
+                        )?;
+                    if (used_await || (is_async_fn && used_call))
+                        && custom_steps_first_async_idx.is_none()
+                    {
+                        custom_steps_first_async_idx = Some(custom_steps.len());
+                    }
+                    custom_steps_has_user_call |= used_call;
+                    custom_steps_is_async |= used_await;
+                    let mut idents = Vec::with_capacity(new_bindings.len());
+                    for (orig, renamed) in new_bindings {
+                        if vd.kind == VariableDeclarationKind::Let {
+                            mutable_locals.push(orig.clone());
+                        }
+                        local_renames.push((orig, renamed.clone()));
+                        idents.push(renamed);
+                    }
+                    custom_steps.push(CustomMwStep::DestructDecl {
+                        is_const: vd.kind == VariableDeclarationKind::Const,
+                        pattern_js,
+                        expr: rewritten,
+                        idents,
+                    });
                 }
             }
             // Round 24, 26 & Cycle 39: Middleware early-return/throw guard or conditional pre-`next()` if/else block

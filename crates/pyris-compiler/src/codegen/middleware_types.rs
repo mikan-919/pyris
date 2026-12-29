@@ -208,6 +208,13 @@ pub(super) fn sha1_hex(data: &[u8]) -> String {
 pub(super) enum CustomMwStep {
     /// `const __PYRIS_MW_<name> = <expr>;` (alpha-renamed per middleware at emit time)
     LocalConst { ident: String, expr: String },
+    /// Destructuring `const`/`let` declaration (`const { a } = expr;` / `let [x, y] = expr;`)
+    DestructDecl {
+        is_const: bool,
+        pattern_js: String,
+        expr: String,
+        idents: Vec<String>,
+    },
     /// Standalone expression statement (e.g. `await recordAudit(...)` or `executionCtx.waitUntil(...)`)
     Stmt(String),
     /// `c.set(key, expr)` -> promoted to `const __pyris_var_N = <expr>;`
@@ -287,6 +294,14 @@ impl CustomMwStep {
     pub(super) fn push_all_exprs(&self, buf: &mut String) {
         match self {
             Self::LocalConst { expr, .. } | Self::SetVar { expr, .. } | Self::Stmt(expr) => {
+                buf.push(' ');
+                buf.push_str(expr);
+            }
+            Self::DestructDecl {
+                pattern_js, expr, ..
+            } => {
+                buf.push(' ');
+                buf.push_str(pattern_js);
                 buf.push(' ');
                 buf.push_str(expr);
             }
@@ -419,6 +434,9 @@ impl CustomMwStep {
         let has_any_ph = |s: &str| s.contains("__PYRIS_MW_GET_") || has_param_ph(s);
         match self {
             Self::LocalConst { expr, .. } | Self::Stmt(expr) => has_any_ph(expr),
+            Self::DestructDecl {
+                pattern_js, expr, ..
+            } => has_any_ph(pattern_js) || has_any_ph(expr),
             Self::SetVar { expr, .. } => {
                 if check_setvar_get {
                     has_any_ph(expr)
@@ -493,6 +511,12 @@ impl CustomMwStep {
         };
         match self {
             Self::LocalConst { expr, .. } | Self::SetVar { expr, .. } | Self::Stmt(expr) => {
+                *expr = resolve_mw_var_placeholders(expr, promoted_vars, params);
+            }
+            Self::DestructDecl {
+                pattern_js, expr, ..
+            } => {
+                *pattern_js = resolve_mw_var_placeholders(pattern_js, promoted_vars, params);
                 *expr = resolve_mw_var_placeholders(expr, promoted_vars, params);
             }
             Self::Guard { cond, res, .. } => {

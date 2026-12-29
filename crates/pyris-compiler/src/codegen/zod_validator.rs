@@ -564,6 +564,17 @@ pub(super) fn emit_zod_validator_guard(
                     let local_expr = expr.replace("__PYRIS_MW_", &hook_prefix);
                     hook_stmts.push(format!("const {local_id} = {local_expr};"));
                 }
+                CustomMwStep::DestructDecl {
+                    is_const,
+                    pattern_js,
+                    expr,
+                    ..
+                } => {
+                    let kw = if *is_const { "const" } else { "let" };
+                    let pat = pattern_js.replace("__PYRIS_MW_", &hook_prefix);
+                    let local_expr = expr.replace("__PYRIS_MW_", &hook_prefix);
+                    hook_stmts.push(format!("{kw} {pat} = {local_expr};"));
+                }
                 CustomMwStep::Stmt(stmt) => {
                     hook_stmts.push(stmt.replace("__PYRIS_MW_", &hook_prefix));
                 }

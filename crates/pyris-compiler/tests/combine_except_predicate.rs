@@ -1290,3 +1290,103 @@ export default app;
         );
     }
 }
+
+#[test]
+fn custom_destructuring_bindings_fusion_and_soundness_fallbacks() {
+    let src_ok = r#"
+import { Hono } from "hono";
+const app = new Hono<{ Variables: { val: string } }>();
+app.use("/d/*", async (c, next) => {
+  const keyName = "pathname";
+  const { [keyName]: p, search = "" } = new URL(c.req.url);
+  const { a, b = a + 1 } = { a: 2 };
+  let [first, , third = "z", ...rest] = (c.req.header("x-list") ?? "").split(",");
+  let acc = `${p}|${search}|${a}|${b}|${first}|${third}|${rest.length}`;
+  for (const [k, v] of c.req.raw.headers.entries()) {
+    if (k === "x-flag") acc += v;
+  }
+  c.set("val", acc);
+  await next();
+  const { status, ok } = c.res;
+  c.header("x-out", `${p}:${status}:${ok}`);
+});
+app.get("/d/ok", (c) => c.text(c.get("val")));
+export default app;
+"#;
+    let out = compile_source(src_ok, "destruct_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context fusion for destructuring custom middleware:\n{}",
+        out.code
+    );
+    assert!(!out.code.contains("__PyrisContext"));
+
+    for (name, src_bad) in [
+        (
+            "var_destructuring",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/*", async (c, next) => {
+  var { pathname } = new URL(c.req.url);
+  c.header("x-p", pathname);
+  await next();
+});
+app.get("/a", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "tdz_self_reference_in_default",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/*", async (c, next) => {
+  const { a = a } = { a: undefined };
+  c.header("x-a", String(a));
+  await next();
+});
+app.get("/a", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "tdz_forward_reference_in_default",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/*", async (c, next) => {
+  const { a = b, b = 1 } = {};
+  c.header("x-a", `${a}:${b}`);
+  await next();
+});
+app.get("/a", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "for_of_var_destructuring",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/*", async (c, next) => {
+  for (var [k, v] of c.req.raw.headers.entries()) {
+    if (k === "x-a") c.header("x-b", v);
+  }
+  await next();
+});
+app.get("/a", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}

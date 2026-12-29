@@ -136,40 +136,16 @@ pub(super) fn parse_custom_post_stmt(
                 return None;
             }
             let decl = &vd.declarations[0];
-            let BindingPattern::BindingIdentifier(id) = &decl.id else {
-                return None;
-            };
-            let orig = id.name.as_str();
-            if orig == c_name || orig == next_name {
-                return None;
-            }
-            let n = *post_local_counter;
-            *post_local_counter += 1;
-            let renamed = format!("__PYRIS_MW_p{n}_{orig}");
-            if vd.kind == VariableDeclarationKind::Const {
-                let init_expr = decl.init.as_ref()?;
-                if expr_mentions_ident(init_expr, next_name) {
+            if let BindingPattern::BindingIdentifier(id) = &decl.id {
+                let orig = id.name.as_str();
+                if orig == c_name || orig == next_name {
                     return None;
                 }
-                let (rewritten, used_call, used_await) =
-                    super::inliner::rewrite_safe_post_ctx_expr(
-                        init_expr,
-                        c_name,
-                        local_renames,
-                        is_async_fn,
-                        Some(official),
-                        wrapped,
-                    )?;
-                *has_user_call |= used_call;
-                *is_async |= used_await;
-                mutable_locals.retain(|m| m != orig);
-                local_renames.push((orig.to_string(), renamed.clone()));
-                out_steps.push(CustomPostStep::LocalConst {
-                    ident: renamed,
-                    expr: rewritten,
-                });
-            } else {
-                let stmt_js = if let Some(init_expr) = decl.init.as_ref() {
+                let n = *post_local_counter;
+                *post_local_counter += 1;
+                let renamed = format!("__PYRIS_MW_p{n}_{orig}");
+                if vd.kind == VariableDeclarationKind::Const {
+                    let init_expr = decl.init.as_ref()?;
                     if expr_mentions_ident(init_expr, next_name) {
                         return None;
                     }
@@ -184,16 +160,85 @@ pub(super) fn parse_custom_post_stmt(
                         )?;
                     *has_user_call |= used_call;
                     *is_async |= used_await;
-                    format!("let {renamed} = {rewritten};")
+                    mutable_locals.retain(|m| m != orig);
+                    local_renames.push((orig.to_string(), renamed.clone()));
+                    out_steps.push(CustomPostStep::LocalConst {
+                        ident: renamed,
+                        expr: rewritten,
+                    });
                 } else {
-                    format!("let {renamed};")
-                };
-                if !mutable_locals.iter().any(|m| m == orig) {
-                    mutable_locals.push(orig.to_string());
+                    let stmt_js = if let Some(init_expr) = decl.init.as_ref() {
+                        if expr_mentions_ident(init_expr, next_name) {
+                            return None;
+                        }
+                        let (rewritten, used_call, used_await) =
+                            super::inliner::rewrite_safe_post_ctx_expr(
+                                init_expr,
+                                c_name,
+                                local_renames,
+                                is_async_fn,
+                                Some(official),
+                                wrapped,
+                            )?;
+                        *has_user_call |= used_call;
+                        *is_async |= used_await;
+                        format!("let {renamed} = {rewritten};")
+                    } else {
+                        format!("let {renamed};")
+                    };
+                    if !mutable_locals.iter().any(|m| m == orig) {
+                        mutable_locals.push(orig.to_string());
+                    }
+                    local_renames.push((orig.to_string(), renamed));
+                    out_steps.push(CustomPostStep::Stmt(stmt_js));
                 }
-                local_renames.push((orig.to_string(), renamed));
-                out_steps.push(CustomPostStep::Stmt(stmt_js));
+                return Some(());
             }
+            let init_expr = decl.init.as_ref()?;
+            if expr_mentions_ident(init_expr, next_name) {
+                return None;
+            }
+            let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_post_ctx_expr(
+                init_expr,
+                c_name,
+                local_renames,
+                is_async_fn,
+                Some(official),
+                wrapped,
+            )?;
+            *has_user_call |= used_call;
+            *is_async |= used_await;
+            let (pat_js, new_bindings) = rewrite_custom_binding_pattern(
+                &decl.id,
+                true,
+                "p",
+                false,
+                c_name,
+                next_name,
+                is_async_fn,
+                official,
+                wrapped,
+                local_renames,
+                Some(post_local_counter),
+                has_user_call,
+                is_async,
+            )?;
+            for (orig, renamed) in new_bindings {
+                if vd.kind == VariableDeclarationKind::Let {
+                    if !mutable_locals.iter().any(|m| m == &orig) {
+                        mutable_locals.push(orig.clone());
+                    }
+                } else {
+                    mutable_locals.retain(|m| m != &orig);
+                }
+                local_renames.push((orig, renamed));
+            }
+            let kw = if vd.kind == VariableDeclarationKind::Const {
+                "const"
+            } else {
+                "let"
+            };
+            out_steps.push(CustomPostStep::Stmt(format!("{kw} {pat_js} = {rewritten};")));
             Some(())
         }
         Statement::IfStatement(ifs) => {
@@ -683,38 +728,19 @@ fn parse_custom_pre_slice_stmts<'a>(
                     return None;
                 }
                 let decl = &vd.declarations[0];
-                let BindingPattern::BindingIdentifier(id) = &decl.id else {
-                    return None;
-                };
-                let orig = id.name.as_str();
-                if orig == c_name
-                    || orig == next_name
-                    || local_renames.iter().any(|(k, _)| k == orig)
-                {
-                    return None;
-                }
-                let idx = *local_counter;
-                *local_counter += 1;
-                let renamed = format!("__PYRIS_MW_b{idx}_{orig}");
-                if vd.kind == VariableDeclarationKind::Const {
-                    let init_expr = decl.init.as_ref()?;
-                    let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_ctx_expr(
-                        init_expr,
-                        c_name,
-                        &local_renames,
-                        is_async_fn,
-                        Some(official),
-                        wrapped,
-                    )?;
-                    *has_user_call |= used_call;
-                    *is_async |= used_await;
-                    local_renames.push((orig.to_string(), renamed.clone()));
-                    steps.push(CustomMwStep::LocalConst {
-                        ident: renamed,
-                        expr: rewritten,
-                    });
-                } else {
-                    let stmt_js = if let Some(init_expr) = decl.init.as_ref() {
+                if let BindingPattern::BindingIdentifier(id) = &decl.id {
+                    let orig = id.name.as_str();
+                    if orig == c_name
+                        || orig == next_name
+                        || local_renames.iter().any(|(k, _)| k == orig)
+                    {
+                        return None;
+                    }
+                    let idx = *local_counter;
+                    *local_counter += 1;
+                    let renamed = format!("__PYRIS_MW_b{idx}_{orig}");
+                    if vd.kind == VariableDeclarationKind::Const {
+                        let init_expr = decl.init.as_ref()?;
                         let (rewritten, used_call, used_await) =
                             super::inliner::rewrite_safe_ctx_expr(
                                 init_expr,
@@ -726,13 +752,71 @@ fn parse_custom_pre_slice_stmts<'a>(
                             )?;
                         *has_user_call |= used_call;
                         *is_async |= used_await;
-                        format!("let {renamed} = {rewritten};")
+                        local_renames.push((orig.to_string(), renamed.clone()));
+                        steps.push(CustomMwStep::LocalConst {
+                            ident: renamed,
+                            expr: rewritten,
+                        });
                     } else {
-                        format!("let {renamed};")
+                        let stmt_js = if let Some(init_expr) = decl.init.as_ref() {
+                            let (rewritten, used_call, used_await) =
+                                super::inliner::rewrite_safe_ctx_expr(
+                                    init_expr,
+                                    c_name,
+                                    &local_renames,
+                                    is_async_fn,
+                                    Some(official),
+                                    wrapped,
+                                )?;
+                            *has_user_call |= used_call;
+                            *is_async |= used_await;
+                            format!("let {renamed} = {rewritten};")
+                        } else {
+                            format!("let {renamed};")
+                        };
+                        mutable_locals.push(orig.to_string());
+                        local_renames.push((orig.to_string(), renamed));
+                        steps.push(CustomMwStep::Stmt(stmt_js));
+                    }
+                } else {
+                    let init_expr = decl.init.as_ref()?;
+                    let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_ctx_expr(
+                        init_expr,
+                        c_name,
+                        &local_renames,
+                        is_async_fn,
+                        Some(official),
+                        wrapped,
+                    )?;
+                    *has_user_call |= used_call;
+                    *is_async |= used_await;
+                    let (pat_js, new_bindings) = rewrite_custom_binding_pattern(
+                        &decl.id,
+                        false,
+                        "b",
+                        true,
+                        c_name,
+                        next_name,
+                        is_async_fn,
+                        official,
+                        wrapped,
+                        &local_renames,
+                        Some(local_counter),
+                        has_user_call,
+                        is_async,
+                    )?;
+                    for (orig, renamed) in new_bindings {
+                        if vd.kind == VariableDeclarationKind::Let {
+                            mutable_locals.push(orig.clone());
+                        }
+                        local_renames.push((orig, renamed));
+                    }
+                    let kw = if vd.kind == VariableDeclarationKind::Const {
+                        "const"
+                    } else {
+                        "let"
                     };
-                    mutable_locals.push(orig.to_string());
-                    local_renames.push((orig.to_string(), renamed));
-                    steps.push(CustomMwStep::Stmt(stmt_js));
+                    steps.push(CustomMwStep::Stmt(format!("{kw} {pat_js} = {rewritten};")));
                 }
             }
             Statement::IfStatement(ifs) => {
@@ -1312,15 +1396,303 @@ fn parse_custom_post_switch_stmt(
 
 /// Parses the left-hand side of a `for..of` / `for..in` loop (`const`/`let` binding or mutable
 /// outer `let` identifier) and appends any new binding to `loop_renames` / `loop_mutable`.
-fn parse_for_in_of_left(
-    left: &oxc_ast::ast::ForStatementLeft<'_>,
+/// Recursively collects all bound identifier names in a JS `BindingPattern`.
+fn collect_binding_pattern_names<'a>(
+    pat: &'a oxc_ast::ast::BindingPattern<'a>,
+    out: &mut Vec<&'a str>,
+) -> Option<()> {
+    use oxc_ast::ast::{ArrayPatternElement, BindingPattern};
+    match pat {
+        BindingPattern::BindingIdentifier(id) => {
+            out.push(id.name.as_str());
+            Some(())
+        }
+        BindingPattern::ObjectPattern(obj) => {
+            for prop in &obj.properties {
+                collect_binding_pattern_names(&prop.value, out)?;
+            }
+            if let Some(rest) = &obj.rest {
+                collect_binding_pattern_names(&rest.argument, out)?;
+            }
+            Some(())
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            for el in &arr.elements {
+                match el {
+                    ArrayPatternElement::Elision(_) => {}
+                    ArrayPatternElement::BindingIdentifier(id) => out.push(id.name.as_str()),
+                    ArrayPatternElement::ObjectPattern(obj) => {
+                        for prop in &obj.properties {
+                            collect_binding_pattern_names(&prop.value, out)?;
+                        }
+                        if let Some(rest) = &obj.rest {
+                            collect_binding_pattern_names(&rest.argument, out)?;
+                        }
+                    }
+                    ArrayPatternElement::ArrayPattern(inner) => {
+                        for sub in &inner.elements {
+                            collect_array_elem_names(sub, out)?;
+                        }
+                        if let Some(rest) = &inner.rest {
+                            collect_binding_pattern_names(&rest.argument, out)?;
+                        }
+                    }
+                    ArrayPatternElement::AssignmentPattern(assign) => {
+                        collect_binding_pattern_names(&assign.left, out)?;
+                    }
+                }
+            }
+            if let Some(rest) = &arr.rest {
+                collect_binding_pattern_names(&rest.argument, out)?;
+            }
+            Some(())
+        }
+        BindingPattern::AssignmentPattern(assign) => {
+            collect_binding_pattern_names(&assign.left, out)
+        }
+    }
+}
+
+fn collect_array_elem_names<'a>(
+    el: &'a oxc_ast::ast::ArrayPatternElement<'a>,
+    out: &mut Vec<&'a str>,
+) -> Option<()> {
+    use oxc_ast::ast::ArrayPatternElement;
+    match el {
+        ArrayPatternElement::Elision(_) => Some(()),
+        ArrayPatternElement::BindingIdentifier(id) => {
+            out.push(id.name.as_str());
+            Some(())
+        }
+        ArrayPatternElement::ObjectPattern(obj) => {
+            for prop in &obj.properties {
+                collect_binding_pattern_names(&prop.value, out)?;
+            }
+            if let Some(rest) = &obj.rest {
+                collect_binding_pattern_names(&rest.argument, out)?;
+            }
+            Some(())
+        }
+        ArrayPatternElement::ArrayPattern(inner) => {
+            for sub in &inner.elements {
+                collect_array_elem_names(sub, out)?;
+            }
+            if let Some(rest) = &inner.rest {
+                collect_binding_pattern_names(&rest.argument, out)?;
+            }
+            Some(())
+        }
+        ArrayPatternElement::AssignmentPattern(assign) => {
+            collect_binding_pattern_names(&assign.left, out)
+        }
+    }
+}
+
+/// Shared alpha-renaming rewriter for JS destructuring `BindingPattern`s (`{ a, b = d, ...r }`,
+/// `[x, , y = z, ...rest]`, nested patterns, computed keys) in custom pre-`next()`, post-`next()`,
+/// and `for..of` / `for..in` / `for` loop headers. Enforces JS TDZ soundness by rejecting forward
+/// or self-references inside default-value / computed-key expressions.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rewrite_custom_binding_pattern<'a>(
+    pat: &'a oxc_ast::ast::BindingPattern<'a>,
+    is_post: bool,
+    prefix_tag: &str,
+    disallow_outer_shadow: bool,
     c_name: &str,
     next_name: &str,
+    is_async_fn: bool,
+    official: &OfficialMwBindings,
+    wrapped: &str,
+    parent_renames: &[(String, String)],
+    local_counter: Option<&mut usize>,
+    has_user_call: &mut bool,
+    is_async: &mut bool,
+) -> Option<(String, Vec<(String, String)>)> {
+    let mut all_names: Vec<&str> = Vec::new();
+    collect_binding_pattern_names(pat, &mut all_names)?;
+    for (i, &name) in all_names.iter().enumerate() {
+        if name == c_name
+            || name == next_name
+            || (disallow_outer_shadow && parent_renames.iter().any(|(k, _)| k == name))
+            || all_names[..i].contains(&name)
+        {
+            return None;
+        }
+    }
+
+    struct PatCtx<'a, 'b> {
+        is_post: bool,
+        prefix_tag: &'a str,
+        c_name: &'a str,
+        next_name: &'a str,
+        is_async_fn: bool,
+        official: &'a OfficialMwBindings,
+        wrapped: &'a str,
+        all_names: &'b [&'a str],
+        working_renames: Vec<(String, String)>,
+        bound_so_far: Vec<&'a str>,
+        new_bindings: Vec<(String, String)>,
+        local_counter: Option<&'b mut usize>,
+        has_user_call: &'b mut bool,
+        is_async: &'b mut bool,
+    }
+
+    impl<'a> PatCtx<'a, '_> {
+        fn rewrite_pat_expr(&mut self, expr: &oxc_ast::ast::Expression<'_>) -> Option<String> {
+            if expr_mentions_ident(expr, self.next_name) {
+                return None;
+            }
+            for &name in self.all_names {
+                if !self.bound_so_far.contains(&name) && expr_mentions_ident(expr, name) {
+                    return None;
+                }
+            }
+            let (rw, c, a) = if self.is_post {
+                super::inliner::rewrite_safe_post_ctx_expr(
+                    expr,
+                    self.c_name,
+                    &self.working_renames,
+                    self.is_async_fn,
+                    Some(self.official),
+                    self.wrapped,
+                )?
+            } else {
+                super::inliner::rewrite_safe_ctx_expr(
+                    expr,
+                    self.c_name,
+                    &self.working_renames,
+                    self.is_async_fn,
+                    Some(self.official),
+                    self.wrapped,
+                )?
+            };
+            *self.has_user_call |= c;
+            *self.is_async |= a;
+            Some(rw)
+        }
+
+        fn walk_ident(&mut self, id: &'a oxc_ast::ast::BindingIdentifier<'a>) -> String {
+            let orig = id.name.as_str();
+            let renamed = if let Some(counter) = self.local_counter.as_deref_mut() {
+                let n = *counter;
+                *counter += 1;
+                format!("__PYRIS_MW_{}{n}_{orig}", self.prefix_tag)
+            } else {
+                format!("__PYRIS_MW_{orig}")
+            };
+            self.bound_so_far.push(orig);
+            self.working_renames
+                .push((orig.to_string(), renamed.clone()));
+            self.new_bindings.push((orig.to_string(), renamed.clone()));
+            renamed
+        }
+
+        fn walk_obj(&mut self, obj: &'a oxc_ast::ast::ObjectPattern<'a>) -> Option<String> {
+            use oxc_ast::ast::PropertyKey;
+            let mut parts =
+                Vec::with_capacity(obj.properties.len() + usize::from(obj.rest.is_some()));
+            for prop in &obj.properties {
+                let key_js = match &prop.key {
+                    PropertyKey::StaticIdentifier(id) => id.name.to_string(),
+                    PropertyKey::StaticStringLiteral(s) => {
+                        self.wrapped[s.span.start as usize..s.span.end as usize].to_string()
+                    }
+                    PropertyKey::StringLiteral(s) => {
+                        self.wrapped[s.span.start as usize..s.span.end as usize].to_string()
+                    }
+                    PropertyKey::NumericLiteral(n) => {
+                        self.wrapped[n.span.start as usize..n.span.end as usize].to_string()
+                    }
+                    other => {
+                        let ke = other.as_expression()?;
+                        let rw = self.rewrite_pat_expr(ke)?;
+                        format!("[{rw}]")
+                    }
+                };
+                let val_js = self.walk_pat(&prop.value)?;
+                parts.push(format!("{key_js}: {val_js}"));
+            }
+            if let Some(rest) = &obj.rest {
+                let rest_js = self.walk_pat(&rest.argument)?;
+                parts.push(format!("...{rest_js}"));
+            }
+            Some(format!("{{ {} }}", parts.join(", ")))
+        }
+
+        fn walk_arr(&mut self, arr: &'a oxc_ast::ast::ArrayPattern<'a>) -> Option<String> {
+            use oxc_ast::ast::ArrayPatternElement;
+            let mut parts = Vec::with_capacity(arr.elements.len() + 2);
+            for el in &arr.elements {
+                match el {
+                    ArrayPatternElement::Elision(_) => parts.push(String::new()),
+                    ArrayPatternElement::BindingIdentifier(id) => parts.push(self.walk_ident(id)),
+                    ArrayPatternElement::ObjectPattern(o) => parts.push(self.walk_obj(o)?),
+                    ArrayPatternElement::ArrayPattern(a) => parts.push(self.walk_arr(a)?),
+                    ArrayPatternElement::AssignmentPattern(a) => parts.push(self.walk_assign(a)?),
+                }
+            }
+            if let Some(rest) = &arr.rest {
+                let rest_js = self.walk_pat(&rest.argument)?;
+                parts.push(format!("...{rest_js}"));
+            } else if matches!(arr.elements.last(), Some(ArrayPatternElement::Elision(_))) {
+                parts.push(String::new());
+            }
+            Some(format!("[{}]", parts.join(", ")))
+        }
+
+        fn walk_assign(&mut self, assign: &'a oxc_ast::ast::AssignmentPattern<'a>) -> Option<String> {
+            let right_js = self.rewrite_pat_expr(&assign.right)?;
+            let left_js = self.walk_pat(&assign.left)?;
+            Some(format!("{left_js} = {right_js}"))
+        }
+
+        fn walk_pat(&mut self, pat: &'a oxc_ast::ast::BindingPattern<'a>) -> Option<String> {
+            use oxc_ast::ast::BindingPattern;
+            match pat {
+                BindingPattern::BindingIdentifier(id) => Some(self.walk_ident(id)),
+                BindingPattern::ObjectPattern(obj) => self.walk_obj(obj),
+                BindingPattern::ArrayPattern(arr) => self.walk_arr(arr),
+                BindingPattern::AssignmentPattern(assign) => self.walk_assign(assign),
+            }
+        }
+    }
+
+    let mut ctx = PatCtx {
+        is_post,
+        prefix_tag,
+        c_name,
+        next_name,
+        is_async_fn,
+        official,
+        wrapped,
+        all_names: &all_names,
+        working_renames: parent_renames.to_vec(),
+        bound_so_far: Vec::with_capacity(all_names.len()),
+        new_bindings: Vec::with_capacity(all_names.len()),
+        local_counter,
+        has_user_call,
+        is_async,
+    };
+    let pat_js = ctx.walk_pat(pat)?;
+    Some((pat_js, ctx.new_bindings))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_for_in_of_left(
+    left: &oxc_ast::ast::ForStatementLeft<'_>,
+    is_post: bool,
+    c_name: &str,
+    next_name: &str,
+    is_async_fn: bool,
+    official: &OfficialMwBindings,
+    wrapped: &str,
     loop_renames: &mut Vec<(String, String)>,
     loop_mutable: &mut Vec<String>,
     local_counter: &mut usize,
+    has_user_call: &mut bool,
+    is_async: &mut bool,
 ) -> Option<String> {
-    use oxc_ast::ast::{BindingPattern, ForStatementLeft, VariableDeclarationKind};
+    use oxc_ast::ast::{ForStatementLeft, VariableDeclarationKind};
     match left {
         ForStatementLeft::VariableDeclaration(vd) => {
             if !matches!(
@@ -1334,26 +1706,33 @@ fn parse_for_in_of_left(
             if decl.init.is_some() {
                 return None;
             }
-            let BindingPattern::BindingIdentifier(id) = &decl.id else {
-                return None;
-            };
-            let orig = id.name.as_str();
-            if orig == c_name || orig == next_name {
-                return None;
-            }
-            let idx = *local_counter;
-            *local_counter += 1;
-            let renamed = format!("__PYRIS_MW_l{idx}_{orig}");
-            loop_renames.push((orig.to_string(), renamed.clone()));
-            if vd.kind == VariableDeclarationKind::Let {
-                loop_mutable.push(orig.to_string());
+            let (pat_js, new_bindings) = rewrite_custom_binding_pattern(
+                &decl.id,
+                is_post,
+                "l",
+                false,
+                c_name,
+                next_name,
+                is_async_fn,
+                official,
+                wrapped,
+                loop_renames,
+                Some(local_counter),
+                has_user_call,
+                is_async,
+            )?;
+            for (orig, renamed) in new_bindings {
+                loop_renames.push((orig.clone(), renamed));
+                if vd.kind == VariableDeclarationKind::Let {
+                    loop_mutable.push(orig);
+                }
             }
             let kw = if vd.kind == VariableDeclarationKind::Const {
                 "const"
             } else {
                 "let"
             };
-            Some(format!("{kw} {renamed}"))
+            Some(format!("{kw} {pat_js}"))
         }
         ForStatementLeft::AssignmentTargetIdentifier(id) => {
             let orig = id.name.as_str();
@@ -1533,11 +1912,17 @@ fn parse_custom_loop_header<'a>(
             let right_js = rewrite_expr(&f.right, parent_renames, has_user_call, is_async)?;
             let left_js = parse_for_in_of_left(
                 &f.left,
+                is_post,
                 c_name,
                 next_name,
+                is_async_fn,
+                official,
+                wrapped,
                 &mut loop_renames,
                 &mut loop_mutable,
                 local_counter,
+                has_user_call,
+                is_async,
             )?;
             Some((
                 format!("for ({left_js} of {right_js})"),
@@ -1551,11 +1936,17 @@ fn parse_custom_loop_header<'a>(
             let right_js = rewrite_expr(&f.right, parent_renames, has_user_call, is_async)?;
             let left_js = parse_for_in_of_left(
                 &f.left,
+                is_post,
                 c_name,
                 next_name,
+                is_async_fn,
+                official,
+                wrapped,
                 &mut loop_renames,
                 &mut loop_mutable,
                 local_counter,
+                has_user_call,
+                is_async,
             )?;
             Some((
                 format!("for ({left_js} in {right_js})"),

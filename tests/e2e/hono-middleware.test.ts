@@ -1407,4 +1407,114 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("custom pre-next, post-next, and for..of destructuring bindings fuse with Zero-Context and match Hono v5", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./dist/custom-mw-destruct-parity", import.meta.url).pathname;
+    const srcPath = `${dir}/app.ts`;
+    const outPath = `${dir}/app.out.js`;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    const src = `import { Hono } from "hono";
+import { except } from "hono/combine";
+
+type Env = { Variables: { summary: string; tags: string; score: number } };
+const app = new Hono<Env>();
+
+// 1. Pre-next object/array destructuring (renamed props, defaults, rest, hole, mutable let, pre->post hoist)
+app.use("/d/*", async (c, next) => {
+  const { pathname: p, search = "" } = new URL(c.req.url);
+  let [first, second = "none", ...rest] = (c.req.header("x-pair") ?? "").split(":");
+  const [, holeSecond = "empty"] = (c.req.header("x-hole") ?? "").split(",");
+  if (first === "ban") return c.json({ blocked: true }, 403);
+  if (first === "boost") second = second.toUpperCase();
+  c.set("summary", \`\${p}|\${search}|\${first}|\${second}|\${rest.join("+")}|\${holeSecond}\`);
+  await next();
+  const { status, ok } = c.res;
+  const [tagA, tagB = "tail"] = [String(status), ok ? "yes" : "no"];
+  c.header("x-d-path", p);
+  c.header("x-d-res", \`\${tagA}:\${tagB}\`);
+});
+
+// 2. for..of destructuring (array tuple + object pattern + default) in pre-next and post-next
+app.use("/ld/*", async (c, next) => {
+  let out = "";
+  for (const [k, v] of c.req.raw.headers.entries()) {
+    if (k.startsWith("x-tag-")) out += \`\${k}=\${v};\`;
+  }
+  let score = 0;
+  const items = [{ pts: 2 }, { pts: 3, mult: 4 }];
+  for (const { pts, mult = 1 } of items) {
+    score += pts * mult;
+  }
+  c.set("tags", out);
+  c.set("score", score);
+  await next();
+  for (const [hk, hv] of [["x-ld-a", "1"], ["x-ld-b", "2"]]) {
+    c.header(hk, hv);
+  }
+});
+
+// 3. except() wrapping a destructuring middleware with pre->post hoist
+app.use(
+  "/exd/*",
+  except(
+    (c) => c.req.header("x-skip") === "1",
+    async (c, next) => {
+      const { host, pathname } = new URL(c.req.url);
+      await next();
+      c.header("x-exd", \`\${host}\${pathname}\`);
+    },
+  ),
+);
+
+app.get("/d/info", (c) => c.json({ summary: c.get("summary") }));
+app.get("/ld/tags", (c) => c.json({ tags: c.get("tags"), score: c.get("score") }));
+app.get("/exd/ping", (c) => c.text("pong"));
+
+export default app;
+`;
+    writeFileSync(srcPath, src);
+    try {
+      const proc = Bun.spawnSync([bin, "build", srcPath, "--fail-on-fallback", "-o", outPath], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(proc.exitCode).toBe(0);
+      const compiled = readFileSync(outPath, "utf8");
+      expect(compiled).not.toContain("__PyrisContext");
+
+      const honoMod = await import(`${srcPath}?t=${Date.now()}`);
+      const pyrisMod = await import(`${outPath}?t=${Date.now()}`);
+      const honoApp = honoMod.default;
+      const pyrisApp = pyrisMod.default;
+
+      const check = async (label: string, req: Request, hdrs: string[]) => {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+        for (const h of hdrs) {
+          expect(pRes.headers.get(h), `${label} header ${h}`).toBe(hRes.headers.get(h));
+        }
+      };
+
+      const dHdrs = ["x-d-path", "x-d-res"];
+      await check("d normal", new Request("http://localhost/d/info?q=1", { headers: { "x-pair": "a:b:c:d", "x-hole": "x,y" } }), dHdrs);
+      await check("d defaults", new Request("http://localhost/d/info", { headers: { "x-pair": "only" } }), dHdrs);
+      await check("d mutable boost", new Request("http://localhost/d/info", { headers: { "x-pair": "boost:hi" } }), dHdrs);
+      await check("d blocked 403", new Request("http://localhost/d/info", { headers: { "x-pair": "ban:x" } }), dHdrs);
+      await check("d 404 post", new Request("http://localhost/d/missing", { headers: { "x-pair": "ok:v" } }), dHdrs);
+
+      const ldHdrs = ["x-ld-a", "x-ld-b"];
+      await check("ld tags", new Request("http://localhost/ld/tags", { headers: { "x-tag-a": "1", "x-tag-b": "2" } }), ldHdrs);
+      await check("ld 404", new Request("http://localhost/ld/missing", { headers: { "x-tag-z": "9" } }), ldHdrs);
+
+      const exdHdrs = ["x-exd"];
+      await check("exd active", new Request("http://localhost/exd/ping"), exdHdrs);
+      await check("exd bypass", new Request("http://localhost/exd/ping", { headers: { "x-skip": "1" } }), exdHdrs);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

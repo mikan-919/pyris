@@ -62,6 +62,17 @@ pub(super) fn emit_sync_404_guards(
                     let local_expr = expr.replace("__PYRIS_MW_", nf_prefix);
                     target.push(format!("const {local_id} = {local_expr};"));
                 }
+                CustomMwStep::DestructDecl {
+                    is_const,
+                    pattern_js,
+                    expr,
+                    ..
+                } => {
+                    let kw = if *is_const { "const" } else { "let" };
+                    let pat = pattern_js.replace("__PYRIS_MW_", nf_prefix);
+                    let val = expr.replace("__PYRIS_MW_", nf_prefix);
+                    target.push(format!("{kw} {pat} = {val};"));
+                }
                 CustomMwStep::Stmt(stmt) => {
                     target.push(stmt.replace("__PYRIS_MW_", nf_prefix));
                 }
@@ -394,6 +405,12 @@ fn prepare_mws_for_404(
                     if let Some(lit) = super::json_aot::extract_js_string_literal(expr) {
                         mw_const_strings.insert(ident.clone(), lit);
                     }
+                }
+                CustomMwStep::DestructDecl {
+                    pattern_js, expr, ..
+                } => {
+                    *pattern_js = resolve_mw_var_placeholders(pattern_js, &promoted_vars, &[]);
+                    *expr = resolve_mw_var_placeholders(expr, &promoted_vars, &[]);
                 }
                 CustomMwStep::Guard { cond, res, .. } => {
                     *cond = resolve_mw_var_placeholders(cond, &promoted_vars, &[]);

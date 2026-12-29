@@ -324,6 +324,17 @@ pub(super) fn emit_custom_control_step_js(
                     let val = expr.replace("__PYRIS_MW_", mw_prefix);
                     parts.push(format!("const {name} = {val};"));
                 }
+                CustomMwStep::DestructDecl {
+                    is_const,
+                    pattern_js,
+                    expr,
+                    ..
+                } => {
+                    let kw = if *is_const { "const" } else { "let" };
+                    let pat = pattern_js.replace("__PYRIS_MW_", mw_prefix);
+                    let val = expr.replace("__PYRIS_MW_", mw_prefix);
+                    parts.push(format!("{kw} {pat} = {val};"));
+                }
                 CustomMwStep::Stmt(stmt) => {
                     parts.push(stmt.replace("__PYRIS_MW_", mw_prefix));
                 }
@@ -543,6 +554,17 @@ fn emit_custom_steps_in_some_branch(
                 let name = ident.replace("__PYRIS_MW_", mw_prefix);
                 let val = expr.replace("__PYRIS_MW_", mw_prefix);
                 parts.push(format!("const {name} = {val};"));
+            }
+            CustomMwStep::DestructDecl {
+                is_const,
+                pattern_js,
+                expr,
+                ..
+            } => {
+                let kw = if *is_const { "const" } else { "let" };
+                let pat = pattern_js.replace("__PYRIS_MW_", mw_prefix);
+                let val = expr.replace("__PYRIS_MW_", mw_prefix);
+                parts.push(format!("{kw} {pat} = {val};"));
             }
             CustomMwStep::Stmt(stmt) => {
                 parts.push(stmt.replace("__PYRIS_MW_", mw_prefix));
