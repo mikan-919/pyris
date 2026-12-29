@@ -1319,3 +1319,18 @@ pub(super) fn js_has_free_ident(src: &str, ident: &str) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::js_has_free_ident;
+
+    #[test]
+    fn js_has_free_ident_skips_strings_and_handles_trailing_slash() {
+        assert!(!js_has_free_ident("\"c\"", "c"));
+        assert!(!js_has_free_ident("'c'", "c"));
+        assert!(js_has_free_ident("foo(c)", "c"));
+        assert!(!js_has_free_ident("obj.c", "c"));
+        assert!(!js_has_free_ident("a /", "x"));
+        assert!(!js_has_free_ident("// c\nreturn 1;", "c"));
+    }
+}

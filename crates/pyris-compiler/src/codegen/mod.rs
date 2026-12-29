@@ -26,6 +26,7 @@ mod inliner_jsx;
 mod inliner_lift;
 mod inliner_mw;
 mod inliner_placeholder;
+mod inliner_resp;
 mod json_aot;
 mod middleware_auth;
 mod middleware_bindings;
