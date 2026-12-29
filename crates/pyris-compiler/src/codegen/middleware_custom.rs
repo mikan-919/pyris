@@ -362,6 +362,33 @@ pub(super) fn parse_custom_post_stmt(
                     }
                 }
             }
+            if let Expression::AssignmentExpression(assign) = &es.expression {
+                if assign.operator == oxc_ast::ast::AssignmentOperator::Assign {
+                    if let oxc_ast::ast::AssignmentTarget::StaticMemberExpression(mem) =
+                        &assign.left
+                    {
+                        if mem.property.name.as_str() == "res"
+                            && matches!(&mem.object, Expression::Identifier(id) if id.name.as_str() == c_name)
+                        {
+                            let (rhs_js, rhs_call, rhs_await) =
+                                super::inliner::rewrite_safe_post_ctx_expr(
+                                    &assign.right,
+                                    c_name,
+                                    local_renames,
+                                    is_async_fn,
+                                    Some(official),
+                                    wrapped,
+                                )?;
+                            *has_user_call |= rhs_call || true;
+                            *is_async |= rhs_await;
+                            out_steps.push(CustomPostStep::Stmt(format!(
+                                "__PYRIS_POST_RES__ = __pyris_set_res(__PYRIS_POST_RES__, {rhs_js});"
+                            )));
+                            return Some(());
+                        }
+                    }
+                }
+            }
             if let Some((rewritten, used_call, used_await)) = rewrite_mutable_local_mutation(
                 &es.expression,
                 true,

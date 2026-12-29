@@ -1281,11 +1281,15 @@ pub(super) fn emit_inlined_response_with_mws(
         }
     }
 
-    let eff_head_aware = if etag_info.is_some() || compress_info.is_some() {
-        false
-    } else {
-        head_aware
-    };
+    let any_custom_post_set_res = mws
+        .iter()
+        .any(|m| custom_post_uses_set_res(&m.custom_post_steps));
+    let eff_head_aware =
+        if etag_info.is_some() || compress_info.is_some() || any_custom_post_set_res {
+            false
+        } else {
+            head_aware
+        };
     let Some(ret_stmt) = build_inlined_return_stmt(
         effective_inlined,
         mws,
@@ -1403,10 +1407,15 @@ pub(super) fn emit_inlined_response_with_mws(
                     ));
                 }
             }
-            let guarded_body = if needs_pn {
-                format!("if (!__pyris_pn{cp_mw_idx}) return __cpr; {body_js} return __cpr;")
+            let ret_cpr = if any_custom_post_set_res {
+                "return __cpr || new Response(null);"
             } else {
-                format!("{body_js} return __cpr;")
+                "return __cpr;"
+            };
+            let guarded_body = if needs_pn {
+                format!("if (!__pyris_pn{cp_mw_idx}) return __cpr; {body_js} {ret_cpr}")
+            } else {
+                format!("{body_js} {ret_cpr}")
             };
             wraps.push((
                 cp_mw_idx,
@@ -1547,6 +1556,10 @@ pub(super) fn emit_inlined_response_with_mws(
                 }
             }
         }
+        if head_aware && any_custom_post_set_res {
+            promise_expr =
+                format!("{promise_expr}.then((__r) => (__isHead && __r ? new Response(null, __r) : __r))");
+        }
         let async_ret = format!("return {promise_expr};");
         if hoisted_let_decls.is_empty() && pre_guards.is_empty() && pre_stmts.is_empty() {
             out.push_str(&format!("{indent}{async_ret}\n"));
@@ -1627,7 +1640,18 @@ pub(super) fn emit_inlined_response_with_mws(
                 parts.push(body_js);
             }
         }
-        parts.push("return __cpr;".to_string());
+        if any_custom_post_set_res {
+            if head_aware {
+                parts.push(
+                    "return __cpr ? (__isHead ? new Response(null, __cpr) : __cpr) : new Response(null);"
+                        .to_string(),
+                );
+            } else {
+                parts.push("return __cpr || new Response(null);".to_string());
+            }
+        } else {
+            parts.push("return __cpr;".to_string());
+        }
         out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
     } else if let Some((_, ca_split, ca)) = cache_info {
         let mut pre_guards = auth_guards;
@@ -1964,6 +1988,32 @@ pub(super) fn emit_inlined_response_with_mws(
         out.push_str(&format!("{indent}{{ {} }}\n", parts.join(" ")));
     }
     true
+}
+
+fn custom_post_uses_set_res(steps: &[CustomPostStep]) -> bool {
+    steps.iter().any(|step| match step {
+        CustomPostStep::Stmt(s) => s.contains("__pyris_set_res("),
+        CustomPostStep::If {
+            then_steps,
+            else_steps,
+            ..
+        } => custom_post_uses_set_res(then_steps) || custom_post_uses_set_res(else_steps),
+        CustomPostStep::Try {
+            try_steps,
+            catch_clause,
+            finally_steps,
+        } => {
+            custom_post_uses_set_res(try_steps)
+                || catch_clause
+                    .as_ref()
+                    .is_some_and(|(_, cs)| custom_post_uses_set_res(cs))
+                || custom_post_uses_set_res(finally_steps)
+        }
+        CustomPostStep::Switch { cases, .. } => cases
+            .iter()
+            .any(|(_, cs, _)| custom_post_uses_set_res(cs)),
+        CustomPostStep::LocalConst { .. } | CustomPostStep::SetHeader { .. } => false,
+    })
 }
 
 fn emit_custom_post_steps_js(

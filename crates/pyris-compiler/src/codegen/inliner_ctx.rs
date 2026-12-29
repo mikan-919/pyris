@@ -296,6 +296,27 @@ pub(super) fn collect_ctx_replacements(
                                 ));
                                 return true;
                             }
+                            if matches!(
+                                prop,
+                                "body"
+                                    | "bodyUsed"
+                                    | "headers"
+                                    | "text"
+                                    | "json"
+                                    | "arrayBuffer"
+                                    | "blob"
+                                    | "bytes"
+                                    | "clone"
+                            ) {
+                                let inner_sp = inner.span();
+                                *has_user_call = true;
+                                out.push((
+                                    inner_sp.start as usize,
+                                    inner_sp.end as usize,
+                                    res_var.to_string(),
+                                ));
+                                return true;
+                            }
                         }
                         return false;
                     }
@@ -303,13 +324,16 @@ pub(super) fn collect_ctx_replacements(
             }
             if let Expression::Identifier(obj) = &mem.object {
                 if obj.name.as_str() == c_name {
-                    // Optimization 36: Inline `c.env` and `c.executionCtx` directly to Worker args
+                    // Optimization 36: Inline `c.env`, `c.executionCtx`, and post-`next()` `c.res`
                     let replacement = match mem.property.name.as_str() {
                         "env" => Some("env"),
                         "executionCtx" => {
                             *has_user_call = true;
                             Some("(executionCtx || __pyris_no_ectx())")
                         }
+                        "res" => ctx.post_res_var.inspect(|_| {
+                            *has_user_call = true;
+                        }),
                         _ => None,
                     };
                     if let Some(rep) = replacement {
@@ -364,23 +388,23 @@ pub(super) fn collect_ctx_replacements(
                         }
                     }
                 }
-                // v1.1.0: Post-`await next()` `c.res.headers.get(...)` / `c.res.headers.has(...)`
+                // v1.1.0+: Post-`await next()` read-only `c.res.headers.*` (reject direct mutators set/append/delete)
                 if let Some(res_var) = ctx.post_res_var {
-                    if matches!(mem.property.name.as_str(), "get" | "has")
-                        && call.arguments.len() == 1
-                    {
-                        if let Expression::StaticMemberExpression(hdrs) = &mem.object {
-                            if hdrs.property.name.as_str() == "headers" {
-                                if let Expression::StaticMemberExpression(res_m) = &hdrs.object {
-                                    if res_m.property.name.as_str() == "res"
-                                        && matches!(&res_m.object, Expression::Identifier(id) if id.name.as_str() == c_name)
+                    if let Expression::StaticMemberExpression(hdrs) = &mem.object {
+                        if hdrs.property.name.as_str() == "headers" {
+                            if let Expression::StaticMemberExpression(res_m) = &hdrs.object {
+                                if res_m.property.name.as_str() == "res"
+                                    && matches!(&res_m.object, Expression::Identifier(id) if id.name.as_str() == c_name)
+                                {
+                                    let method = mem.property.name.as_str();
+                                    if matches!(method, "get" | "has") && call.arguments.len() == 1
                                     {
                                         if let Some(arg_expr) = call.arguments[0].as_expression() {
                                             let callee_sp = mem.span();
                                             out.push((
                                                 callee_sp.start as usize,
                                                 callee_sp.end as usize,
-                                                format!("{res_var}.headers.{}", mem.property.name),
+                                                format!("{res_var}.headers.{method}"),
                                             ));
                                             return collect_ctx_replacements(
                                                 arg_expr,
@@ -391,6 +415,20 @@ pub(super) fn collect_ctx_replacements(
                                         }
                                         return false;
                                     }
+                                    if matches!(
+                                        method,
+                                        "entries" | "keys" | "values" | "getSetCookie"
+                                    ) && call.arguments.is_empty()
+                                    {
+                                        let callee_sp = mem.span();
+                                        out.push((
+                                            callee_sp.start as usize,
+                                            callee_sp.end as usize,
+                                            format!("{res_var}.headers.{method}"),
+                                        ));
+                                        return true;
+                                    }
+                                    return false;
                                 }
                             }
                         }

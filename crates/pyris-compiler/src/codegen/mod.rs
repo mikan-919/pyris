@@ -429,6 +429,7 @@ pub fn generate_esm_with_report(app: &AppIR) -> (String, crate::OptimizationRepo
     features.needs_no_ectx_helper = scan.contains("__pyris_no_ectx(");
     features.needs_basic_creds_helper = scan.contains("__pyris_basic_creds(");
     features.needs_res_hdr_helper = scan.contains("__pyris_res_hdr(");
+    features.needs_set_res_helper = scan.contains("__pyris_set_res(");
     features.needs_zval_hdr_helper = scan.contains("__pyris_zval_hdr(");
     features.needs_zval_form_helper = scan.contains("__pyris_zval_form(");
     features.needs_dh_val_helper = scan.contains("__pyris_dh_val(");

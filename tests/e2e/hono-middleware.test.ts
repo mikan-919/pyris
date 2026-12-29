@@ -1132,4 +1132,147 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("post-next c.res replacement (body transform, header/Set-Cookie preservation, c.res = undefined clear, HEAD, 404, onion outer, except) fuses to Zero-Context and matches Hono v5", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL(`./dist/post-cres-fusion-${Date.now()}-${Math.random().toString(36).slice(2)}/`, import.meta.url).pathname;
+    const srcPath = `${dir}app.ts`;
+    const outPath = `${dir}app.js`;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    const src = `
+import { Hono } from "hono";
+import { except } from "hono/combine";
+
+const app = new Hono();
+
+// Outer onion middleware observes replaced c.res.status and appends header
+app.use("*", async (c, next) => {
+  await next();
+  c.header("x-outer-status", String(c.res.status));
+});
+
+// 1. Body wrap + header & multi-Set-Cookie preservation + c.res = undefined clear + 404 override
+app.use("/r1/*", async (c, next) => {
+  await next();
+  const mode = c.req.header("x-mode");
+  if (mode === "wrap") {
+    const body = await c.res.text();
+    const hdrs = new Headers(c.res.headers);
+    hdrs.set("x-wrapped", "yes");
+    hdrs.set("content-type", "text/plain; charset=utf-8");
+    c.res = new Response("W:" + body, { status: 201, headers: hdrs });
+    c.header("x-after", "post");
+  } else if (mode === "json-wrap") {
+    const data = await c.res.json();
+    c.res = new Response(JSON.stringify({ wrapped: data, v: 2 }), {
+      status: 200,
+      headers: { "content-type": "application/json; charset=UTF-8", "x-json-wrap": "1" },
+    });
+  } else if (mode === "clear") {
+    c.res = undefined as any;
+    c.res = new Response("CLEAN", { status: 202, headers: { "x-only": "clean", "content-type": "text/plain" } });
+  } else if (c.res.status === 404) {
+    c.res = new Response(JSON.stringify({ error: "custom_404" }), {
+      status: 404,
+      headers: { "content-type": "application/json" },
+    });
+  }
+});
+
+app.get("/r1/item", (c) => {
+  c.header("x-orig", "kept");
+  c.header("set-cookie", "a=1", { append: true });
+  c.header("set-cookie", "b=2", { append: true });
+  return c.json({ ok: true });
+});
+
+// 2. except() wrapping a c.res replacement middleware
+app.use(
+  "/r2/*",
+  except(
+    (c) => c.req.header("x-bypass") === "1",
+    async (c, next) => {
+      await next();
+      const txt = await c.res.text();
+      c.res = new Response(txt.toUpperCase(), { status: c.res.status, headers: { "content-type": "text/plain" } });
+    },
+  ),
+);
+
+app.get("/r2/echo", (c) => c.text("hello", 200, { "content-type": "text/plain; charset=UTF-8" }));
+
+export default app;
+`;
+    writeFileSync(srcPath, src);
+    try {
+      const proc = Bun.spawnSync([bin, "build", srcPath, "--fail-on-fallback", "-o", outPath], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(proc.exitCode).toBe(0);
+      const compiled = readFileSync(outPath, "utf8");
+      expect(compiled).not.toContain("__PyrisContext");
+      expect(compiled).toContain("__pyris_set_res(");
+
+      const honoMod = await import(`${srcPath}?t=${Date.now()}`);
+      const pyrisMod = await import(`${outPath}?t=${Date.now()}`);
+      const honoApp = honoMod.default;
+      const pyrisApp = pyrisMod.default;
+
+      const check = async (
+        label: string,
+        req: Request,
+        hdrs: string[] = ["content-type", "x-outer-status", "x-orig", "x-wrapped", "x-after", "x-json-wrap", "x-only"],
+      ) => {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+        for (const h of hdrs) {
+          expect(pRes.headers.get(h), `${label} header ${h}`).toBe(hRes.headers.get(h));
+        }
+        expect(pRes.headers.getSetCookie(), `${label} set-cookie`).toEqual(hRes.headers.getSetCookie());
+        return pRes;
+      };
+
+      // 1. wrap: preserves x-orig & multi Set-Cookie, keeps new content-type, applies x-after & x-outer-status
+      const rWrap = await check("r1 wrap", new Request("http://localhost/r1/item", { headers: { "x-mode": "wrap" } }));
+      expect(rWrap.status).toBe(201);
+      expect(rWrap.headers.get("x-orig")).toBe("kept");
+      expect(rWrap.headers.get("x-wrapped")).toBe("yes");
+      expect(rWrap.headers.get("x-after")).toBe("post");
+      expect(rWrap.headers.get("x-outer-status")).toBe("201");
+      expect(rWrap.headers.getSetCookie()).toEqual(["a=1", "b=2"]);
+
+      // 2. HEAD wrap: empty body, status 201, headers preserved
+      const rHead = await check("r1 HEAD wrap", new Request("http://localhost/r1/item", { method: "HEAD", headers: { "x-mode": "wrap" } }));
+      expect(rHead.status).toBe(201);
+      expect(rHead.headers.get("x-outer-status")).toBe("201");
+
+      // 3. json-wrap: parses JSON and replaces body
+      const rJson = await check("r1 json-wrap", new Request("http://localhost/r1/item", { headers: { "x-mode": "json-wrap" } }));
+      expect(rJson.status).toBe(200);
+      expect(rJson.headers.get("x-orig")).toBe("kept");
+      expect(rJson.headers.get("x-json-wrap")).toBe("1");
+
+      // 4. clear: c.res = undefined strips old headers & Set-Cookie
+      const rClear = await check("r1 clear", new Request("http://localhost/r1/item", { headers: { "x-mode": "clear" } }));
+      expect(rClear.status).toBe(202);
+      expect(rClear.headers.get("x-orig")).toBeNull();
+      expect(rClear.headers.get("x-only")).toBe("clean");
+      expect(rClear.headers.getSetCookie()).toEqual([]);
+
+      // 5. 404 override
+      const r404 = await check("r1 404", new Request("http://localhost/r1/missing"));
+      expect(r404.status).toBe(404);
+      expect(r404.headers.get("content-type")).toBe("application/json");
+
+      // 6. except() bypass vs active
+      await check("r2 active", new Request("http://localhost/r2/echo"));
+      await check("r2 bypass", new Request("http://localhost/r2/echo", { headers: { "x-bypass": "1" } }));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

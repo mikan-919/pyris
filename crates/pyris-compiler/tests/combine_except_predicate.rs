@@ -1118,3 +1118,74 @@ export default app;
         );
     }
 }
+
+#[test]
+fn custom_post_next_c_res_replacement_and_soundness_fallbacks() {
+    let src_ok = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/a/*", async (c, next) => {
+  await next();
+  const txt = await c.res.text();
+  c.res = new Response("wrapped:" + txt, { status: 201, headers: { "content-type": "text/plain" } });
+});
+app.use("/b/*", async (c, next) => {
+  await next();
+  c.res = undefined as any;
+  c.res = new Response("clean", { status: 202 });
+});
+app.get("/a/1", (c) => c.text("ok"));
+app.get("/b/1", (c) => c.text("ok"));
+export default app;
+"#;
+    let out = compile_source(src_ok, "post_cres_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context fusion for post-next c.res replacement:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("function __pyris_set_res("),
+        "expected __pyris_set_res helper in output:\n{}",
+        out.code
+    );
+
+    // Soundness fallbacks: pre-next c.res assignment & c.res = c.text(...) must fall back
+    for (name, src_bad) in [
+        (
+            "pre_next_c_res_assign",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/x/*", async (c, next) => {
+  c.res = new Response("early");
+  await next();
+});
+app.get("/x/1", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "post_next_c_res_ctx_helper_rhs",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/y/*", async (c, next) => {
+  await next();
+  c.res = c.text("override", 418);
+});
+app.get("/y/1", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}

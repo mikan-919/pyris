@@ -203,6 +203,21 @@ function __pyris_res_hdr(res, k, v, append) {
 }
 "#);
     }
+    if f.needs_set_res_helper {
+        out.push_str(r#"
+function __pyris_set_res(prev, next) {
+  if (prev && next) {
+    next = new Response(next.body, next);
+    for (const [k, v] of prev.headers.entries()) {
+      if (k === "content-type") continue;
+      if (k === "set-cookie") { next.headers.delete("set-cookie"); for (const s of prev.headers.getSetCookie()) next.headers.append("set-cookie", s); }
+      else next.headers.set(k, v);
+    }
+  }
+  return next;
+}
+"#);
+    }
     if f.needs_zval_hdr_helper {
         out.push_str(r#"
 const __PYRIS_ZVAL_HDR_MAPS = new WeakMap();
