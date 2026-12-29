@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.44] - 2026-12-30
+
+### Added
+- **Zero-Context AOT fusion for post-`next()` `c.res` replacement and body/header reads in custom middlewares (`codegen/middleware_custom.rs`, `codegen/inliner_ctx.rs`, `codegen/dispatch_inlined.rs`, `codegen/runtime.rs`, `codegen/analysis.rs`, `codegen/mod.rs`)**:
+  - Extended `parse_custom_post_stmt()` to lower post-`next()` `c.res = <expr>` assignments to `__pyris_set_res(__cpr, <expr>)`, faithfully mirroring Hono v5's `Context.prototype.res` setter: creating a mutable `Response`, preserving all prior headers except `content-type`, retaining multi-value `Set-Cookie` via `getSetCookie()`, and supporting the `c.res = undefined; c.res = new Response(...)` header-clearing idiom.
+  - Extended `collect_ctx_replacements()` in `codegen/inliner_ctx.rs` to rewrite post-`next()` `c.res.{body,bodyUsed,headers,text,json,arrayBuffer,blob,bytes,clone}` and read-only `c.res.headers.{get,has,entries,keys,values,getSetCookie}` against `__PYRIS_POST_RES__` while keeping direct `c.res.headers.{set,append,delete}` mutations, pre-`next()` `c.res = ...`, and `c.res = c.text(...)` on the safe `__PyrisContext` fallback path.
+  - Suppressed inner `HEAD` body stripping (`eff_head_aware = false`) when a post-`next()` middleware replaces `c.res` and applied final `HEAD` body stripping after post-`next()` layers complete, matching Hono v5 on `HEAD` requests, 404 overrides, outer onion middlewares, and `hono/combine` `except()` wrappers. Tree-shaken `__pyris_set_res` helper adds 0 B to apps that do not replace `c.res`.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 90 assertions) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `custom_post_next_c_res_replacement_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.43] - 2026-12-30
 
 ### Added
