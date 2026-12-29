@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.36] - 2026-12-29
+
+### Added
+- **Zero-Context AOT fusion for `hono/combine` `some()` branches using `c.set()` and outer `c.get()` / `c.req.param()` (`codegen/middleware_types.rs`, `codegen/middleware_combine.rs`, `codegen/dispatch_chain.rs`, `codegen/dispatch_not_found.rs`, `codegen/dispatch_guards.rs`, `codegen/dispatch_inlined.rs`, `codegen/dispatch.rs`)**:
+  - Extended `StaticHeaderMw` with `some_guard_vars: Vec<(String, String, Option<String>)>` and added `SomeBranch::collect_set_var_keys()`, `SomeBranch::has_var_placeholders()`, and `SomeBranch::resolve_placeholders()`, enabling custom throwing guards with `c.set()`, `bearerAuth({ verifyToken: (t, c) => { c.set(...); return ...; } })`, `basicAuth({ verifyUser, onAuthSuccess: (c, user) => { c.set(...); } })`, and nested `except()` / `every()` branches inside `some()` to fuse to 100% Zero-Context with full `hono/combine`, `hono/bearer-auth`, `hono/basic-auth`, and `hono/http-exception` import pruning.
+  - Preserved exact Hono v5 shared-context mutation semantics inside `some()`: hoisted `let __pyris_var_N;` (or `let __pyris_var_N = <outer_expr>;` when shadowing an outer middleware `c.set()`) before the `some()` block so partial `c.set()` mutations prior to a thrown `HTTPException` remain visible to fallback branches and route handlers, while unexecuted branches preserve outer values and JSON `undefined` key omission parity.
+  - Resolved `__PYRIS_MW_GET_*` and `__PYRIS_MW_PARAM_*` placeholders inside `some()` custom steps, `csrf` callbacks, and predicates during both route and 404 middleware chain preparation, and tracked `SomeBranch::has_var_placeholders()` in `custom_steps_use_var_placeholders()`.
+  - Added Differential E2E parity suite (`--fail-on-fallback` + live `hono@5.0.0`, 55 assertions covering custom throwing guard + `bearerAuth({ verifyToken })` `c.set()`, `basicAuth({ onAuthSuccess })` `c.set()`, outer `c.set()` shadowing + outer `c.get()` read + partial `c.set()` before throw parity, and nested `except()` inside `some()`) in `tests/e2e/combine-except.test.ts`, and updated `combine_some_callback_auth_and_custom_guards_fuses_zero_context` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.35] - 2026-12-29
 
 ### Added
