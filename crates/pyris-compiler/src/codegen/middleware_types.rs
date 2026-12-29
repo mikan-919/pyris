@@ -234,6 +234,14 @@ pub(super) enum CustomMwStep {
         finally_steps: Vec<CustomMwStep>,
         hoisted_vars: Vec<(String, String, Option<String>)>,
     },
+    /// Pre-`next()` `switch (<discriminant>) { case <test>: ... [break;] default: ... }` block
+    /// with hoisted `SetVar` bindings resolved during middleware chain preparation.
+    Switch {
+        discriminant: String,
+        /// `(test_expr_opt, steps, ends_with_break)` — `None` = `default:`
+        cases: Vec<(Option<String>, Vec<CustomMwStep>, bool)>,
+        hoisted_vars: Vec<(String, String, Option<String>)>,
+    },
 }
 
 impl CustomMwStep {
@@ -260,6 +268,9 @@ impl CustomMwStep {
                         .is_some_and(|(_, cs)| cs.iter().any(Self::has_throw_guard))
                     || finally_steps.iter().any(Self::has_throw_guard)
             }
+            Self::Switch { cases, .. } => cases
+                .iter()
+                .any(|(_, cs, _)| cs.iter().any(Self::has_throw_guard)),
             _ => false,
         }
     }
@@ -306,6 +317,23 @@ impl CustomMwStep {
                     s.push_all_exprs(buf);
                 }
             }
+            Self::Switch {
+                discriminant,
+                cases,
+                ..
+            } => {
+                buf.push(' ');
+                buf.push_str(discriminant);
+                for (test_opt, csteps, _) in cases {
+                    if let Some(t) = test_opt {
+                        buf.push(' ');
+                        buf.push_str(t);
+                    }
+                    for s in csteps {
+                        s.push_all_exprs(buf);
+                    }
+                }
+            }
         }
     }
 
@@ -341,6 +369,13 @@ impl CustomMwStep {
                 }
                 for s in finally_steps {
                     s.collect_set_var_keys(out);
+                }
+            }
+            Self::Switch { cases, .. } => {
+                for (_, csteps, _) in cases {
+                    for s in csteps {
+                        s.collect_set_var_keys(out);
+                    }
                 }
             }
             _ => {}
@@ -394,6 +429,17 @@ impl CustomMwStep {
                         .is_some_and(|(_, cs)| cs.iter().any(|s| s.has_var_placeholders(true)))
                     || finally_steps.iter().any(|s| s.has_var_placeholders(true))
             }
+            Self::Switch {
+                discriminant,
+                cases,
+                ..
+            } => {
+                has_any_ph(discriminant)
+                    || cases.iter().any(|(test_opt, csteps, _)| {
+                        test_opt.as_deref().is_some_and(has_any_ph)
+                            || csteps.iter().any(|s| s.has_var_placeholders(true))
+                    })
+            }
         }
     }
 
@@ -442,6 +488,21 @@ impl CustomMwStep {
                     s.resolve_placeholders(promoted_vars, params);
                 }
             }
+            Self::Switch {
+                discriminant,
+                cases,
+                ..
+            } => {
+                *discriminant = resolve_mw_var_placeholders(discriminant, promoted_vars, params);
+                for (test_opt, csteps, _) in cases {
+                    if let Some(t) = test_opt {
+                        *t = resolve_mw_var_placeholders(t, promoted_vars, params);
+                    }
+                    for s in csteps {
+                        s.resolve_placeholders(promoted_vars, params);
+                    }
+                }
+            }
         }
     }
 
@@ -468,6 +529,9 @@ impl CustomMwStep {
                         .is_none_or(|(_, cs)| cs.iter().all(Self::all_guards_simple))
                     && finally_steps.iter().all(Self::all_guards_simple)
             }
+            Self::Switch { cases, .. } => cases
+                .iter()
+                .all(|(_, cs, _)| cs.iter().all(Self::all_guards_simple)),
             _ => true,
         }
     }
@@ -513,6 +577,13 @@ impl CustomMwStep {
                 }
                 for s in finally_steps {
                     s.check_guard_consts(mw_idx, needs_json_const, needs_html_const);
+                }
+            }
+            Self::Switch { cases, .. } => {
+                for (_, csteps, _) in cases {
+                    for s in csteps {
+                        s.check_guard_consts(mw_idx, needs_json_const, needs_html_const);
+                    }
                 }
             }
             _ => {}
@@ -565,6 +636,13 @@ impl CustomMwStep {
                     s.check_404_guard_helpers(needs_jstr, needs_jnum, needs_jkv);
                 }
             }
+            Self::Switch { cases, .. } => {
+                for (_, csteps, _) in cases {
+                    for s in csteps {
+                        s.check_404_guard_helpers(needs_jstr, needs_jnum, needs_jkv);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -595,6 +673,11 @@ pub(super) enum CustomPostStep {
         /// `Some((Some(ident), steps))` = `catch (ident) {}` (alpha-renamed with `__PYRIS_MW_`)
         catch_clause: Option<(Option<String>, Vec<CustomPostStep>)>,
         finally_steps: Vec<CustomPostStep>,
+    },
+    /// `switch (<discriminant>) { case <test>: ... [break;] default: ... }` after `await next()`
+    Switch {
+        discriminant: String,
+        cases: Vec<(Option<String>, Vec<CustomPostStep>, bool)>,
     },
 }
 
@@ -642,6 +725,22 @@ impl CustomPostStep {
                 }
                 for s in finally_steps {
                     s.push_all_exprs(buf);
+                }
+            }
+            Self::Switch {
+                discriminant,
+                cases,
+            } => {
+                buf.push(' ');
+                buf.push_str(discriminant);
+                for (test_opt, csteps, _) in cases {
+                    if let Some(t) = test_opt {
+                        buf.push(' ');
+                        buf.push_str(t);
+                    }
+                    for s in csteps {
+                        s.push_all_exprs(buf);
+                    }
                 }
             }
         }
@@ -692,6 +791,21 @@ impl CustomPostStep {
                 }
                 for s in finally_steps {
                     s.resolve_placeholders(promoted_vars, params);
+                }
+            }
+            Self::Switch {
+                discriminant,
+                cases,
+            } => {
+                *discriminant =
+                    super::inliner::resolve_mw_var_placeholders(discriminant, promoted_vars, params);
+                for (test_opt, csteps, _) in cases {
+                    if let Some(t) = test_opt {
+                        *t = super::inliner::resolve_mw_var_placeholders(t, promoted_vars, params);
+                    }
+                    for s in csteps {
+                        s.resolve_placeholders(promoted_vars, params);
+                    }
                 }
             }
         }

@@ -1972,6 +1972,30 @@ pub(super) fn extract_static_header_middleware(
                     custom_steps.push(step);
                 }
             }
+            Statement::SwitchStatement(sw) if !seen_next => {
+                let mut sw_call = false;
+                let mut sw_await = false;
+                let step = super::middleware_custom::parse_custom_pre_switch_stmt(
+                    sw,
+                    c_name,
+                    next_name,
+                    is_async_fn,
+                    official,
+                    &wrapped,
+                    &pre,
+                    &local_renames,
+                    &mutable_locals,
+                    &mut post_local_counter,
+                    &mut sw_call,
+                    &mut sw_await,
+                )?;
+                if (sw_await || (is_async_fn && sw_call)) && custom_steps_first_async_idx.is_none() {
+                    custom_steps_first_async_idx = Some(custom_steps.len());
+                }
+                custom_steps_has_user_call |= sw_call;
+                custom_steps_is_async |= sw_await;
+                custom_steps.push(step);
+            }
             Statement::ExpressionStatement(es) => match &es.expression {
                 Expression::AwaitExpression(aw) => {
                     if let Expression::CallExpression(call) = &aw.argument {

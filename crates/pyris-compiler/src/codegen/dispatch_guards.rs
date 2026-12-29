@@ -361,7 +361,9 @@ pub(super) fn emit_custom_control_step_js(
                         parts.push(format!("{val};"));
                     }
                 }
-                CustomMwStep::If { .. } | CustomMwStep::Try { .. } => {
+                CustomMwStep::If { .. }
+                | CustomMwStep::Try { .. }
+                | CustomMwStep::Switch { .. } => {
                     parts.push(emit_custom_control_step_js(
                         step,
                         active_vars,
@@ -459,6 +461,43 @@ pub(super) fn emit_custom_control_step_js(
             }
             Some(s)
         }
+        CustomMwStep::Switch {
+            discriminant,
+            cases,
+            ..
+        } => {
+            let disc_js = discriminant.replace("__PYRIS_MW_", mw_prefix);
+            let mut s = format!("switch ({disc_js}) {{");
+            for (test_opt, csteps, has_break) in cases {
+                match test_opt {
+                    Some(t) => {
+                        let t_js = t.replace("__PYRIS_MW_", mw_prefix);
+                        s.push_str(&format!(" case {t_js}:"));
+                    }
+                    None => s.push_str(" default:"),
+                }
+                let body_js = emit_branch(
+                    csteps,
+                    active_vars,
+                    fail_break_lbl,
+                    outer_refs,
+                    header_pool,
+                    mw_prefix,
+                    head_aware,
+                )?;
+                if !body_js.is_empty() {
+                    if *has_break {
+                        s.push_str(&format!(" {{ {body_js} break; }}"));
+                    } else {
+                        s.push_str(&format!(" {{ {body_js} }}"));
+                    }
+                } else if *has_break {
+                    s.push_str(" break;");
+                }
+            }
+            s.push_str(" }");
+            Some(s)
+        }
         _ => None,
     }
 }
@@ -507,7 +546,9 @@ fn emit_custom_steps_in_some_branch(
                     parts.push(format!("{val};"));
                 }
             }
-            CustomMwStep::If { .. } | CustomMwStep::Try { .. } => {
+            CustomMwStep::If { .. }
+            | CustomMwStep::Try { .. }
+            | CustomMwStep::Switch { .. } => {
                 if let Some(ctrl_js) = emit_custom_control_step_js(
                     step,
                     some_guard_vars,

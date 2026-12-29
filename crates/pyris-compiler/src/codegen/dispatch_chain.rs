@@ -228,7 +228,8 @@ pub(super) fn try_inline_chain(
                         }
                         CustomMwStep::SetVar { .. }
                         | CustomMwStep::If { .. }
-                        | CustomMwStep::Try { .. } => {}
+                        | CustomMwStep::Try { .. }
+                        | CustomMwStep::Switch { .. } => {}
                     }
                 }
                 if let Some((tail_res, _)) = &mut hook.tail_return {
@@ -388,7 +389,9 @@ pub(super) fn try_inline_chain(
                 CustomMwStep::Stmt(s) => {
                     *s = resolve_mw_var_placeholders(s, &promoted_vars, params);
                 }
-                CustomMwStep::If { .. } | CustomMwStep::Try { .. } => {
+                CustomMwStep::If { .. }
+                | CustomMwStep::Try { .. }
+                | CustomMwStep::Switch { .. } => {
                     let mut sv_keys: Vec<String> = Vec::new();
                     step.collect_set_var_keys(&mut sv_keys);
                     let mut new_hoisted = Vec::with_capacity(sv_keys.len());
@@ -404,7 +407,8 @@ pub(super) fn try_inline_chain(
                         promoted_vars.push((key, var_name));
                     }
                     if let CustomMwStep::If { hoisted_vars, .. }
-                    | CustomMwStep::Try { hoisted_vars, .. } = step
+                    | CustomMwStep::Try { hoisted_vars, .. }
+                    | CustomMwStep::Switch { hoisted_vars, .. } = step
                     {
                         *hoisted_vars = new_hoisted;
                     }

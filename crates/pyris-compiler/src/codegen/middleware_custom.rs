@@ -405,6 +405,20 @@ pub(super) fn parse_custom_post_stmt(
             has_user_call,
             is_async,
         ),
+        Statement::SwitchStatement(sw) => parse_custom_post_switch_stmt(
+            sw,
+            c_name,
+            next_name,
+            is_async_fn,
+            official,
+            wrapped,
+            local_renames,
+            mutable_locals,
+            post_local_counter,
+            out_steps,
+            has_user_call,
+            is_async,
+        ),
         _ => None,
     }
 }
@@ -674,6 +688,22 @@ fn parse_custom_pre_slice_stmts<'a>(
             Statement::TryStatement(ts) => {
                 steps.push(parse_custom_pre_try_stmt(
                     ts,
+                    c_name,
+                    next_name,
+                    is_async_fn,
+                    official,
+                    wrapped,
+                    pre,
+                    &local_renames,
+                    &mutable_locals,
+                    local_counter,
+                    has_user_call,
+                    is_async,
+                )?);
+            }
+            Statement::SwitchStatement(sw) => {
+                steps.push(parse_custom_pre_switch_stmt(
+                    sw,
                     c_name,
                     next_name,
                     is_async_fn,
@@ -985,6 +1015,176 @@ pub(super) fn parse_custom_pre_try_stmt(
         finally_steps,
         hoisted_vars: Vec::new(),
     })
+}
+
+/// Unwraps a `switch` case `consequent` (handling single `BlockStatement` arms) and strips a
+/// trailing unlabeled `break;`. Rejects labeled `break`.
+fn split_switch_case_consequent<'a>(
+    consequent: &'a [oxc_ast::ast::Statement<'a>],
+) -> Option<(&'a [oxc_ast::ast::Statement<'a>], bool)> {
+    use oxc_ast::ast::Statement;
+    let slice: &[Statement<'a>] = if consequent.len() == 1 {
+        if let Statement::BlockStatement(blk) = &consequent[0] {
+            blk.body.as_slice()
+        } else {
+            consequent
+        }
+    } else {
+        consequent
+    };
+    if let Some(Statement::BreakStatement(brk)) = slice.last() {
+        if brk.label.is_some() {
+            return None;
+        }
+        Some((&slice[..slice.len() - 1], true))
+    } else {
+        Some((slice, false))
+    }
+}
+
+/// Parses a pre-`next()` `switch (expr) { case ...: ... [break;] default: ... }` statement into
+/// `CustomMwStep::Switch`. Rejects `await next()`, labeled `break`, and unsafe expressions.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn parse_custom_pre_switch_stmt(
+    sw: &oxc_ast::ast::SwitchStatement<'_>,
+    c_name: &str,
+    next_name: &str,
+    is_async_fn: bool,
+    official: &OfficialMwBindings,
+    wrapped: &str,
+    pre: &[(String, String)],
+    parent_renames: &[(String, String)],
+    parent_mutable: &[String],
+    local_counter: &mut usize,
+    has_user_call: &mut bool,
+    is_async: &mut bool,
+) -> Option<CustomMwStep> {
+    let (disc_js, disc_call, disc_await) = super::inliner::rewrite_safe_ctx_expr(
+        &sw.discriminant,
+        c_name,
+        parent_renames,
+        is_async_fn,
+        Some(official),
+        wrapped,
+    )?;
+    *has_user_call |= disc_call;
+    *is_async |= disc_await;
+
+    let mut cases = Vec::with_capacity(sw.cases.len());
+    for case in &sw.cases {
+        let test_js = if let Some(test_expr) = &case.test {
+            let (t_js, t_call, t_await) = super::inliner::rewrite_safe_ctx_expr(
+                test_expr,
+                c_name,
+                parent_renames,
+                is_async_fn,
+                Some(official),
+                wrapped,
+            )?;
+            *has_user_call |= t_call;
+            *is_async |= t_await;
+            Some(t_js)
+        } else {
+            None
+        };
+        let (slice, ends_with_break) = split_switch_case_consequent(case.consequent.as_slice())?;
+        let steps = parse_custom_pre_slice_stmts(
+            slice,
+            c_name,
+            next_name,
+            is_async_fn,
+            official,
+            wrapped,
+            pre,
+            parent_renames,
+            parent_mutable,
+            local_counter,
+            has_user_call,
+            is_async,
+        )?;
+        cases.push((test_js, steps, ends_with_break));
+    }
+
+    Some(CustomMwStep::Switch {
+        discriminant: disc_js,
+        cases,
+        hoisted_vars: Vec::new(),
+    })
+}
+
+/// Parses a post-`next()` `switch (expr) { case ...: ... [break;] default: ... }` statement into
+/// `CustomPostStep::Switch`.
+#[allow(clippy::too_many_arguments)]
+fn parse_custom_post_switch_stmt(
+    sw: &oxc_ast::ast::SwitchStatement<'_>,
+    c_name: &str,
+    next_name: &str,
+    is_async_fn: bool,
+    official: &OfficialMwBindings,
+    wrapped: &str,
+    local_renames: &[(String, String)],
+    mutable_locals: &[String],
+    post_local_counter: &mut usize,
+    out_steps: &mut Vec<CustomPostStep>,
+    has_user_call: &mut bool,
+    is_async: &mut bool,
+) -> Option<()> {
+    let (disc_js, disc_call, disc_await) = super::inliner::rewrite_safe_post_ctx_expr(
+        &sw.discriminant,
+        c_name,
+        local_renames,
+        is_async_fn,
+        Some(official),
+        wrapped,
+    )?;
+    *has_user_call |= disc_call;
+    *is_async |= disc_await;
+
+    let mut cases = Vec::with_capacity(sw.cases.len());
+    for case in &sw.cases {
+        let test_js = if let Some(test_expr) = &case.test {
+            let (t_js, t_call, t_await) = super::inliner::rewrite_safe_post_ctx_expr(
+                test_expr,
+                c_name,
+                local_renames,
+                is_async_fn,
+                Some(official),
+                wrapped,
+            )?;
+            *has_user_call |= t_call;
+            *is_async |= t_await;
+            Some(t_js)
+        } else {
+            None
+        };
+        let (slice, ends_with_break) = split_switch_case_consequent(case.consequent.as_slice())?;
+        let mut case_renames = local_renames.to_vec();
+        let mut case_mutable = mutable_locals.to_vec();
+        let mut case_steps = Vec::new();
+        for s in slice {
+            parse_custom_post_stmt(
+                s,
+                c_name,
+                next_name,
+                is_async_fn,
+                official,
+                wrapped,
+                &mut case_renames,
+                &mut case_mutable,
+                post_local_counter,
+                &mut case_steps,
+                has_user_call,
+                is_async,
+            )?;
+        }
+        cases.push((test_js, case_steps, ends_with_break));
+    }
+
+    out_steps.push(CustomPostStep::Switch {
+        discriminant: disc_js,
+        cases,
+    });
+    Some(())
 }
 
 

@@ -321,7 +321,10 @@ pub(super) fn compute_const_folded_setvars(steps: &[CustomMwStep]) -> (Vec<bool>
                     alias_folded[idx] = true;
                 }
             }
-            CustomMwStep::Stmt(_) | CustomMwStep::If { .. } | CustomMwStep::Try { .. } => {}
+            CustomMwStep::Stmt(_)
+            | CustomMwStep::If { .. }
+            | CustomMwStep::Try { .. }
+            | CustomMwStep::Switch { .. } => {}
         }
     }
     (const_folded, alias_folded)
@@ -356,7 +359,9 @@ pub(super) fn can_inline_header_const_into_next_guard(
             CustomMwStep::Guard { cond, res, .. } => {
                 contains_js_ident(cond, ident) || contains_js_ident(&res.body_expr, ident)
             }
-            CustomMwStep::If { .. } | CustomMwStep::Try { .. } => {
+            CustomMwStep::If { .. }
+            | CustomMwStep::Try { .. }
+            | CustomMwStep::Switch { .. } => {
                 let mut buf = String::new();
                 later.push_all_exprs(&mut buf);
                 contains_js_ident(&buf, ident)

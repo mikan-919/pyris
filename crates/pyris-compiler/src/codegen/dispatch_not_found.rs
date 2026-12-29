@@ -89,7 +89,9 @@ pub(super) fn emit_sync_404_guards(
                     }
                 }
                 CustomMwStep::SetVar { .. } => {}
-                CustomMwStep::If { hoisted_vars, .. } | CustomMwStep::Try { hoisted_vars, .. } => {
+                CustomMwStep::If { hoisted_vars, .. }
+                | CustomMwStep::Try { hoisted_vars, .. }
+                | CustomMwStep::Switch { hoisted_vars, .. } => {
                     for (_, var_name, prev_opt) in hoisted_vars {
                         let decl = match prev_opt {
                             Some(prev_expr) => format!("let {var_name} = {prev_expr};"),
@@ -420,7 +422,9 @@ fn prepare_mws_for_404(
                 CustomMwStep::Stmt(s) => {
                     *s = resolve_mw_var_placeholders(s, &promoted_vars, &[]);
                 }
-                CustomMwStep::If { .. } | CustomMwStep::Try { .. } => {
+                CustomMwStep::If { .. }
+                | CustomMwStep::Try { .. }
+                | CustomMwStep::Switch { .. } => {
                     let mut sv_keys: Vec<String> = Vec::new();
                     step.collect_set_var_keys(&mut sv_keys);
                     let mut new_hoisted = Vec::with_capacity(sv_keys.len());
@@ -436,7 +440,8 @@ fn prepare_mws_for_404(
                         promoted_vars.push((key, var_name));
                     }
                     if let CustomMwStep::If { hoisted_vars, .. }
-                    | CustomMwStep::Try { hoisted_vars, .. } = step
+                    | CustomMwStep::Try { hoisted_vars, .. }
+                    | CustomMwStep::Switch { hoisted_vars, .. } = step
                     {
                         *hoisted_vars = new_hoisted;
                     }

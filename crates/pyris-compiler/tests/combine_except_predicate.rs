@@ -1011,3 +1011,110 @@ export default app;
         );
     }
 }
+
+#[test]
+fn custom_pre_and_post_switch_fusion_and_soundness_fallbacks() {
+    let ok_src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/s/*", async (c, next) => {
+  const tier = c.req.header("x-tier") ?? "free";
+  let limit = "10";
+  switch (tier) {
+    case "pro":
+    case "enterprise":
+      limit = "1000";
+      c.set("plan", "paid");
+      break;
+    case "banned":
+      return c.json({ error: "banned" }, 403);
+    default:
+      c.set("plan", "free");
+  }
+  await next();
+  switch (limit) {
+    case "1000":
+      c.header("x-tier-class", "high");
+      break;
+    default:
+      c.header("x-tier-class", "base");
+  }
+});
+app.get("/s/ok", (c) => c.json({ plan: c.get("plan") }));
+export default app;
+"#;
+    let out = compile_source(ok_src, "switch_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context fusion for pre/post switch:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("switch ("),
+        "expected emitted switch statement:\n{}",
+        out.code
+    );
+
+    // Soundness fallbacks: await next() inside switch, labeled break, var inside switch
+    for (name, src_bad) in [
+        (
+            "await_next_in_switch",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/a/*", async (c, next) => {
+  switch (c.req.header("x-k")) {
+    case "1":
+      await next();
+      break;
+  }
+});
+app.get("/a/1", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "labeled_break_in_switch",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/b/*", async (c, next) => {
+  switch (c.req.header("x-k")) {
+    case "1":
+      break outer;
+  }
+  await next();
+});
+app.get("/b/1", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "var_in_post_switch",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/c/*", async (c, next) => {
+  await next();
+  switch (c.req.header("x-k")) {
+    case "1":
+      var x = "1";
+      c.header("x-v", x);
+      break;
+  }
+});
+app.get("/c/1", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}

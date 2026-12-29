@@ -306,7 +306,9 @@ pub(super) fn emit_inlined_response_with_mws(
                     };
                     target_guards.push(format!("if ({cond_js}) {ret_stmt}"));
                 }
-                CustomMwStep::If { hoisted_vars, .. } | CustomMwStep::Try { hoisted_vars, .. } => {
+                CustomMwStep::If { hoisted_vars, .. }
+                | CustomMwStep::Try { hoisted_vars, .. }
+                | CustomMwStep::Switch { hoisted_vars, .. } => {
                     for (_, var_name, prev_opt) in hoisted_vars {
                         let decl = match prev_opt {
                             Some(prev_expr) => format!("let {var_name} = {prev_expr};"),
@@ -752,7 +754,8 @@ pub(super) fn emit_inlined_response_with_mws(
                     }
                     CustomMwStep::SetVar { .. }
                     | CustomMwStep::If { .. }
-                    | CustomMwStep::Try { .. } => return false,
+                    | CustomMwStep::Try { .. }
+                    | CustomMwStep::Switch { .. } => return false,
                 }
             }
 
@@ -2046,6 +2049,37 @@ fn emit_custom_post_steps_js(
                     }
                     parts.push(s);
                 }
+            }
+            CustomPostStep::Switch {
+                discriminant,
+                cases,
+            } => {
+                let disc = discriminant
+                    .replace("__PYRIS_MW_", mw_prefix)
+                    .replace("__PYRIS_POST_RES__", res_var);
+                let mut case_parts = Vec::with_capacity(cases.len());
+                for (test_opt, csteps, ends_with_break) in cases {
+                    let lbl = match test_opt {
+                        Some(t) => {
+                            let tj = t
+                                .replace("__PYRIS_MW_", mw_prefix)
+                                .replace("__PYRIS_POST_RES__", res_var);
+                            format!("case {tj}:")
+                        }
+                        None => "default:".to_string(),
+                    };
+                    let body = emit_custom_post_steps_js(csteps, mw_prefix, res_var);
+                    let mut arm = lbl;
+                    if !body.is_empty() {
+                        arm.push(' ');
+                        arm.push_str(&body);
+                    }
+                    if *ends_with_break {
+                        arm.push_str(" break;");
+                    }
+                    case_parts.push(arm);
+                }
+                parts.push(format!("switch ({disc}) {{ {} }}", case_parts.join(" ")));
             }
         }
     }

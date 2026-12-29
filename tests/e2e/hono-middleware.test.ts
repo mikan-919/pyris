@@ -963,4 +963,173 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("custom pre-next and post-next switch statements (fall-through, early return, async, pre->post let hoisting, 404, except) fuse to Zero-Context and match Hono v5", async () => {
+    const dir = mkdtempSync(new URL("./dist/custom-switch-", import.meta.url).pathname);
+    try {
+      const src = `
+import { Hono } from "hono";
+import { except } from "hono/combine";
+
+async function lookupQuota(tier: string): Promise<string> {
+  return tier === "vip" ? "9999" : "500";
+}
+
+const app = new Hono();
+
+// 1. Pre-next switch with fall-through, early return, let assignment, c.set(), pre->post let hoisting, and 404
+app.use("/s1/*", async (c, next) => {
+  const tier = c.req.header("x-tier") ?? "free";
+  let limit = "10";
+  switch (tier) {
+    case "pro":
+      limit = "100";
+      c.set("plan", "pro");
+      break;
+    case "biz":
+    case "enterprise":
+      limit = "1000";
+      c.set("plan", "ent");
+      break;
+    case "banned":
+      return c.json({ error: "banned" }, 403);
+    default:
+      limit = "10";
+      c.set("plan", "free");
+  }
+  await next();
+  c.header("x-rate-limit", limit);
+});
+app.get("/s1/info", (c) => c.json({ plan: c.get("plan") }));
+
+// 2. Post-next switch with fall-through and dynamic header setting
+app.use("/s2/*", async (c, next) => {
+  const kind = c.req.header("x-kind") ?? "std";
+  await next();
+  switch (kind) {
+    case "alpha":
+    case "beta":
+      c.header("x-channel", "preview");
+      break;
+    case "canary":
+      c.header("x-channel", "canary");
+      break;
+    default:
+      c.header("x-channel", "stable");
+  }
+});
+app.get("/s2/ping", (c) => c.text("pong"));
+
+// 3. Async pre-next switch wrapped in except() + outer default c.set()
+app.use("/s3/*", async (c, next) => {
+  c.set("quota", "default");
+  await next();
+});
+app.use(
+  "/s3/*",
+  except(
+    (c) => c.req.header("x-skip") === "1",
+    async (c, next) => {
+      const role = c.req.header("x-role") ?? "guest";
+      switch (role) {
+        case "vip": {
+          const q = await lookupQuota("vip");
+          c.set("quota", q);
+          break;
+        }
+        case "blocked":
+          return c.text("denied", 403);
+        default: {
+          const q = await lookupQuota("other");
+          c.set("quota", q);
+        }
+      }
+      await next();
+    },
+  ),
+);
+app.get("/s3/quota", (c) => c.json({ quota: c.get("quota") }));
+
+export default app;
+`;
+      const entryPath = `${dir}/app.ts`;
+      const outPath = `${dir}/app.pyris.js`;
+      writeFileSync(entryPath, src, "utf8");
+
+      const pyrisBin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+      const proc = Bun.spawnSync(
+        [pyrisBin, "build", entryPath, "-o", outPath, "--fail-on-fallback"],
+        { cwd: process.cwd(), stdout: "pipe", stderr: "pipe" },
+      );
+      if (proc.exitCode !== 0) {
+        throw new Error(
+          `pyris build --fail-on-fallback failed:\n${proc.stdout.toString()}\n${proc.stderr.toString()}`,
+        );
+      }
+
+      const code = readFileSync(outPath, "utf-8");
+      expect(code).not.toContain("__PyrisContext");
+
+      const [honoMod, pyrisMod] = await Promise.all([
+        import(`${entryPath}?t=${Date.now()}`),
+        import(`${outPath}?t=${Date.now()}`),
+      ]);
+
+      const check = async (label: string, req: Request, hdrs: string[] = []) => {
+        const [hRes, pRes] = await Promise.all([
+          honoMod.default.fetch(req.clone()),
+          pyrisMod.default.fetch(req.clone()),
+        ]);
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        for (const h of hdrs) {
+          expect(pRes.headers.get(h), `${label} ${h}`).toBe(hRes.headers.get(h));
+        }
+        const hBody = await hRes.text();
+        const pBody = await pRes.text();
+        expect(pBody, `${label} body`).toBe(hBody);
+        return { status: pRes.status, body: pBody, headers: pRes.headers };
+      };
+
+      // 1. s1: pre-next switch + fall-through + early return + 404
+      const s1Pro = await check("s1 pro", new Request("http://localhost/s1/info", { headers: { "x-tier": "pro" } }), ["x-rate-limit"]);
+      expect(s1Pro.body).toBe('{"plan":"pro"}');
+      expect(s1Pro.headers.get("x-rate-limit")).toBe("100");
+
+      const s1Biz = await check("s1 biz", new Request("http://localhost/s1/info", { headers: { "x-tier": "biz" } }), ["x-rate-limit"]);
+      expect(s1Biz.body).toBe('{"plan":"ent"}');
+      expect(s1Biz.headers.get("x-rate-limit")).toBe("1000");
+
+      const s1Ent = await check("s1 ent", new Request("http://localhost/s1/info", { headers: { "x-tier": "enterprise" } }), ["x-rate-limit"]);
+      expect(s1Ent.body).toBe('{"plan":"ent"}');
+      expect(s1Ent.headers.get("x-rate-limit")).toBe("1000");
+
+      const s1Ban = await check("s1 banned", new Request("http://localhost/s1/info", { headers: { "x-tier": "banned" } }));
+      expect(s1Ban.status).toBe(403);
+      expect(s1Ban.body).toBe('{"error":"banned"}');
+
+      const s1Def = await check("s1 default", new Request("http://localhost/s1/info"), ["x-rate-limit"]);
+      expect(s1Def.body).toBe('{"plan":"free"}');
+      expect(s1Def.headers.get("x-rate-limit")).toBe("10");
+
+      const s1NfBan = await check("s1 404 banned", new Request("http://localhost/s1/missing", { headers: { "x-tier": "banned" } }));
+      expect(s1NfBan.status).toBe(403);
+      const s1NfPro = await check("s1 404 pro", new Request("http://localhost/s1/missing", { headers: { "x-tier": "pro" } }), ["x-rate-limit"]);
+      expect(s1NfPro.status).toBe(404);
+      expect(s1NfPro.headers.get("x-rate-limit")).toBe("100");
+
+      // 2. s2: post-next switch + fall-through
+      expect((await check("s2 alpha", new Request("http://localhost/s2/ping", { headers: { "x-kind": "alpha" } }), ["x-channel"])).headers.get("x-channel")).toBe("preview");
+      expect((await check("s2 beta", new Request("http://localhost/s2/ping", { headers: { "x-kind": "beta" } }), ["x-channel"])).headers.get("x-channel")).toBe("preview");
+      expect((await check("s2 canary", new Request("http://localhost/s2/ping", { headers: { "x-kind": "canary" } }), ["x-channel"])).headers.get("x-channel")).toBe("canary");
+      expect((await check("s2 default", new Request("http://localhost/s2/ping"), ["x-channel"])).headers.get("x-channel")).toBe("stable");
+
+      // 3. s3: async pre-next switch in except()
+      expect((await check("s3 skip", new Request("http://localhost/s3/quota", { headers: { "x-skip": "1" } }))).body).toBe('{"quota":"default"}');
+      expect((await check("s3 vip", new Request("http://localhost/s3/quota", { headers: { "x-role": "vip" } }))).body).toBe('{"quota":"9999"}');
+      expect((await check("s3 other", new Request("http://localhost/s3/quota", { headers: { "x-role": "std" } }))).body).toBe('{"quota":"500"}');
+      expect((await check("s3 blocked", new Request("http://localhost/s3/quota", { headers: { "x-role": "blocked" } }))).status).toBe(403);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

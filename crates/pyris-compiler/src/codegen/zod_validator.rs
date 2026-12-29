@@ -583,7 +583,8 @@ pub(super) fn emit_zod_validator_guard(
                 }
                 CustomMwStep::SetVar { .. }
                 | CustomMwStep::If { .. }
-                | CustomMwStep::Try { .. } => return false,
+                | CustomMwStep::Try { .. }
+                | CustomMwStep::Switch { .. } => return false,
             }
         }
         if let Some((tail_res, is_throw)) = &hook.tail_return {
