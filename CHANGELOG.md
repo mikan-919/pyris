@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.47] - 2026-12-30
+
+### Added
+- **Zero-Context AOT fusion for destructuring bindings (`ObjectPattern` / `ArrayPattern` / `AssignmentPattern`) in custom middlewares and loops (`codegen/middleware_types.rs`, `codegen/middleware_custom.rs`, `codegen/middleware_fusion.rs`, `codegen/dispatch_inlined.rs`, `codegen/dispatch_guards.rs`, `codegen/dispatch_not_found.rs`, `codegen/dispatch_helpers.rs`, `codegen/dispatch_chain.rs`, `codegen/dispatch.rs`, `codegen/analysis_prune.rs`, `codegen/zod_validator.rs`)**:
+  - Added shared `rewrite_custom_binding_pattern()` rewriter and `CustomMwStep::DestructDecl` to fuse `const` / `let` object & array destructuring (renamed properties, computed property keys, default values including references to earlier bindings in the same pattern, array elisions/holes, rest elements `...rest`, and nested patterns) across top-level pre-`next()`, nested pre-`next()` branches, post-`next()` (including `const { status, ok } = c.res;`), and `for..of` / `for..in` loop headers into 100% Zero-Context AOT JS with zero new runtime helpers.
+  - Supports mutable `let` destructured variable reassignment, pre-to-post variable hoisting (`let ...; ({ ... } = ...);`), 404 paths, and `hono/combine` `except(cond, mw)` wrappers.
+  - Preserves JS TDZ and scoping soundness by safely falling back to `__PyrisContext` on `var` destructuring, self- or forward-references in default-value/computed-key expressions, or `next` references inside patterns.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 36 assertions) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `custom_destructuring_bindings_fusion_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.46] - 2026-12-30
 
 ### Added
