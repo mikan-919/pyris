@@ -2,6 +2,17 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.34] - 2026-12-29
+
+### Changed
+- **Modularized response & throw parsing out of `codegen/inliner.rs` into `codegen/inliner_resp.rs`**:
+  - Extracted `parse_headers_object_expr`, `parse_response_init_expr`, `inline_fast_decode_calls`, `parse_static_status_arg`, `parse_static_response_init`, `parse_http_exception_throw`, `parse_throw_stmt`, `parse_inline_return_expr`, and `PreambleItem` / `render_preamble_items` from `crates/pyris-compiler/src/codegen/inliner.rs` (`3,131 → 2,087` lines, `-1,044` lines net) into `crates/pyris-compiler/src/codegen/inliner_resp.rs` (`1,062` lines), bringing every Rust source file in `crates/` below `2,500` lines while maintaining `@karikomi` `0` dead symbols and `0` structural clones across all 57 modules.
+
+### Tests
+- **Hardened mutation-tested oracles for `codegen/inliner_lift.rs` and `codegen/inliner_ctx.rs` (`@yusaburi` surgical micro-mutation audit)**:
+  - Added 6 unit and compiler integration tests across `crates/pyris-compiler/src/codegen/inliner_ctx.rs` and `crates/pyris-compiler/tests/yusaburi_inliner_lift_and_ctx.rs` covering `js_has_free_ident` string-literal skipping and trailing-slash handling, assignment targets and `var` hoisting in lifted statements, `getCookie`/`deleteCookie`/`setCookie` arity and helper distinction, conditional `c.set()` outer-binding shadowing and multi-key isolation, bare `c` identifier and binary-RHS `c` rejection, and `for..of` targets with branch-uninitialized `let` hoisting.
+  - Raised `@yusaburi` surgical micro-mutation kill rate on `inliner_lift.rs` + `inliner_ctx.rs` from `41.7%` (`10/24`) to `100.0%` (`24/24` killed, `0` survivors; `290/290` strong tests, `0` weak, `0` hollow).
+
 ## [1.1.33] - 2026-12-29
 
 ### Added
