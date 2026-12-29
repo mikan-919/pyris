@@ -296,7 +296,7 @@ pub(super) fn hono_validator_needs_cookie_obj(hv: &HonoValidatorGuard) -> bool {
                 let rjs = res.body_expr.replace("__PYRIS_MW_", hv_prefix);
                 stmts.push(format!("if ({cjs}) return {rjs};"));
             }
-            CustomMwStep::SetVar { .. } => return true,
+            CustomMwStep::SetVar { .. } | CustomMwStep::If { .. } => return true,
         }
     }
     let ret = hv.return_expr.replace("__PYRIS_MW_", hv_prefix);

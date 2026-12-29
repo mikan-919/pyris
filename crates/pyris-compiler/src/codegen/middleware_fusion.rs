@@ -21,6 +21,257 @@ pub(super) use super::middleware_bindings::{
 /// 2. Official `secureHeaders()` (default options) from `hono/secure-headers`
 /// 3. Inline `async (c, next) => { [c.header("k", "v");]* await next(); [c.header("k", "v");]* }`
 /// so they can be fused into pre-allocated ResponseInit objects at compile time.
+fn parse_custom_pre_branch_stmts<'a>(
+    stmt: &'a oxc_ast::ast::Statement<'a>,
+    c_name: &str,
+    next_name: &str,
+    is_async_fn: bool,
+    official: &OfficialMwBindings,
+    wrapped: &str,
+    pre: &[(String, String)],
+    parent_renames: &[(String, String)],
+    local_counter: &mut usize,
+    has_user_call: &mut bool,
+    is_async: &mut bool,
+) -> Option<Vec<CustomMwStep>> {
+    use oxc_ast::ast::{BindingPattern, Expression, Statement, VariableDeclarationKind};
+    let slice: &[Statement<'a>] = match stmt {
+        Statement::BlockStatement(blk) => blk.body.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let mut local_renames = parent_renames.to_vec();
+    let mut steps = Vec::with_capacity(slice.len());
+    for s in slice {
+        match s {
+            Statement::VariableDeclaration(vd) => {
+                if vd.kind != VariableDeclarationKind::Const || vd.declarations.len() != 1 {
+                    return None;
+                }
+                let decl = &vd.declarations[0];
+                let BindingPattern::BindingIdentifier(id) = &decl.id else {
+                    return None;
+                };
+                let orig = id.name.as_str();
+                if orig == c_name
+                    || orig == next_name
+                    || local_renames.iter().any(|(k, _)| k == orig)
+                {
+                    return None;
+                }
+                let init_expr = decl.init.as_ref()?;
+                let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_ctx_expr(
+                    init_expr,
+                    c_name,
+                    &local_renames,
+                    is_async_fn,
+                    Some(official),
+                    wrapped,
+                )?;
+                *has_user_call |= used_call;
+                *is_async |= used_await;
+                let idx = *local_counter;
+                *local_counter += 1;
+                let renamed = format!("__PYRIS_MW_b{idx}_{orig}");
+                local_renames.push((orig.to_string(), renamed.clone()));
+                steps.push(CustomMwStep::LocalConst {
+                    ident: renamed,
+                    expr: rewritten,
+                });
+            }
+            Statement::IfStatement(ifs) => {
+                steps.push(parse_custom_pre_if_stmt(
+                    ifs,
+                    c_name,
+                    next_name,
+                    is_async_fn,
+                    official,
+                    wrapped,
+                    pre,
+                    &local_renames,
+                    local_counter,
+                    has_user_call,
+                    is_async,
+                )?);
+            }
+            Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => {
+                let (guard_res, res_call, is_throw) = super::inliner::parse_mw_guard_response(
+                    s,
+                    c_name,
+                    &local_renames,
+                    pre.to_vec(),
+                    Some(official),
+                    wrapped,
+                )?;
+                *has_user_call |= res_call;
+                steps.push(CustomMwStep::Guard {
+                    cond: "true".to_string(),
+                    res: guard_res,
+                    is_throw,
+                });
+            }
+            Statement::ExpressionStatement(es) => match &es.expression {
+                Expression::AwaitExpression(aw) => {
+                    if let Expression::CallExpression(call) = &aw.argument {
+                        if let Expression::Identifier(id) = &call.callee {
+                            if id.name.as_str() == next_name {
+                                return None;
+                            }
+                        }
+                    }
+                    if !is_async_fn {
+                        return None;
+                    }
+                    let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_ctx_expr(
+                        &es.expression,
+                        c_name,
+                        &local_renames,
+                        true,
+                        Some(official),
+                        wrapped,
+                    )?;
+                    *has_user_call |= used_call;
+                    *is_async |= used_await;
+                    steps.push(CustomMwStep::Stmt(format!("{rewritten};")));
+                }
+                Expression::CallExpression(call) => {
+                    if let Expression::StaticMemberExpression(mem) = &call.callee {
+                        if let Expression::Identifier(obj) = &mem.object {
+                            if obj.name.as_str() == c_name
+                                && mem.property.name.as_str() == "set"
+                                && call.arguments.len() == 2
+                            {
+                                let Some(Expression::StringLiteral(k)) =
+                                    call.arguments[0].as_expression()
+                                else {
+                                    return None;
+                                };
+                                let key = k.value.as_str()?;
+                                if key.is_empty() {
+                                    return None;
+                                }
+                                let val_expr = call.arguments[1].as_expression()?;
+                                let (rewritten, used_call, used_await) =
+                                    super::inliner::rewrite_safe_ctx_expr(
+                                        val_expr,
+                                        c_name,
+                                        &local_renames,
+                                        is_async_fn,
+                                        Some(official),
+                                        wrapped,
+                                    )?;
+                                *has_user_call |= used_call;
+                                *is_async |= used_await;
+                                steps.push(CustomMwStep::SetVar {
+                                    key: key.to_string(),
+                                    expr: rewritten,
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                    let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_ctx_expr(
+                        &es.expression,
+                        c_name,
+                        &local_renames,
+                        is_async_fn,
+                        Some(official),
+                        wrapped,
+                    )?;
+                    *has_user_call |= used_call;
+                    *is_async |= used_await;
+                    steps.push(CustomMwStep::Stmt(format!("{rewritten};")));
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    Some(steps)
+}
+
+fn parse_custom_pre_if_stmt<'a>(
+    ifs: &'a oxc_ast::ast::IfStatement<'a>,
+    c_name: &str,
+    next_name: &str,
+    is_async_fn: bool,
+    official: &OfficialMwBindings,
+    wrapped: &str,
+    pre: &[(String, String)],
+    local_renames: &[(String, String)],
+    local_counter: &mut usize,
+    has_user_call: &mut bool,
+    is_async: &mut bool,
+) -> Option<CustomMwStep> {
+    use oxc_ast::ast::Statement;
+    let (cond_js, cond_call, cond_await) = super::inliner::rewrite_safe_ctx_expr(
+        &ifs.test,
+        c_name,
+        local_renames,
+        is_async_fn,
+        Some(official),
+        wrapped,
+    )?;
+    *has_user_call |= cond_call;
+    *is_async |= cond_await;
+    if ifs.alternate.is_none() {
+        let inner_stmt = match &ifs.consequent {
+            Statement::BlockStatement(blk) if blk.body.len() == 1 => &blk.body[0],
+            other => other,
+        };
+        if let Some((guard_res, res_call, is_throw)) = super::inliner::parse_mw_guard_response(
+            inner_stmt,
+            c_name,
+            local_renames,
+            pre.to_vec(),
+            Some(official),
+            wrapped,
+        ) {
+            *has_user_call |= res_call;
+            return Some(CustomMwStep::Guard {
+                cond: cond_js,
+                res: guard_res,
+                is_throw,
+            });
+        }
+    }
+    let then_steps = parse_custom_pre_branch_stmts(
+        &ifs.consequent,
+        c_name,
+        next_name,
+        is_async_fn,
+        official,
+        wrapped,
+        pre,
+        local_renames,
+        local_counter,
+        has_user_call,
+        is_async,
+    )?;
+    let else_steps = if let Some(alt) = &ifs.alternate {
+        parse_custom_pre_branch_stmts(
+            alt,
+            c_name,
+            next_name,
+            is_async_fn,
+            official,
+            wrapped,
+            pre,
+            local_renames,
+            local_counter,
+            has_user_call,
+            is_async,
+        )?
+    } else {
+        Vec::new()
+    };
+    Some(CustomMwStep::If {
+        cond: cond_js,
+        then_steps,
+        else_steps,
+        hoisted_vars: Vec::new(),
+    })
+}
+
 pub(super) fn extract_static_header_middleware(
     js_code: &str,
     official: &OfficialMwBindings,
@@ -1858,43 +2109,31 @@ pub(super) fn extract_static_header_middleware(
                     expr: rewritten,
                 });
             }
-            // Round 24 & 26: Middleware early-return or `throw new HTTPException(...)` guard before `await next()`
+            // Round 24, 26 & Cycle 39: Middleware early-return/throw guard or conditional pre-`next()` if/else block
             Statement::IfStatement(ifs) if !seen_next => {
-                if ifs.alternate.is_some() {
-                    return None;
-                }
-                let (cond_js, cond_call, cond_await) = super::inliner::rewrite_safe_ctx_expr(
-                    &ifs.test,
+                let mut if_call = false;
+                let mut if_await = false;
+                let step = parse_custom_pre_if_stmt(
+                    ifs,
                     c_name,
-                    &local_renames,
+                    next_name,
                     is_async_fn,
-                    Some(official),
+                    official,
                     &wrapped,
-                )?;
-                let inner_stmt = match &ifs.consequent {
-                    Statement::BlockStatement(blk) if blk.body.len() == 1 => &blk.body[0],
-                    other => other,
-                };
-                let (guard_res, res_call, is_throw) = super::inliner::parse_mw_guard_response(
-                    inner_stmt,
-                    c_name,
+                    &pre,
                     &local_renames,
-                    pre.clone(),
-                    Some(official),
-                    &wrapped,
+                    &mut post_local_counter,
+                    &mut if_call,
+                    &mut if_await,
                 )?;
-                if (cond_await || (is_async_fn && (cond_call || res_call)))
+                if (if_await || (is_async_fn && if_call))
                     && custom_steps_first_async_idx.is_none()
                 {
                     custom_steps_first_async_idx = Some(custom_steps.len());
                 }
-                custom_steps_has_user_call |= cond_call | res_call;
-                custom_steps_is_async |= cond_await;
-                custom_steps.push(CustomMwStep::Guard {
-                    cond: cond_js,
-                    res: guard_res,
-                    is_throw,
-                });
+                custom_steps_has_user_call |= if_call;
+                custom_steps_is_async |= if_await;
+                custom_steps.push(step);
             }
             Statement::ExpressionStatement(es) => match &es.expression {
                 Expression::AwaitExpression(aw) => {

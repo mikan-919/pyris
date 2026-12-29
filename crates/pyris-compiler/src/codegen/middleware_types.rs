@@ -218,6 +218,207 @@ pub(super) enum CustomMwStep {
         res: super::inliner::InlineResponse,
         is_throw: bool,
     },
+    /// Conditional pre-`next()` block (`if (<cond>) { ... } else { ... }`) with hoisted `SetVar`
+    /// bindings (`(key, var_name, outer_init_expr)`) resolved during middleware chain preparation.
+    If {
+        cond: String,
+        then_steps: Vec<CustomMwStep>,
+        else_steps: Vec<CustomMwStep>,
+        hoisted_vars: Vec<(String, String, Option<String>)>,
+    },
+}
+
+impl CustomMwStep {
+    pub(super) fn push_all_exprs(&self, buf: &mut String) {
+        match self {
+            Self::LocalConst { expr, .. } | Self::SetVar { expr, .. } | Self::Stmt(expr) => {
+                buf.push(' ');
+                buf.push_str(expr);
+            }
+            Self::Guard { cond, res, .. } => {
+                buf.push(' ');
+                buf.push_str(cond);
+                buf.push(' ');
+                buf.push_str(&res.body_expr);
+            }
+            Self::If {
+                cond,
+                then_steps,
+                else_steps,
+                ..
+            } => {
+                buf.push(' ');
+                buf.push_str(cond);
+                for s in then_steps.iter().chain(else_steps.iter()) {
+                    s.push_all_exprs(buf);
+                }
+            }
+        }
+    }
+
+    pub(super) fn collect_set_var_keys(&self, out: &mut Vec<String>) {
+        match self {
+            Self::SetVar { key, .. } => {
+                if !out.iter().any(|k| k == key) {
+                    out.push(key.clone());
+                }
+            }
+            Self::If {
+                then_steps,
+                else_steps,
+                ..
+            } => {
+                for s in then_steps.iter().chain(else_steps.iter()) {
+                    s.collect_set_var_keys(out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn has_var_placeholders(&self, check_setvar_get: bool) -> bool {
+        let has_param_ph = |s: &str| {
+            s.contains("__PYRIS_MW_PARAM_") || s.contains("__PYRIS_MW_ALL_PARAMS__")
+        };
+        let has_any_ph = |s: &str| s.contains("__PYRIS_MW_GET_") || has_param_ph(s);
+        match self {
+            Self::LocalConst { expr, .. } | Self::Stmt(expr) => has_any_ph(expr),
+            Self::SetVar { expr, .. } => {
+                if check_setvar_get {
+                    has_any_ph(expr)
+                } else {
+                    has_param_ph(expr)
+                }
+            }
+            Self::Guard { cond, res, .. } => {
+                has_any_ph(cond)
+                    || super::inliner::inline_response_contains_token(res, "__PYRIS_MW_GET_")
+                    || super::inliner::inline_response_contains_token(res, "__PYRIS_MW_PARAM_")
+                    || super::inliner::inline_response_contains_token(
+                        res,
+                        "__PYRIS_MW_ALL_PARAMS__",
+                    )
+            }
+            Self::If {
+                cond,
+                then_steps,
+                else_steps,
+                ..
+            } => {
+                has_any_ph(cond)
+                    || then_steps
+                        .iter()
+                        .chain(else_steps.iter())
+                        .any(|s| s.has_var_placeholders(true))
+            }
+        }
+    }
+
+    pub(super) fn resolve_placeholders(
+        &mut self,
+        promoted_vars: &[(String, String)],
+        params: &[crate::trie::TrieParam],
+    ) {
+        use super::inliner::{
+            resolve_mw_var_placeholders, resolve_mw_var_placeholders_in_response,
+        };
+        match self {
+            Self::LocalConst { expr, .. } | Self::SetVar { expr, .. } | Self::Stmt(expr) => {
+                *expr = resolve_mw_var_placeholders(expr, promoted_vars, params);
+            }
+            Self::Guard { cond, res, .. } => {
+                *cond = resolve_mw_var_placeholders(cond, promoted_vars, params);
+                resolve_mw_var_placeholders_in_response(res, promoted_vars, params);
+            }
+            Self::If {
+                cond,
+                then_steps,
+                else_steps,
+                ..
+            } => {
+                *cond = resolve_mw_var_placeholders(cond, promoted_vars, params);
+                for s in then_steps.iter_mut().chain(else_steps.iter_mut()) {
+                    s.resolve_placeholders(promoted_vars, params);
+                }
+            }
+        }
+    }
+
+    pub(super) fn all_guards_simple(&self) -> bool {
+        match self {
+            Self::Guard { res, .. } => res.preamble.is_empty() && res.steps.is_empty(),
+            Self::If {
+                then_steps,
+                else_steps,
+                ..
+            } => then_steps
+                .iter()
+                .chain(else_steps.iter())
+                .all(Self::all_guards_simple),
+            _ => true,
+        }
+    }
+
+    pub(super) fn check_guard_consts(
+        &self,
+        mw_idx: usize,
+        needs_json_const: &mut bool,
+        needs_html_const: &mut bool,
+    ) {
+        match self {
+            Self::Guard { res, .. } => {
+                if mw_idx == 0 && res.status == 200 && res.extra_headers.is_empty() {
+                    match res.kind {
+                        super::inliner::InlineKind::Json => *needs_json_const = true,
+                        super::inliner::InlineKind::Html => *needs_html_const = true,
+                        _ => {}
+                    }
+                }
+            }
+            Self::If {
+                then_steps,
+                else_steps,
+                ..
+            } => {
+                for s in then_steps.iter().chain(else_steps.iter()) {
+                    s.check_guard_consts(mw_idx, needs_json_const, needs_html_const);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn check_404_guard_helpers(
+        &self,
+        needs_jstr: &mut bool,
+        needs_jnum: &mut bool,
+        needs_jkv: &mut bool,
+    ) {
+        match self {
+            Self::Guard { res, .. } => {
+                if res.body_expr.contains("__pyris_jstr(") {
+                    *needs_jstr = true;
+                }
+                if res.body_expr.contains("__pyris_jnum(") {
+                    *needs_jnum = true;
+                }
+                if res.body_expr.contains("__pyris_jkv(") {
+                    *needs_jkv = true;
+                    *needs_jstr = true;
+                }
+            }
+            Self::If {
+                then_steps,
+                else_steps,
+                ..
+            } => {
+                for s in then_steps.iter().chain(else_steps.iter()) {
+                    s.check_404_guard_helpers(needs_jstr, needs_jnum, needs_jkv);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -507,11 +708,7 @@ impl SomeBranch {
         match self {
             Self::CustomSteps { steps, .. } => {
                 for step in steps {
-                    if let CustomMwStep::SetVar { key, .. } = step {
-                        if !out.iter().any(|k| k == key) {
-                            out.push(key.clone());
-                        }
-                    }
+                    step.collect_set_var_keys(out);
                 }
             }
             Self::Any(list) | Self::All(list) => {
@@ -538,20 +735,9 @@ impl SomeBranch {
                         .as_ref()
                         .is_some_and(|c| has_any_ph(&c.expr_js))
             }
-            Self::CustomSteps { steps, .. } => steps.iter().any(|s| match s {
-                CustomMwStep::LocalConst { expr, .. }
-                | CustomMwStep::SetVar { expr, .. }
-                | CustomMwStep::Stmt(expr) => has_any_ph(expr),
-                CustomMwStep::Guard { cond, res, .. } => {
-                    has_any_ph(cond)
-                        || super::inliner::inline_response_contains_token(res, "__PYRIS_MW_GET_")
-                        || super::inliner::inline_response_contains_token(res, "__PYRIS_MW_PARAM_")
-                        || super::inliner::inline_response_contains_token(
-                            res,
-                            "__PYRIS_MW_ALL_PARAMS__",
-                        )
-                }
-            }),
+            Self::CustomSteps { steps, .. } => {
+                steps.iter().any(|s| s.has_var_placeholders(true))
+            }
             Self::Any(list) | Self::All(list) => list.iter().any(Self::has_var_placeholders),
             _ => false,
         }
@@ -562,9 +748,7 @@ impl SomeBranch {
         promoted_vars: &[(String, String)],
         params: &[crate::trie::TrieParam],
     ) {
-        use super::inliner::{
-            resolve_mw_var_placeholders, resolve_mw_var_placeholders_in_response,
-        };
+        use super::inliner::resolve_mw_var_placeholders;
         match self {
             Self::Pred(expr_js) => {
                 *expr_js = resolve_mw_var_placeholders(expr_js, promoted_vars, params);
@@ -579,17 +763,7 @@ impl SomeBranch {
             }
             Self::CustomSteps { steps, .. } => {
                 for step in steps {
-                    match step {
-                        CustomMwStep::LocalConst { expr, .. }
-                        | CustomMwStep::SetVar { expr, .. }
-                        | CustomMwStep::Stmt(expr) => {
-                            *expr = resolve_mw_var_placeholders(expr, promoted_vars, params);
-                        }
-                        CustomMwStep::Guard { cond, res, .. } => {
-                            *cond = resolve_mw_var_placeholders(cond, promoted_vars, params);
-                            resolve_mw_var_placeholders_in_response(res, promoted_vars, params);
-                        }
-                    }
+                    step.resolve_placeholders(promoted_vars, params);
                 }
             }
             Self::Any(list) | Self::All(list) => {
@@ -623,20 +797,7 @@ impl SomeBranch {
             }
             Self::CustomSteps { steps, .. } => {
                 for step in steps {
-                    match step {
-                        CustomMwStep::LocalConst { expr, .. }
-                        | CustomMwStep::SetVar { expr, .. }
-                        | CustomMwStep::Stmt(expr) => {
-                            buf.push(' ');
-                            buf.push_str(expr);
-                        }
-                        CustomMwStep::Guard { cond, res, .. } => {
-                            buf.push(' ');
-                            buf.push_str(cond);
-                            buf.push(' ');
-                            buf.push_str(&res.body_expr);
-                        }
-                    }
+                    step.push_all_exprs(buf);
                 }
             }
             Self::Any(list) | Self::All(list) => {
@@ -782,23 +943,9 @@ impl StaticHeaderMw {
         {
             return true;
         }
-        let has_param_ph = |s: &str| {
-            s.contains("__PYRIS_MW_PARAM_") || s.contains("__PYRIS_MW_ALL_PARAMS__")
-        };
-        self.custom_steps.iter().any(|s| match s {
-            CustomMwStep::LocalConst { expr, .. } => {
-                expr.contains("__PYRIS_MW_GET_") || has_param_ph(expr)
-            }
-            CustomMwStep::Stmt(st) => st.contains("__PYRIS_MW_GET_") || has_param_ph(st),
-            CustomMwStep::Guard { cond, res, .. } => {
-                cond.contains("__PYRIS_MW_GET_")
-                    || has_param_ph(cond)
-                    || super::inliner::inline_response_contains_token(res, "__PYRIS_MW_GET_")
-                    || super::inliner::inline_response_contains_token(res, "__PYRIS_MW_PARAM_")
-                    || super::inliner::inline_response_contains_token(res, "__PYRIS_MW_ALL_PARAMS__")
-            }
-            CustomMwStep::SetVar { expr, .. } => has_param_ph(expr),
-        })
+        self.custom_steps
+            .iter()
+            .any(|s| s.has_var_placeholders(false))
     }
 }
 

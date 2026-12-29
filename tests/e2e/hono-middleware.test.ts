@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import app from "./dist/hono-middleware.js";
 
 describe("Pyris + Official Hono Built-in Middlewares", () => {
@@ -324,5 +324,174 @@ describe("Pyris + Official Hono Built-in Middlewares", () => {
     const compiled = readFileSync(new URL("./dist/hono-middleware.js", import.meta.url), "utf8");
     expect(compiled).not.toContain("class __PyrisContext");
     expect(compiled).toContain('if (pathname === "/api" || pathname.startsWith("/api/")) { if (method === "OPTIONS") return new Response(null,');
+  });
+
+  test("fuses conditional pre-next if/else-if/else custom middlewares with c.set() and guards Zero-Context with Hono v5 parity", async () => {
+    const dir = mkdtempSync(new URL("./dist/custom-if-mw-", import.meta.url).pathname);
+    const srcPath = `${dir}/app.ts`;
+    const outPath = `${dir}/app.pyris.js`;
+
+    const src = `
+import { Hono } from "hono";
+import { except } from "hono/combine";
+import { HTTPException } from "hono/http-exception";
+
+async function lookupUser(tok: string): Promise<string | null> {
+  await Promise.resolve();
+  if (tok === "good") return "alice";
+  return null;
+}
+
+const app = new Hono<{
+  Variables: {
+    tier?: string;
+    badge?: string;
+    role?: string;
+    user?: string;
+  };
+}>();
+
+// 1. if / else if / else with partial c.set() (badge only set in pro branch)
+app.use("/t1/*", async (c, next) => {
+  const plan = c.req.header("x-plan");
+  if (plan === "pro") {
+    c.set("tier", "pro");
+    c.set("badge", "gold");
+  } else if (plan === "plus") {
+    c.set("tier", "plus");
+  } else {
+    c.set("tier", "free");
+  }
+  await next();
+});
+app.get("/t1/info", (c) => c.json({ tier: c.get("tier"), badge: c.get("badge") }));
+
+// 2. Outer c.set() shadowed by one-sided if + reading outer c.get() before overwrite
+app.use("/t2/*", async (c, next) => {
+  c.set("role", "base");
+  await next();
+});
+app.use("/t2/*", async (c, next) => {
+  const promo = c.req.header("x-promo");
+  if (promo) {
+    const prev = c.get("role");
+    c.set("role", \`\${prev}->\${promo}\`);
+  }
+  await next();
+});
+app.get("/t2/me", (c) => c.json({ role: c.get("role") }));
+
+// 3. Async if/else with local const, await, nested early-return guard, and c.set()
+app.use("/t3/*", async (c, next) => {
+  const tok = c.req.header("x-token");
+  if (tok) {
+    const u = await lookupUser(tok);
+    if (!u) {
+      return c.json({ error: "invalid-token" }, 401);
+    }
+    c.set("user", u);
+  } else {
+    c.set("user", "anon");
+  }
+  await next();
+});
+app.get("/t3/whoami", (c) => c.json({ user: c.get("user") }));
+
+// 4. Direct return/throw in else branch + pre-header preservation
+app.use("/t4/*", async (c, next) => {
+  c.header("x-mw", "t4");
+  if (c.req.header("x-allow") === "1") {
+    c.set("role", "allowed");
+  } else {
+    throw new HTTPException(403, { message: "nope" });
+  }
+  await next();
+});
+app.get("/t4/secret", (c) => c.json({ role: c.get("role") }));
+
+// 5. except(cond, customIfMw) bypass preserves outer c.set() & undefined parity
+app.use("/t5/*", async (c, next) => {
+  c.set("role", "outer");
+  await next();
+});
+app.use(
+  "/t5/*",
+  except(
+    (c) => c.req.header("x-bypass") === "1",
+    async (c, next) => {
+      if (c.req.header("x-staff") === "1") {
+        c.set("role", "staff");
+        c.set("badge", "blue");
+      } else {
+        c.set("role", "guest");
+      }
+      await next();
+    },
+  ),
+);
+app.get("/t5/check", (c) => c.json({ role: c.get("role"), badge: c.get("badge") }));
+
+export default app;
+`;
+
+    try {
+      writeFileSync(srcPath, src);
+      const pyrisBin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+      const buildProc = Bun.spawnSync(
+        [pyrisBin, "build", srcPath, "--fail-on-fallback", "-o", outPath],
+        { cwd: process.cwd() },
+      );
+      if (buildProc.exitCode !== 0) {
+        throw new Error(
+          `pyris build --fail-on-fallback failed:\n${buildProc.stdout.toString()}\n${buildProc.stderr.toString()}`,
+        );
+      }
+
+      const compiled = readFileSync(outPath, "utf8");
+      expect(compiled).not.toContain("class __PyrisContext");
+      expect(compiled).not.toContain('from "hono/combine"');
+      expect(compiled).not.toContain('from "hono/http-exception"');
+
+      const honoMod = await import(`${srcPath}?t=${Date.now()}`);
+      const pyrisMod = await import(`${outPath}?t=${Date.now()}`);
+
+      const check = async (label: string, req: Request) => {
+        const [hRes, pRes] = await Promise.all([
+          honoMod.default.fetch(req.clone()),
+          pyrisMod.default.fetch(req.clone()),
+        ]);
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(pRes.headers.get("x-mw"), `${label} x-mw`).toBe(hRes.headers.get("x-mw"));
+        const hBody = await hRes.text();
+        const pBody = await pRes.text();
+        expect(pBody, `${label} body`).toBe(hBody);
+        return { status: pRes.status, body: pBody };
+      };
+
+      // 1. t1
+      expect((await check("t1 pro", new Request("http://localhost/t1/info", { headers: { "x-plan": "pro" } }))).body).toBe('{"tier":"pro","badge":"gold"}');
+      expect((await check("t1 plus", new Request("http://localhost/t1/info", { headers: { "x-plan": "plus" } }))).body).toBe('{"tier":"plus"}');
+      expect((await check("t1 free", new Request("http://localhost/t1/info"))).body).toBe('{"tier":"free"}');
+
+      // 2. t2
+      expect((await check("t2 no promo", new Request("http://localhost/t2/me"))).body).toBe('{"role":"base"}');
+      expect((await check("t2 promo", new Request("http://localhost/t2/me", { headers: { "x-promo": "vip" } }))).body).toBe('{"role":"base->vip"}');
+
+      // 3. t3
+      expect((await check("t3 anon", new Request("http://localhost/t3/whoami"))).body).toBe('{"user":"anon"}');
+      expect((await check("t3 good", new Request("http://localhost/t3/whoami", { headers: { "x-token": "good" } }))).body).toBe('{"user":"alice"}');
+      expect((await check("t3 bad", new Request("http://localhost/t3/whoami", { headers: { "x-token": "bad" } }))).status).toBe(401);
+
+      // 4. t4
+      expect((await check("t4 allow", new Request("http://localhost/t4/secret", { headers: { "x-allow": "1" } }))).body).toBe('{"role":"allowed"}');
+      expect((await check("t4 deny", new Request("http://localhost/t4/secret"))).status).toBe(403);
+
+      // 5. t5
+      expect((await check("t5 bypass", new Request("http://localhost/t5/check", { headers: { "x-bypass": "1" } }))).body).toBe('{"role":"outer"}');
+      expect((await check("t5 staff", new Request("http://localhost/t5/check", { headers: { "x-staff": "1" } }))).body).toBe('{"role":"staff","badge":"blue"}');
+      expect((await check("t5 guest", new Request("http://localhost/t5/check"))).body).toBe('{"role":"guest"}');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

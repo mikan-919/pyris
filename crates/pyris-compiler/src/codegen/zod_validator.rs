@@ -581,7 +581,7 @@ pub(super) fn emit_zod_validator_guard(
                     };
                     hook_stmts.push(format!("if ({cond_js}) {ret_stmt}"));
                 }
-                CustomMwStep::SetVar { .. } => return false,
+                CustomMwStep::SetVar { .. } | CustomMwStep::If { .. } => return false,
             }
         }
         if let Some((tail_res, is_throw)) = &hook.tail_return {

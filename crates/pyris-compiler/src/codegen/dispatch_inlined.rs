@@ -7,7 +7,7 @@ use crate::trie::TrieParam;
 use super::FusedHeaderPool;
 use super::dispatch_cors::emit_cors_preflight_return_ex;
 use super::dispatch_guards::{
-    emit_csrf_guard_js_with_ret, emit_ip_restriction_guard_js, emit_jwt_guard_parts,
+    emit_csrf_guard_js_with_ret, emit_custom_if_step_js, emit_ip_restriction_guard_js, emit_jwt_guard_parts,
     emit_method_override_guard_parts, emit_mount_guard_js, emit_plain_text_status_hdr,
     emit_request_id_stmt, emit_some_guard_js_with_jwt,
     emit_trailing_slash_guard_js,
@@ -287,6 +287,39 @@ pub(super) fn emit_inlined_response_with_mws(
                         return false;
                     };
                     target_guards.push(format!("if ({cond_js}) {ret_stmt}"));
+                }
+                CustomMwStep::If {
+                    cond,
+                    then_steps,
+                    else_steps,
+                    hoisted_vars,
+                } => {
+                    for (_, var_name, prev_opt) in hoisted_vars {
+                        let decl = match prev_opt {
+                            Some(prev_expr) => format!("let {var_name} = {prev_expr};"),
+                            None => format!("let {var_name};"),
+                        };
+                        if has_custom_skip {
+                            custom_skip_decls.push(decl);
+                        } else {
+                            target_guards.push(decl);
+                        }
+                    }
+                    var_idx += hoisted_vars.len();
+                    let Some(if_js) = emit_custom_if_step_js(
+                        cond,
+                        then_steps,
+                        else_steps,
+                        hoisted_vars,
+                        None,
+                        &outer_refs,
+                        header_pool,
+                        &mw_prefix,
+                        head_aware,
+                    ) else {
+                        return false;
+                    };
+                    target_guards.push(if_js);
                 }
             }
         }
@@ -706,7 +739,7 @@ pub(super) fn emit_inlined_response_with_mws(
                         };
                         inner_stmts.push(format!("if ({cond_js}) {ret_stmt}"));
                     }
-                    CustomMwStep::SetVar { .. } => return false,
+                    CustomMwStep::SetVar { .. } | CustomMwStep::If { .. } => return false,
                 }
             }
 

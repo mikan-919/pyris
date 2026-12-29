@@ -266,10 +266,7 @@ pub(super) fn extract_some_branch(
             && m.csrf_guards.is_empty()
             && m.jwt_auths.is_empty()
             && m.body_limits.is_empty()
-            && m.custom_steps.iter().all(|s| match s {
-                CustomMwStep::Guard { res, .. } => res.preamble.is_empty() && res.steps.is_empty(),
-                _ => true,
-            })
+            && m.custom_steps.iter().all(CustomMwStep::all_guards_simple)
         {
             return Some(SomeBranch::CustomSteps {
                 steps: m.custom_steps,

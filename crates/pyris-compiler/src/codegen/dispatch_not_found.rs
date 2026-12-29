@@ -10,7 +10,8 @@ use super::analysis::{can_inline_not_found_body, can_inline_on_error};
 use super::dispatch::*;
 use super::dispatch_inlined::emit_inlined_response_with_mws;
 use super::dispatch_guards::{
-    emit_csrf_guard_js, emit_ip_restriction_guard_js, emit_some_guard_js_with_jwt,
+    emit_csrf_guard_js, emit_custom_if_step_js, emit_ip_restriction_guard_js,
+    emit_some_guard_js_with_jwt,
 };
 use super::inliner::{
     InlineKind, InlineResponse, resolve_mw_var_placeholders,
@@ -88,6 +89,26 @@ pub(super) fn emit_sync_404_guards(
                     }
                 }
                 CustomMwStep::SetVar { .. } => {}
+                CustomMwStep::If {
+                    cond,
+                    then_steps,
+                    else_steps,
+                    hoisted_vars,
+                } => {
+                    if let Some(if_js) = emit_custom_if_step_js(
+                        cond,
+                        then_steps,
+                        else_steps,
+                        hoisted_vars,
+                        None,
+                        outer_refs,
+                        header_pool,
+                        nf_prefix,
+                        false,
+                    ) {
+                        target.push(if_js);
+                    }
+                }
             }
         }
         if let Some(skip_cond) = &mw_val.custom_steps_skip_cond {
@@ -398,6 +419,32 @@ fn prepare_mws_for_404(
                 }
                 CustomMwStep::Stmt(s) => {
                     *s = resolve_mw_var_placeholders(s, &promoted_vars, &[]);
+                }
+                CustomMwStep::If {
+                    cond,
+                    then_steps,
+                    else_steps,
+                    hoisted_vars,
+                } => {
+                    *cond = resolve_mw_var_placeholders(cond, &promoted_vars, &[]);
+                    let mut sv_keys: Vec<String> = Vec::new();
+                    for s in then_steps.iter().chain(else_steps.iter()) {
+                        s.collect_set_var_keys(&mut sv_keys);
+                    }
+                    for key in sv_keys {
+                        let prev_expr = promoted_vars
+                            .iter()
+                            .rev()
+                            .find(|(k, _)| k == &key)
+                            .map(|(_, v)| v.clone());
+                        let var_name = format!("__pyris_var_{var_idx}");
+                        var_idx += 1;
+                        hoisted_vars.push((key.clone(), var_name.clone(), prev_expr));
+                        promoted_vars.push((key, var_name));
+                    }
+                    for s in then_steps.iter_mut().chain(else_steps.iter_mut()) {
+                        s.resolve_placeholders(&promoted_vars, &[]);
+                    }
                 }
             }
         }

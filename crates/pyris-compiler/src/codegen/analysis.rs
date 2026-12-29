@@ -1238,24 +1238,14 @@ pub(super) fn analyze_runtime_features(
                         needs_queries_helper = true;
                     }
                     for step in &m.custom_steps {
-                        let s_ref = match step {
-                            CustomMwStep::LocalConst { expr, .. }
-                            | CustomMwStep::SetVar { expr, .. }
-                            | CustomMwStep::Stmt(expr) => expr.as_str(),
-                            CustomMwStep::Guard { cond, res, .. } => {
-                                if res.body_expr.contains("__pyris_jstr(") {
-                                    needs_jstr = true;
-                                }
-                                if res.body_expr.contains("__pyris_jnum(") {
-                                    needs_jnum = true;
-                                }
-                                if res.body_expr.contains("__pyris_jkv(") {
-                                    needs_jkv = true;
-                                    needs_jstr = true;
-                                }
-                                cond.as_str()
-                            }
-                        };
+                        step.check_404_guard_helpers(
+                            &mut needs_jstr,
+                            &mut needs_jnum,
+                            &mut needs_jkv,
+                        );
+                        let mut s_buf = String::new();
+                        step.push_all_exprs(&mut s_buf);
+                        let s_ref = s_buf.as_str();
                         if s_ref.contains("__pyris_get_cookie(") {
                             needs_cookie_helper = true;
                         }
@@ -1353,27 +1343,12 @@ pub(super) fn analyze_runtime_features(
                         all_expr.push_str(cond);
                     }
                     for step in &mw.custom_steps {
-                        match step {
-                            CustomMwStep::LocalConst { expr, .. }
-                            | CustomMwStep::SetVar { expr, .. }
-                            | CustomMwStep::Stmt(expr) => {
-                                all_expr.push(' ');
-                                all_expr.push_str(expr);
-                            }
-                            CustomMwStep::Guard { cond, res, .. } => {
-                                if mw_idx == 0 && res.status == 200 && res.extra_headers.is_empty() {
-                                    match res.kind {
-                                        InlineKind::Json => needs_json_const = true,
-                                        InlineKind::Html => needs_html_const = true,
-                                        _ => {}
-                                    }
-                                }
-                                all_expr.push(' ');
-                                all_expr.push_str(cond);
-                                all_expr.push(' ');
-                                all_expr.push_str(&res.body_expr);
-                            }
-                        }
+                        step.check_guard_consts(
+                            mw_idx,
+                            &mut needs_json_const,
+                            &mut needs_html_const,
+                        );
+                        step.push_all_exprs(&mut all_expr);
                     }
                     for hv in &mw.hono_validators {
                         if hv.has_user_call && !inlined.is_async {
@@ -1382,27 +1357,12 @@ pub(super) fn analyze_runtime_features(
                         all_expr.push(' ');
                         all_expr.push_str(&hv.return_expr);
                         for step in &hv.steps {
-                            match step {
-                                CustomMwStep::LocalConst { expr, .. }
-                                | CustomMwStep::SetVar { expr, .. }
-                                | CustomMwStep::Stmt(expr) => {
-                                    all_expr.push(' ');
-                                    all_expr.push_str(expr);
-                                }
-                                CustomMwStep::Guard { cond, res, .. } => {
-                                    if mw_idx == 0 && res.status == 200 && res.extra_headers.is_empty() {
-                                        match res.kind {
-                                            InlineKind::Json => needs_json_const = true,
-                                            InlineKind::Html => needs_html_const = true,
-                                            _ => {}
-                                        }
-                                    }
-                                    all_expr.push(' ');
-                                    all_expr.push_str(cond);
-                                    all_expr.push(' ');
-                                    all_expr.push_str(&res.body_expr);
-                                }
-                            }
+                            step.check_guard_consts(
+                                mw_idx,
+                                &mut needs_json_const,
+                                &mut needs_html_const,
+                            );
+                            step.push_all_exprs(&mut all_expr);
                         }
                     }
                 }

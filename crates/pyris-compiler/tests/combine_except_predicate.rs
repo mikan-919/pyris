@@ -620,3 +620,49 @@ export default app;
     assert!(!out_sv.code.contains("\"hono/combine\""));
     assert!(!out_sv.code.contains("\"hono/bearer-auth\""));
 }
+
+#[test]
+fn custom_pre_next_conditional_if_c_set_fuses_and_conditional_next_falls_back() {
+    let src_ok = r#"
+import { Hono } from "hono";
+const app = new Hono<{ Variables: { role?: string } }>();
+app.use("/a/*", async (c, next) => {
+  if (c.req.header("x-admin") === "1") {
+    c.set("role", "admin");
+  } else {
+    c.set("role", "user");
+  }
+  await next();
+});
+app.get("/a/1", (c) => c.json({ role: c.get("role") }));
+export default app;
+"#;
+    let out_ok = compile_source(src_ok, "cond_if_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out_ok.report.context_eliminated,
+        "expected Zero-Context fusion for conditional pre-next if/else c.set():\n{}",
+        out_ok.code
+    );
+    assert!(out_ok.code.contains("let __pyris_var_0;"));
+
+    // Soundness: `await next()` inside an `if` branch must safely fall back
+    let src_bad = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/b/*", async (c, next) => {
+  if (c.req.header("x-go") === "1") {
+    await next();
+  }
+});
+app.get("/b/1", (c) => c.text("ok"));
+export default app;
+"#;
+    let out_bad = compile_source(src_bad, "cond_if_next.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        !out_bad.report.context_eliminated,
+        "expected safe fallback when await next() is inside an if branch:\n{}",
+        out_bad.code
+    );
+}

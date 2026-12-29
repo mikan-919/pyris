@@ -150,9 +150,15 @@ pub(super) fn parse_mw_guard_response<'a>(
             Some((res, has_user_call, false))
         }
         Statement::ThrowStatement(ts) => {
-            let res = parse_http_exception_throw(&ts.argument, ctx, wrapped, &mut has_user_call)?;
+            let mut res =
+                parse_http_exception_throw(&ts.argument, ctx, wrapped, &mut has_user_call)?;
             if res.is_async {
                 return None;
+            }
+            if !pre_headers.is_empty() {
+                let mut merged = pre_headers;
+                merged.extend(res.extra_headers);
+                res.extra_headers = merged;
             }
             Some((res, has_user_call, true))
         }

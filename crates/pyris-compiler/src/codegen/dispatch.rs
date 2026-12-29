@@ -18,7 +18,7 @@ use super::dispatch_chain::{build_ctx_ctor, emit_chain_return};
 pub(super) use super::dispatch_chain::try_inline_chain;
 use super::dispatch_cors::{emit_cors_preflight_guard, emit_options_preflight_fast_path};
 use super::dispatch_guards::{
-    emit_csrf_guard_js_with_ret, emit_ip_restriction_guard_js, emit_jwt_guard_parts,
+    emit_csrf_guard_js_with_ret, emit_custom_if_step_js, emit_ip_restriction_guard_js, emit_jwt_guard_parts,
     emit_method_override_guard_parts, emit_mount_guard_js, emit_plain_text_status_hdr,
     emit_request_id_stmt, emit_some_guard_js, emit_some_guard_js_with_jwt,
     emit_trailing_slash_guard_js, mount_strip_len,
@@ -849,6 +849,26 @@ pub(super) fn emit_fetch_function(
                             }
                         }
                         CustomMwStep::SetVar { .. } => {}
+                        CustomMwStep::If {
+                            cond,
+                            then_steps,
+                            else_steps,
+                            hoisted_vars,
+                        } => {
+                            if let Some(if_js) = emit_custom_if_step_js(
+                                cond,
+                                then_steps,
+                                else_steps,
+                                hoisted_vars,
+                                None,
+                                &outer_global,
+                                header_pool,
+                                &nf_prefix,
+                                false,
+                            ) {
+                                target.push(if_js);
+                            }
+                        }
                     }
                 }
                 if let Some(skip_cond) = &mw_val.custom_steps_skip_cond {
