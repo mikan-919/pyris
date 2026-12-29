@@ -2,6 +2,19 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.37] - 2026-12-29
+
+### Added
+- **Zero-Context AOT fusion for conditional pre-`next()` `if` / `else if` / `else` custom middleware blocks (`codegen/middleware_types.rs`, `codegen/middleware_fusion.rs`, `codegen/dispatch_guards.rs`, `codegen/dispatch_chain.rs`, `codegen/dispatch_not_found.rs`, `codegen/dispatch_inlined.rs`, `codegen/dispatch.rs`, `codegen/dispatch_helpers.rs`, `codegen/analysis.rs`, `codegen/analysis_prune.rs`, `codegen/middleware_combine.rs`, `codegen/zod_validator.rs`)**:
+  - Added `CustomMwStep::If { condition, consequent, alternate, hoisted_vars }` with recursive `parse_custom_pre_if_stmt()` and `parse_custom_pre_branch_stmts()`, enabling custom pre-`next()` middlewares (and `hono/combine` `except(cond, customIfMw)` wrappers) containing `if` / `else if` / `else` branches with `c.set()`, local `const` declarations, `await` expressions, `c.header()` / `c.status()` / cookie mutations, and nested early-return / `HTTPException` guards to fuse to 100% Zero-Context while safely falling back whenever `await next()` appears inside a conditional branch.
+  - Preserved exact Hono v5 `c.set()` / `c.get()` semantics across conditional branches by hoisting `let __pyris_var_N;` (or `let __pyris_var_N = <outer_expr>;` when shadowing an outer middleware `c.set()`) before the `if` statement, disabling literal/alias const-folding on conditionally-set keys, and preserving JSON `undefined` key omission parity for untaken branches.
+  - Shared `emit_custom_if_step_js()` across route, 404, and `some()` codegen paths (`0` structural clones in `@karikomi`) and unified `CustomMwStep` recursive traversal (`push_all_exprs`, `collect_set_var_keys`, `has_var_placeholders`, `resolve_placeholders`, `all_guards_simple`, `check_guard_consts`, `check_404_guard_helpers`).
+  - Added Differential E2E parity suite (`--fail-on-fallback` + live `hono@5.0.0`, 55 assertions covering `if / else if / else` partial `c.set()` + `undefined` JSON parity, outer `c.set()` shadowing & pre-overwrite `c.get()`, async `if / else` with local `const` + `await` + nested early-return guard, direct `throw new HTTPException(...)` with prior `c.header()`, and `except(cond, customIfMw)` bypass) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `custom_pre_next_conditional_if_c_set_fuses_and_conditional_next_falls_back` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
+### Fixed
+- **Preserved prior `c.header(...)` response headers on `throw new HTTPException(...)` in middleware guards (`codegen/inliner.rs`)**:
+  - Updated `Statement::ThrowStatement` handling in `parse_mw_guard_response()` to prepend accumulated `pre_headers` onto `res.extra_headers`, matching Hono v5 behavior when a middleware sets `c.header(...)` before throwing `HTTPException`.
+
 ## [1.1.36] - 2026-12-29
 
 ### Added
