@@ -2,6 +2,16 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.46] - 2026-12-30
+
+### Added
+- **Seismic mutation-testing coverage (`@yusaburi`) for `codegen/dispatch_guards.rs`, `codegen/middleware_custom.rs`, and `codegen/zod_validator.rs` (`16/24 = 66.7% → 21/24 = 87.5%` raw kill rate, `100.0%` effective with 3 line-grounded equivalent mutants, `315/315` strong tests, `0` hollow / `0` weak)**:
+  - Added compiler integration suite `crates/pyris-compiler/tests/yusaburi_guards_custom_zod.rs` with 4 targeted oracle tests:
+    - `some_branch_unconditional_throw_in_if_and_c_set_assignment`: verifies unconditional `throw` short-circuiting inside `hono/combine` `some()` branch `if` statements and `c.set()` assignment emission in `dispatch_guards.rs`.
+    - `hono_validator_expr_cannot_be_response_and_direct_response_boundaries`: verifies response-type boundary guards in `hono/validator` expression analysis (`middleware_custom.rs`).
+    - `custom_loop_header_preserves_let_vs_const_keyword`: verifies `let` vs `const` keyword preservation in custom middleware loop headers (`middleware_custom.rs`).
+    - `zod_validator_hook_with_dynamic_redirect_guard_falls_back`: verifies safe fallback behavior when a `zValidator` 3rd-argument hook uses a dynamic `c.redirect(dest)` guard (`zod_validator.rs`).
+
 ## [1.1.45] - 2026-12-30
 
 ### Added
