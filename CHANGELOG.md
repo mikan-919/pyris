@@ -2,6 +2,13 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.38] - 2026-12-29
+
+### Tests
+- **Hardened mutation-tested oracles for `codegen/dispatch_inlined.rs`, `codegen/middleware_combine.rs`, and `codegen/inliner_resp.rs` (`@yusaburi` surgical micro-mutation audit)**:
+  - Added 6 unit and compiler integration tests across `crates/pyris-compiler/src/codegen/inliner_resp.rs` and `crates/pyris-compiler/tests/yusaburi_dispatch_inlined_combine_resp.rs` covering `inline_fast_decode_calls` exact `__s` length boundary (`len > 3`), equal-duration `timeout()` outer-index preservation vs. shorter-inner precedence on 504 headers, `GET`-only `cors()` dead `OPTIONS` preflight omission, unfusible dynamic redirect fallback safety in `CustomMwStep::Guard` and `CustomMwStep::If`, 2-argument `new Response(body, { status, headers })` integer-status and non-`Response` constructor boundaries, and `hono/combine` nested 2-arg `except()`, multi-guard `except(cond, bearerAuth, basicAuth)` preservation, and mixed-array `except([path, pred], ...)` `||` condition joining.
+  - Raised `@yusaburi` surgical micro-mutation kill rate on `dispatch_inlined.rs` + `middleware_combine.rs` + `inliner_resp.rs` from `54.2%` (`13/24`) to `87.5%` (`21/24` killed, `100.0%` effective kill score with 3 line-grounded equivalent invariants; `299/299` strong tests, `0` weak, `0` hollow; `@karikomi` `0` dead symbols and `0` clones across 58 modules).
+
 ## [1.1.37] - 2026-12-29
 
 ### Added
