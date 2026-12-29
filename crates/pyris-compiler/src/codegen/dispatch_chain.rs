@@ -272,7 +272,7 @@ pub(super) fn try_inline_chain(
             promoted_vars.push(("jwtPayload".to_string(), var_name));
         }
         for (si, branches) in mw.some_guards.iter().enumerate() {
-            if branches.iter().any(SomeBranch::has_async) {
+            if branches.iter().any(SomeBranch::has_jwt) {
                 promoted_vars.push((
                     "jwtPayload".to_string(),
                     format!("__pyris_sjwt_{mw_idx}_{si}"),

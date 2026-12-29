@@ -518,3 +518,98 @@ export default app;
     assert!(!out.code.contains("\"hono/combine\""));
     assert!(!out.code.contains("\"hono/bearer-auth\""));
 }
+
+#[test]
+fn combine_some_callback_auth_and_custom_guards_fuses_zero_context() {
+    let src = r#"
+import { Hono } from "hono";
+import { some, every, except } from "hono/combine";
+import { bearerAuth } from "hono/bearer-auth";
+import { basicAuth } from "hono/basic-auth";
+import { csrf } from "hono/csrf";
+import { HTTPException } from "hono/http-exception";
+
+const checkTok = async (t: string) => t === "tok";
+const app = new Hono();
+app.use(
+  "/a/*",
+  some(
+    bearerAuth({ verifyToken: async (t) => await checkTok(t) }),
+    basicAuth({ verifyUser: (u, p) => u === "admin" && p === "pw" }),
+  ),
+);
+app.use(
+  "/b/*",
+  some(
+    csrf({ origin: (o) => o === "https://ok.test" }),
+    async (c, next) => {
+      if (c.req.header("x-key") !== "k1") throw new HTTPException(401, { message: "bad" });
+      await next();
+    },
+  ),
+);
+app.use(
+  "/c/*",
+  some(
+    except(
+      (c) => c.req.header("x-open") === "1",
+      async (c, next) => {
+        if (c.req.header("x-a") !== "1") throw new HTTPException(401, { message: "a" });
+        await next();
+      },
+    ),
+    every(
+      async (c, next) => {
+        if (c.req.header("x-b") !== "1") throw new HTTPException(401, { message: "b" });
+        await next();
+      },
+      bearerAuth({ verifyToken: (t) => t === "t2" }),
+    ),
+  ),
+);
+app.get("/a/1", (c) => c.text("a"));
+app.post("/b/1", (c) => c.text("b"));
+app.get("/c/1", (c) => c.text("c"));
+export default app;
+"#;
+    let out = compile_source(src, "combine_some_custom.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context fusion for some() with callback auth/csrf/custom guards:\n{}",
+        out.code
+    );
+    assert!(!out.code.contains("\"hono/combine\""));
+    assert!(!out.code.contains("\"hono/bearer-auth\""));
+    assert!(!out.code.contains("\"hono/basic-auth\""));
+    assert!(!out.code.contains("\"hono/csrf\""));
+    assert!(!out.code.contains("__pyris_sjwt_"), "should not emit unused jwt var:\n{}", out.code);
+
+    // Soundness: custom middleware inside some() that uses c.set() safely falls back
+    let src_setvar = r#"
+import { Hono } from "hono";
+import { some } from "hono/combine";
+import { bearerAuth } from "hono/bearer-auth";
+
+const app = new Hono<{ Variables: { role?: string } }>();
+app.use(
+  "/sv/*",
+  some(
+    async (c, next) => {
+      c.set("role", "api");
+      await next();
+    },
+    bearerAuth({ token: "t" }),
+  ),
+);
+app.get("/sv/1", (c) => c.json({ role: c.get("role") }));
+export default app;
+"#;
+    let out_sv = compile_source(src_setvar, "combine_some_setvar.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        !out_sv.report.context_eliminated,
+        "expected safe fallback when some() branch contains c.set():\n{}",
+        out_sv.code
+    );
+}

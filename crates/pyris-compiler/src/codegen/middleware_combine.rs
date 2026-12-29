@@ -179,12 +179,14 @@ pub(super) fn extract_some_branch(
     let span = arg_expr.span();
     let arg_src = &wrapped[span.start as usize..span.end as usize];
     if let Some(m) = extract_static_header_middleware(arg_src, official) {
-        let is_pure_guard_only = m.pre.is_empty()
+        let base_empty = m.pre.is_empty()
+            && m.pre_dyn.is_empty()
             && m.post.is_empty()
             && m.post_delete.is_empty()
             && m.cors.is_none()
             && m.z_validators.is_empty()
             && m.hono_validators.is_empty()
+            && m.define_handler_form2.is_none()
             && m.request_ids.is_empty()
             && m.trailing_slashes.is_empty()
             && m.loggers.is_empty()
@@ -199,9 +201,9 @@ pub(super) fn extract_some_branch(
             && m.method_overrides.is_empty()
             && m.caches.is_empty()
             && m.mounts.is_empty()
-            && m.custom_steps.is_empty()
-            && m.custom_post_steps.is_empty();
-        if is_pure_guard_only {
+            && m.custom_post_steps.is_empty()
+            && m.custom_steps_skip_cond.is_none();
+        if base_empty && m.custom_steps.is_empty() {
             if m.bearer_tokens.len() == 1
                 && m.basic_auths.is_empty()
                 && m.ip_restrictions.is_empty()
@@ -230,7 +232,14 @@ pub(super) fn extract_some_branch(
                 return Some(SomeBranch::Ip(m.ip_restrictions.into_iter().next()?));
             }
             if m.csrf_guards.len() == 1
-                && !m.csrf_guards[0].has_callback()
+                && m.csrf_guards[0]
+                    .origin_cb
+                    .as_ref()
+                    .is_none_or(|cb| !cb.expr_js.contains("__PYRIS_MW_"))
+                && m.csrf_guards[0]
+                    .sec_fetch_site_cb
+                    .as_ref()
+                    .is_none_or(|cb| !cb.expr_js.contains("__PYRIS_MW_"))
                 && m.bearer_tokens.is_empty()
                 && m.basic_auths.is_empty()
                 && m.ip_restrictions.is_empty()
@@ -257,6 +266,26 @@ pub(super) fn extract_some_branch(
             {
                 return Some(SomeBranch::BodyLimit(m.body_limits.into_iter().next()?));
             }
+        } else if base_empty
+            && !m.custom_steps.is_empty()
+            && m.bearer_tokens.is_empty()
+            && m.basic_auths.is_empty()
+            && m.ip_restrictions.is_empty()
+            && m.csrf_guards.is_empty()
+            && m.jwt_auths.is_empty()
+            && m.body_limits.is_empty()
+            && !m.custom_steps_use_var_placeholders()
+            && m.custom_steps.iter().all(|s| match s {
+                CustomMwStep::SetVar { .. } => false,
+                CustomMwStep::Guard { res, .. } => res.preamble.is_empty() && res.steps.is_empty(),
+                _ => true,
+            })
+        {
+            return Some(SomeBranch::CustomSteps {
+                steps: m.custom_steps,
+                is_async: m.custom_steps_is_async,
+                has_user_call: m.custom_steps_has_user_call,
+            });
         }
         return None;
     }

@@ -774,6 +774,7 @@ pub(super) fn find_disjoint_fusable_404_mws(
                 || !m.caches.is_empty()
                 || !m.jwt_auths.is_empty()
                 || m.has_async_some_guard()
+                || m.has_some_guard_user_call()
                 || m.custom_steps_is_async
                 || m.custom_steps_has_user_call
                 || !m.custom_post_steps.is_empty()
@@ -1119,6 +1120,7 @@ pub(super) fn analyze_runtime_features(
                     .and_then(|mc| extract_static_header_middleware(mc, &official_mw))
                 {
                     if (m.custom_steps_has_user_call && !m.custom_steps_is_async)
+                        || (m.has_some_guard_user_call() && !m.has_async_some_guard())
                         || (m.custom_post_has_user_call && !m.custom_post_is_async)
                         || m.cors
                             .as_ref()
@@ -1155,6 +1157,7 @@ pub(super) fn analyze_runtime_features(
                     for cps in &m.custom_post_steps {
                         cps.push_all_exprs(&mut mw_404_expr);
                     }
+                    m.push_some_guard_exprs(&mut mw_404_expr);
                     for to in &m.timeouts {
                         if let Some(cond) = &to.skip_cond {
                             mw_404_expr.push(' ');
@@ -1310,6 +1313,7 @@ pub(super) fn analyze_runtime_features(
                 }
                 for (mw_idx, mw) in static_mws.iter().enumerate() {
                     if (mw.custom_steps_has_user_call
+                        || mw.has_some_guard_user_call()
                         || mw.custom_post_has_user_call
                         || !mw.loggers.is_empty()
                         || mw.cors.as_ref().is_some_and(|c| c.origin.has_user_call())
@@ -1343,6 +1347,7 @@ pub(super) fn analyze_runtime_features(
                     for cps in &mw.custom_post_steps {
                         cps.push_all_exprs(&mut all_expr);
                     }
+                    mw.push_some_guard_exprs(&mut all_expr);
                     if let Some(cond) = &mw.custom_steps_skip_cond {
                         all_expr.push(' ');
                         all_expr.push_str(cond);

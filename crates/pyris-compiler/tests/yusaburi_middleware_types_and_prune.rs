@@ -1,8 +1,8 @@
 use pyris_compiler::{CompileOptions, compile_source};
 
 #[test]
-fn csrf_sec_fetch_site_only_callback_falls_back_in_some_and_tracks_async_and_user_call() {
-    // 1. secFetchSite-only callback inside some() must NOT fuse because CsrfGuard::has_callback() is true
+fn csrf_sec_fetch_site_only_callback_fuses_in_some_and_tracks_async_and_user_call() {
+    // 1. secFetchSite-only callback inside some() fuses Zero-Context via callback path (__sfs_ok_)
     let src_some = r#"
 import { Hono } from "hono";
 import { some } from "hono/combine";
@@ -23,8 +23,13 @@ export default app;
     let out_some = compile_source(src_some, "csrf_some.ts", &CompileOptions::default())
         .expect("compile_source should succeed");
     assert!(
-        !out_some.report.context_eliminated,
-        "expected some() with csrf secFetchSite callback to fall back safely:\n{}",
+        out_some.report.context_eliminated,
+        "expected some() with csrf secFetchSite callback to fuse Zero-Context:\n{}",
+        out_some.code
+    );
+    assert!(
+        out_some.code.contains("__sfs_ok_"),
+        "expected callback CSRF codegen path (__sfs_ok_) when secFetchSite callback is present:\n{}",
         out_some.code
     );
 

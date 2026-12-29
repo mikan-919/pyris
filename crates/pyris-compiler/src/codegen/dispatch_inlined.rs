@@ -461,14 +461,15 @@ pub(super) fn emit_inlined_response_with_mws(
             let uid = mw_idx * 16 + si;
             if branches.iter().any(SomeBranch::has_async) {
                 let jwt_var = format!("__pyris_sjwt_{mw_idx}_{si}");
+                let has_jwt = branches.iter().any(SomeBranch::has_jwt);
                 entered_async = true;
                 async_guards.push(emit_some_guard_js_with_jwt(
                     branches,
                     &outer_refs,
                     header_pool,
                     uid,
-                    Some(&jwt_var),
-                    true,
+                    has_jwt.then_some(jwt_var.as_str()),
+                    has_jwt,
                 ));
             } else {
                 let dst = if entered_async {

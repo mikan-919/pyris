@@ -465,6 +465,11 @@ pub(super) enum SomeBranch {
     Csrf(CsrfGuard),
     Jwt(JwtAuthGuard),
     BodyLimit(BodyLimitGuard),
+    CustomSteps {
+        steps: Vec<CustomMwStep>,
+        is_async: bool,
+        has_user_call: bool,
+    },
     Pred(String),
     Any(Vec<SomeBranch>),
     All(Vec<SomeBranch>),
@@ -474,8 +479,74 @@ impl SomeBranch {
     pub(super) fn has_async(&self) -> bool {
         match self {
             Self::Jwt(_) | Self::BodyLimit(_) => true,
+            Self::Csrf(cg) => cg.is_async(),
+            Self::CustomSteps { is_async, .. } => *is_async,
             Self::Any(list) | Self::All(list) => list.iter().any(Self::has_async),
             _ => false,
+        }
+    }
+
+    pub(super) fn has_jwt(&self) -> bool {
+        match self {
+            Self::Jwt(_) => true,
+            Self::Any(list) | Self::All(list) => list.iter().any(Self::has_jwt),
+            _ => false,
+        }
+    }
+
+    pub(super) fn has_user_call(&self) -> bool {
+        match self {
+            Self::Csrf(cg) => cg.has_user_call(),
+            Self::CustomSteps { has_user_call, .. } => *has_user_call,
+            Self::Any(list) | Self::All(list) => list.iter().any(Self::has_user_call),
+            _ => false,
+        }
+    }
+
+    pub(super) fn push_all_exprs(&self, buf: &mut String) {
+        match self {
+            Self::Pred(expr_js) => {
+                buf.push(' ');
+                buf.push_str(expr_js);
+            }
+            Self::Ip(ir) => {
+                buf.push(' ');
+                buf.push_str(&ir.get_ip_expr);
+            }
+            Self::Csrf(cg) => {
+                if let Some(cb) = &cg.origin_cb {
+                    buf.push(' ');
+                    buf.push_str(&cb.expr_js);
+                }
+                if let Some(cb) = &cg.sec_fetch_site_cb {
+                    buf.push(' ');
+                    buf.push_str(&cb.expr_js);
+                }
+            }
+            Self::CustomSteps { steps, .. } => {
+                for step in steps {
+                    match step {
+                        CustomMwStep::LocalConst { expr, .. }
+                        | CustomMwStep::SetVar { expr, .. }
+                        | CustomMwStep::Stmt(expr) => {
+                            buf.push(' ');
+                            buf.push_str(expr);
+                        }
+                        CustomMwStep::Guard { cond, res, .. } => {
+                            buf.push(' ');
+                            buf.push_str(cond);
+                            buf.push(' ');
+                            buf.push_str(&res.body_expr);
+                        }
+                    }
+                }
+            }
+            Self::Any(list) | Self::All(list) => {
+                for b in list {
+                    b.push_all_exprs(buf);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -485,6 +556,20 @@ impl StaticHeaderMw {
         self.some_guards
             .iter()
             .any(|branches| branches.iter().any(SomeBranch::has_async))
+    }
+
+    pub(super) fn has_some_guard_user_call(&self) -> bool {
+        self.some_guards
+            .iter()
+            .any(|branches| branches.iter().any(SomeBranch::has_user_call))
+    }
+
+    pub(super) fn push_some_guard_exprs(&self, buf: &mut String) {
+        for branches in &self.some_guards {
+            for b in branches {
+                b.push_all_exprs(buf);
+            }
+        }
     }
 }
 

@@ -3,10 +3,11 @@
 use std::collections::BTreeMap;
 
 use super::FusedHeaderPool;
+use super::dispatch_return::emit_custom_guard_return;
 use super::middleware_fusion::{
-    CsrfGuard, Ip4Rule, IpRestrictionGuard, JwtAuthGuard, JwtAuthKind, MethodOverrideMode,
-    MethodOverrideMw, MountMw, RequestIdMw, SomeBranch, StaticHeaderMw, TrailingSlashKind,
-    TrailingSlashMw,
+    CsrfGuard, CustomMwStep, Ip4Rule, IpRestrictionGuard, JwtAuthGuard, JwtAuthKind,
+    MethodOverrideMode, MethodOverrideMw, MountMw, RequestIdMw, SomeBranch, StaticHeaderMw,
+    TrailingSlashKind, TrailingSlashMw,
 };
 
 pub(super) fn emit_request_id_stmt(rid: &RequestIdMw) -> String {
@@ -295,6 +296,60 @@ pub(super) fn emit_ip_restriction_guard_js(
     parts.join(" ")
 }
 
+fn emit_custom_steps_in_some_branch(
+    steps: &[CustomMwStep],
+    has_user_call: bool,
+    fail_break_lbl: Option<&str>,
+    success_break_lbl: Option<&str>,
+    outer_refs: &[&StaticHeaderMw],
+    header_pool: &mut FusedHeaderPool,
+    mw_prefix: &str,
+) -> String {
+    let mut parts = Vec::with_capacity(steps.len() + 1);
+    for step in steps {
+        match step {
+            CustomMwStep::LocalConst { ident, expr } => {
+                let name = ident.replace("__PYRIS_MW_", mw_prefix);
+                let val = expr.replace("__PYRIS_MW_", mw_prefix);
+                parts.push(format!("const {name} = {val};"));
+            }
+            CustomMwStep::Stmt(stmt) => {
+                parts.push(stmt.replace("__PYRIS_MW_", mw_prefix));
+            }
+            CustomMwStep::Guard { cond, res, is_throw } => {
+                let c = cond.replace("__PYRIS_MW_", mw_prefix);
+                if let Some(break_lbl) = fail_break_lbl.filter(|_| *is_throw) {
+                    parts.push(format!("if ({c}) break {break_lbl};"));
+                } else if let Some(ret_stmt) = emit_custom_guard_return(
+                    res,
+                    *is_throw,
+                    outer_refs,
+                    mw_prefix,
+                    false,
+                    header_pool,
+                ) {
+                    parts.push(format!("if ({c}) {ret_stmt}"));
+                }
+            }
+            CustomMwStep::SetVar { .. } => {}
+        }
+    }
+    if let Some(ok_lbl) = success_break_lbl {
+        parts.push(format!("break {ok_lbl};"));
+    }
+    let inner = parts.join(" ");
+    match (fail_break_lbl, has_user_call) {
+        (Some(b_lbl), true) if success_break_lbl.is_some() => {
+            format!("{b_lbl}: {{ try {{ {inner} }} catch {{}} }}")
+        }
+        (Some(b_lbl), false) if success_break_lbl.is_some() => {
+            format!("{b_lbl}: {{ {inner} }}")
+        }
+        (Some(b_lbl), true) => format!("try {{ {inner} }} catch {{ break {b_lbl}; }}"),
+        _ => inner,
+    }
+}
+
 pub(super) fn emit_some_guard_js(
     branches: &[SomeBranch],
     outer_refs: &[&StaticHeaderMw],
@@ -455,17 +510,48 @@ pub(super) fn emit_some_guard_js_with_jwt(
                 }
             }
             SomeBranch::Csrf(cg) => {
-                let fail_cond = csrf_fail_cond(cg, false);
                 if is_last {
                     let mut h = BTreeMap::new();
                     apply_outer_headers(&mut h);
                     let hdr = header_pool.intern(403, h);
-                    body.push(format!(
-                        "if ({fail_cond}) return new Response(\"Forbidden\", {hdr});"
-                    ));
+                    let ret = format!("return new Response(\"Forbidden\", {hdr});");
+                    body.push(emit_csrf_guard_js_with_ret(cg, &ret, false, uid * 32 + bi));
+                } else if cg.has_callback() {
+                    let branch_lbl = format!("__pyris_sb_{uid}_{bi}");
+                    let check_js = emit_csrf_guard_js_with_ret(
+                        cg,
+                        &format!("break {branch_lbl};"),
+                        false,
+                        uid * 32 + bi,
+                    );
+                    if cg.has_user_call() {
+                        body.push(format!(
+                            "{branch_lbl}: {{ try {{ {check_js} break {lbl}; }} catch {{}} }}"
+                        ));
+                    } else {
+                        body.push(format!("{branch_lbl}: {{ {check_js} break {lbl}; }}"));
+                    }
                 } else {
+                    let fail_cond = csrf_fail_cond(cg, false);
                     body.push(format!("if (!({fail_cond})) break {lbl};"));
                 }
+            }
+            SomeBranch::CustomSteps {
+                steps,
+                has_user_call,
+                ..
+            } => {
+                let mw_prefix = format!("__pyris_smw_{uid}_{bi}_");
+                let branch_lbl = format!("__pyris_sb_{uid}_{bi}");
+                body.push(emit_custom_steps_in_some_branch(
+                    steps,
+                    *has_user_call,
+                    (!is_last).then_some(branch_lbl.as_str()),
+                    (!is_last).then_some(lbl.as_str()),
+                    outer_refs,
+                    header_pool,
+                    &mw_prefix,
+                ));
             }
             SomeBranch::Jwt(jg) => {
                 let suf = format!("s{uid}_{bi}");
@@ -553,8 +639,41 @@ pub(super) fn emit_some_guard_js_with_jwt(
                                 ));
                             }
                             SomeBranch::Csrf(cg) => {
-                                let fail_cond = csrf_fail_cond(cg, false);
-                                inner_checks.push(format!("if ({fail_cond}) break {inner_lbl};"));
+                                if cg.has_callback() {
+                                    let check_js = emit_csrf_guard_js_with_ret(
+                                        cg,
+                                        &format!("break {inner_lbl};"),
+                                        false,
+                                        uid * 64 + bi * 8 + si,
+                                    );
+                                    if cg.has_user_call() {
+                                        inner_checks.push(format!(
+                                            "try {{ {check_js} }} catch {{ break {inner_lbl}; }}"
+                                        ));
+                                    } else {
+                                        inner_checks.push(check_js);
+                                    }
+                                } else {
+                                    let fail_cond = csrf_fail_cond(cg, false);
+                                    inner_checks
+                                        .push(format!("if ({fail_cond}) break {inner_lbl};"));
+                                }
+                            }
+                            SomeBranch::CustomSteps {
+                                steps,
+                                has_user_call,
+                                ..
+                            } => {
+                                let mw_prefix = format!("__pyris_asmw_{uid}_{bi}_{si}_");
+                                inner_checks.push(emit_custom_steps_in_some_branch(
+                                    steps,
+                                    *has_user_call,
+                                    Some(inner_lbl.as_str()),
+                                    None,
+                                    outer_refs,
+                                    header_pool,
+                                    &mw_prefix,
+                                ));
                             }
                             SomeBranch::BodyLimit(bl) => {
                                 let max_sz = bl.max_size;

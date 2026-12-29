@@ -2428,4 +2428,316 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("some() with callback bearerAuth/basicAuth/csrf and custom sync/async guards matches Hono v5 with Zero-Context fusion", async () => {
+    const dir = mkdtempSync(new URL("./dist/combine-some-custom-", import.meta.url).pathname);
+    const srcPath = `${dir}/app.ts`;
+    const outPath = `${dir}/out.mjs`;
+
+    const src = `
+import { Hono } from "hono";
+import { some, every, except } from "hono/combine";
+import { bearerAuth } from "hono/bearer-auth";
+import { basicAuth } from "hono/basic-auth";
+import { csrf } from "hono/csrf";
+import { HTTPException } from "hono/http-exception";
+
+const checkTokenAsync = async (tok: string) => tok === "async-tok";
+const checkKeyAsync = async (k: string) => k === "async-key";
+const throwingVerify = (tok: string) => {
+  if (tok === "boom") throw new Error("verify crashed");
+  return tok === "good-tok";
+};
+
+const app = new Hono();
+
+// 1. some(bearerAuth({ verifyToken }), basicAuth({ verifyUser })) — sync & throwing callback fallthrough + 404
+app.use(
+  "/s1/*",
+  some(
+    bearerAuth({ verifyToken: (t) => throwingVerify(t) }),
+    basicAuth({ verifyUser: (u, p) => u === "admin" && p === "pw1" }),
+  ),
+);
+app.get("/s1/data", (c) => c.text("s1-ok"));
+
+// 2. some(async bearerAuth({ verifyToken }), custom async throwing guard)
+app.use(
+  "/s2/*",
+  some(
+    bearerAuth({ verifyToken: async (t) => await checkTokenAsync(t) }),
+    async (c, next) => {
+      const k = c.req.header("x-api-key") ?? "";
+      if (!(await checkKeyAsync(k))) {
+        throw new HTTPException(401, { message: "bad api key" });
+      }
+      await next();
+    },
+  ),
+);
+app.get("/s2/data", (c) => c.text("s2-ok"));
+
+// 3. some(custom non-throw early-return guard, bearerAuth) — Hono v5 short-circuits on returned Response
+app.use(
+  "/s3/*",
+  some(
+    async (c, next) => {
+      if (c.req.header("x-block") === "1") {
+        return c.text("Hard Blocked", 403);
+      }
+      if (c.req.header("x-key") !== "ok") {
+        throw new HTTPException(401, { message: "need key" });
+      }
+      await next();
+    },
+    bearerAuth({ token: "fallback-tok" }),
+  ),
+);
+app.get("/s3/data", (c) => c.text("s3-ok"));
+
+// 4. some(csrf({ origin: fn }), bearerAuth({ verifyToken })) — callback CSRF + callback Bearer
+app.use(
+  "/s4/*",
+  some(
+    csrf({ origin: (o) => o === "https://trusted.example" }),
+    bearerAuth({ verifyToken: (t) => t === "s4-tok" }),
+  ),
+);
+app.post("/s4/submit", (c) => c.text("s4-ok"));
+
+// 5. some(except(cond, customGuard), every(customGuard1, customGuard2))
+app.use(
+  "/s5/*",
+  some(
+    except(
+      (c) => c.req.header("x-open") === "1",
+      async (c, next) => {
+        if (c.req.header("x-first") !== "1") {
+          throw new HTTPException(401, { message: "no first" });
+        }
+        await next();
+      },
+    ),
+    every(
+      async (c, next) => {
+        if (c.req.header("x-a") !== "1") throw new HTTPException(401, { message: "no a" });
+        await next();
+      },
+      async (c, next) => {
+        if (c.req.header("x-b") !== "1") throw new HTTPException(401, { message: "no b" });
+        await next();
+      },
+    ),
+  ),
+);
+app.get("/s5/data", (c) => c.text("s5-ok"));
+
+export default app;
+`;
+    writeFileSync(srcPath, src);
+    try {
+      const pyrisBin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+      const proc = Bun.spawnSync(
+        [pyrisBin, "build", srcPath, "-o", outPath, "--fail-on-fallback"],
+        { cwd: process.cwd(), stdout: "pipe", stderr: "pipe" },
+      );
+      if (proc.exitCode !== 0) {
+        throw new Error(
+          `pyris build --fail-on-fallback failed:\n${proc.stdout.toString()}\n${proc.stderr.toString()}`,
+        );
+      }
+
+      const compiled = readFileSync(outPath, "utf8");
+      expect(compiled).not.toContain("__PyrisContext");
+      expect(compiled).not.toContain("hono/combine");
+      expect(compiled).not.toContain("hono/bearer-auth");
+      expect(compiled).not.toContain("hono/basic-auth");
+      expect(compiled).not.toContain("hono/csrf");
+      expect(compiled).not.toContain("hono/http-exception");
+
+      const honoApp = (await import(`${srcPath}?t=${Date.now()}`)).default;
+      const pyrisApp = (await import(`${outPath}?t=${Date.now()}`)).default;
+
+      async function check(label: string, req: Request) {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label}: status`).toBe(hRes.status);
+        const hBody = await hRes.text();
+        const pBody = await pRes.text();
+        expect(pBody, `${label}: body`).toBe(hBody);
+        expect(pRes.headers.get("www-authenticate"), `${label}: www-authenticate`).toBe(
+          hRes.headers.get("www-authenticate"),
+        );
+        return { status: pRes.status, body: pBody };
+      }
+
+      const basicCred = "Basic " + btoa("admin:pw1");
+
+      // 1. some(bearerAuth({ verifyToken }), basicAuth({ verifyUser }))
+      expect((await check("s1 deny", new Request("http://localhost/s1/data"))).status).toBe(401);
+      expect(
+        (
+          await check(
+            "s1 bearer ok",
+            new Request("http://localhost/s1/data", { headers: { authorization: "Bearer good-tok" } }),
+          )
+        ).body,
+      ).toBe("s1-ok");
+      expect(
+        (
+          await check(
+            "s1 basic ok",
+            new Request("http://localhost/s1/data", { headers: { authorization: basicCred } }),
+          )
+        ).body,
+      ).toBe("s1-ok");
+      expect(
+        (
+          await check(
+            "s1 throwing verifyToken falls through to basic 401",
+            new Request("http://localhost/s1/data", { headers: { authorization: "Bearer boom" } }),
+          )
+        ).status,
+      ).toBe(401);
+      expect((await check("s1 404 deny", new Request("http://localhost/s1/missing"))).status).toBe(
+        401,
+      );
+      expect(
+        (
+          await check(
+            "s1 404 bearer ok",
+            new Request("http://localhost/s1/missing", {
+              headers: { authorization: "Bearer good-tok" },
+            }),
+          )
+        ).status,
+      ).toBe(404);
+
+      // 2. some(async bearerAuth, custom async throwing guard)
+      expect((await check("s2 deny", new Request("http://localhost/s2/data"))).status).toBe(401);
+      expect(
+        (
+          await check(
+            "s2 async bearer ok",
+            new Request("http://localhost/s2/data", {
+              headers: { authorization: "Bearer async-tok" },
+            }),
+          )
+        ).body,
+      ).toBe("s2-ok");
+      expect(
+        (
+          await check(
+            "s2 async api key ok",
+            new Request("http://localhost/s2/data", { headers: { "x-api-key": "async-key" } }),
+          )
+        ).body,
+      ).toBe("s2-ok");
+
+      // 3. some(custom non-throw early-return guard, bearerAuth)
+      expect(
+        (
+          await check(
+            "s3 hard block does not fall through even with valid bearer",
+            new Request("http://localhost/s3/data", {
+              headers: { "x-block": "1", authorization: "Bearer fallback-tok" },
+            }),
+          )
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await check(
+            "s3 throw falls through to bearer ok",
+            new Request("http://localhost/s3/data", {
+              headers: { authorization: "Bearer fallback-tok" },
+            }),
+          )
+        ).body,
+      ).toBe("s3-ok");
+      expect(
+        (
+          await check(
+            "s3 key ok",
+            new Request("http://localhost/s3/data", { headers: { "x-key": "ok" } }),
+          )
+        ).body,
+      ).toBe("s3-ok");
+      expect((await check("s3 both fail", new Request("http://localhost/s3/data"))).status).toBe(
+        401,
+      );
+
+      // 4. some(csrf({ origin: fn }), bearerAuth({ verifyToken }))
+      expect(
+        (
+          await check(
+            "s4 csrf trusted origin ok",
+            new Request("http://localhost/s4/submit", {
+              method: "POST",
+              headers: { origin: "https://trusted.example" },
+            }),
+          )
+        ).body,
+      ).toBe("s4-ok");
+      expect(
+        (
+          await check(
+            "s4 bad origin falls through to bearer ok",
+            new Request("http://localhost/s4/submit", {
+              method: "POST",
+              headers: { origin: "https://evil.example", authorization: "Bearer s4-tok" },
+            }),
+          )
+        ).body,
+      ).toBe("s4-ok");
+      expect(
+        (
+          await check(
+            "s4 both fail",
+            new Request("http://localhost/s4/submit", {
+              method: "POST",
+              headers: { origin: "https://evil.example" },
+            }),
+          )
+        ).status,
+      ).toBe(401);
+
+      // 5. some(except(cond, customGuard), every(customGuard1, customGuard2))
+      expect((await check("s5 deny", new Request("http://localhost/s5/data"))).status).toBe(401);
+      expect(
+        (
+          await check(
+            "s5 bypass open",
+            new Request("http://localhost/s5/data", { headers: { "x-open": "1" } }),
+          )
+        ).body,
+      ).toBe("s5-ok");
+      expect(
+        (
+          await check(
+            "s5 first ok",
+            new Request("http://localhost/s5/data", { headers: { "x-first": "1" } }),
+          )
+        ).body,
+      ).toBe("s5-ok");
+      expect(
+        (
+          await check(
+            "s5 every partial fail",
+            new Request("http://localhost/s5/data", { headers: { "x-a": "1" } }),
+          )
+        ).status,
+      ).toBe(401);
+      expect(
+        (
+          await check(
+            "s5 every both ok",
+            new Request("http://localhost/s5/data", { headers: { "x-a": "1", "x-b": "1" } }),
+          )
+        ).body,
+      ).toBe("s5-ok");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

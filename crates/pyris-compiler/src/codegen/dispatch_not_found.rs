@@ -308,7 +308,7 @@ fn prepare_mws_for_404(
             promoted_vars.push(("jwtPayload".to_string(), var_name));
         }
         for (si, branches) in mw.some_guards.iter().enumerate() {
-            if branches.iter().any(|b| b.has_async()) {
+            if branches.iter().any(|b| b.has_jwt()) {
                 promoted_vars.push((
                     "jwtPayload".to_string(),
                     format!("__pyris_sjwt_{mw_idx}_{si}"),
