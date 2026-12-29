@@ -2,6 +2,18 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.41] - 2026-12-29
+
+### Added
+- **Zero-Context AOT fusion for pre-`next()` `try / catch / finally` blocks in custom middlewares (`codegen/middleware_types.rs`, `codegen/middleware_custom.rs`, `codegen/middleware_fusion.rs`, `codegen/dispatch_guards.rs`, `codegen/dispatch_inlined.rs`, `codegen/dispatch_not_found.rs`, `codegen/dispatch.rs`, `codegen/dispatch_chain.rs`, `codegen/dispatch_helpers.rs`, `codegen/analysis_prune.rs`, `codegen/zod_validator.rs`)**:
+  - Added `CustomMwStep::Try { try_steps, catch_clause, finally_steps, hoisted_vars }` and `parse_custom_pre_try_stmt()` to fuse pre-`next()` `try { ... } [catch [(err)] { ... }] [finally { ... }]` blocks in custom middlewares — including async `await` + `c.set()` inside `try`, early `return c.json(...)` inside alpha-renamed `catch (err)` or ES2019 bare `catch {}`, nested `try { JSON.parse(...) } catch {}` inside `if` with mutable `let` updates, `try / catch / finally` with pre-to-post `let` hoisting, 404 paths (with strict-mode `let __pyris_var_N` declarations), and `hono/combine` `except(cond, customPreTryMw)` wrappers — into 100% Zero-Context AOT.
+  - Added `CustomMwStep::has_throw_guard()` so `throw new HTTPException(...)` inside `try` with a `catch` clause safely falls back to `__PyrisContext` (preserving JS catch semantics instead of short-circuiting to an early response), alongside soundness fallbacks for destructured `catch` parameters and `await next()` inside `try`/`catch`/`finally`.
+  - Unified `emit_custom_if_step_js()` into `emit_custom_control_step_js()` in `codegen/dispatch_guards.rs` (0 structural clones in `@karikomi`), and added Differential E2E parity suite (`--fail-on-fallback` + live `hono@5.0.0`, 44 assertions) in `tests/e2e/hono-middleware.test.ts` plus compiler integration test `custom_pre_next_try_catch_finally_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
+### Changed
+- **Extracted pre-`next()` branch/slice parsers from `codegen/middleware_fusion.rs` (`2,523 → 2,176` lines) into `codegen/middleware_custom.rs` (`1,358` lines)**:
+  - Moved `parse_custom_pre_branch_stmts`, `parse_custom_pre_slice_stmts`, and `parse_custom_pre_if_stmt` (~347 lines) into `codegen/middleware_custom.rs` so every codegen `.rs` file remains strictly under the `2,500`-line architecture ceiling.
+
 ## [1.1.40] - 2026-12-29
 
 ### Added
