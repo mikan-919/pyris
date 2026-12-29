@@ -1390,3 +1390,111 @@ export default app;
         );
     }
 }
+
+#[test]
+fn custom_post_next_c_res_headers_mutators_and_soundness_fallbacks() {
+    let src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/*", async (c, next) => {
+  const dyn = c.req.header("x-in");
+  await next();
+  c.res.headers.set("x-lit", "1");
+  c.res.headers.set("x-dyn", dyn as any);
+  c.res.headers.append("set-cookie", "a=1; Path=/");
+  c.res.headers.delete("x-drop");
+});
+app.get("/a", (c) => c.text("ok"));
+export default app;
+"#;
+    let out = compile_source(src, "post_res_headers.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context fusion for post-next c.res.headers mutators:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("__pyris_res_hdr(") && out.code.contains("String("),
+        "expected __pyris_res_hdr with String(...) guard for dynamic set value:\n{}",
+        out.code
+    );
+
+    for (name, src_bad) in [
+        (
+            "pre_next_res_headers_set",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/*", async (c, next) => {
+  c.res.headers.set("x-pre", "1");
+  await next();
+});
+app.get("/a", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "post_next_res_headers_set_arity_1",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/*", async (c, next) => {
+  await next();
+  (c.res.headers as any).set("x-only-key");
+});
+app.get("/a", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "post_next_res_headers_delete_arity_2",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/*", async (c, next) => {
+  await next();
+  (c.res.headers as any).delete("x-a", "extra");
+});
+app.get("/a", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "post_next_res_headers_spread_arg",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/*", async (c, next) => {
+  const args: [string, string] = ["x-a", "1"];
+  await next();
+  c.res.headers.set(...args);
+});
+app.get("/a", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "post_next_res_headers_subexpr",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/*", async (c, next) => {
+  await next();
+  const r = c.res.headers.set("x-a", "1");
+  c.header("x-r", String(r));
+});
+app.get("/a", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}

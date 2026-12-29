@@ -2422,8 +2422,8 @@ export default app;
         let src2 = r#"
 import { Hono } from "hono";
 const app = new Hono();
-app.use("/onion/*", async (c, next) => { await next(); c.res.headers.set("x-1", "1"); });
-app.use("/onion/*", async (c, next) => { await next(); c.res.headers.set("x-2", "2"); });
+app.use("/onion/*", async (c, next) => { var _u = 1; await next(); c.res.headers.set("x-1", String(_u)); });
+app.use("/onion/*", async (c, next) => { var _u = 2; await next(); c.res.headers.set("x-2", String(_u)); });
 app.get("/onion/test", (c) => c.text("ok"));
 export default app;
 "#;
@@ -3542,8 +3542,8 @@ export default app;
         let src_nested = r#"
 import { Hono } from "hono";
 const app = new Hono();
-app.use("/api/*", async (c, next) => { await next(); c.res.headers.set("x-api", "1"); });
-app.use("/api/users/*", async (c, next) => { await next(); c.res.headers.set("x-users", "1"); });
+app.use("/api/*", async (c, next) => { var _u = 1; await next(); c.res.headers.set("x-api", String(_u)); });
+app.use("/api/users/*", async (c, next) => { var _u = 1; await next(); c.res.headers.set("x-users", String(_u)); });
 app.get("/api/users/me", (c) => c.text("me"));
 export default app;
 "#;
@@ -3561,8 +3561,8 @@ export default app;
         let src_nf = r#"
 import { Hono } from "hono";
 const app = new Hono();
-app.use("*", async (c, next) => { await next(); c.res.headers.set("x-g", "1"); });
-app.use("/admin/*", async (c, next) => { await next(); c.res.headers.set("x-a", "1"); });
+app.use("*", async (c, next) => { var _u = 1; await next(); c.res.headers.set("x-g", String(_u)); });
+app.use("/admin/*", async (c, next) => { var _u = 1; await next(); c.res.headers.set("x-a", String(_u)); });
 app.notFound((c) => c.json({ error: "nf" }, 404));
 app.get("/hi", (c) => c.text("hi"));
 export default app;

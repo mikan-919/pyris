@@ -1517,4 +1517,108 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("post-next c.res.headers.set/append/delete fuse under Zero-Context with Hono v5 parity", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const dir = new URL("./dist/custom-mw-res-headers-parity", import.meta.url).pathname;
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.out.js`;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { except } from "hono/combine";
+const app = new Hono();
+
+app.use("/rh/*", async (c, next) => {
+  const mode = c.req.header("x-mode");
+  const dyn = c.req.header("x-dyn");
+  await next();
+  c.res.headers.set("x-set", "ok");
+  c.res.headers.set("x-dyn-out", dyn as any);
+  c.res.headers.append("x-multi", "a");
+  c.res.headers.append("x-multi", "b");
+  c.res.headers.append("set-cookie", "s1=1; Path=/");
+  c.res.headers.append("set-cookie", "s2=2; Path=/");
+  if (mode === "keep") {
+    c.res.headers.set("x-drop", "kept");
+  } else {
+    c.res.headers.delete("x-drop");
+  }
+  for (const k of ["x-l1", "x-l2"]) {
+    c.res.headers.set(k, "loop");
+  }
+  if (mode === "replace") {
+    c.res = new Response("replaced", { status: 201, headers: { "x-drop": "gone" } });
+    c.res.headers.delete("x-drop");
+    c.res.headers.set("x-after-replace", "yes");
+  }
+});
+
+app.use(
+  "/rhx/*",
+  except(
+    (c) => c.req.header("x-skip") === "1",
+    async (c, next) => {
+      await next();
+      c.res.headers.set("x-ex-rh", "applied");
+      c.res.headers.delete("x-secret");
+    },
+  ),
+);
+
+app.get("/rh/basic", (c) => {
+  c.header("x-drop", "secret");
+  return c.text("hello");
+});
+app.get("/rh/redir", (c) => c.redirect("/dest", 302));
+app.get("/rh/newres", () => new Response("raw", { status: 202, headers: { "x-drop": "gone", "x-keep": "yes" } }));
+app.get("/rhx/ping", (c) => {
+  c.header("x-secret", "hide-me");
+  return c.text("pong");
+});
+
+export default app;
+`,
+      );
+
+      const proc = Bun.spawnSync([bin, "build", entry, "--fail-on-fallback", "-o", out], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(proc.exitCode, `stderr:\n${proc.stderr.toString()}\nstdout:\n${proc.stdout.toString()}`).toBe(0);
+      const compiled = readFileSync(out, "utf8");
+      expect(compiled).not.toContain("__PyrisContext");
+
+      const honoApp = (await import(`${entry}?t=${Date.now()}`)).default;
+      const pyrisApp = (await import(`${out}?t=${Date.now()}`)).default;
+
+      const check = async (label: string, req: Request, hdrs: string[]) => {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+        for (const h of hdrs) {
+          expect(pRes.headers.get(h), `${label} header ${h}`).toBe(hRes.headers.get(h));
+        }
+        expect(pRes.headers.getSetCookie(), `${label} set-cookie`).toEqual(hRes.headers.getSetCookie());
+      };
+
+      const rhHdrs = ["x-set", "x-dyn-out", "x-multi", "x-drop", "x-keep", "x-l1", "x-l2", "x-after-replace", "location"];
+      await check("rh basic default", new Request("http://localhost/rh/basic"), rhHdrs);
+      await check("rh basic dyn+keep", new Request("http://localhost/rh/basic", { headers: { "x-mode": "keep", "x-dyn": "val" } }), rhHdrs);
+      await check("rh replace", new Request("http://localhost/rh/basic", { headers: { "x-mode": "replace" } }), rhHdrs);
+      await check("rh redir", new Request("http://localhost/rh/redir"), rhHdrs);
+      await check("rh newres", new Request("http://localhost/rh/newres"), rhHdrs);
+      await check("rh 404", new Request("http://localhost/rh/missing"), rhHdrs);
+
+      const rhxHdrs = ["x-ex-rh", "x-secret"];
+      await check("rhx active", new Request("http://localhost/rhx/ping"), rhxHdrs);
+      await check("rhx bypass", new Request("http://localhost/rhx/ping", { headers: { "x-skip": "1" } }), rhxHdrs);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

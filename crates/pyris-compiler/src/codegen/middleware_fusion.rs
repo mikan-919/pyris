@@ -1905,7 +1905,7 @@ pub(super) fn extract_static_header_middleware(
                             &wrapped,
                         )?;
                     let (pattern_js, new_bindings) =
-                        super::middleware_custom::rewrite_custom_binding_pattern(
+                        super::middleware_patterns::rewrite_custom_binding_pattern(
                             &decl.id,
                             false,
                             "",
