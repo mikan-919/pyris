@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.72] - 2026-12-31
+
+### Added
+- **Zero-Context AOT fusion for custom `app.notFound(...)` (including dynamic `c.header(...)`) across middleware guards, `hono/combine`, `hono/ssg`, and routes (`codegen/middleware_bindings.rs`, `codegen/inliner_types.rs`, `codegen/inliner_resp.rs`, `codegen/analysis_prune.rs`, `codegen/middleware_custom.rs`, `codegen/dispatch.rs`, `codegen/analysis.rs`)**:
+  - Threaded `inlined_not_found: Option<InlineResponse>` through `OfficialMwBindings` into `parse_mw_guard_response` and `extract_ssg_middleware` (`ssg_not_found_response_for`), enabling Zero-Context fusion for `return c.notFound()` inside custom pre-`next()` middleware guards, `hono/combine` `except()`/`some()` wrappers, `@hono/zod-validator` custom hooks, and `hono/ssg` `disableSSG()`/`onlySSG()` (and unblocking `ssgParams(...)`) when a custom `app.notFound(...)` is registered.
+  - Enabled dynamic `c.header(...)` (`dyn_headers`) inside custom `app.notFound(...)` for explicit `c.notFound()` calls across routes and middleware guards while preserving safe `__PyrisContext` fallbacks for async `app.notFound`, stepped/branching `app.notFound`, and `c.req.routeIndex`-dependent `app.notFound` inside middleware guards, with 0 B bloat on unused apps.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 133 assertions across custom pre/post middlewares, early-return `c.notFound()` guards with static & dynamic pre-headers, `hono/combine` `except()`, `hono/ssg` `disableSSG()`/`onlySSG()`, explicit route `c.notFound()`, 404, and `HEAD`) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `custom_not_found_in_middleware_guards_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.71] - 2026-12-31
 
 ### Added
