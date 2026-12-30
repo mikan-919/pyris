@@ -32,6 +32,7 @@ fn rewrite_safe_ctx_expr_inner<'a>(
         allow_mw_var_placeholders: true,
         inlined_not_found: None,
         post_res_var,
+        finalized: Some(post_res_var.is_some()),
     };
     let mut reps = Vec::new();
     let mut has_user_call = false;
@@ -362,6 +363,7 @@ pub(super) fn rewrite_mw_callback_fn<'a>(
         allow_mw_var_placeholders: true,
         inlined_not_found: None,
         post_res_var: None,
+        finalized: Some(false),
     };
     let mut reps = Vec::new();
     let mut has_user_call = false;

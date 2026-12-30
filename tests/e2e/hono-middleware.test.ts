@@ -3415,4 +3415,123 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("c.finalized across pre/post-next middlewares, multi-handler routes, notFound, and hono/combine predicates fuses Zero-Context with Hono v5 parity", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const dir = new URL("./dist/cycle71-finalized", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.compiled.js`;
+    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { except } from "hono/combine";
+
+const app = new Hono();
+
+app.use("*", async (c, next) => {
+  const pre = c.finalized;
+  if (c.req.header("x-block") === "1") {
+    return c.json({ blocked: true, fin: c.finalized }, 401);
+  }
+  await next();
+  if (c.finalized) {
+    c.header("x-fin-mw", \`\${pre}->\${c.finalized}\`);
+  }
+});
+
+app.use(
+  "/ok",
+  except(
+    (c) => c.finalized,
+    async (c, next) => {
+      await next();
+      c.header("x-except-ran", String(c.finalized));
+    },
+  ),
+);
+
+app.get("/ok", (c) => {
+  return c.json({ route: "ok", fin: c.finalized });
+});
+
+app.get(
+  "/multi",
+  async (c, next) => {
+    const before = c.finalized;
+    await next();
+    c.header("x-multi-fin", \`\${before}->\${c.finalized}\`);
+  },
+  (c) => {
+    return c.json({ route: "multi", fin: c.finalized });
+  },
+);
+
+app.use("/res-clear", async (c, next) => {
+  await next();
+  const beforeClear = c.finalized;
+  c.res = undefined;
+  const afterClear = c.finalized;
+  c.res = new Response(\`cleared:\${beforeClear}->\${afterClear}\`, { status: 200 });
+});
+
+app.get("/res-clear", (c) => {
+  return c.text("orig");
+});
+
+app.get("/explicit-nf", (c) => {
+  c.header("x-before-nf", String(c.finalized));
+  return c.notFound();
+});
+
+app.notFound((c) => {
+  return c.text(\`nf:\${c.finalized}\`, 404);
+});
+
+export default app;
+`,
+      );
+
+      const res = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stderr: "pipe",
+        stdout: "pipe",
+      });
+      if (res.exitCode !== 0) {
+        throw new Error(
+          `pyris build --fail-on-fallback failed:\n${res.stdout.toString()}\n${res.stderr.toString()}`,
+        );
+      }
+
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+
+      const pyrisMod = await import(`${out}?t=${Date.now()}`);
+      const pyrisApp = pyrisMod.default;
+      const honoMod = await import(`${entry}?t=${Date.now()}`);
+      const honoApp = honoMod.default;
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        for (const h of ["x-fin-mw", "x-except-ran", "x-multi-fin", "x-before-nf"]) {
+          expect(pRes.headers.get(h), `${label} ${h}`).toBe(hRes.headers.get(h));
+        }
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check("ok", new Request("http://localhost/ok"));
+      await check("ok HEAD", new Request("http://localhost/ok", { method: "HEAD" }));
+      await check("blocked", new Request("http://localhost/ok", { headers: { "x-block": "1" } }));
+      await check("multi", new Request("http://localhost/multi"));
+      await check("res-clear", new Request("http://localhost/res-clear"));
+      await check("explicit-nf", new Request("http://localhost/explicit-nf"));
+      await check("missing 404", new Request("http://localhost/missing"));
+      await check("missing HEAD", new Request("http://localhost/missing", { method: "HEAD" }));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

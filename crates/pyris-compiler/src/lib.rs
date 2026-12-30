@@ -1458,7 +1458,8 @@ export default app;
             out.code
         );
         assert!(
-            out.code.contains("if (pathname === \"/blocked\" || pathname.startsWith(\"/blocked/\")) { if (!request.headers.get(\"x-ok\")) return new Response(\"blocked\","),
+            out.code.contains("if (pathname === \"/blocked\" || pathname.startsWith(\"/blocked/\")) { if (!request.headers.get(\"x-ok\")) return __isHead ? new Response(null,")
+                && out.code.contains(": new Response(\"blocked\","),
             "must run /blocked/* guard middleware before cors() preflight:\n{}",
             out.code
         );

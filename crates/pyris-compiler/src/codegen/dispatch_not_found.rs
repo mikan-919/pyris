@@ -605,6 +605,7 @@ pub(super) fn can_emit_unified_404_middlewares(
         &mut dummy_pool,
         "return __pyris_err(err);",
         inlined_oe_for_throw,
+        false,
     )
 }
 
@@ -618,6 +619,7 @@ pub(super) fn emit_unified_404_middlewares(
     header_pool: &mut FusedHeaderPool,
     async_catch: &str,
     inlined_on_error: Option<&InlineResponse>,
+    head_aware: bool,
 ) -> bool {
     if !app.dynamic_stmts.is_empty() || app.middlewares.is_empty() {
         return false;
@@ -719,7 +721,7 @@ pub(super) fn emit_unified_404_middlewares(
             &nf_res,
             &chain_mws,
             &[],
-            false,
+            head_aware,
             None,
             &mut staged_pool,
             async_catch,
@@ -757,7 +759,7 @@ pub(super) fn emit_unified_404_middlewares(
         &global_nf_res,
         &global_mws,
         &[],
-        false,
+        head_aware,
         None,
         &mut staged_pool,
         async_catch,

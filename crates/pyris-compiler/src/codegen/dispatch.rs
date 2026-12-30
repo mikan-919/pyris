@@ -592,7 +592,7 @@ pub(super) fn emit_fetch_function(
             out.push_str("    return new Response(\"404 Not Found\", __NOT_FOUND_404);\n");
         } else if let Some(nf_inlined) = can_inline_not_found(app, jsx_ctx) {
             // Optimization 30: Zero-context custom notFound handler inlining
-            emit_inlined_response_with_mws(out, "    ", &nf_inlined, &[], &[], false, None, header_pool, "", None);
+            emit_inlined_response_with_mws(out, "    ", &nf_inlined, &[], &[], has_get && !has_head, None, header_pool, "", None);
         } else {
             out.push_str(&format!("    return __pyris_not_found({nf_ctx_expr});\n"));
         }
@@ -1806,6 +1806,7 @@ pub(super) fn emit_fetch_function(
         header_pool,
         &async_catch,
         inlined_oe_for_throw,
+        has_get && !has_head,
     ) {
         // v1.1.0: Laminar unified Zero-Context 404 fusion (custom_post_steps, async cors/auth/csrf combos)
     } else {

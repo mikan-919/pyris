@@ -751,6 +751,12 @@ pub(super) fn parse_custom_post_try_stmt(
     }
 
     let catch_clause = if let Some(handler) = &ts.handler {
+        if skip_first_try_stmt
+            && wrapped[handler.body.span.start as usize..handler.body.span.end as usize]
+                .contains(".finalized")
+        {
+            return None;
+        }
         let mut catch_renames = local_renames.to_vec();
         let mut catch_mutable = mutable_locals.to_vec();
         let param_ident = if let Some(cp) = &handler.param {

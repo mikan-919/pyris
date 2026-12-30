@@ -61,6 +61,7 @@ pub(super) fn try_inline_dynamic_parts_with_jsx(
         super::inliner_types::RouteIndexMode::None,
         &[],
         None,
+        None,
     )
 }
 
@@ -81,6 +82,7 @@ pub(super) fn try_inline_not_found_with_jsx(
         super::inliner_types::RouteIndexMode::Placeholder,
         &[],
         None,
+        Some(false),
     )
 }
 
@@ -103,6 +105,7 @@ pub(super) fn try_inline_dynamic_parts_full(
     route_index: super::inliner_types::RouteIndexMode,
     matched_routes: &[(String, String, String)],
     inlined_not_found: Option<&InlineResponse>,
+    finalized: Option<bool>,
 ) -> Option<InlineResponse> {
     use oxc_ast::ast::{
         ArrowFunctionBody, BindingPattern, Expression, Statement, VariableDeclarationKind,
@@ -228,6 +231,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                 allow_mw_var_placeholders: false,
                 inlined_not_found,
                 post_res_var: None,
+                finalized,
             }
         };
     }
@@ -1576,6 +1580,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 allow_mw_var_placeholders: false,
                                 inlined_not_found,
                                 post_res_var: None,
+                                finalized,
                             };
                             lift_branch_prefix_stmts(
                                 alt_prefix,
@@ -1811,6 +1816,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                     allow_mw_var_placeholders: false,
                     inlined_not_found,
                     post_res_var: None,
+                    finalized,
                 };
                 lift_branch_prefix_stmts(
                     def_prefix,

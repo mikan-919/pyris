@@ -3366,3 +3366,100 @@ export default app;
         );
     }
 }
+
+#[test]
+fn c_finalized_zero_context_and_soundness_fallbacks() {
+    let src = r#"
+import { Hono } from "hono";
+import { except } from "hono/combine";
+const app = new Hono();
+app.use("*", async (c, next) => {
+  const pre = c.finalized;
+  if (c.req.header("x-block") === "1") {
+    return c.json({ blocked: true, fin: c.finalized }, 401);
+  }
+  await next();
+  if (c.finalized) {
+    c.header("x-fin", `${pre}->${c.finalized}`);
+  }
+});
+app.use(
+  "/ok",
+  except(
+    (c) => c.finalized,
+    async (c, next) => {
+      await next();
+      c.header("x-ex", String(c.finalized));
+    },
+  ),
+);
+app.get("/ok", (c) => c.json({ fin: c.finalized }));
+app.notFound((c) => c.text(`nf:${c.finalized}`, 404));
+export default app;
+"#;
+    let out = compile_source(src, "c_finalized_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context fusion for c.finalized:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("__PyrisContext"),
+        "expected no __PyrisContext:\n{}",
+        out.code
+    );
+
+    for (name, src_bad) in [
+        (
+            "on_error_reads_c_finalized",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.onError((err, c) => c.text(`err:${c.finalized}:${err.message}`, 500));
+app.get("/boom", (c) => {
+  if (c.req.query("x")) throw new Error("boom");
+  return c.text("ok");
+});
+export default app;
+"#,
+        ),
+        (
+            "try_wrap_next_catch_reads_c_finalized",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("*", async (c, next) => {
+  try {
+    await next();
+  } catch (err) {
+    c.header("x-err-fin", String(c.finalized));
+    throw err;
+  }
+});
+app.get("/ok", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "route_mutates_c_finalized",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/mut", (c) => {
+  (c as any).finalized = true;
+  return c.text("ok");
+});
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}

@@ -32,6 +32,7 @@ pub(super) struct InlineCtx<'a> {
     pub(super) allow_mw_var_placeholders: bool,
     pub(super) inlined_not_found: Option<&'a InlineResponse>,
     pub(super) post_res_var: Option<&'a str>,
+    pub(super) finalized: Option<bool>,
 }
 
 
@@ -117,6 +118,7 @@ pub(super) fn parse_mw_guard_response<'a>(
         allow_mw_var_placeholders: true,
         inlined_not_found: None,
         post_res_var: None,
+        finalized: Some(false),
     };
     let empty_jsx = JsxContext::default();
     let mut has_user_call = false;
