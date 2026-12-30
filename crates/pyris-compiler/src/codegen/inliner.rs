@@ -211,6 +211,7 @@ pub(super) fn steps_have_early_return(steps: &[InlinedStep]) -> bool {
                     .as_deref()
                     .is_some_and(steps_have_early_return)
         }
+        InlinedStep::Block(body) => steps_have_early_return(body),
     })
 }
 
@@ -236,6 +237,7 @@ pub(super) fn steps_definitely_terminate(steps: &[InlinedStep]) -> bool {
                         .as_ref()
                         .is_none_or(|(_, cb)| steps_definitely_terminate(cb)))
         }
+        Some(InlinedStep::Block(body)) => steps_definitely_terminate(body),
         _ => false,
     }
 }
@@ -275,6 +277,7 @@ pub(super) fn steps_any_response(
                     .as_deref()
                     .is_some_and(|fb| steps_any_response(fb, pred))
         }
+        InlinedStep::Block(body) => steps_any_response(body, pred),
     })
 }
 
@@ -323,6 +326,7 @@ pub(super) enum InlinedStep {
         catch: Option<(Option<String>, Vec<InlinedStep>)>,
         finally_body: Option<Vec<InlinedStep>>,
     },
+    Block(Vec<InlinedStep>),
 }
 
 #[derive(Debug, Clone)]
@@ -1674,6 +1678,42 @@ pub(super) fn try_inline_dynamic_parts_full(
                         steps.push(step);
                     }
                 }
+                Statement::BlockStatement(blk) => {
+                    let step = if let Some(lifted) = lift_rewritten_non_returning_stmt(
+                        stmt,
+                        make_ctx!(),
+                        &wrapped,
+                        &mut has_user_call,
+                    ) {
+                        InlinedStep::Stmt(lifted)
+                    } else {
+                        super::inliner_lift::lift_returning_block_stmt(
+                            blk,
+                            make_ctx!(),
+                            &wrapped,
+                            c_name,
+                            official_mw,
+                            pre_status,
+                            &pre_status_expr,
+                            &extra_headers,
+                            &dyn_headers,
+                            &active_promoted_vars,
+                            &mut cond_var_counter,
+                            &mut has_user_call,
+                            jsx_ctx,
+                            renderer_mw,
+                            false,
+                            false,
+                            false,
+                        )?
+                    };
+                    if steps.is_empty() && !preamble_items.is_empty() {
+                        for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
+                            steps.push(InlinedStep::Stmt(s));
+                        }
+                    }
+                    steps.push(step);
+                }
                 _ => return None,
             }
         }
@@ -2287,6 +2327,50 @@ pub(super) fn try_inline_dynamic_parts_full(
                     }
                 }
                 steps.push(try_step);
+                final_throw_res = Some(InlineResponse {
+                    kind: InlineKind::Body,
+                    body_expr: "null".to_string(),
+                    status: 204,
+                    status_expr: None,
+                    extra_headers: Vec::new(),
+                    dyn_headers: Vec::new(),
+                    preamble: Vec::new(),
+                    steps: Vec::new(),
+                    has_user_call: true,
+                    is_async: false,
+                });
+                None
+            }
+            // Cycle 61: Terminal block scope `{ ... }` where all paths terminate
+            Statement::BlockStatement(blk) => {
+                let blk_step = super::inliner_lift::lift_returning_block_stmt(
+                    blk,
+                    make_ctx!(),
+                    &wrapped,
+                    c_name,
+                    official_mw,
+                    pre_status,
+                    &pre_status_expr,
+                    &extra_headers,
+                    &dyn_headers,
+                    &active_promoted_vars,
+                    &mut cond_var_counter,
+                    &mut has_user_call,
+                    jsx_ctx,
+                    renderer_mw,
+                    false,
+                    false,
+                    false,
+                )?;
+                if !steps_definitely_terminate(std::slice::from_ref(&blk_step)) {
+                    return None;
+                }
+                if steps.is_empty() && !preamble_items.is_empty() {
+                    for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
+                        steps.push(InlinedStep::Stmt(s));
+                    }
+                }
+                steps.push(blk_step);
                 final_throw_res = Some(InlineResponse {
                     kind: InlineKind::Body,
                     body_expr: "null".to_string(),

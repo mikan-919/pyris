@@ -231,6 +231,16 @@ pub(super) fn emit_inlined_steps(
                 }
                 step_stmts.push(code);
             }
+            InlinedStep::Block(body) => {
+                let blk_stmts = emit_inlined_steps(
+                    body,
+                    mws,
+                    head_aware,
+                    header_pool,
+                    inlined_on_error,
+                )?;
+                step_stmts.push(format!("{{ {} }}", blk_stmts.join(" ")));
+            }
         }
     }
     Some(step_stmts)

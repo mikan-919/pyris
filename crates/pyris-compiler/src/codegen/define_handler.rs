@@ -83,6 +83,9 @@ fn mark_dh_resp_throw_on_error_steps(steps: &mut [InlinedStep], http_exc_ident: 
                     mark_dh_resp_throw_on_error_steps(fb, http_exc_ident);
                 }
             }
+            InlinedStep::Block(body) => {
+                mark_dh_resp_throw_on_error_steps(body, http_exc_ident);
+            }
             InlinedStep::Stmt(_) => {}
         }
     }

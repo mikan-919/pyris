@@ -87,7 +87,8 @@ pub(super) fn lift_simple_block_stmt(
         | Statement::WhileStatement(_)
         | Statement::DoWhileStatement(_)
         | Statement::SwitchStatement(_)
-        | Statement::TryStatement(_) => {
+        | Statement::TryStatement(_)
+        | Statement::BlockStatement(_) => {
             lift_rewritten_non_returning_stmt(stmt, ctx, wrapped, has_user_call)
         }
         _ => None,
@@ -1277,6 +1278,32 @@ fn lift_control_flow_body_stmt(
                 )
             }
         }
+        Statement::BlockStatement(blk) => {
+            if let Some(lifted) = lift_rewritten_non_returning_stmt(st, ctx, wrapped, has_user_call)
+            {
+                Some(InlinedStep::Stmt(lifted))
+            } else {
+                lift_returning_block_stmt(
+                    blk,
+                    ctx,
+                    wrapped,
+                    c_name,
+                    official_mw,
+                    pre_status,
+                    pre_status_expr,
+                    extra_headers,
+                    dyn_headers,
+                    active_promoted_vars,
+                    cond_var_counter,
+                    has_user_call,
+                    jsx_ctx,
+                    renderer_mw,
+                    allow_break,
+                    allow_continue,
+                    in_try_with_catch,
+                )
+            }
+        }
         _ => {
             let lifted = lift_simple_block_stmt(st, ctx, wrapped, c_name, has_user_call)?;
             Some(InlinedStep::Stmt(lifted))
@@ -1729,4 +1756,52 @@ pub(super) fn lift_returning_try_stmt(
         catch,
         finally_body,
     })
+}
+
+/// Cycle 61: Lift a lexical block scope `{ ... }` (terminal, non-terminal, or nested
+/// inside loops/switches/branches/try) into `InlinedStep::Block`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lift_returning_block_stmt(
+    blk: &oxc_ast::ast::BlockStatement<'_>,
+    ctx: InlineCtx<'_>,
+    wrapped: &str,
+    c_name: &str,
+    official_mw: Option<&OfficialMwBindings>,
+    pre_status: Option<u16>,
+    pre_status_expr: &Option<String>,
+    extra_headers: &[(String, String)],
+    dyn_headers: &[(String, String, bool)],
+    active_promoted_vars: &[(String, String)],
+    cond_var_counter: &mut usize,
+    has_user_call: &mut bool,
+    jsx_ctx: &JsxContext,
+    renderer_mw: Option<&JsxRendererMw>,
+    allow_break: bool,
+    allow_continue: bool,
+    in_try_with_catch: bool,
+) -> Option<InlinedStep> {
+    let mut body: Vec<InlinedStep> = Vec::with_capacity(blk.body.len());
+    for st in &blk.body {
+        body.push(lift_control_flow_body_stmt(
+            st,
+            ctx,
+            wrapped,
+            c_name,
+            official_mw,
+            pre_status,
+            pre_status_expr,
+            extra_headers,
+            dyn_headers,
+            active_promoted_vars,
+            cond_var_counter,
+            has_user_call,
+            jsx_ctx,
+            renderer_mw,
+            allow_break,
+            allow_continue,
+            in_try_with_catch,
+        )?);
+    }
+    *has_user_call = true;
+    Some(InlinedStep::Block(body))
 }

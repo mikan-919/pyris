@@ -2514,4 +2514,127 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("fuses non-terminal, terminal, and nested block scopes { ... } Zero-Context with Hono v5 parity", async () => {
+    const { mkdirSync, rmSync, writeFileSync, readFileSync } = await import("node:fs");
+    const dir = new URL("./dist/cycle61-block-scope", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/compiled.mjs`;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono<{ Variables: { role: string } }>();
+app.use("*", poweredBy());
+app.use("*", async (c, next) => {
+  c.set("role", c.req.header("x-role") ?? "guest");
+  await next();
+});
+app.onError((err, c) => {
+  if (err instanceof HTTPException) {
+    return c.json({ err: err.message, status: err.status }, err.status);
+  }
+  return c.text(\`boom:\${err.message}\`, 500);
+});
+
+// 1. Non-terminal block scope with lexical shadowing, outer let mutation, empty block & early return/throw
+app.get("/scoped/:id", (c) => {
+  let acc = c.req.param("id");
+  const outer = "keep";
+  {}
+  {
+    const outer = "shadowed";
+    const mode = c.req.query("mode") ?? "ok";
+    if (mode === "early") {
+      return c.json({ outer, acc, role: c.get("role") }, 201);
+    }
+    if (mode === "deny") {
+      throw new HTTPException(403, { message: \`denied:\${outer}\` });
+    }
+    acc = \`\${acc}:\${outer}\`;
+  }
+  return c.json({ outer, acc, role: c.get("role") });
+});
+
+// 2. Terminal block scope where all paths terminate
+app.get("/terminal", (c) => {
+  const flag = c.req.query("flag");
+  {
+    const prefix = "term";
+    if (flag === "a") {
+      return c.html(\`<p>\${prefix}:a</p>\`);
+    }
+    return c.json({ prefix, flag: flag ?? null });
+  }
+});
+
+// 3. Block scope nested inside loop and try/catch
+app.get("/nested", (c) => {
+  const target = Number(c.req.query("n") ?? "0");
+  let sum = 0;
+  for (let i = 1; i <= 5; i++) {
+    {
+      const step = i * 10;
+      if (i === 2) continue;
+      if (i === target) {
+        return c.json({ hit: step, sum });
+      }
+      sum += step;
+    }
+  }
+  try {
+    {
+      const bad = c.req.query("boom");
+      if (bad) throw new Error(\`inner:\${bad}\`);
+      return c.json({ sum, ok: true });
+    }
+  } catch (e) {
+    return c.json({ caught: (e as Error).message, sum }, 422);
+  }
+});
+
+export default app;
+`,
+      );
+
+      const proc = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(proc.exitCode, `stderr:\n${proc.stderr.toString()}\nstdout:\n${proc.stdout.toString()}`).toBe(0);
+      const compiled = readFileSync(out, "utf8");
+      expect(compiled).not.toContain("__PyrisContext");
+
+      const honoApp = (await import(`${entry}?t=${Date.now()}`)).default;
+      const pyrisApp = (await import(`${out}?t=${Date.now()}`)).default;
+
+      const check = async (label: string, req: Request) => {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(pRes.headers.get("content-type")?.split(";")[0], `${label} content-type`).toBe(
+          hRes.headers.get("content-type")?.split(";")[0],
+        );
+        expect(pRes.headers.get("x-powered-by"), `${label} x-powered-by`).toBe(hRes.headers.get("x-powered-by"));
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check("scoped ok", new Request("http://localhost/scoped/42", { headers: { "x-role": "admin" } }));
+      await check("scoped early", new Request("http://localhost/scoped/42?mode=early", { headers: { "x-role": "ops" } }));
+      await check("scoped early HEAD", new Request("http://localhost/scoped/42?mode=early", { method: "HEAD" }));
+      await check("scoped deny HTTPException", new Request("http://localhost/scoped/42?mode=deny"));
+      await check("terminal a", new Request("http://localhost/terminal?flag=a"));
+      await check("terminal default", new Request("http://localhost/terminal"));
+      await check("nested loop hit", new Request("http://localhost/nested?n=4"));
+      await check("nested try ok", new Request("http://localhost/nested"));
+      await check("nested try caught", new Request("http://localhost/nested?boom=bad"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

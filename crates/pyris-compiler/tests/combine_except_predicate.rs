@@ -2464,3 +2464,95 @@ export default app;
         );
     }
 }
+
+#[test]
+fn block_scope_zero_context_and_soundness_fallbacks() {
+    let src_ok = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  let x = "init";
+  {}
+  {
+    const tmp = c.req.query("q") ?? "";
+    if (tmp === "early") return c.text("early");
+    x = tmp;
+  }
+  return c.json({ x });
+});
+app.get("/term", (c) => {
+  {
+    const v = c.req.query("v") ?? "d";
+    return c.text(v);
+  }
+});
+export default app;
+"#;
+    let out_ok = compile_source(src_ok, "block_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out_ok.report.context_eliminated,
+        "expected Zero-Context fusion for block scopes:\n{}",
+        out_ok.code
+    );
+
+    for (name, src_bad) in [
+        (
+            "var_inside_block",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  { var leaked = 1; }
+  return c.text(String(leaked));
+});
+export default app;
+"#,
+        ),
+        (
+            "c_shadow_inside_block",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  { const c = "shadow"; if (c) return new Response(c); }
+  return c.text("ok");
+});
+export default app;
+"#,
+        ),
+        (
+            "c_header_inside_non_terminal_block",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  { c.header("x-foo", "bar"); }
+  return c.text("ok");
+});
+export default app;
+"#,
+        ),
+        (
+            "non_terminating_terminal_block",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  {
+    if (c.req.query("x")) return c.text("x");
+  }
+});
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}

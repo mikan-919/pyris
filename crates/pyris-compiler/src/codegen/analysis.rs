@@ -1374,6 +1374,9 @@ pub(super) fn analyze_runtime_features(
                                 if let Some((_, cb)) = catch { scan_steps(cb, no_static_mws, all_expr, needs_json, needs_html); }
                                 if let Some(fb) = finally_body { scan_steps(fb, no_static_mws, all_expr, needs_json, needs_html); }
                             }
+                            InlinedStep::Block(body) => {
+                                scan_steps(body, no_static_mws, all_expr, needs_json, needs_html);
+                            }
                         }
                     }
                 }

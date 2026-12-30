@@ -235,6 +235,9 @@ fn resolve_mw_var_placeholders_in_steps(
                     resolve_mw_var_placeholders_in_steps(fb, promoted_vars, params);
                 }
             }
+            InlinedStep::Block(body) => {
+                resolve_mw_var_placeholders_in_steps(body, promoted_vars, params);
+            }
         }
     }
 }
@@ -317,6 +320,7 @@ fn steps_contain_token(steps: &[InlinedStep], token: &str) -> bool {
                     .as_deref()
                     .is_some_and(|fb| steps_contain_token(fb, token))
         }
+        InlinedStep::Block(body) => steps_contain_token(body, token),
     })
 }
 
