@@ -2,6 +2,17 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.62] - 2026-12-30
+
+### Changed
+- **Preventive `< 2,500`-line module cap splits for `codegen/inliner.rs` and `codegen/runtime.rs` (`codegen/inliner_types.rs`, `codegen/runtime_mw.rs`, `codegen/mod.rs`)**:
+  - Extracted core inliner IR types (`InlineCtx`, `InlineKind`, `EarlyReturn`, `InlinedStep`, `InlineResponse`) and pure AST query helpers (`collect_proxy_init_replacements`, `parse_mw_guard_response`, `steps_have_early_return`, `steps_definitely_terminate`, `steps_any_response`, `contains_throw`, `is_safe_binding_pattern`) from `codegen/inliner.rs` (`2,493 → 2,101` lines) into `codegen/inliner_types.rs` (`410` lines).
+  - Extracted middleware & fallback runtime helpers (ETag, compress, cache, JWT/JWK, CORS, mount, `DYNAMIC_FALLBACK_RUNTIME_JS`) from `codegen/runtime.rs` (`2,491 → 1,240` lines) into `codegen/runtime_mw.rs` (`1,260` lines).
+
+### Added
+- **Seismic mutation-testing coverage (`@yusaburi`) for `codegen/inliner_cookie.rs`, `codegen/inliner_jsx.rs`, and `codegen/inliner_placeholder.rs` (`11/24 = 45.8% → 22/24 = 91.7%` raw kill rate, `100.0%` effective with 2 line-grounded equivalent invariants, `352/352` Rust strong tests, `0` hollow / `0` weak)**:
+  - Added compiler integration suite `crates/pyris-compiler/tests/yusaburi_inliner_helpers.rs` (5 boundary oracle tests covering `maxAge: 0` / `maxAge: 34560000`, invalid cookie name separator fallback, `prefix: "host"` and `__Host-` path validation, boolean-literal header coalesce simplification, and binary-expression RHS `await` handling) plus targeted unit tests in `codegen/inliner_jsx.rs` and `codegen/inliner_placeholder.rs` guarding truncated `__pyris_hesc_dec`, multi-statement `__pyris_hmap`, malformed hex placeholders, trailing `===`, and `expr_has_await` binary expressions.
+
 ## [1.1.61] - 2026-12-30
 
 ### Added
