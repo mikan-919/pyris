@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.60] - 2026-12-30
+
+### Added
+- **Zero-Context AOT fusion for labeled statements (`label: for/while/switch/{ ... }`) and labeled `break <label>` / `continue <label>` (`codegen/inliner.rs`, `codegen/inliner_lift.rs`, `codegen/dispatch_inlined.rs`, `codegen/inliner_placeholder.rs`, `codegen/analysis.rs`, `codegen/define_handler.rs`)**:
+  - Added recursive `InlinedStep::Labeled { label, body }`, fast-path non-returning `Statement::LabeledStatement` lifting in `collect_stmt_ctx_replacements` / `lift_simple_block_stmt`, and labeled `break <label>;` / `continue <label>;` support inside `lift_control_flow_body_stmt` (allowing `continue <label>` only when labeling a loop or inside an enclosing loop) with full `c.var` promotion, `poweredBy()` header merging, `HEAD` body stripping, and `app.onError` `HTTPException` fusion at 0 B bloat on unused apps.
+  - Preserves soundness by safely falling back to `__PyrisContext` on `var` declarations inside labeled blocks, `c.header()`/`c.status()` mutations inside labeled blocks, and terminal labeled statements that may exit via `break <label>`.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 34 assertions across 2 routes) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `labeled_statement_zero_context_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.59] - 2026-12-30
 
 ### Added
