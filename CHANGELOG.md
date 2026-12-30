@@ -2,6 +2,20 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.57] - 2026-12-30
+
+### Added
+- **Zero-Context AOT fusion for multi-step `app.onError` handlers with `InlineKind::Throw` under static header middlewares (`codegen/analysis_prune.rs`, `codegen/analysis.rs`, `codegen/dispatch_chain.rs`, `codegen/dispatch_return.rs`, `codegen/dispatch_inlined.rs`)**:
+  - Removed the `oe.steps.is_empty()` restriction on `InlineKind::Throw` fusion under static header middlewares (`poweredBy()`, `secureHeaders()`, pre/post static `c.header()`) by emitting `emit_inlined_steps(&oe.steps, ...)` alongside the final return statement with full middleware header merging and `HEAD` body stripping.
+  - Extended `can_inline_on_error()` to support custom error parameter names (e.g., `(e, c) => ...`, `(error, c) => ...`) via `const <err_name> = err;` aliasing as well as non-arrow `function(err, c) { ... }` expressions (safely rejecting `this`, `async`, generator, destructured error params, rethrows, and reserved identifier collisions).
+  - Extracted `can_inline_not_found*` and `can_inline_on_error` into `codegen/analysis_prune.rs` (bringing `codegen/analysis.rs` down to `2,373` lines, well under the `2,500`-line cap).
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 48 assertions across 4 routes) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `multi_step_on_error_throw_fusion_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
+### Fixed
+- **TDZ-safe `catch (err) { throw err; }` emission under fused `app.onError` (`codegen/dispatch_return.rs`)**: Switched from `{ const err = <expr>; ... }` to `return ((err) => { ... })(<expr>);` whenever the thrown expression references `err`, preventing `ReferenceError: Cannot access 'err' before initialization` while keeping zero-closure `{ const err = ...; ... }` for all other thrown expressions.
+- **Complete runtime helper detection for multi-step `app.onError` and `app.notFound` (`codegen/analysis.rs`)**: Unified helper scanning via recursive `inline_response_contains_token()` and `steps_any_response()` so helpers used inside `steps` (`__pyris_jstr`, `__pyris_jnum`, `__pyris_jkv`, `__pyris_query`, `__JSON_200`, etc.) are always emitted.
+- **Soundness guard for post-response middlewares with `throw` (`codegen/dispatch_chain.rs`)**: Separated post-response middlewares (`logger`, `timing`, `etag`, `compress`, `cache`, `custom_post_steps`) from static header middlewares so throwing routes wrapped in post-response middlewares always fall back safely to `__PyrisContext`.
+
 ## [1.1.56] - 2026-12-30
 
 ### Added
