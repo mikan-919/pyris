@@ -68,6 +68,57 @@ fn match_c_param_call<'a>(
     None
 }
 
+/// Rewrites the initializer of `const/let { k1, k2: alias, k3 = def } = c.var` into a
+/// lightweight inline object literal `({ "k1": <ident1>, "k2": <ident2>, ... })` when the
+/// pattern has no `...rest` and only static identifier/string keys, avoiding `__PyrisContext`
+/// while preserving exact Hono v5 `c.var` property-read and default-value semantics.
+pub(super) fn try_rewrite_c_var_object_destruct_init(
+    pat: &oxc_ast::ast::BindingPattern<'_>,
+    init_expr: &oxc_ast::ast::Expression<'_>,
+    c_name: &str,
+    promoted_vars: &[(String, String)],
+    allow_mw_var_placeholders: bool,
+) -> Option<String> {
+    use oxc_ast::ast::{BindingPattern, Expression, PropertyKey};
+    let BindingPattern::ObjectPattern(obj) = pat else {
+        return None;
+    };
+    if obj.rest.is_some() {
+        return None;
+    }
+    let mut inner = init_expr;
+    while let Expression::ParenthesizedExpression(p) = inner {
+        inner = &p.expression;
+    }
+    let Expression::StaticMemberExpression(mem) = inner else {
+        return None;
+    };
+    if mem.property.name.as_str() != "var"
+        || !matches!(&mem.object, Expression::Identifier(id) if id.name.as_str() == c_name)
+    {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(obj.properties.len());
+    for prop in &obj.properties {
+        let key = match &prop.key {
+            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                s.value.as_str()?
+            }
+            _ => return None,
+        };
+        let val_js = if let Some((_, ident)) = promoted_vars.iter().rev().find(|(k, _)| k == key) {
+            ident.clone()
+        } else if allow_mw_var_placeholders && !key.is_empty() {
+            encode_mw_var_placeholder(key)
+        } else {
+            return None;
+        };
+        entries.push(format!("{key:?}: {val_js}"));
+    }
+    Some(format!("({{ {} }})", entries.join(", ")))
+}
+
 pub(super) fn collect_ctx_replacements(
     expr: &oxc_ast::ast::Expression<'_>,
     ctx: InlineCtx<'_>,
@@ -347,6 +398,34 @@ pub(super) fn collect_ctx_replacements(
             collect_ctx_replacements(&mem.object, ctx, out, has_user_call)
         }
         Expression::ComputedMemberExpression(mem) => {
+            // Static string bracket access `c.var["key"]` for promoted middleware variables
+            if let Expression::StaticMemberExpression(inner) = &mem.object {
+                if matches!(&inner.object, Expression::Identifier(obj) if obj.name.as_str() == c_name)
+                    && inner.property.name.as_str() == "var"
+                {
+                    if let Expression::StringLiteral(lit) = &mem.expression {
+                        if let Some(key) = lit.value.as_str() {
+                            if let Some((_, ident)) =
+                                ctx.promoted_vars.iter().rev().find(|(k, _)| k == key)
+                            {
+                                let sp = mem.span();
+                                out.push((sp.start as usize, sp.end as usize, ident.clone()));
+                                return true;
+                            }
+                            if ctx.allow_mw_var_placeholders && !key.is_empty() {
+                                let sp = mem.span();
+                                out.push((
+                                    sp.start as usize,
+                                    sp.end as usize,
+                                    encode_mw_var_placeholder(key),
+                                ));
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }
+            }
             collect_ctx_replacements(&mem.object, ctx, out, has_user_call)
                 && collect_ctx_replacements(&mem.expression, ctx, out, has_user_call)
         }

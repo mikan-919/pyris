@@ -1621,4 +1621,107 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("c.var destructuring and static bracket access fuse under Zero-Context with Hono v5 parity", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const dir = new URL("./dist/c-var-destruct-parity", import.meta.url).pathname;
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.out.js`;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { except } from "hono/combine";
+
+type Vars = {
+  user: string;
+  role?: string;
+  "x-tenant": string;
+  profile?: { name?: string };
+  local?: string;
+};
+const app = new Hono<{ Variables: Vars }>();
+
+app.use("/cv/*", async (c, next) => {
+  c.set("user", c.req.header("x-user") ?? "anon");
+  if (c.req.header("x-admin") === "1") c.set("role", "admin");
+  c.set("x-tenant", c.req.header("x-tenant") ?? "default");
+  if (c.req.header("x-prof") === "1") c.set("profile", { name: "Ada" });
+  await next();
+});
+
+app.use(
+  "/cv/*",
+  except(
+    (c) => c.req.header("x-skip") === "1",
+    async (c, next) => {
+      const { user, role = "guest", "x-tenant": tenant } = c.var;
+      const bracketTenant = c.var["x-tenant"];
+      if (user === "blocked") return c.json({ blocked: true, tenant: bracketTenant }, 403);
+      await next();
+      const { user: postUser, role: postRole = "none" } = c.var;
+      c.header("x-cv-mw", \`\${user}:\${role}:\${tenant}|\${postUser}:\${postRole}\`);
+    },
+  ),
+);
+
+app.get("/cv/me", (c) => {
+  c.set("local", "L1");
+  const { user, role = "guest", "x-tenant": tenant, profile: { name = "nobody" } = {}, local } = c.var;
+  let { user: mutUser } = c.var;
+  if (role === "admin") {
+    const { "x-tenant": liftedTenant } = c.var;
+    mutUser = \`\${mutUser}@\${liftedTenant}\`;
+  }
+  return c.json({ user, mutUser, role, tenant, bracket: c.var["x-tenant"], name, local });
+});
+
+export default app;
+`,
+      );
+
+      const proc = Bun.spawnSync([bin, "build", entry, "--fail-on-fallback", "-o", out], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(proc.exitCode, `stderr:\n${proc.stderr.toString()}\nstdout:\n${proc.stdout.toString()}`).toBe(0);
+      const compiled = readFileSync(out, "utf8");
+      expect(compiled).not.toContain("__PyrisContext");
+
+      const honoApp = (await import(`${entry}?t=${Date.now()}`)).default;
+      const pyrisApp = (await import(`${out}?t=${Date.now()}`)).default;
+
+      const check = async (label: string, req: Request) => {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+        expect(pRes.headers.get("x-cv-mw"), `${label} x-cv-mw`).toBe(hRes.headers.get("x-cv-mw"));
+      };
+
+      await check("cv default", new Request("http://localhost/cv/me"));
+      await check(
+        "cv admin+profile",
+        new Request("http://localhost/cv/me", {
+          headers: { "x-user": "alice", "x-admin": "1", "x-tenant": "acme", "x-prof": "1" },
+        }),
+      );
+      await check(
+        "cv blocked",
+        new Request("http://localhost/cv/me", { headers: { "x-user": "blocked", "x-tenant": "t1" } }),
+      );
+      await check(
+        "cv bypass",
+        new Request("http://localhost/cv/me", { headers: { "x-user": "bob", "x-skip": "1" } }),
+      );
+      await check(
+        "cv 404",
+        new Request("http://localhost/cv/missing", { headers: { "x-user": "carol", "x-tenant": "t2" } }),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

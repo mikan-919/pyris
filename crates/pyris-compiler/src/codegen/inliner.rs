@@ -287,13 +287,15 @@ pub(super) fn is_safe_binding_pattern(pat: &oxc_ast::ast::BindingPattern<'_>, c_
         }
         BindingPattern::AssignmentPattern(ap) => {
             is_safe_binding_pattern(&ap.left, c_name)
-                && matches!(
-                    &ap.right,
+                && match &ap.right {
                     oxc_ast::ast::Expression::StringLiteral(_)
-                        | oxc_ast::ast::Expression::NumericLiteral(_)
-                        | oxc_ast::ast::Expression::BooleanLiteral(_)
-                        | oxc_ast::ast::Expression::NullLiteral(_)
-                )
+                    | oxc_ast::ast::Expression::NumericLiteral(_)
+                    | oxc_ast::ast::Expression::BooleanLiteral(_)
+                    | oxc_ast::ast::Expression::NullLiteral(_) => true,
+                    oxc_ast::ast::Expression::ObjectExpression(o) => o.properties.is_empty(),
+                    oxc_ast::ast::Expression::ArrayExpression(a) => a.elements.is_empty(),
+                    _ => false,
+                }
         }
     }
 }
@@ -513,17 +515,27 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 }
                             }
                             if let Some(init_expr) = decl.init.as_ref() {
-                                let mut reps = Vec::new();
-                                if !collect_ctx_replacements(
-                                    init_expr,
-                                    make_ctx!(),
-                                    &mut reps,
-                                    &mut has_user_call,
-                                ) {
-                                    return None;
-                                }
                                 let rewritten_init =
-                                    apply_span_replacements(&wrapped, init_expr.span(), reps)?;
+                                    if let Some(c_var_obj) = super::inliner_ctx::try_rewrite_c_var_object_destruct_init(
+                                        &decl.id,
+                                        init_expr,
+                                        c_name,
+                                        &active_promoted_vars,
+                                        false,
+                                    ) {
+                                        c_var_obj
+                                    } else {
+                                        let mut reps = Vec::new();
+                                        if !collect_ctx_replacements(
+                                            init_expr,
+                                            make_ctx!(),
+                                            &mut reps,
+                                            &mut has_user_call,
+                                        ) {
+                                            return None;
+                                        }
+                                        apply_span_replacements(&wrapped, init_expr.span(), reps)?
+                                    };
                                 steps.push(InlinedStep::Stmt(inline_fast_decode_calls(&format!(
                                     "let {lhs_src} = {rewritten_init};"
                                 ))));
@@ -533,17 +545,27 @@ pub(super) fn try_inline_dynamic_parts_full(
                             continue;
                         }
                         let init_expr = decl.init.as_ref()?;
-                        let mut reps = Vec::new();
-                        if !collect_ctx_replacements(
-                            init_expr,
-                            make_ctx!(),
-                            &mut reps,
-                            &mut has_user_call,
-                        ) {
-                            return None;
-                        }
                         let rewritten_init =
-                            apply_span_replacements(&wrapped, init_expr.span(), reps)?;
+                            if let Some(c_var_obj) = super::inliner_ctx::try_rewrite_c_var_object_destruct_init(
+                                &decl.id,
+                                init_expr,
+                                c_name,
+                                &active_promoted_vars,
+                                false,
+                            ) {
+                                c_var_obj
+                            } else {
+                                let mut reps = Vec::new();
+                                if !collect_ctx_replacements(
+                                    init_expr,
+                                    make_ctx!(),
+                                    &mut reps,
+                                    &mut has_user_call,
+                                ) {
+                                    return None;
+                                }
+                                apply_span_replacements(&wrapped, init_expr.span(), reps)?
+                            };
                         if let BindingPattern::BindingIdentifier(id) = &decl.id {
                             let known_set: HashSet<String> =
                                 local_known_strings.iter().cloned().collect();

@@ -35,15 +35,26 @@ pub(super) fn lift_simple_block_stmt(
                 let lhs_span = decl.id.span();
                 let lhs_src = wrapped.get(lhs_span.start as usize..lhs_span.end as usize)?;
                 if let Some(init_expr) = decl.init.as_ref() {
-                    let mut reps = Vec::new();
-                    if !collect_ctx_replacements(init_expr, ctx, &mut reps, has_user_call) {
-                        return None;
-                    }
-                    let init_js = inline_fast_decode_calls(&apply_span_replacements(
-                        wrapped,
-                        init_expr.span(),
-                        reps,
-                    )?);
+                    let init_js =
+                        if let Some(c_var_obj) = super::inliner_ctx::try_rewrite_c_var_object_destruct_init(
+                            &decl.id,
+                            init_expr,
+                            c_name,
+                            ctx.promoted_vars,
+                            ctx.allow_mw_var_placeholders,
+                        ) {
+                            c_var_obj
+                        } else {
+                            let mut reps = Vec::new();
+                            if !collect_ctx_replacements(init_expr, ctx, &mut reps, has_user_call) {
+                                return None;
+                            }
+                            inline_fast_decode_calls(&apply_span_replacements(
+                                wrapped,
+                                init_expr.span(),
+                                reps,
+                            )?)
+                        };
                     parts.push(format!("{kw} {lhs_src} = {init_js};"));
                 } else if kw == "let" {
                     parts.push(format!("let {lhs_src};"));
@@ -110,7 +121,16 @@ pub(super) fn collect_stmt_ctx_replacements(
                     return false;
                 }
                 if let Some(init) = &decl.init {
-                    if !collect_ctx_replacements(init, ctx, out, has_user_call) {
+                    if let Some(c_var_obj) = super::inliner_ctx::try_rewrite_c_var_object_destruct_init(
+                        &decl.id,
+                        init,
+                        ctx.c_name,
+                        ctx.promoted_vars,
+                        ctx.allow_mw_var_placeholders,
+                    ) {
+                        let sp = oxc_span::GetSpan::span(init);
+                        out.push((sp.start as usize, sp.end as usize, c_var_obj));
+                    } else if !collect_ctx_replacements(init, ctx, out, has_user_call) {
                         return false;
                     }
                 }

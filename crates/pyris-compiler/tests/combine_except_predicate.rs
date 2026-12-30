@@ -1498,3 +1498,106 @@ export default app;
         );
     }
 }
+
+#[test]
+fn c_var_destructuring_and_bracket_access_with_soundness_fallbacks() {
+    let src = r#"
+import { Hono } from "hono";
+const app = new Hono<{ Variables: { user: string; "x-tenant": string } }>();
+app.use("/*", async (c, next) => {
+  c.set("user", "alice");
+  c.set("x-tenant", "acme");
+  await next();
+});
+app.use("/*", async (c, next) => {
+  const { user, "x-tenant": t } = c.var;
+  if (user === "bad") return c.text(t, 403);
+  await next();
+  const { user: pu } = c.var;
+  c.header("x-u", `${pu}:${c.var["x-tenant"]}`);
+});
+app.get("/a", (c) => {
+  const { user, "x-tenant": tenant } = c.var;
+  return c.json({ user, tenant, b: c.var["x-tenant"] });
+});
+export default app;
+"#;
+    let out = compile_source(src, "c_var_destruct.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context fusion for c.var destructuring & bracket access:\n{}",
+        out.code
+    );
+
+    for (name, src_bad) in [
+        (
+            "c_var_rest_spread",
+            r#"
+import { Hono } from "hono";
+const app = new Hono<{ Variables: { user: string } }>();
+app.use("/*", async (c, next) => { c.set("user", "a"); await next(); });
+app.get("/a", (c) => { const { user, ...rest } = c.var; return c.json({ user, rest }); });
+export default app;
+"#,
+        ),
+        (
+            "c_var_bare_escape",
+            r#"
+import { Hono } from "hono";
+const app = new Hono<{ Variables: { user: string } }>();
+app.use("/*", async (c, next) => { c.set("user", "a"); await next(); });
+app.get("/a", (c) => { const all = c.var; return c.json(all); });
+export default app;
+"#,
+        ),
+        (
+            "c_var_computed_destruct_key",
+            r#"
+import { Hono } from "hono";
+const app = new Hono<{ Variables: { user: string } }>();
+app.use("/*", async (c, next) => { c.set("user", "a"); await next(); });
+app.get("/a", (c) => { const k = "user"; const { [k]: u } = c.var; return c.json({ u }); });
+export default app;
+"#,
+        ),
+        (
+            "c_var_dynamic_bracket",
+            r#"
+import { Hono } from "hono";
+const app = new Hono<{ Variables: { user: string } }>();
+app.use("/*", async (c, next) => { c.set("user", "a"); await next(); });
+app.get("/a", (c) => { const k = "user" as const; return c.json({ u: c.var[k] }); });
+export default app;
+"#,
+        ),
+        (
+            "c_var_unset_key_in_handler",
+            r#"
+import { Hono } from "hono";
+const app = new Hono<{ Variables: { user: string; missing?: string } }>();
+app.use("/*", async (c, next) => { c.set("user", "a"); await next(); });
+app.get("/a", (c) => { const { user, missing } = c.var; return c.json({ user, missing }); });
+export default app;
+"#,
+        ),
+        (
+            "c_var_var_decl",
+            r#"
+import { Hono } from "hono";
+const app = new Hono<{ Variables: { user: string } }>();
+app.use("/*", async (c, next) => { c.set("user", "a"); await next(); });
+app.get("/a", (c) => { var { user } = c.var; return c.json({ user }); });
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}

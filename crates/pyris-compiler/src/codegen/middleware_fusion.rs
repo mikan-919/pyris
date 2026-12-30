@@ -1896,14 +1896,24 @@ pub(super) fn extract_static_header_middleware(
                 } else {
                     let init_expr = decl.init.as_ref()?;
                     let (rewritten, mut used_call, mut used_await) =
-                        super::inliner::rewrite_safe_ctx_expr(
+                        if let Some(c_var_obj) = super::inliner_ctx::try_rewrite_c_var_object_destruct_init(
+                            &decl.id,
                             init_expr,
                             c_name,
-                            &local_renames,
-                            is_async_fn,
-                            Some(official),
-                            &wrapped,
-                        )?;
+                            &[],
+                            true,
+                        ) {
+                            (c_var_obj, false, false)
+                        } else {
+                            super::inliner::rewrite_safe_ctx_expr(
+                                init_expr,
+                                c_name,
+                                &local_renames,
+                                is_async_fn,
+                                Some(official),
+                                &wrapped,
+                            )?
+                        };
                     let (pattern_js, new_bindings) =
                         super::middleware_patterns::rewrite_custom_binding_pattern(
                             &decl.id,

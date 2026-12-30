@@ -199,14 +199,25 @@ pub(super) fn parse_custom_post_stmt(
             if expr_mentions_ident(init_expr, next_name) {
                 return None;
             }
-            let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_post_ctx_expr(
-                init_expr,
-                c_name,
-                local_renames,
-                is_async_fn,
-                Some(official),
-                wrapped,
-            )?;
+            let (rewritten, used_call, used_await) =
+                if let Some(c_var_obj) = super::inliner_ctx::try_rewrite_c_var_object_destruct_init(
+                    &decl.id,
+                    init_expr,
+                    c_name,
+                    &[],
+                    true,
+                ) {
+                    (c_var_obj, false, false)
+                } else {
+                    super::inliner::rewrite_safe_post_ctx_expr(
+                        init_expr,
+                        c_name,
+                        local_renames,
+                        is_async_fn,
+                        Some(official),
+                        wrapped,
+                    )?
+                };
             *has_user_call |= used_call;
             *is_async |= used_await;
             let (pat_js, new_bindings) = rewrite_custom_binding_pattern(
@@ -854,14 +865,25 @@ fn parse_custom_pre_slice_stmts<'a>(
                     }
                 } else {
                     let init_expr = decl.init.as_ref()?;
-                    let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_ctx_expr(
-                        init_expr,
-                        c_name,
-                        &local_renames,
-                        is_async_fn,
-                        Some(official),
-                        wrapped,
-                    )?;
+                    let (rewritten, used_call, used_await) =
+                        if let Some(c_var_obj) = super::inliner_ctx::try_rewrite_c_var_object_destruct_init(
+                            &decl.id,
+                            init_expr,
+                            c_name,
+                            &[],
+                            true,
+                        ) {
+                            (c_var_obj, false, false)
+                        } else {
+                            super::inliner::rewrite_safe_ctx_expr(
+                                init_expr,
+                                c_name,
+                                &local_renames,
+                                is_async_fn,
+                                Some(official),
+                                wrapped,
+                            )?
+                        };
                     *has_user_call |= used_call;
                     *is_async |= used_await;
                     let (pat_js, new_bindings) = rewrite_custom_binding_pattern(
