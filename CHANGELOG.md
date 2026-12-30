@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.68] - 2026-12-31
+
+### Added
+- **Zero-Context AOT fusion for `hono/cookie` `await setSignedCookie(c, name, value, secret, opt?)` across custom middlewares and route loops (`codegen/inliner_cookie.rs`, `codegen/inliner.rs`, `codegen/middleware_fusion.rs`, `codegen/middleware_custom_ctrl.rs`, `codegen/middleware_custom.rs`, `codegen/inliner_loop_ctx.rs`)**:
+  - Extracted shared `parse_signed_cookie_mutation_call` in `codegen/inliner_cookie.rs` (also reused by top-level route handlers in `codegen/inliner.rs`) and wired `await setSignedCookie(...)` into custom pre-`next()` middlewares (top-level via hoisted `const __pyris_sc___PYRIS_MW_{n} = await __pyris_sign_cookie(...)` + `pre_dyn`, and `if`/`switch`/`try` control flow via `pre_cond.push_header`), custom post-`next()` middlewares (top-level, `if`/`else`, `switch`, `try`/`catch`/`finally`, and loops via async `CustomPostStep::SetHeader`), and route-handler non-returning loops & labeled blocks (`inliner_loop_ctx.rs` via `state.alloc_append_header_var("set-cookie")`), preserving `getSignedCookie` interoperability, automatic `hono/cookie` import pruning, and 0 B bloat on unused apps.
+  - Preserves soundness by safely falling back to `__PyrisContext` for dynamic cookie names, pre-`next()` early guards or loops, dynamic `expires` options, and unawaited calls.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 31 assertions across pre-`next()` top-level and `if`/`switch`/`try`, post-`next()`, route `for..of` loops, `getSignedCookie`, and `HEAD`) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `signed_cookie_middleware_and_loop_zero_context_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.67] - 2026-12-31
 
 ### Added
