@@ -2750,4 +2750,119 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Zero-Context AOT fuses non-returning switch, block { ... }, and try/catch/finally with c.header/c.status/c.set matching hono@5.0.0", async () => {
+    const { mkdirSync, rmSync, writeFileSync, readFileSync } = await import("node:fs");
+    const dir = new URL("./dist/cycle63-nonterm-ctx", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/compiled.mjs`;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono<{ Variables: { role: string; blk: string } }>();
+app.use("*", poweredBy());
+
+// 1. Non-returning switch mutating c.header (set & append), c.status, c.set
+app.get("/switch-ctx/:mode", (c) => {
+  const mode = c.req.param("mode");
+  c.header("X-Mode", "base");
+  c.set("role", "guest");
+  switch (mode) {
+    case "a":
+    case "b":
+      c.header("X-Mode", \`ab:\${mode}\`);
+      c.header("X-Tag", "ab", { append: true });
+      c.status(201);
+      c.set("role", "member");
+      break;
+    case "c": {
+      const label = c.req.query("l") ?? "default-c";
+      c.header("X-Mode", label);
+      c.header("X-Tag", "c-tag", { append: true });
+      c.status(202);
+      c.set("role", "admin");
+      break;
+    }
+    default:
+      c.header("X-Mode", "other");
+      break;
+  }
+  return c.json({ mode, role: c.get("role") });
+});
+
+// 2. Non-returning lexical block { ... } mutating c.header, c.status, c.set
+app.get("/block-ctx", (c) => {
+  const outer = "keep";
+  {
+    const outer = c.req.query("tag") ?? "none";
+    c.header("X-Block", outer);
+    c.status(201);
+    c.set("blk", \`b:\${outer}\`);
+  }
+  return c.json({ outer, blk: c.get("blk") });
+});
+
+// 3. Non-returning try/catch/finally mutating c.header & c.status
+app.get("/try-ctx", (c) => {
+  const raw = c.req.query("raw") ?? "";
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(raw);
+    c.header("X-Parsed", "1");
+    c.status(201);
+  } catch {
+    c.header("X-Parsed", "0");
+    c.status(206);
+  } finally {
+    c.header("X-Finally", "yes");
+  }
+  return c.json({ parsed });
+});
+
+export default app;
+`,
+      );
+
+      const proc = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(proc.exitCode, `stderr:\n${proc.stderr.toString()}\nstdout:\n${proc.stdout.toString()}`).toBe(0);
+      const compiled = readFileSync(out, "utf8");
+      expect(compiled).not.toContain("__PyrisContext");
+
+      const honoApp = (await import(`${entry}?t=${Date.now()}`)).default;
+      const pyrisApp = (await import(`${out}?t=${Date.now()}`)).default;
+
+      const check = async (label: string, req: Request) => {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(pRes.headers.get("content-type")?.split(";")[0], `${label} content-type`).toBe(
+          hRes.headers.get("content-type")?.split(";")[0],
+        );
+        expect(pRes.headers.get("x-powered-by"), `${label} x-powered-by`).toBe(hRes.headers.get("x-powered-by"));
+        for (const h of ["x-mode", "x-tag", "x-block", "x-parsed", "x-finally"]) {
+          expect(pRes.headers.get(h), `${label} ${h}`).toBe(hRes.headers.get(h));
+        }
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check("switch case a (fallthrough)", new Request("http://localhost/switch-ctx/a"));
+      await check("switch case b (fallthrough)", new Request("http://localhost/switch-ctx/b"));
+      await check("switch case c (block)", new Request("http://localhost/switch-ctx/c?l=custom"));
+      await check("switch case c HEAD", new Request("http://localhost/switch-ctx/c?l=custom", { method: "HEAD" }));
+      await check("switch default", new Request("http://localhost/switch-ctx/z"));
+      await check("block-ctx", new Request("http://localhost/block-ctx?tag=alpha"));
+      await check("try-ctx ok", new Request('http://localhost/try-ctx?raw={"n":42}'));
+      await check("try-ctx catch", new Request("http://localhost/try-ctx?raw=not-json"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

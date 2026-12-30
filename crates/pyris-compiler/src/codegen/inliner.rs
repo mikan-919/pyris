@@ -580,12 +580,15 @@ pub(super) fn try_inline_dynamic_parts_full(
     }
     macro_rules! make_ctx {
         () => {
+            make_ctx!(&active_promoted_vars)
+        };
+        ($pv:expr) => {
             InlineCtx {
                 c_name,
                 params,
                 allow_await: is_async,
                 valid_targets,
-                promoted_vars: &active_promoted_vars,
+                promoted_vars: $pv,
                 known_string_vars: &local_known_strings,
                 local_renames: &[],
                 official_mw,
@@ -1210,29 +1213,15 @@ pub(super) fn try_inline_dynamic_parts_full(
                             &mut has_user_call,
                         )
                         .or_else(|| {
-                            let cur_ctx = InlineCtx {
-                                c_name,
-                                params,
-                                allow_await: is_async,
-                                valid_targets,
-                                promoted_vars: &[],
-                                known_string_vars: &local_known_strings,
-                                local_renames: &[],
-                                official_mw,
-                                route_path,
-                                matched_routes,
-                                allow_mw_var_placeholders: false,
-                                inlined_not_found,
-                                post_res_var: None,
-                            };
                             lift_conditional_ctx_if(
                                 if_stmt,
-                                cur_ctx,
+                                make_ctx!(&[]),
                                 &wrapped,
                                 c_name,
                                 official_mw,
                                 pre_status,
                                 &mut pre_status_expr,
+                                &mut extra_headers,
                                 &mut dyn_headers,
                                 &mut active_promoted_vars,
                                 &mut handler_ctx_vars,
@@ -1485,13 +1474,30 @@ pub(super) fn try_inline_dynamic_parts_full(
                     }
                     steps.push(step);
                 }
-                Statement::SwitchStatement(_) => {
+                Statement::SwitchStatement(sw) => {
                     let step = if let Some(lifted) = lift_rewritten_non_returning_stmt(
                         stmt,
                         make_ctx!(),
                         &wrapped,
                         &mut has_user_call,
-                    ) {
+                    )
+                    .or_else(|| {
+                        super::inliner_lift::lift_conditional_ctx_switch(
+                            sw,
+                            make_ctx!(&[]),
+                            &wrapped,
+                            c_name,
+                            official_mw,
+                            pre_status,
+                            &mut pre_status_expr,
+                            &mut extra_headers,
+                            &mut dyn_headers,
+                            &mut active_promoted_vars,
+                            &mut handler_ctx_vars,
+                            &mut cond_var_counter,
+                            &mut has_user_call,
+                        )
+                    }) {
                         InlinedStep::Stmt(lifted)
                     } else {
                         super::inliner_lift::lift_returning_switch_stmt(
@@ -1657,7 +1663,24 @@ pub(super) fn try_inline_dynamic_parts_full(
                             make_ctx!(),
                             &wrapped,
                             &mut has_user_call,
-                        ) {
+                        )
+                        .or_else(|| {
+                            super::inliner_lift::lift_conditional_ctx_try(
+                                ts,
+                                make_ctx!(&[]),
+                                &wrapped,
+                                c_name,
+                                official_mw,
+                                pre_status,
+                                &mut pre_status_expr,
+                                &mut extra_headers,
+                                &mut dyn_headers,
+                                &mut active_promoted_vars,
+                                &mut handler_ctx_vars,
+                                &mut cond_var_counter,
+                                &mut has_user_call,
+                            )
+                        }) {
                             InlinedStep::Stmt(lifted)
                         } else {
                             super::inliner_lift::lift_returning_try_stmt(
@@ -1707,7 +1730,28 @@ pub(super) fn try_inline_dynamic_parts_full(
                         false,
                         false,
                         false,
-                    )?;
+                    )
+                    .or_else(|| {
+                        let Statement::BlockStatement(blk) = stmt else {
+                            return None;
+                        };
+                        super::inliner_lift::lift_conditional_ctx_block(
+                            blk,
+                            make_ctx!(&[]),
+                            &wrapped,
+                            c_name,
+                            official_mw,
+                            pre_status,
+                            &mut pre_status_expr,
+                            &mut extra_headers,
+                            &mut dyn_headers,
+                            &mut active_promoted_vars,
+                            &mut handler_ctx_vars,
+                            &mut cond_var_counter,
+                            &mut has_user_call,
+                        )
+                        .map(InlinedStep::Stmt)
+                    })?;
                     if steps.is_empty() && !preamble_items.is_empty() {
                         for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
                             steps.push(InlinedStep::Stmt(s));

@@ -2490,18 +2490,6 @@ export default app;
 "#,
         ),
         (
-            "c_header_inside_non_terminal_block",
-            r#"
-import { Hono } from "hono";
-const app = new Hono();
-app.get("/a", (c) => {
-  { c.header("x-foo", "bar"); }
-  return c.text("ok");
-});
-export default app;
-"#,
-        ),
-        (
             "non_terminating_terminal_block",
             r#"
 import { Hono } from "hono";
@@ -2595,6 +2583,141 @@ app.get("/a", (c) => {
     if (c.req.query("skip")) break lbl;
     return c.text("ok");
   }
+});
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}
+
+#[test]
+fn non_terminal_control_flow_ctx_mutations_and_soundness_fallbacks() {
+    let src_ok = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/sw/:m", (c) => {
+  switch (c.req.param("m")) {
+    case "a":
+    case "b":
+      c.header("X-M", "ab");
+      c.status(201);
+      c.set("k", "ab");
+      break;
+    case "c": {
+      const v = c.req.query("v") ?? "c";
+      c.header("X-M", v);
+      c.status(202);
+      break;
+    }
+    default:
+      c.header("X-M", "d");
+      break;
+  }
+  return c.json({ k: c.get("k") });
+});
+app.get("/blk", (c) => {
+  {
+    const x = c.req.query("x") ?? "1";
+    c.header("X-Blk", x);
+    c.status(201);
+    c.set("b", x);
+  }
+  return c.json({ b: c.get("b") });
+});
+app.get("/tr", (c) => {
+  let v = null;
+  try {
+    v = JSON.parse(c.req.query("q") ?? "");
+    c.header("X-Ok", "1");
+    c.status(201);
+  } catch {
+    c.header("X-Ok", "0");
+    c.status(206);
+  } finally {
+    c.header("X-Fin", "1");
+  }
+  return c.json({ v });
+});
+export default app;
+"#;
+    let out_ok = compile_source(src_ok, "nonterm_ctx_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out_ok.report.context_eliminated,
+        "expected Zero-Context fusion for non-terminal switch/block/try ctx mutations:\n{}",
+        out_ok.code
+    );
+
+    for (name, src_bad) in [
+        (
+            "switch_non_empty_fallthrough_with_header",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a/:m", (c) => {
+  switch (c.req.param("m")) {
+    case "a":
+      c.header("X-A", "1");
+    case "b":
+      c.header("X-B", "2");
+      break;
+  }
+  return c.text("ok");
+});
+export default app;
+"#,
+        ),
+        (
+            "try_ctx_mutation_before_throwable_stmt",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  try {
+    c.header("X-Before", "1");
+    JSON.parse(c.req.query("q") ?? "");
+  } catch {
+    c.status(206);
+  }
+  return c.text("ok");
+});
+export default app;
+"#,
+        ),
+        (
+            "try_append_then_catch_set_same_header",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  try {
+    c.header("X-Tag", "a", { append: true });
+  } catch {
+    c.header("X-Tag", "b");
+  }
+  return c.text("ok");
+});
+export default app;
+"#,
+        ),
+        (
+            "block_header_delete_undefined",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  {
+    c.header("X-Del", undefined);
+  }
+  return c.text("ok");
 });
 export default app;
 "#,
