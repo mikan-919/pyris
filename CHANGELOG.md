@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.63] - 2026-12-30
+
+### Added
+- **Zero-Context AOT fusion for `hono/cookie` `setCookie(c, name, value, opt?)` and `deleteCookie(c, name, opt?)` in custom pre-`next()` and post-`next()` middlewares (`codegen/inliner_cookie.rs`, `codegen/middleware_fusion.rs`, `codegen/middleware_custom.rs`, `codegen/middleware_types.rs`, `codegen/dispatch_chain.rs`)**:
+  - Extracted shared `parse_cookie_mutation_call` (`ParsedCookieCall::Static` / `Dynamic`) in `codegen/inliner_cookie.rs` and wired it into both custom pre-`next()` middleware fusion (`middleware_fusion.rs`, emitting ordered `pre_dyn` `Set-Cookie` appends) and custom post-`next()` middleware statement fusion (`middleware_custom.rs`, covering top-level, `if`/`else`, `switch`, loops, and `try`/`catch`/`finally`), with automatic `hono/cookie` import pruning and 0 B bloat on unused apps.
+  - Preserves exact Hono v5 `Set-Cookie` ordering across pre-`next()` middleware, static route-handler `setCookie` (`extra_headers` promotion in `dispatch_chain.rs`), dynamic route-handler `Set-Cookie`, and post-`next()` middleware, while safely falling back to `__PyrisContext` when a pre-`next()` middleware combines `setCookie`/`deleteCookie` with an early-return/throw guard (`CustomMwStep::has_any_guard`), dynamic cookie names, or unsupported runtime options.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 38 assertions across pre/post-`next()` static & dynamic cookies, `getCookie`, `poweredBy()`, and `HEAD`) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `custom_middleware_set_delete_cookie_zero_context_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.62] - 2026-12-30
 
 ### Changed
