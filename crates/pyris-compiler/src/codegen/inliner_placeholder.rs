@@ -211,6 +211,17 @@ fn resolve_mw_var_placeholders_in_steps(
                     resolve_mw_var_placeholders_in_steps(body, promoted_vars, params);
                 }
             }
+            InlinedStep::IfBranch {
+                test,
+                consequent,
+                alternate,
+            } => {
+                *test = resolve_mw_var_placeholders(test, promoted_vars, params);
+                resolve_mw_var_placeholders_in_steps(consequent, promoted_vars, params);
+                if let Some(alt) = alternate {
+                    resolve_mw_var_placeholders_in_steps(alt, promoted_vars, params);
+                }
+            }
         }
     }
 }
@@ -268,6 +279,17 @@ fn steps_contain_token(steps: &[InlinedStep], token: &str) -> bool {
                     test.as_deref().is_some_and(|t| t.contains(token))
                         || steps_contain_token(body, token)
                 })
+        }
+        InlinedStep::IfBranch {
+            test,
+            consequent,
+            alternate,
+        } => {
+            test.contains(token)
+                || steps_contain_token(consequent, token)
+                || alternate
+                    .as_deref()
+                    .is_some_and(|alt| steps_contain_token(alt, token))
         }
     })
 }

@@ -1068,12 +1068,13 @@ fn lift_control_flow_body_stmt(
     has_user_call: &mut bool,
     jsx_ctx: &JsxContext,
     renderer_mw: Option<&JsxRendererMw>,
+    allow_break: bool,
     allow_continue: bool,
 ) -> Option<InlinedStep> {
     use oxc_ast::ast::Statement;
     match st {
         Statement::BreakStatement(bs) => {
-            if bs.label.is_some() {
+            if !allow_break || bs.label.is_some() {
                 return None;
             }
             Some(InlinedStep::Stmt("break;".to_string()))
@@ -1167,9 +1168,29 @@ fn lift_control_flow_body_stmt(
                     stmts: er_stmts,
                     res: er_res,
                 }))
-            } else {
-                let lifted = lift_simple_block_stmt(st, ctx, wrapped, c_name, has_user_call)?;
+            } else if let Some(lifted) =
+                lift_simple_block_stmt(st, ctx, wrapped, c_name, has_user_call)
+            {
                 Some(InlinedStep::Stmt(lifted))
+            } else {
+                lift_returning_if_stmt(
+                    ifs,
+                    ctx,
+                    wrapped,
+                    c_name,
+                    official_mw,
+                    pre_status,
+                    pre_status_expr,
+                    extra_headers,
+                    dyn_headers,
+                    active_promoted_vars,
+                    cond_var_counter,
+                    has_user_call,
+                    jsx_ctx,
+                    renderer_mw,
+                    allow_break,
+                    allow_continue,
+                )
             }
         }
         Statement::ForStatement(_)
@@ -1274,6 +1295,7 @@ pub(super) fn lift_returning_loop_stmt(
             jsx_ctx,
             renderer_mw,
             true,
+            true,
         )?);
     }
     *has_user_call = true;
@@ -1281,6 +1303,206 @@ pub(super) fn lift_returning_loop_stmt(
         header,
         do_cond,
         body: body_steps,
+    })
+}
+
+/// Shared branch-body lifter for `switch` cases and `if`/`else` branches:
+/// Rule A handles straight-line terminal branches ending in `return`/`throw` (allowing branch-local
+/// `c.header()`/`c.status()`/`c.set()`); Rule B lifts general fall-through or nested control-flow steps.
+#[allow(clippy::too_many_arguments)]
+fn lift_control_flow_branch_steps(
+    stmts_slice: &[oxc_ast::ast::Statement<'_>],
+    ctx: InlineCtx<'_>,
+    wrapped: &str,
+    c_name: &str,
+    official_mw: Option<&OfficialMwBindings>,
+    pre_status: Option<u16>,
+    pre_status_expr: &Option<String>,
+    extra_headers: &[(String, String)],
+    dyn_headers: &[(String, String, bool)],
+    active_promoted_vars: &[(String, String)],
+    cond_var_counter: &mut usize,
+    has_user_call: &mut bool,
+    jsx_ctx: &JsxContext,
+    renderer_mw: Option<&JsxRendererMw>,
+    allow_break: bool,
+    allow_continue: bool,
+) -> Option<Vec<InlinedStep>> {
+    use oxc_ast::ast::Statement;
+    if let Some((last, prefix)) = stmts_slice.split_last() {
+        if matches!(
+            last,
+            Statement::ReturnStatement(_) | Statement::ThrowStatement(_)
+        ) {
+            let mut er_stmts: Vec<String> = Vec::with_capacity(prefix.len());
+            let mut er_status = pre_status;
+            let mut er_status_expr = pre_status_expr.clone();
+            let mut er_extra_headers = extra_headers.to_vec();
+            let mut er_dyn_headers = dyn_headers.to_vec();
+            let mut er_promoted_vars = active_promoted_vars.to_vec();
+            let mut er_ctx_vars: Vec<(String, String)> = Vec::new();
+            if lift_branch_prefix_stmts(
+                prefix,
+                ctx,
+                wrapped,
+                c_name,
+                official_mw,
+                &mut er_status,
+                &mut er_status_expr,
+                &mut er_extra_headers,
+                &mut er_dyn_headers,
+                &mut er_promoted_vars,
+                &mut er_ctx_vars,
+                cond_var_counter,
+                &mut er_stmts,
+                has_user_call,
+            )
+            .is_some()
+            {
+                let er_ctx = InlineCtx {
+                    promoted_vars: &er_promoted_vars,
+                    ..ctx
+                };
+                let er_res = parse_loop_branch_terminal(
+                    last,
+                    er_ctx,
+                    wrapped,
+                    er_status,
+                    er_status_expr,
+                    er_extra_headers,
+                    er_dyn_headers,
+                    has_user_call,
+                    jsx_ctx,
+                    renderer_mw,
+                )?;
+                return Some(vec![InlinedStep::EarlyReturn(EarlyReturn {
+                    cond: String::new(),
+                    stmts: er_stmts,
+                    res: er_res,
+                })]);
+            }
+        }
+    }
+    let mut branch_steps: Vec<InlinedStep> = Vec::with_capacity(stmts_slice.len());
+    for st in stmts_slice {
+        branch_steps.push(lift_control_flow_body_stmt(
+            st,
+            ctx,
+            wrapped,
+            c_name,
+            official_mw,
+            pre_status,
+            pre_status_expr,
+            extra_headers,
+            dyn_headers,
+            active_promoted_vars,
+            cond_var_counter,
+            has_user_call,
+            jsx_ctx,
+            renderer_mw,
+            allow_break,
+            allow_continue,
+        )?);
+    }
+    Some(branch_steps)
+}
+
+/// Cycle 57: Lift a non-terminal `if`/`else if`/`else` statement (at route top-level or inside a
+/// loop/switch) mixing early `return c.*` / `Response.*` / `throw new HTTPException(...)` with
+/// fall-through mutations into `InlinedStep::IfBranch`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lift_returning_if_stmt(
+    if_stmt: &oxc_ast::ast::IfStatement<'_>,
+    ctx: InlineCtx<'_>,
+    wrapped: &str,
+    c_name: &str,
+    official_mw: Option<&OfficialMwBindings>,
+    pre_status: Option<u16>,
+    pre_status_expr: &Option<String>,
+    extra_headers: &[(String, String)],
+    dyn_headers: &[(String, String, bool)],
+    active_promoted_vars: &[(String, String)],
+    cond_var_counter: &mut usize,
+    has_user_call: &mut bool,
+    jsx_ctx: &JsxContext,
+    renderer_mw: Option<&JsxRendererMw>,
+    allow_break: bool,
+    allow_continue: bool,
+) -> Option<InlinedStep> {
+    use oxc_ast::ast::Statement;
+    let test = rewrite_loop_expr(&if_stmt.test, ctx, wrapped, has_user_call)?;
+    let cons_slice: &[Statement<'_>] = match &if_stmt.consequent {
+        Statement::BlockStatement(b) => &b.body,
+        other => std::slice::from_ref(other),
+    };
+    let consequent = lift_control_flow_branch_steps(
+        cons_slice,
+        ctx,
+        wrapped,
+        c_name,
+        official_mw,
+        pre_status,
+        pre_status_expr,
+        extra_headers,
+        dyn_headers,
+        active_promoted_vars,
+        cond_var_counter,
+        has_user_call,
+        jsx_ctx,
+        renderer_mw,
+        allow_break,
+        allow_continue,
+    )?;
+    let alternate = match &if_stmt.alternate {
+        None => None,
+        Some(Statement::IfStatement(nested_if)) => Some(vec![lift_returning_if_stmt(
+            nested_if,
+            ctx,
+            wrapped,
+            c_name,
+            official_mw,
+            pre_status,
+            pre_status_expr,
+            extra_headers,
+            dyn_headers,
+            active_promoted_vars,
+            cond_var_counter,
+            has_user_call,
+            jsx_ctx,
+            renderer_mw,
+            allow_break,
+            allow_continue,
+        )?]),
+        Some(alt) => {
+            let alt_slice: &[Statement<'_>] = match alt {
+                Statement::BlockStatement(b) => &b.body,
+                other => std::slice::from_ref(other),
+            };
+            Some(lift_control_flow_branch_steps(
+                alt_slice,
+                ctx,
+                wrapped,
+                c_name,
+                official_mw,
+                pre_status,
+                pre_status_expr,
+                extra_headers,
+                dyn_headers,
+                active_promoted_vars,
+                cond_var_counter,
+                has_user_call,
+                jsx_ctx,
+                renderer_mw,
+                allow_break,
+                allow_continue,
+            )?)
+        }
+    };
+    *has_user_call = true;
+    Some(InlinedStep::IfBranch {
+        test,
+        consequent,
+        alternate,
     })
 }
 
@@ -1321,88 +1543,24 @@ pub(super) fn lift_returning_switch_stmt(
             [Statement::BlockStatement(b)] => (true, &b.body),
             other => (false, other),
         };
-        // Rule A: Straight-line terminal case ending in `return`/`throw` can use branch-local
-        // `c.header()` / `c.status()` / `c.set()` safely because control never leaves via `break`/fall-through.
-        if let Some((last, prefix)) = stmts_slice.split_last() {
-            if matches!(
-                last,
-                Statement::ReturnStatement(_) | Statement::ThrowStatement(_)
-            ) {
-                let mut er_stmts: Vec<String> = Vec::with_capacity(prefix.len());
-                let mut er_status = pre_status;
-                let mut er_status_expr = pre_status_expr.clone();
-                let mut er_extra_headers = extra_headers.to_vec();
-                let mut er_dyn_headers = dyn_headers.to_vec();
-                let mut er_promoted_vars = active_promoted_vars.to_vec();
-                let mut er_ctx_vars: Vec<(String, String)> = Vec::new();
-                if lift_branch_prefix_stmts(
-                    prefix,
-                    ctx,
-                    wrapped,
-                    c_name,
-                    official_mw,
-                    &mut er_status,
-                    &mut er_status_expr,
-                    &mut er_extra_headers,
-                    &mut er_dyn_headers,
-                    &mut er_promoted_vars,
-                    &mut er_ctx_vars,
-                    cond_var_counter,
-                    &mut er_stmts,
-                    has_user_call,
-                )
-                .is_some()
-                {
-                    let er_ctx = InlineCtx {
-                        promoted_vars: &er_promoted_vars,
-                        ..ctx
-                    };
-                    let er_res = parse_loop_branch_terminal(
-                        last,
-                        er_ctx,
-                        wrapped,
-                        er_status,
-                        er_status_expr,
-                        er_extra_headers,
-                        er_dyn_headers,
-                        has_user_call,
-                        jsx_ctx,
-                        renderer_mw,
-                    )?;
-                    cases.push((
-                        test_js,
-                        scoped,
-                        vec![InlinedStep::EarlyReturn(EarlyReturn {
-                            cond: String::new(),
-                            stmts: er_stmts,
-                            res: er_res,
-                        })],
-                    ));
-                    continue;
-                }
-            }
-        }
-        // Rule B: General case (`break`, fall-through, `if (...) return`, nested loops/switches).
-        let mut case_steps: Vec<InlinedStep> = Vec::with_capacity(stmts_slice.len());
-        for st in stmts_slice {
-            case_steps.push(lift_control_flow_body_stmt(
-                st,
-                ctx,
-                wrapped,
-                c_name,
-                official_mw,
-                pre_status,
-                pre_status_expr,
-                extra_headers,
-                dyn_headers,
-                active_promoted_vars,
-                cond_var_counter,
-                has_user_call,
-                jsx_ctx,
-                renderer_mw,
-                allow_continue,
-            )?);
-        }
+        let case_steps = lift_control_flow_branch_steps(
+            stmts_slice,
+            ctx,
+            wrapped,
+            c_name,
+            official_mw,
+            pre_status,
+            pre_status_expr,
+            extra_headers,
+            dyn_headers,
+            active_promoted_vars,
+            cond_var_counter,
+            has_user_call,
+            jsx_ctx,
+            renderer_mw,
+            true,
+            allow_continue,
+        )?;
         cases.push((test_js, scoped, case_steps));
     }
     *has_user_call = true;

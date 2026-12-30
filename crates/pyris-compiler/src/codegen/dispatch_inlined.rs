@@ -168,6 +168,30 @@ fn emit_inlined_steps(
                     case_strs.join(" ")
                 ));
             }
+            InlinedStep::IfBranch {
+                test,
+                consequent,
+                alternate,
+            } => {
+                let cons_stmts = emit_inlined_steps(
+                    consequent,
+                    mws,
+                    head_aware,
+                    header_pool,
+                    inlined_on_error,
+                )?;
+                if let Some(alt) = alternate {
+                    let alt_stmts =
+                        emit_inlined_steps(alt, mws, head_aware, header_pool, inlined_on_error)?;
+                    step_stmts.push(format!(
+                        "if ({test}) {{ {} }} else {{ {} }}",
+                        cons_stmts.join(" "),
+                        alt_stmts.join(" ")
+                    ));
+                } else {
+                    step_stmts.push(format!("if ({test}) {{ {} }}", cons_stmts.join(" ")));
+                }
+            }
         }
     }
     Some(step_stmts)

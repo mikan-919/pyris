@@ -1473,6 +1473,12 @@ pub(super) fn analyze_runtime_features(
                                     scan_steps(body, no_static_mws, all_expr, needs_json, needs_html);
                                 }
                             }
+                            InlinedStep::IfBranch { test, consequent, alternate } => {
+                                all_expr.push(' ');
+                                all_expr.push_str(test);
+                                scan_steps(consequent, no_static_mws, all_expr, needs_json, needs_html);
+                                if let Some(alt) = alternate { scan_steps(alt, no_static_mws, all_expr, needs_json, needs_html); }
+                            }
                         }
                     }
                 }

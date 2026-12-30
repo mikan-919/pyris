@@ -188,6 +188,16 @@ pub(super) fn steps_have_early_return(steps: &[InlinedStep]) -> bool {
         InlinedStep::Switch { cases, .. } => {
             cases.iter().any(|(_, _, body)| steps_have_early_return(body))
         }
+        InlinedStep::IfBranch {
+            consequent,
+            alternate,
+            ..
+        } => {
+            steps_have_early_return(consequent)
+                || alternate
+                    .as_deref()
+                    .is_some_and(steps_have_early_return)
+        }
     })
 }
 
@@ -202,6 +212,16 @@ pub(super) fn steps_any_response(
         InlinedStep::Loop { body, .. } => steps_any_response(body, pred),
         InlinedStep::Switch { cases, .. } => {
             cases.iter().any(|(_, _, body)| steps_any_response(body, pred))
+        }
+        InlinedStep::IfBranch {
+            consequent,
+            alternate,
+            ..
+        } => {
+            steps_any_response(consequent, pred)
+                || alternate
+                    .as_deref()
+                    .is_some_and(|alt| steps_any_response(alt, pred))
         }
     })
 }
@@ -240,6 +260,11 @@ pub(super) enum InlinedStep {
     Switch {
         discriminant: String,
         cases: Vec<(Option<String>, bool, Vec<InlinedStep>)>,
+    },
+    IfBranch {
+        test: String,
+        consequent: Vec<InlinedStep>,
+        alternate: Option<Vec<InlinedStep>>,
     },
 }
 
@@ -1107,7 +1132,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                             (&[], None)
                         };
                     let Some(branch_stmt) = er_tail_stmt else {
-                        let lifted = lift_rewritten_non_returning_stmt(
+                        let step = if let Some(lifted) = lift_rewritten_non_returning_stmt(
                             stmt,
                             make_ctx!(),
                             &wrapped,
@@ -1143,13 +1168,34 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 &mut cond_var_counter,
                                 &mut has_user_call,
                             )
-                        })?;
+                        }) {
+                            InlinedStep::Stmt(lifted)
+                        } else {
+                            super::inliner_lift::lift_returning_if_stmt(
+                                if_stmt,
+                                make_ctx!(),
+                                &wrapped,
+                                c_name,
+                                official_mw,
+                                pre_status,
+                                &pre_status_expr,
+                                &extra_headers,
+                                &dyn_headers,
+                                &active_promoted_vars,
+                                &mut cond_var_counter,
+                                &mut has_user_call,
+                                jsx_ctx,
+                                renderer_mw,
+                                false,
+                                false,
+                            )?
+                        };
                         if steps.is_empty() && !preamble_items.is_empty() {
                             for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
                                 steps.push(InlinedStep::Stmt(s));
                             }
                         }
-                        steps.push(InlinedStep::Stmt(lifted));
+                        steps.push(step);
                         continue;
                     };
                     let mut cond_reps = Vec::new();

@@ -60,6 +60,16 @@ fn mark_dh_resp_throw_on_error_steps(steps: &mut [InlinedStep], http_exc_ident: 
                     mark_dh_resp_throw_on_error_steps(body, http_exc_ident);
                 }
             }
+            InlinedStep::IfBranch {
+                consequent,
+                alternate,
+                ..
+            } => {
+                mark_dh_resp_throw_on_error_steps(consequent, http_exc_ident);
+                if let Some(alt) = alternate {
+                    mark_dh_resp_throw_on_error_steps(alt, http_exc_ident);
+                }
+            }
             InlinedStep::Stmt(_) => {}
         }
     }

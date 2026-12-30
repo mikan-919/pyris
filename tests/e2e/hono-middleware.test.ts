@@ -2117,4 +2117,141 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("fuses non-terminal if/else-if/else with mixed early return/throw and fall-through mutations Zero-Context with Hono v5 parity", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./dist/cycle57-nonterm-if-branch", import.meta.url).pathname;
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/compiled.mjs`;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono<{ Variables: { role: string } }>();
+app.use("*", poweredBy());
+app.use("*", async (c, next) => {
+  c.set("role", c.req.header("x-role") ?? "guest");
+  await next();
+});
+
+// 1) if (cond) { c.header + return } else { mutate }
+app.get("/if-else-mutate", (c) => {
+  let msg = "init";
+  const flag = c.req.query("flag");
+  if (flag === "bad") {
+    c.header("x-hit", "blocked");
+    return c.text("blocked", 403);
+  } else {
+    msg = "allowed:" + (flag ?? "none") + ":" + c.var.role;
+  }
+  return c.text(msg);
+});
+
+// 2) if (cond) { mutate } else { return }
+app.get("/if-mutate-else-ret", (c) => {
+  let out = "none";
+  const mode = c.req.query("mode");
+  if (mode === "ok") {
+    out = "ok:" + c.var.role;
+  } else if (mode === "boom") {
+    throw new HTTPException(418, { message: "teapot" });
+  } else {
+    c.header("x-hit", "denied");
+    return c.text("denied", 400);
+  }
+  return c.text(out);
+});
+
+// 3) nested non-terminal if without else containing inner early return + mutation
+app.get("/nested-if", (c) => {
+  let out = "default";
+  const outer = c.req.query("outer");
+  if (outer) {
+    const inner = c.req.query("inner");
+    if (inner === "stop") {
+      return c.text("stopped:" + outer, 202);
+    }
+    out = "kept:" + outer + ":" + (inner ?? "none");
+  }
+  return c.text(out);
+});
+
+// 4) loop with non-terminal if/else-if/else (early return + continue + mutate)
+app.post("/loop-if-else", async (c) => {
+  const items = (await c.req.json()) as Array<{ k: string; v?: number }>;
+  let sum = 0;
+  for (const it of items) {
+    if (it.k === "abort") {
+      c.header("x-hit", "aborted");
+      return c.json({ aborted: true, sum }, 422);
+    } else if (it.k === "skip") {
+      continue;
+    } else {
+      sum += it.v ?? 0;
+    }
+  }
+  return c.json({ aborted: false, sum });
+});
+
+export default app;
+`,
+      );
+
+      const proc = Bun.spawnSync([bin, "build", entry, "--fail-on-fallback", "-o", out], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(proc.exitCode, `stderr:\n${proc.stderr.toString()}\nstdout:\n${proc.stdout.toString()}`).toBe(0);
+      const compiled = readFileSync(out, "utf8");
+      expect(compiled).not.toContain("__PyrisContext");
+
+      const honoApp = (await import(`${entry}?t=${Date.now()}`)).default;
+      const pyrisApp = (await import(`${out}?t=${Date.now()}`)).default;
+
+      const check = async (label: string, req: Request) => {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(pRes.headers.get("x-powered-by"), `${label} x-powered-by`).toBe(hRes.headers.get("x-powered-by"));
+        expect(pRes.headers.get("x-hit"), `${label} x-hit`).toBe(hRes.headers.get("x-hit"));
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      const postJson = (path: string, body: unknown) =>
+        new Request(`http://localhost${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+
+      await check("if-else blocked", new Request("http://localhost/if-else-mutate?flag=bad"));
+      await check("if-else blocked HEAD", new Request("http://localhost/if-else-mutate?flag=bad", { method: "HEAD" }));
+      await check("if-else allowed", new Request("http://localhost/if-else-mutate?flag=yes", { headers: { "x-role": "admin" } }));
+      await check("if-else default", new Request("http://localhost/if-else-mutate"));
+
+      await check("if-mutate ok", new Request("http://localhost/if-mutate-else-ret?mode=ok", { headers: { "x-role": "ops" } }));
+      await check("if-mutate boom", new Request("http://localhost/if-mutate-else-ret?mode=boom"));
+      await check("if-mutate denied", new Request("http://localhost/if-mutate-else-ret?mode=other"));
+
+      await check("nested-if skip", new Request("http://localhost/nested-if"));
+      await check("nested-if stop", new Request("http://localhost/nested-if?outer=x&inner=stop"));
+      await check("nested-if keep", new Request("http://localhost/nested-if?outer=x&inner=go"));
+
+      await check(
+        "loop-if-else sum",
+        postJson("/loop-if-else", [{ k: "add", v: 5 }, { k: "skip", v: 99 }, { k: "add", v: 7 }]),
+      );
+      await check(
+        "loop-if-else abort",
+        postJson("/loop-if-else", [{ k: "add", v: 3 }, { k: "abort" }, { k: "add", v: 10 }]),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

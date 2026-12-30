@@ -2019,3 +2019,125 @@ export default app;
         );
     }
 }
+
+#[test]
+fn non_terminal_if_else_early_return_zero_context_and_soundness_fallbacks() {
+    let src = r#"
+import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+const app = new Hono();
+app.use("*", poweredBy());
+app.get("/a", (c) => {
+  let msg = "init";
+  const q = c.req.query("q");
+  if (q === "bad") {
+    c.header("x-err", "1");
+    return c.text("bad", 400);
+  } else {
+    msg = "ok:" + (q ?? "none");
+  }
+  return c.text(msg);
+});
+app.get("/b", (c) => {
+  let sum = 0;
+  for (const x of (c.req.query("xs") ?? "").split(",")) {
+    if (x === "stop") {
+      return c.text("stop:" + sum, 202);
+    } else {
+      sum += Number(x) || 0;
+    }
+  }
+  return c.text("sum:" + sum);
+});
+export default app;
+"#;
+    let out = compile_source(src, "if_branch.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context elimination for non-terminal if/else with early return:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("__PyrisContext"),
+        "expected no __PyrisContext in generated output:\n{}",
+        out.code
+    );
+
+    // Soundness fallbacks: var declaration, fallthrough c.header mutation, c shadowing, top-level break.
+    for (name, src_bad) in [
+        (
+            "var_in_if_else_branch",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  if (c.req.query("q") === "1") {
+    return c.text("one");
+  } else {
+    var leaked = "yes";
+  }
+  return c.text(leaked);
+});
+export default app;
+"#,
+        ),
+        (
+            "fallthrough_c_header_in_if_else",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  if (c.req.query("q") === "1") {
+    return c.text("one");
+  } else {
+    c.header("x-leaked", "1");
+  }
+  return c.text("done");
+});
+export default app;
+"#,
+        ),
+        (
+            "c_shadowing_in_if_else",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  if (c.req.query("q") === "1") {
+    return c.text("one");
+  } else {
+    const c = "shadow";
+    if (c === "shadow") return new Response(c);
+  }
+  return c.text("done");
+});
+export default app;
+"#,
+        ),
+        (
+            "break_in_top_level_if_else",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  if (c.req.query("q") === "1") {
+    return c.text("one");
+  } else {
+    break;
+  }
+  return c.text("done");
+});
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}
