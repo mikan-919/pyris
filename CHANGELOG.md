@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.51] - 2026-12-30
+
+### Added
+- **Zero-Context AOT fusion for Web Standards `Response.redirect(url, status?)`, `Response.error()`, and preamble-bearing `Response.json(data, init?)` / `new Response(body, init?)` (`codegen/inliner_resp.rs`, `codegen/dispatch_return.rs`, `codegen/dispatch_chain.rs`, `codegen/analysis.rs`)**:
+  - Extended `try_inline_raw_response_return()` to fuse `Response.redirect(url, status?)` (1–2 non-spread arguments with full `c.req.*` / `c.var.*` / `c.env.*` rewriting) and `Response.error()` (0 arguments) directly as `InlineKind::RawResponse` with zero new runtime helpers and 0 B bloat on unused apps.
+  - Lifted the empty-preamble restriction on `new Response(body, init?)` and `Response.json(data, init?)` so handlers with preceding `const`/`let` bindings, `c.req.*` reads, or `c.var` lookups fuse under Zero-Context instead of falling back to `__PyrisContext`.
+  - Allowed `InlineKind::RawResponse` returns to fuse alongside non-header-mutating middlewares (such as `c.set(...)` context injectors and custom auth guards) and inside `app.notFound(() => Response.redirect(...))` via shared `mws_have_headers()` gating, while preserving strict Hono v5 soundness fallbacks when `c.header()`/`c.status()` precede a raw `Response` or when header-mutating middlewares (`poweredBy()`, `cors()`, `requestId()`, etc.) wrap the route or 404 handler.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 57 assertions) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `web_response_redirect_error_and_preamble_fusion_with_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.50] - 2026-12-30
 
 ### Added
