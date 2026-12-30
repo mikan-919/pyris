@@ -163,3 +163,68 @@ export default app;
         out.code
     );
 }
+
+#[test]
+fn nested_two_arg_except_middleware_eliminates_context() {
+    let src = r#"
+import { Hono } from "hono";
+import { every, except } from "hono/combine";
+import { poweredBy } from "hono/powered-by";
+import { secureHeaders } from "hono/secure-headers";
+const app = new Hono();
+app.use(
+  "/api/*",
+  except(
+    (c) => c.req.header("x-bypass1") === "1",
+    poweredBy(),
+    except(
+      (c) => c.req.header("x-bypass2") === "1",
+      every(poweredBy(), secureHeaders()),
+    ),
+  ),
+);
+app.get("/api/ok", (c) => c.text("hi"));
+export default app;
+"#;
+    let out = compile_source(src, "c68_nested_except.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        !out.code.contains("hono/combine"),
+        "nested 2-arg predicate except() wrapping every() must be statically flattened without hono/combine:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("x-bypass1") && out.code.contains("x-bypass2"),
+        "both outer and inner predicate conditions must be lowered:\n{}",
+        out.code
+    );
+}
+
+#[test]
+fn loop_ctx_set_distinct_keys_allocate_separate_vars() {
+    let src = r#"
+import { Hono } from "hono";
+const app = new Hono<{ Variables: { first: string; second: string } }>();
+app.get("/loop-vars", (c) => {
+  const items = ["a", "b"];
+  for (const item of items) {
+    c.set("first", item);
+    c.set("second", item + "!");
+  }
+  return c.text(c.get("first") + ":" + c.get("second"));
+});
+export default app;
+"#;
+    let out = compile_source(src, "c68_loop_ctx_vars.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "loop setting two distinct c.set() keys must stay Zero-Context:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("__pyris_cv0") && out.code.contains("__pyris_cv1"),
+        "distinct c.set() keys in a loop must allocate separate hoisted bindings:\n{}",
+        out.code
+    );
+}
