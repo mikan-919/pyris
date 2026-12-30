@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.52] - 2026-12-30
+
+### Added
+- **Zero-Context AOT fusion for route-handler loops (`for`, `for..of`, `for..in`, `while`, `do..while`) with early `return` / `throw` (`codegen/inliner.rs`, `codegen/inliner_lift.rs`, `codegen/dispatch_inlined.rs`, `codegen/inliner_placeholder.rs`, `codegen/analysis.rs`, `codegen/dispatch_chain.rs`, `codegen/dispatch_helpers.rs`, `codegen/define_handler.rs`)**:
+  - Added recursive `InlinedStep::Loop { header, do_cond, body }` and `lift_returning_loop_stmt()` to fuse route-handler `for`, `for..of`, `for..in`, `while`, and `do..while` loops (including nested loops, unlabeled `break`/`continue`, `if (...) return/throw ...`, direct `return`/`throw new HTTPException(...)`, branch-local `c.header()`/`c.status()`, `c.var` promotion, and fused middleware headers like `poweredBy()` with `HEAD` stripping) under Zero-Context with zero new runtime helpers and 0 B bloat on unused apps.
+  - Preserves soundness by safely falling back to `__PyrisContext` on `for await`, labeled `break`/`continue`, `var` declarations in loop headers, loop-body `c.header()`/`c.status()` mutations outside returning branches, and `c`-shadowing loop bindings.
+  - Added shared `steps_have_early_return()` / `steps_any_response()` / `emit_inlined_steps()` helpers and unified `inline_response_contains_token()` usage across `dispatch_chain.rs` and `dispatch_helpers.rs` with zero clones (`@karikomi`).
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 62 assertions) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `route_handler_returning_loops_fusion_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.51] - 2026-12-30
 
 ### Added
