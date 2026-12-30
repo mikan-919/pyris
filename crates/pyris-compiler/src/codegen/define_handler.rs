@@ -39,7 +39,11 @@ pub(super) fn mark_dh_resp_throw_on_error(
             *stmt = format!("{trimmed}, {throw_arg});");
         }
     }
-    for step in &mut res.steps {
+    mark_dh_resp_throw_on_error_steps(&mut res.steps, http_exc_ident);
+}
+
+fn mark_dh_resp_throw_on_error_steps(steps: &mut [InlinedStep], http_exc_ident: Option<&str>) {
+    for step in steps {
         match step {
             InlinedStep::EarlyReturn(er) => {
                 mark_dh_resp_throw_on_error(&mut er.res, http_exc_ident);
@@ -47,6 +51,9 @@ pub(super) fn mark_dh_resp_throw_on_error(
             InlinedStep::TryReturn { res: inner, .. }
             | InlinedStep::TryCatchReturn { res: inner, .. } => {
                 mark_dh_resp_throw_on_error(inner, http_exc_ident);
+            }
+            InlinedStep::Loop { body, .. } => {
+                mark_dh_resp_throw_on_error_steps(body, http_exc_ident);
             }
             InlinedStep::Stmt(_) => {}
         }

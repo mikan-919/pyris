@@ -150,7 +150,15 @@ pub(super) fn resolve_mw_var_placeholders_in_response(
     for p in &mut res.preamble {
         *p = resolve_mw_var_placeholders(p, promoted_vars, params);
     }
-    for st in &mut res.steps {
+    resolve_mw_var_placeholders_in_steps(&mut res.steps, promoted_vars, params);
+}
+
+fn resolve_mw_var_placeholders_in_steps(
+    steps: &mut [InlinedStep],
+    promoted_vars: &[(String, String)],
+    params: &[TrieParam],
+) {
+    for st in steps {
         match st {
             InlinedStep::Stmt(s) => *s = resolve_mw_var_placeholders(s, promoted_vars, params),
             InlinedStep::EarlyReturn(er) => {
@@ -180,6 +188,17 @@ pub(super) fn resolve_mw_var_placeholders_in_response(
                 }
                 resolve_mw_var_placeholders_in_response(res, promoted_vars, params);
             }
+            InlinedStep::Loop {
+                header,
+                do_cond,
+                body,
+            } => {
+                *header = resolve_mw_var_placeholders(header, promoted_vars, params);
+                if let Some(dc) = do_cond {
+                    *dc = resolve_mw_var_placeholders(dc, promoted_vars, params);
+                }
+                resolve_mw_var_placeholders_in_steps(body, promoted_vars, params);
+            }
         }
     }
 }
@@ -195,7 +214,11 @@ pub(super) fn inline_response_contains_token(res: &InlineResponse, token: &str) 
     {
         return true;
     }
-    res.steps.iter().any(|st| match st {
+    steps_contain_token(&res.steps, token)
+}
+
+fn steps_contain_token(steps: &[InlinedStep], token: &str) -> bool {
+    steps.iter().any(|st| match st {
         InlinedStep::Stmt(s) => s.contains(token),
         InlinedStep::EarlyReturn(er) => {
             er.cond.contains(token)
@@ -214,6 +237,15 @@ pub(super) fn inline_response_contains_token(res: &InlineResponse, token: &str) 
             stmts.iter().any(|s| s.contains(token))
                 || catch_stmts.iter().any(|s| s.contains(token))
                 || inline_response_contains_token(res, token)
+        }
+        InlinedStep::Loop {
+            header,
+            do_cond,
+            body,
+        } => {
+            header.contains(token)
+                || do_cond.as_deref().is_some_and(|c| c.contains(token))
+                || steps_contain_token(body, token)
         }
     })
 }

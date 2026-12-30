@@ -3,10 +3,13 @@
 use std::collections::HashMap;
 
 use super::inliner::{
-    InlineCtx, apply_span_replacements, collect_ctx_replacements, inline_fast_decode_calls,
-    is_safe_binding_pattern, parse_static_status_arg,
+    EarlyReturn, InlineCtx, InlineKind, InlineResponse, InlinedStep, apply_span_replacements,
+    collect_ctx_replacements, inline_fast_decode_calls, is_safe_binding_pattern,
+    parse_static_status_arg,
 };
 use super::inliner_cookie::{serialize_static_cookie, serialize_static_cookie_parts};
+use super::inliner_resp::{parse_inline_return_expr, parse_throw_stmt};
+use super::jsx_aot::{JsxContext, JsxRendererMw};
 use super::middleware_fusion::OfficialMwBindings;
 
 /// Round 101 (v0.8.1): Lift a single non-returning statement inside a guard `if` block
@@ -830,4 +833,392 @@ pub(super) fn lift_conditional_ctx_if(
     }
     *has_user_call = true;
     Some(js)
+}
+
+fn rewrite_loop_expr(
+    expr: &oxc_ast::ast::Expression<'_>,
+    ctx: InlineCtx<'_>,
+    wrapped: &str,
+    has_user_call: &mut bool,
+) -> Option<String> {
+    use oxc_span::GetSpan;
+    let mut reps = Vec::new();
+    if !collect_ctx_replacements(expr, ctx, &mut reps, has_user_call) {
+        return None;
+    }
+    Some(inline_fast_decode_calls(&apply_span_replacements(
+        wrapped,
+        expr.span(),
+        reps,
+    )?))
+}
+
+fn parse_route_loop_left(
+    left: &oxc_ast::ast::ForStatementLeft<'_>,
+    c_name: &str,
+    wrapped: &str,
+) -> Option<String> {
+    use oxc_ast::ast::{AssignmentTarget, ForStatementLeft, VariableDeclarationKind};
+    use oxc_span::GetSpan;
+    match left {
+        ForStatementLeft::VariableDeclaration(vd) => {
+            let kw = match vd.kind {
+                VariableDeclarationKind::Const => "const",
+                VariableDeclarationKind::Let => "let",
+                _ => return None,
+            };
+            if vd.declarations.len() != 1 {
+                return None;
+            }
+            let decl = &vd.declarations[0];
+            if decl.init.is_some() || !is_safe_binding_pattern(&decl.id, c_name) {
+                return None;
+            }
+            let sp = decl.id.span();
+            let lhs = wrapped.get(sp.start as usize..sp.end as usize)?;
+            Some(format!("{kw} {lhs}"))
+        }
+        other => match other.as_assignment_target()? {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                let name = id.name.as_str();
+                if name == c_name
+                    || name.starts_with("__")
+                    || matches!(
+                        name,
+                        "pathname" | "method" | "request" | "env" | "executionCtx"
+                    )
+                {
+                    return None;
+                }
+                Some(name.to_string())
+            }
+            _ => None,
+        },
+    }
+}
+
+fn parse_route_loop_header<'a>(
+    stmt: &'a oxc_ast::ast::Statement<'a>,
+    ctx: InlineCtx<'_>,
+    wrapped: &str,
+    c_name: &str,
+    has_user_call: &mut bool,
+) -> Option<(String, Option<String>, &'a oxc_ast::ast::Statement<'a>)> {
+    use oxc_ast::ast::{ForStatementInit, Statement, VariableDeclarationKind};
+    use oxc_span::GetSpan;
+    match stmt {
+        Statement::ForStatement(fs) => {
+            let init_js = match &fs.init {
+                None => String::new(),
+                Some(ForStatementInit::VariableDeclaration(vd)) => {
+                    let kw = match vd.kind {
+                        VariableDeclarationKind::Const => "const",
+                        VariableDeclarationKind::Let => "let",
+                        _ => return None,
+                    };
+                    let mut decls = Vec::with_capacity(vd.declarations.len());
+                    for decl in &vd.declarations {
+                        if !is_safe_binding_pattern(&decl.id, c_name) {
+                            return None;
+                        }
+                        let lhs_sp = decl.id.span();
+                        let lhs_src = wrapped.get(lhs_sp.start as usize..lhs_sp.end as usize)?;
+                        if let Some(init_e) = decl.init.as_ref() {
+                            let val_js = if let Some(c_var_obj) =
+                                super::inliner_ctx::try_rewrite_c_var_object_destruct_init(
+                                    &decl.id,
+                                    init_e,
+                                    c_name,
+                                    ctx.promoted_vars,
+                                    ctx.allow_mw_var_placeholders,
+                                )
+                            {
+                                c_var_obj
+                            } else {
+                                rewrite_loop_expr(init_e, ctx, wrapped, has_user_call)?
+                            };
+                            decls.push(format!("{lhs_src} = {val_js}"));
+                        } else if kw == "let" {
+                            decls.push(lhs_src.to_string());
+                        } else {
+                            return None;
+                        }
+                    }
+                    format!("{kw} {}", decls.join(", "))
+                }
+                Some(other) => {
+                    rewrite_loop_expr(other.as_expression()?, ctx, wrapped, has_user_call)?
+                }
+            };
+            let test_js = match &fs.test {
+                None => String::new(),
+                Some(e) => rewrite_loop_expr(e, ctx, wrapped, has_user_call)?,
+            };
+            let upd_js = match &fs.update {
+                None => String::new(),
+                Some(e) => rewrite_loop_expr(e, ctx, wrapped, has_user_call)?,
+            };
+            Some((format!("for ({init_js}; {test_js}; {upd_js})"), None, &fs.body))
+        }
+        Statement::ForOfStatement(fs) => {
+            if fs.r#await {
+                return None;
+            }
+            let left_js = parse_route_loop_left(&fs.left, c_name, wrapped)?;
+            let right_js = rewrite_loop_expr(&fs.right, ctx, wrapped, has_user_call)?;
+            Some((format!("for ({left_js} of {right_js})"), None, &fs.body))
+        }
+        Statement::ForInStatement(fs) => {
+            let left_js = parse_route_loop_left(&fs.left, c_name, wrapped)?;
+            let right_js = rewrite_loop_expr(&fs.right, ctx, wrapped, has_user_call)?;
+            Some((format!("for ({left_js} in {right_js})"), None, &fs.body))
+        }
+        Statement::WhileStatement(ws) => {
+            let test_js = rewrite_loop_expr(&ws.test, ctx, wrapped, has_user_call)?;
+            Some((format!("while ({test_js})"), None, &ws.body))
+        }
+        Statement::DoWhileStatement(dws) => {
+            let test_js = rewrite_loop_expr(&dws.test, ctx, wrapped, has_user_call)?;
+            Some(("do".to_string(), Some(test_js), &dws.body))
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_loop_branch_terminal(
+    term: &oxc_ast::ast::Statement<'_>,
+    ctx: InlineCtx<'_>,
+    wrapped: &str,
+    er_status: Option<u16>,
+    er_status_expr: Option<String>,
+    er_extra_headers: Vec<(String, String)>,
+    er_dyn_headers: Vec<(String, String, bool)>,
+    has_user_call: &mut bool,
+    jsx_ctx: &JsxContext,
+    renderer_mw: Option<&JsxRendererMw>,
+) -> Option<InlineResponse> {
+    use oxc_ast::ast::Statement;
+    match term {
+        Statement::ReturnStatement(rs) => {
+            let er_expr = rs.argument.as_ref()?;
+            let prev_extra_len = er_extra_headers.len();
+            let mut r = parse_inline_return_expr(
+                er_expr,
+                ctx,
+                wrapped,
+                er_status,
+                er_status_expr,
+                er_extra_headers,
+                Vec::new(),
+                has_user_call,
+                jsx_ctx,
+                renderer_mw,
+                false,
+            )?;
+            if matches!(r.kind, InlineKind::RedirectDynamic) {
+                return None;
+            }
+            let has_dyn_key = er_dyn_headers.iter().any(|(dk, _, _)| dk.starts_with('\0'));
+            let mut trailing_arg_hdrs: Vec<(String, String, bool)> = Vec::new();
+            if has_dyn_key && r.extra_headers.len() > prev_extra_len {
+                for (k, v) in r.extra_headers.drain(prev_extra_len..) {
+                    trailing_arg_hdrs.push((k, format!("{v:?}"), false));
+                }
+            }
+            r.dyn_headers = er_dyn_headers
+                .into_iter()
+                .filter(|(dk, _, append)| {
+                    *append
+                        || dk.starts_with('\0')
+                        || !r
+                            .extra_headers
+                            .iter()
+                            .any(|(ek, _)| ek.eq_ignore_ascii_case(dk))
+                })
+                .chain(trailing_arg_hdrs)
+                .chain(std::mem::take(&mut r.dyn_headers))
+                .collect();
+            Some(r)
+        }
+        Statement::ThrowStatement(ts) => parse_throw_stmt(
+            &ts.argument,
+            ctx,
+            wrapped,
+            has_user_call,
+            er_extra_headers.is_empty() && er_dyn_headers.is_empty() && er_status.is_none(),
+        ),
+        _ => None,
+    }
+}
+
+/// Cycle 54: Lift a route-handler loop (`for`, `for..of`, `for..in`, `while`, `do..while`)
+/// containing early `return c.*` / `Response.*` / `throw new HTTPException(...)` into `InlinedStep::Loop`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lift_returning_loop_stmt(
+    stmt: &oxc_ast::ast::Statement<'_>,
+    ctx: InlineCtx<'_>,
+    wrapped: &str,
+    c_name: &str,
+    official_mw: Option<&OfficialMwBindings>,
+    pre_status: Option<u16>,
+    pre_status_expr: &Option<String>,
+    extra_headers: &[(String, String)],
+    dyn_headers: &[(String, String, bool)],
+    active_promoted_vars: &[(String, String)],
+    cond_var_counter: &mut usize,
+    has_user_call: &mut bool,
+    jsx_ctx: &JsxContext,
+    renderer_mw: Option<&JsxRendererMw>,
+) -> Option<InlinedStep> {
+    use oxc_ast::ast::Statement;
+    let (header, do_cond, body_stmt) =
+        parse_route_loop_header(stmt, ctx, wrapped, c_name, has_user_call)?;
+    let body_slice: &[Statement<'_>] = match body_stmt {
+        Statement::BlockStatement(b) => &b.body,
+        other => std::slice::from_ref(other),
+    };
+    let mut body_steps: Vec<InlinedStep> = Vec::with_capacity(body_slice.len());
+    for st in body_slice {
+        match st {
+            Statement::BreakStatement(bs) => {
+                if bs.label.is_some() {
+                    return None;
+                }
+                body_steps.push(InlinedStep::Stmt("break;".to_string()));
+            }
+            Statement::ContinueStatement(cs) => {
+                if cs.label.is_some() {
+                    return None;
+                }
+                body_steps.push(InlinedStep::Stmt("continue;".to_string()));
+            }
+            Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => {
+                let res = parse_loop_branch_terminal(
+                    st,
+                    ctx,
+                    wrapped,
+                    pre_status,
+                    pre_status_expr.clone(),
+                    extra_headers.to_vec(),
+                    dyn_headers.to_vec(),
+                    has_user_call,
+                    jsx_ctx,
+                    renderer_mw,
+                )?;
+                body_steps.push(InlinedStep::EarlyReturn(EarlyReturn {
+                    cond: String::new(),
+                    stmts: Vec::new(),
+                    res,
+                }));
+            }
+            Statement::IfStatement(ifs) => {
+                let returning_branch = if ifs.alternate.is_none() {
+                    match &ifs.consequent {
+                        Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => {
+                            Some((&[][..], &ifs.consequent))
+                        }
+                        Statement::BlockStatement(b) => b.body.last().and_then(|last| {
+                            matches!(
+                                last,
+                                Statement::ReturnStatement(_) | Statement::ThrowStatement(_)
+                            )
+                            .then_some((&b.body[..b.body.len() - 1], last))
+                        }),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some((prefix, term)) = returning_branch {
+                    let cond_js = rewrite_loop_expr(&ifs.test, ctx, wrapped, has_user_call)?;
+                    let mut er_stmts: Vec<String> = Vec::with_capacity(prefix.len());
+                    let mut er_status = pre_status;
+                    let mut er_status_expr = pre_status_expr.clone();
+                    let mut er_extra_headers = extra_headers.to_vec();
+                    let mut er_dyn_headers = dyn_headers.to_vec();
+                    let mut er_promoted_vars = active_promoted_vars.to_vec();
+                    let mut er_ctx_vars: Vec<(String, String)> = Vec::new();
+                    lift_branch_prefix_stmts(
+                        prefix,
+                        ctx,
+                        wrapped,
+                        c_name,
+                        official_mw,
+                        &mut er_status,
+                        &mut er_status_expr,
+                        &mut er_extra_headers,
+                        &mut er_dyn_headers,
+                        &mut er_promoted_vars,
+                        &mut er_ctx_vars,
+                        cond_var_counter,
+                        &mut er_stmts,
+                        has_user_call,
+                    )?;
+                    let er_ctx = InlineCtx {
+                        promoted_vars: &er_promoted_vars,
+                        ..ctx
+                    };
+                    let er_res = parse_loop_branch_terminal(
+                        term,
+                        er_ctx,
+                        wrapped,
+                        er_status,
+                        er_status_expr,
+                        er_extra_headers,
+                        er_dyn_headers,
+                        has_user_call,
+                        jsx_ctx,
+                        renderer_mw,
+                    )?;
+                    body_steps.push(InlinedStep::EarlyReturn(EarlyReturn {
+                        cond: cond_js,
+                        stmts: er_stmts,
+                        res: er_res,
+                    }));
+                } else {
+                    let lifted = lift_simple_block_stmt(st, ctx, wrapped, c_name, has_user_call)?;
+                    body_steps.push(InlinedStep::Stmt(lifted));
+                }
+            }
+            Statement::ForStatement(_)
+            | Statement::ForOfStatement(_)
+            | Statement::ForInStatement(_)
+            | Statement::WhileStatement(_)
+            | Statement::DoWhileStatement(_) => {
+                if let Some(lifted) =
+                    lift_rewritten_non_returning_stmt(st, ctx, wrapped, has_user_call)
+                {
+                    body_steps.push(InlinedStep::Stmt(lifted));
+                } else {
+                    body_steps.push(lift_returning_loop_stmt(
+                        st,
+                        ctx,
+                        wrapped,
+                        c_name,
+                        official_mw,
+                        pre_status,
+                        pre_status_expr,
+                        extra_headers,
+                        dyn_headers,
+                        active_promoted_vars,
+                        cond_var_counter,
+                        has_user_call,
+                        jsx_ctx,
+                        renderer_mw,
+                    )?);
+                }
+            }
+            _ => {
+                let lifted = lift_simple_block_stmt(st, ctx, wrapped, c_name, has_user_call)?;
+                body_steps.push(InlinedStep::Stmt(lifted));
+            }
+        }
+    }
+    *has_user_call = true;
+    Some(InlinedStep::Loop {
+        header,
+        do_cond,
+        body: body_steps,
+    })
 }

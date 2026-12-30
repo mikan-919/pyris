@@ -1387,79 +1387,88 @@ pub(super) fn analyze_runtime_features(
                         }
                     }
                 }
-                for step in &inlined.steps {
-                    match step {
-                        InlinedStep::Stmt(s) => {
-                            all_expr.push(' ');
-                            all_expr.push_str(s);
+                fn scan_steps(
+                    steps: &[InlinedStep],
+                    no_static_mws: bool,
+                    all_expr: &mut String,
+                    needs_json: &mut bool,
+                    needs_html: &mut bool,
+                ) {
+                    let check_res = |r: &super::inliner::InlineResponse,
+                                     all_expr: &mut String,
+                                     needs_json: &mut bool,
+                                     needs_html: &mut bool| {
+                        if no_static_mws && r.status == 200 && r.extra_headers.is_empty() {
+                            match r.kind {
+                                InlineKind::Json => *needs_json = true,
+                                InlineKind::Html => *needs_html = true,
+                                _ => {}
+                            }
                         }
-                        InlinedStep::EarlyReturn(er) => {
-                            if static_mws.is_empty()
-                                && er.res.status == 200
-                                && er.res.extra_headers.is_empty()
-                            {
-                                match er.res.kind {
-                                    InlineKind::Json => needs_json_const = true,
-                                    InlineKind::Html => needs_html_const = true,
-                                    _ => {}
-                                }
-                            }
+                        for p in &r.preamble {
                             all_expr.push(' ');
-                            all_expr.push_str(&er.cond);
-                            for s in &er.stmts {
-                                all_expr.push(' ');
-                                all_expr.push_str(s);
-                            }
-                            all_expr.push(' ');
-                            all_expr.push_str(&er.res.body_expr);
+                            all_expr.push_str(p);
                         }
-                        InlinedStep::TryReturn { stmts, res, .. } => {
-                            if static_mws.is_empty()
-                                && res.status == 200
-                                && res.extra_headers.is_empty()
-                            {
-                                match res.kind {
-                                    InlineKind::Json => needs_json_const = true,
-                                    InlineKind::Html => needs_html_const = true,
-                                    _ => {}
+                        all_expr.push(' ');
+                        all_expr.push_str(&r.body_expr);
+                    };
+                    for step in steps {
+                        match step {
+                            InlinedStep::Stmt(s) => {
+                                all_expr.push(' ');
+                                all_expr.push_str(s);
+                            }
+                            InlinedStep::EarlyReturn(er) => {
+                                all_expr.push(' ');
+                                all_expr.push_str(&er.cond);
+                                for s in &er.stmts {
+                                    all_expr.push(' ');
+                                    all_expr.push_str(s);
                                 }
+                                check_res(&er.res, all_expr, needs_json, needs_html);
                             }
-                            for s in stmts {
-                                all_expr.push(' ');
-                                all_expr.push_str(s);
-                            }
-                            all_expr.push(' ');
-                            all_expr.push_str(&res.body_expr);
-                        }
-                        InlinedStep::TryCatchReturn {
-                            stmts,
-                            catch_stmts,
-                            res,
-                            ..
-                        } => {
-                            if static_mws.is_empty()
-                                && res.status == 200
-                                && res.extra_headers.is_empty()
-                            {
-                                match res.kind {
-                                    InlineKind::Json => needs_json_const = true,
-                                    InlineKind::Html => needs_html_const = true,
-                                    _ => {}
+                            InlinedStep::TryReturn { stmts, res, .. } => {
+                                for s in stmts {
+                                    all_expr.push(' ');
+                                    all_expr.push_str(s);
                                 }
+                                check_res(res, all_expr, needs_json, needs_html);
                             }
-                            for s in stmts {
+                            InlinedStep::TryCatchReturn {
+                                stmts,
+                                catch_stmts,
+                                res,
+                                ..
+                            } => {
+                                for s in stmts.iter().chain(catch_stmts.iter()) {
+                                    all_expr.push(' ');
+                                    all_expr.push_str(s);
+                                }
+                                check_res(res, all_expr, needs_json, needs_html);
+                            }
+                            InlinedStep::Loop {
+                                header,
+                                do_cond,
+                                body,
+                            } => {
                                 all_expr.push(' ');
-                                all_expr.push_str(s);
+                                all_expr.push_str(header);
+                                if let Some(dc) = do_cond {
+                                    all_expr.push(' ');
+                                    all_expr.push_str(dc);
+                                }
+                                scan_steps(body, no_static_mws, all_expr, needs_json, needs_html);
                             }
-                            for s in catch_stmts {
-                                all_expr.push(' ');
-                                all_expr.push_str(s);
-                            }
-                            all_expr.push(' ');
-                            all_expr.push_str(&res.body_expr);
                         }
                     }
                 }
+                scan_steps(
+                    &inlined.steps,
+                    static_mws.is_empty(),
+                    &mut all_expr,
+                    &mut needs_json_const,
+                    &mut needs_html_const,
+                );
                 if all_expr.contains("__pyris_decode(") {
                     needs_decode_inline = true;
                 }

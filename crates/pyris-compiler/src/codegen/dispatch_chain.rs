@@ -146,24 +146,7 @@ pub(super) fn try_inline_chain(
             let Some(oe) = inlined_on_error else {
                 return None;
             };
-            fn oe_uses_instanceof(res: &InlineResponse) -> bool {
-                if res.body_expr.contains("instanceof")
-                    || res.preamble.iter().any(|s| s.contains("instanceof"))
-                {
-                    return true;
-                }
-                res.steps.iter().any(|st| match st {
-                    InlinedStep::EarlyReturn(er) => {
-                        er.cond.contains("instanceof")
-                            || er.stmts.iter().any(|s| s.contains("instanceof"))
-                            || oe_uses_instanceof(&er.res)
-                    }
-                    InlinedStep::TryReturn { res: inner, .. }
-                    | InlinedStep::TryCatchReturn { res: inner, .. } => oe_uses_instanceof(inner),
-                    InlinedStep::Stmt(s) => s.contains("instanceof"),
-                })
-            }
-            if oe_uses_instanceof(oe) {
+            if super::inliner_placeholder::inline_response_contains_token(oe, "instanceof") {
                 let Some(cls) = official_mw.http_exception_class.clone() else {
                     return None;
                 };
@@ -595,20 +578,14 @@ pub(super) fn try_inline_chain(
     if static_mws.iter().any(|m| {
         m.trailing_slashes.iter().any(|ts| !ts.always_redirect)
     }) && (inlined.status == 404
-        || inlined.steps.iter().any(|st| {
-            matches!(st, InlinedStep::EarlyReturn(er) if er.res.status == 404)
-                || matches!(st, InlinedStep::TryReturn { res, .. } | InlinedStep::TryCatchReturn { res, .. } if res.status == 404)
-        }))
+        || super::inliner::steps_any_response(&inlined.steps, &|r| r.status == 404))
     {
         return None;
     }
     if total_method_not_alloweds > 0
         && (inlined.status == 404
             || matches!(inlined.kind, InlineKind::Throw)
-            || inlined.steps.iter().any(|st| {
-                matches!(st, InlinedStep::EarlyReturn(er) if er.res.status == 404)
-                || matches!(st, InlinedStep::TryReturn { res, .. } | InlinedStep::TryCatchReturn { res, .. } if res.status == 404)
-            }))
+            || super::inliner::steps_any_response(&inlined.steps, &|r| r.status == 404))
     {
         return None;
     }

@@ -20,12 +20,126 @@ use super::dispatch_helpers::{
 use super::dispatch_return::{
     build_inlined_return_stmt, emit_custom_guard_return, emit_language_detect_stmt,
 };
-use super::inliner::{InlineKind, InlineResponse, InlinedStep};
+use super::inliner::{
+    InlineKind, InlineResponse, InlinedStep, steps_any_response, steps_have_early_return,
+};
 use super::middleware_fusion::{
     CacheMw, CompressMw, CorsOrigin, CustomMwStep, CustomPostStep, EtagMw, LoggerMw, PrettyJsonMw,
     SomeBranch, StaticHeaderMw, TimingMw,
 };
 use super::middleware_types::sha1_hex;
+
+fn emit_inlined_steps(
+    steps: &[InlinedStep],
+    mws: &[StaticHeaderMw],
+    head_aware: bool,
+    header_pool: &mut FusedHeaderPool,
+    inlined_on_error: Option<&InlineResponse>,
+) -> Option<Vec<String>> {
+    let mut step_stmts = Vec::with_capacity(steps.len());
+    for step in steps {
+        match step {
+            InlinedStep::Stmt(s) => step_stmts.push(s.clone()),
+            InlinedStep::EarlyReturn(er) => {
+                let er_ret = build_inlined_return_stmt(
+                    &er.res,
+                    mws,
+                    head_aware,
+                    header_pool,
+                    inlined_on_error,
+                )?;
+                let mut er_parts = er.stmts.clone();
+                er_parts.extend(er.res.preamble.iter().cloned());
+                if er.cond.is_empty() {
+                    if er_parts.is_empty() {
+                        step_stmts.push(er_ret);
+                    } else {
+                        step_stmts.push(format!("{{ {} {er_ret} }}", er_parts.join(" ")));
+                    }
+                } else if er_parts.is_empty() {
+                    step_stmts.push(format!("if ({}) {er_ret}", er.cond));
+                } else {
+                    step_stmts.push(format!(
+                        "if ({}) {{ {} {er_ret} }}",
+                        er.cond,
+                        er_parts.join(" ")
+                    ));
+                }
+            }
+            InlinedStep::TryReturn {
+                stmts,
+                res,
+                catch_var,
+            } => {
+                let try_ret = build_inlined_return_stmt(
+                    res,
+                    mws,
+                    head_aware,
+                    header_pool,
+                    inlined_on_error,
+                )?;
+                let mut try_parts = stmts.clone();
+                try_parts.extend(res.preamble.iter().cloned());
+                let body = if try_parts.is_empty() {
+                    try_ret
+                } else {
+                    format!("{} {try_ret}", try_parts.join(" "))
+                };
+                if let Some(cv) = catch_var {
+                    step_stmts.push(format!(
+                        "let {cv}; try {{ {body} }} catch (__pyris_e) {{ {cv} = __pyris_e; }}"
+                    ));
+                } else {
+                    step_stmts.push(format!("try {{ {body} }} catch {{}}"));
+                }
+            }
+            InlinedStep::TryCatchReturn {
+                stmts,
+                catch_var,
+                catch_stmts,
+                res,
+            } => {
+                let catch_ret = build_inlined_return_stmt(
+                    res,
+                    mws,
+                    head_aware,
+                    header_pool,
+                    inlined_on_error,
+                )?;
+                let try_body = stmts.join(" ");
+                let mut catch_parts = catch_stmts.clone();
+                catch_parts.extend(res.preamble.iter().cloned());
+                let catch_body = if catch_parts.is_empty() {
+                    catch_ret
+                } else {
+                    format!("{} {catch_ret}", catch_parts.join(" "))
+                };
+                if let Some(cv) = catch_var {
+                    step_stmts.push(format!(
+                        "try {{ {try_body} }} catch ({cv}) {{ {catch_body} }}"
+                    ));
+                } else {
+                    step_stmts.push(format!("try {{ {try_body} }} catch {{ {catch_body} }}"));
+                }
+            }
+            InlinedStep::Loop {
+                header,
+                do_cond,
+                body,
+            } => {
+                let body_stmts =
+                    emit_inlined_steps(body, mws, head_aware, header_pool, inlined_on_error)?;
+                if let Some(dc) = do_cond {
+                    step_stmts.push(format!("do {{ {} }} while ({dc});", body_stmts.join(" ")));
+                } else {
+                    step_stmts.push(format!("{header} {{ {} }}", body_stmts.join(" ")));
+                }
+            }
+        }
+    }
+    Some(step_stmts)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_inlined_response_with_mws(
     out: &mut String,
@@ -968,94 +1082,15 @@ pub(super) fn emit_inlined_response_with_mws(
         }
     }
 
-    let mut step_stmts = Vec::with_capacity(inlined.steps.len());
-    for step in &inlined.steps {
-        match step {
-            InlinedStep::Stmt(s) => step_stmts.push(s.clone()),
-            InlinedStep::EarlyReturn(er) => {
-                let Some(er_ret) = build_inlined_return_stmt(
-                    &er.res,
-                    mws,
-                    head_aware,
-                    header_pool,
-                    inlined_on_error,
-                ) else {
-                    return false;
-                };
-                let mut er_parts = er.stmts.clone();
-                er_parts.extend(er.res.preamble.iter().cloned());
-                if er_parts.is_empty() {
-                    step_stmts.push(format!("if ({}) {er_ret}", er.cond));
-                } else {
-                    step_stmts.push(format!(
-                        "if ({}) {{ {} {er_ret} }}",
-                        er.cond,
-                        er_parts.join(" ")
-                    ));
-                }
-            }
-            InlinedStep::TryReturn {
-                stmts,
-                res,
-                catch_var,
-            } => {
-                let Some(try_ret) = build_inlined_return_stmt(
-                    res,
-                    mws,
-                    head_aware,
-                    header_pool,
-                    inlined_on_error,
-                ) else {
-                    return false;
-                };
-                let mut try_parts = stmts.clone();
-                try_parts.extend(res.preamble.iter().cloned());
-                let body = if try_parts.is_empty() {
-                    try_ret
-                } else {
-                    format!("{} {try_ret}", try_parts.join(" "))
-                };
-                if let Some(cv) = catch_var {
-                    step_stmts.push(format!(
-                        "let {cv}; try {{ {body} }} catch (__pyris_e) {{ {cv} = __pyris_e; }}"
-                    ));
-                } else {
-                    step_stmts.push(format!("try {{ {body} }} catch {{}}"));
-                }
-            }
-            InlinedStep::TryCatchReturn {
-                stmts,
-                catch_var,
-                catch_stmts,
-                res,
-            } => {
-                let Some(catch_ret) = build_inlined_return_stmt(
-                    res,
-                    mws,
-                    head_aware,
-                    header_pool,
-                    inlined_on_error,
-                ) else {
-                    return false;
-                };
-                let try_body = stmts.join(" ");
-                let mut catch_parts = catch_stmts.clone();
-                catch_parts.extend(res.preamble.iter().cloned());
-                let catch_body = if catch_parts.is_empty() {
-                    catch_ret
-                } else {
-                    format!("{} {catch_ret}", catch_parts.join(" "))
-                };
-                if let Some(cv) = catch_var {
-                    step_stmts.push(format!(
-                        "try {{ {try_body} }} catch ({cv}) {{ {catch_body} }}"
-                    ));
-                } else {
-                    step_stmts.push(format!("try {{ {try_body} }} catch {{ {catch_body} }}"));
-                }
-            }
-        }
-    }
+    let Some(step_stmts) = emit_inlined_steps(
+        &inlined.steps,
+        mws,
+        head_aware,
+        header_pool,
+        inlined_on_error,
+    ) else {
+        return false;
+    };
 
     let mut flattened_inlined = None;
     let mut flattened_stmts: Option<String> = None;
@@ -1137,10 +1172,7 @@ pub(super) fn emit_inlined_response_with_mws(
             effective_inlined.kind,
             InlineKind::RawResponse | InlineKind::Throw
         )
-        && !inlined.steps.iter().any(|s| {
-            matches!(s, InlinedStep::EarlyReturn(er) if (200..=299).contains(&er.res.status))
-                || matches!(s, InlinedStep::TryReturn { res, .. } | InlinedStep::TryCatchReturn { res, .. } if (200..=299).contains(&res.status))
-        })
+        && !steps_any_response(&inlined.steps, &|r| (200..=299).contains(&r.status))
     {
         etag_info = None;
     }
@@ -1613,15 +1645,7 @@ pub(super) fn emit_inlined_response_with_mws(
         let split_idx = custom_post_splits[0].1;
         let mut pre_guards = auth_guards;
         let post_guards = pre_guards.split_off(split_idx);
-        let has_early_ret = !post_guards.is_empty()
-            || inlined.steps.iter().any(|s| {
-                matches!(
-                    s,
-                    InlinedStep::EarlyReturn(_)
-                        | InlinedStep::TryReturn { .. }
-                        | InlinedStep::TryCatchReturn { .. }
-                )
-            });
+        let has_early_ret = !post_guards.is_empty() || steps_have_early_return(&inlined.steps);
         let mut parts = hoisted_let_decls;
         parts.extend(pre_guards);
         if !has_early_ret {
@@ -1735,10 +1759,7 @@ pub(super) fn emit_inlined_response_with_mws(
         let mut pre_guards = auth_guards;
         let post_guards = pre_guards.split_off(cp_split);
         let has_early_ret = !post_guards.is_empty()
-            || inlined
-                .steps
-                .iter()
-                .any(|s| matches!(s, InlinedStep::EarlyReturn(_) | InlinedStep::TryReturn { .. } | InlinedStep::TryCatchReturn { .. }));
+            || steps_have_early_return(&inlined.steps);
         let mut parts = pre_guards;
         let wrap_cp = |expr: String| -> String {
             if let Some(cond) = &cp.skip_cond {
@@ -1783,10 +1804,7 @@ pub(super) fn emit_inlined_response_with_mws(
         let mut pre_guards = auth_guards;
         let post_guards = pre_guards.split_off(pj_split);
         let has_early_ret = !post_guards.is_empty()
-            || inlined
-                .steps
-                .iter()
-                .any(|s| matches!(s, InlinedStep::EarlyReturn(_) | InlinedStep::TryReturn { .. } | InlinedStep::TryCatchReturn { .. }));
+            || steps_have_early_return(&inlined.steps);
         let mut parts = pre_guards;
         let space = pj.space;
         let query = &pj.query;
@@ -1844,10 +1862,7 @@ pub(super) fn emit_inlined_response_with_mws(
         let mut pre_guards = auth_guards;
         let post_guards = pre_guards.split_off(et_split);
         let has_early_ret = !post_guards.is_empty()
-            || inlined
-                .steps
-                .iter()
-                .any(|s| matches!(s, InlinedStep::EarlyReturn(_) | InlinedStep::TryReturn { .. } | InlinedStep::TryCatchReturn { .. }));
+            || steps_have_early_return(&inlined.steps);
         let mut parts = pre_guards;
         let wrap_et = |expr: String| -> String {
             if let Some(cond) = &et.skip_cond {
@@ -1917,10 +1932,7 @@ pub(super) fn emit_inlined_response_with_mws(
             parts.push(ps);
         }
         let has_early_ret = !post_guards.is_empty()
-            || inlined
-                .steps
-                .iter()
-                .any(|s| matches!(s, InlinedStep::EarlyReturn(_) | InlinedStep::TryReturn { .. } | InlinedStep::TryCatchReturn { .. }));
+            || steps_have_early_return(&inlined.steps);
         let res_var = if tm_finish.is_some() { "__tr" } else { "__lr" };
         if !has_early_ret {
             parts.extend(step_stmts);

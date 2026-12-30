@@ -1816,4 +1816,178 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("route-handler loops (for, for..of, for..in, while, do..while) with early return/throw fuse under Zero-Context with Hono v5 parity", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./dist/loop-ret-parity", import.meta.url).pathname;
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.out.js`;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono<{ Variables: { role: string } }>();
+
+app.use("/loop/*", poweredBy());
+app.use("/loop/*", async (c, next) => {
+  c.set("role", c.req.header("x-role") ?? "guest");
+  await next();
+});
+
+app.post("/loop/validate", async (c) => {
+  const items = await c.req.json();
+  let sum = 0;
+  for (const item of items) {
+    if (item.skip) continue;
+    if (item.stop) break;
+    if (item.val < 0) return c.json({ error: "neg", at: item.name }, 400);
+    sum += item.val;
+  }
+  return c.json({ sum, role: c.var.role });
+});
+
+app.get("/loop/find/:target", (c) => {
+  const target = c.req.param("target");
+  const list = ["alpha", "beta", "gamma"];
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] === target) {
+      c.header("x-hit", String(i));
+      return c.json({ found: i, item: list[i] });
+    }
+  }
+  return c.text("missing", 404);
+});
+
+app.post("/loop/keys", async (c) => {
+  const payload = await c.req.json();
+  let count = 0;
+  for (const k in payload) {
+    if (k === "forbidden") return c.text("denied", 403);
+    count++;
+  }
+  return c.json({ count });
+});
+
+app.get("/loop/while/:n", (c) => {
+  const n = Number(c.req.param("n"));
+  let i = 0;
+  while (i < n) {
+    if (i === 3) return c.text("hit-3");
+    i++;
+  }
+  let j = 0;
+  do {
+    if (j === 1 && n === 2) return c.json({ matched: "two" });
+    j++;
+  } while (j < n);
+  return c.text("done:" + n);
+});
+
+app.get("/loop/nested/:x/:y", (c) => {
+  const tx = Number(c.req.param("x"));
+  const ty = Number(c.req.param("y"));
+  for (let i = 0; i < 3; i++) {
+    for (let j = 0; j < 3; j++) {
+      if (i === tx && j === ty) {
+        return c.json({ x: i, y: j, role: c.var.role });
+      }
+    }
+  }
+  return c.text("oob", 404);
+});
+
+app.post("/loop/direct", async (c) => {
+  const items = await c.req.json();
+  for (const x of items) {
+    if (x.boom) throw new HTTPException(418, { message: "teapot" });
+    if (!x.ok) continue;
+    return c.json({ first: x.id });
+  }
+  return c.text("none", 404);
+});
+
+export default app;
+`,
+      );
+
+      const proc = Bun.spawnSync([bin, "build", entry, "--fail-on-fallback", "-o", out], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(proc.exitCode, `stderr:\n${proc.stderr.toString()}\nstdout:\n${proc.stdout.toString()}`).toBe(0);
+      const compiled = readFileSync(out, "utf8");
+      expect(compiled).not.toContain("__PyrisContext");
+
+      const honoApp = (await import(`${entry}?t=${Date.now()}`)).default;
+      const pyrisApp = (await import(`${out}?t=${Date.now()}`)).default;
+
+      const check = async (label: string, req: Request) => {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(pRes.headers.get("x-powered-by"), `${label} x-powered-by`).toBe(hRes.headers.get("x-powered-by"));
+        expect(pRes.headers.get("x-hit"), `${label} x-hit`).toBe(hRes.headers.get("x-hit"));
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      const postJson = (path: string, body: unknown, headers: Record<string, string> = {}) =>
+        new Request(`http://localhost${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...headers },
+          body: JSON.stringify(body),
+        });
+
+      await check(
+        "validate ok + skip + stop",
+        postJson(
+          "/loop/validate",
+          [
+            { name: "a", val: 10 },
+            { name: "b", val: -5, skip: true },
+            { name: "c", val: 5 },
+            { name: "d", val: 100, stop: true },
+            { name: "e", val: -1 },
+          ],
+          { "x-role": "admin" },
+        ),
+      );
+      await check(
+        "validate neg early return",
+        postJson("/loop/validate", [
+          { name: "a", val: 1 },
+          { name: "bad", val: -2 },
+        ]),
+      );
+      await check("find hit", new Request("http://localhost/loop/find/beta"));
+      await check("find hit HEAD", new Request("http://localhost/loop/find/beta", { method: "HEAD" }));
+      await check("find miss", new Request("http://localhost/loop/find/zzz"));
+      await check("keys ok", postJson("/loop/keys", { a: 1, b: 2 }));
+      await check("keys forbidden", postJson("/loop/keys", { a: 1, forbidden: true }));
+      await check("while hit-3", new Request("http://localhost/loop/while/5"));
+      await check("do-while match 2", new Request("http://localhost/loop/while/2"));
+      await check("while done 1", new Request("http://localhost/loop/while/1"));
+      await check(
+        "nested hit",
+        new Request("http://localhost/loop/nested/1/2", { headers: { "x-role": "ops" } }),
+      );
+      await check("nested miss", new Request("http://localhost/loop/nested/9/9"));
+      await check(
+        "direct first ok",
+        postJson("/loop/direct", [
+          { id: 1, ok: false },
+          { id: 2, ok: true },
+          { id: 3, ok: true },
+        ]),
+      );
+      await check("direct throw 418", postJson("/loop/direct", [{ id: 1, boom: true }]));
+      await check("direct none", postJson("/loop/direct", [{ id: 1, ok: false }]));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1707,3 +1707,169 @@ export default app;
         );
     }
 }
+
+#[test]
+fn route_handler_returning_loops_fusion_and_soundness_fallbacks() {
+    let src_ok = r#"
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono<{ Variables: { role: string } }>();
+app.use("/loop/*", poweredBy());
+app.use("/loop/*", async (c, next) => {
+  c.set("role", c.req.header("x-role") ?? "guest");
+  await next();
+});
+app.post("/loop/for-of", async (c) => {
+  const items = await c.req.json();
+  let sum = 0;
+  for (const x of items) {
+    if (x.skip) continue;
+    if (x.stop) break;
+    if (x.val < 0) return c.json({ bad: x.name }, 400);
+    sum += x.val;
+  }
+  return c.json({ sum, role: c.var.role });
+});
+app.get("/loop/for/:t", (c) => {
+  const t = c.req.param("t");
+  const arr = ["a", "b"];
+  for (let i = 0; i < arr.length; i++) {
+    if (arr[i] === t) {
+      c.header("x-hit", String(i));
+      return c.json({ i });
+    }
+  }
+  return c.text("miss", 404);
+});
+app.post("/loop/for-in", async (c) => {
+  const obj = await c.req.json();
+  for (const k in obj) {
+    if (k === "bad") return c.text("no", 403);
+  }
+  return c.text("ok");
+});
+app.get("/loop/while-do/:n", (c) => {
+  const n = Number(c.req.param("n"));
+  let i = 0;
+  while (i < n) {
+    if (i === 2) return c.text("two");
+    i++;
+  }
+  let j = 0;
+  do {
+    if (j === 1 && n === 1) return c.json({ one: true });
+    j++;
+  } while (j < n);
+  return c.text("end");
+});
+app.post("/loop/direct-throw", async (c) => {
+  const xs = await c.req.json();
+  for (const x of xs) {
+    if (x.boom) throw new HTTPException(418, { message: "teapot" });
+    if (!x.ok) continue;
+    return c.json({ id: x.id });
+  }
+  return c.text("none", 404);
+});
+export default app;
+"#;
+    let out = compile_source(src_ok, "loop_ret_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context fusion for route-handler returning loops:\n{}",
+        out.code
+    );
+    assert!(!out.code.contains("__PyrisContext"));
+    assert!(out.code.contains("for (const x of items)"));
+    assert!(out.code.contains("for (let i = 0; i < arr.length; i++)"));
+    assert!(out.code.contains("for (const k in obj)"));
+    assert!(out.code.contains("while (i < n)"));
+    assert!(out.code.contains("} while (j < n);"));
+
+    for (name, src_bad) in [
+        (
+            "for_await_loop",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", async (c) => {
+  const iter = { async *[Symbol.asyncIterator]() { yield "x"; } };
+  for await (const x of iter) {
+    return c.text(x);
+  }
+  return c.text("none");
+});
+export default app;
+"#,
+        ),
+        (
+            "labeled_break_in_returning_loop",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  outer: for (let i = 0; i < 3; i++) {
+    if (i === 1) break outer;
+    if (i === 2) return c.text("two");
+  }
+  return c.text("done");
+});
+export default app;
+"#,
+        ),
+        (
+            "var_in_returning_loop_header",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  for (var i = 0; i < 3; i++) {
+    if (i === 1) return c.text("one");
+  }
+  return c.text("done");
+});
+export default app;
+"#,
+        ),
+        (
+            "loop_body_c_header_mutation",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  for (const x of ["a", "b"]) {
+    c.header("x-seen", x);
+    if (x === "b") return c.text("b");
+  }
+  return c.text("done");
+});
+export default app;
+"#,
+        ),
+        (
+            "loop_shadowing_c",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  for (const c of [1, 2]) {
+    if (c === 2) return new Response(String(c));
+  }
+  return c.text("done");
+});
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}

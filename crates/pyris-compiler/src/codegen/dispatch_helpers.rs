@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ir::{AppIR, HttpMethod};
 
-use super::inliner::{InlineResponse, InlinedStep};
+use super::inliner::InlineResponse;
 use super::middleware_fusion::{CacheMw, CustomMwStep, LoggerMw, TimingMw};
 
 pub(super) fn format_cache_call_args(ca: &CacheMw) -> (&'static str, String) {
@@ -723,33 +723,7 @@ fn emit_logger_pre_stmt_inner(lg: &LoggerMw) -> (String, String, bool) {
 }
 
 pub(super) fn inlined_uses_timing_metrics(inlined: &InlineResponse) -> bool {
-    if inlined.body_expr.contains("__pyris_tm_") {
-        return true;
-    }
-    if inlined.preamble.iter().any(|p| p.contains("__pyris_tm_")) {
-        return true;
-    }
-    inlined.steps.iter().any(|s| match s {
-        InlinedStep::Stmt(st) => st.contains("__pyris_tm_"),
-        InlinedStep::EarlyReturn(er) => {
-            er.cond.contains("__pyris_tm_")
-                || er.stmts.iter().any(|st| st.contains("__pyris_tm_"))
-                || inlined_uses_timing_metrics(&er.res)
-        }
-        InlinedStep::TryReturn { stmts, res, .. } => {
-            stmts.iter().any(|st| st.contains("__pyris_tm_")) || inlined_uses_timing_metrics(res)
-        }
-        InlinedStep::TryCatchReturn {
-            stmts,
-            catch_stmts,
-            res,
-            ..
-        } => {
-            stmts.iter().any(|st| st.contains("__pyris_tm_"))
-                || catch_stmts.iter().any(|st| st.contains("__pyris_tm_"))
-                || inlined_uses_timing_metrics(res)
-        }
-    })
+    super::inliner_placeholder::inline_response_contains_token(inlined, "__pyris_tm_")
 }
 
 pub(super) fn emit_timing_setup_and_finish(

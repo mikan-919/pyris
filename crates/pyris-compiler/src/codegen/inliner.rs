@@ -178,15 +178,30 @@ pub(super) enum InlineKind {
     Throw,
 }
 
+pub(super) fn steps_have_early_return(steps: &[InlinedStep]) -> bool {
+    steps.iter().any(|s| match s {
+        InlinedStep::Stmt(_) => false,
+        InlinedStep::EarlyReturn(_)
+        | InlinedStep::TryReturn { .. }
+        | InlinedStep::TryCatchReturn { .. } => true,
+        InlinedStep::Loop { body, .. } => steps_have_early_return(body),
+    })
+}
+
+pub(super) fn steps_any_response(
+    steps: &[InlinedStep],
+    pred: &dyn Fn(&InlineResponse) -> bool,
+) -> bool {
+    steps.iter().any(|s| match s {
+        InlinedStep::Stmt(_) => false,
+        InlinedStep::EarlyReturn(er) => pred(&er.res),
+        InlinedStep::TryReturn { res, .. } | InlinedStep::TryCatchReturn { res, .. } => pred(res),
+        InlinedStep::Loop { body, .. } => steps_any_response(body, pred),
+    })
+}
+
 pub(super) fn contains_throw(res: &InlineResponse) -> bool {
-    matches!(res.kind, InlineKind::Throw)
-        || res.steps.iter().any(|s| match s {
-            InlinedStep::EarlyReturn(er) => contains_throw(&er.res),
-            InlinedStep::TryReturn { res, .. } | InlinedStep::TryCatchReturn { res, .. } => {
-                contains_throw(res)
-            }
-            InlinedStep::Stmt(_) => false,
-        })
+    matches!(res.kind, InlineKind::Throw) || steps_any_response(&res.steps, &contains_throw)
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +225,11 @@ pub(super) enum InlinedStep {
         catch_var: Option<String>,
         catch_stmts: Vec<String>,
         res: Box<InlineResponse>,
+    },
+    Loop {
+        header: String,
+        do_cond: Option<String>,
+        body: Vec<InlinedStep>,
     },
 }
 
@@ -1298,12 +1318,45 @@ pub(super) fn try_inline_dynamic_parts_full(
                 }
                 // Round 100, 101 & 103: Lift loops & non-returning `switch` statements,
                 // rewriting safe nested `c.*` expressions (e.g. `c.req.*`, `c.env.*`, `c.var.*`) via AST spans.
+                // Cycle 54: Loops containing early `return c.*` / `throw` lift into `InlinedStep::Loop`.
                 Statement::ForStatement(_)
                 | Statement::ForOfStatement(_)
                 | Statement::ForInStatement(_)
                 | Statement::WhileStatement(_)
-                | Statement::DoWhileStatement(_)
-                | Statement::SwitchStatement(_) => {
+                | Statement::DoWhileStatement(_) => {
+                    let step = if let Some(lifted) = lift_rewritten_non_returning_stmt(
+                        stmt,
+                        make_ctx!(),
+                        &wrapped,
+                        &mut has_user_call,
+                    ) {
+                        InlinedStep::Stmt(lifted)
+                    } else {
+                        super::inliner_lift::lift_returning_loop_stmt(
+                            stmt,
+                            make_ctx!(),
+                            &wrapped,
+                            c_name,
+                            official_mw,
+                            pre_status,
+                            &pre_status_expr,
+                            &extra_headers,
+                            &dyn_headers,
+                            &active_promoted_vars,
+                            &mut cond_var_counter,
+                            &mut has_user_call,
+                            jsx_ctx,
+                            renderer_mw,
+                        )?
+                    };
+                    if steps.is_empty() && !preamble_items.is_empty() {
+                        for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
+                            steps.push(InlinedStep::Stmt(s));
+                        }
+                    }
+                    steps.push(step);
+                }
+                Statement::SwitchStatement(_) => {
                     let lifted = lift_rewritten_non_returning_stmt(
                         stmt,
                         make_ctx!(),
@@ -2069,20 +2122,8 @@ pub(super) fn try_inline_dynamic_parts_full(
             has_steps || !dyn_headers.is_empty(),
         )?
     };
-    let er_has_user = steps.iter().any(|s| match s {
-        InlinedStep::EarlyReturn(e) => e.res.has_user_call,
-        InlinedStep::TryReturn { res, .. } | InlinedStep::TryCatchReturn { res, .. } => {
-            res.has_user_call
-        }
-        InlinedStep::Stmt(_) => false,
-    });
-    let er_is_async = steps.iter().any(|s| match s {
-        InlinedStep::EarlyReturn(e) => e.res.is_async,
-        InlinedStep::TryReturn { res, .. } | InlinedStep::TryCatchReturn { res, .. } => {
-            res.is_async
-        }
-        InlinedStep::Stmt(_) => false,
-    });
+    let er_has_user = steps_any_response(&steps, &|r| r.has_user_call);
+    let er_is_async = steps_any_response(&steps, &|r| r.is_async);
     res.steps = steps;
     let has_final_dyn_key = dyn_headers.iter().any(|(dk, _, _)| dk.starts_with('\0'));
     let mut final_trailing_arg_hdrs: Vec<(String, String, bool)> = Vec::new();
