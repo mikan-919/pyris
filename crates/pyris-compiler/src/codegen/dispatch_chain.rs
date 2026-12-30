@@ -595,18 +595,20 @@ pub(super) fn try_inline_chain(
                 || !m.request_ids.is_empty()
                 || m.language_detectors.iter().any(|ld| ld.cache_cookie.is_some())
         });
-        let has_static_hdr_mw = static_mws.iter().any(|m| {
-            !m.pre.is_empty()
-                || !m.post.is_empty()
-                || !m.post_delete.is_empty()
-                || !m.loggers.is_empty()
+        let has_static_hdr_mw = static_mws
+            .iter()
+            .any(|m| !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty());
+        let has_post_resp_mw = static_mws.iter().any(|m| {
+            !m.loggers.is_empty()
                 || !m.timings.is_empty()
                 || !m.etags.is_empty()
                 || !m.compresses.is_empty()
                 || !m.caches.is_empty()
+                || !m.custom_post_steps.is_empty()
         });
         if has_dyn_hdr_mw
-            || (has_static_hdr_mw && !inlined_on_error.is_some_and(|oe| oe.steps.is_empty()))
+            || has_post_resp_mw
+            || (has_static_hdr_mw && inlined_on_error.is_none())
         {
             return None;
         }

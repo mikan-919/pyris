@@ -2414,4 +2414,104 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Cycle 59: multi-step app.onError with custom err param, function expr, and TDZ-safe throw fusion under static header middlewares", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./dist/cycle59-onerror-steps", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/compiled.mjs`;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono();
+app.use("*", poweredBy());
+app.use("/api/*", async (c, next) => {
+  c.header("x-api", "v1");
+  await next();
+});
+
+app.onError((e, c) => {
+  if (e instanceof HTTPException) {
+    return c.json({ error: e.message, status: e.status }, e.status);
+  }
+  const fmt = c.req.query("fmt") ?? "text";
+  if (fmt === "json") {
+    return c.json({ error: e.message, kind: "generic" }, 500);
+  }
+  return c.text(\`err:\${e.message}\`, 500);
+});
+
+app.get("/api/http-exc", (c) => {
+  if (c.req.query("ok") === "1") {
+    return c.text("ok");
+  }
+  throw new HTTPException(403, { message: "denied" });
+});
+
+app.get("/api/rethrow-err", (c) => {
+  try {
+    throw new HTTPException(418, { message: "teapot" });
+  } catch (err) {
+    if (c.req.query("wrap") === "1") {
+      return c.text("caught");
+    }
+    throw err;
+  }
+});
+
+app.get("/api/plain-err", () => {
+  throw new Error("boom");
+});
+
+app.get("/plain-no-api", () => {
+  throw new HTTPException(400, { message: "bad-req" });
+});
+
+export default app;
+`,
+      );
+
+      const proc = Bun.spawnSync([bin, "build", entry, "--fail-on-fallback", "-o", out], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(proc.exitCode, `stderr:\n${proc.stderr.toString()}\nstdout:\n${proc.stdout.toString()}`).toBe(0);
+      const compiled = readFileSync(out, "utf8");
+      expect(compiled).not.toContain("__PyrisContext");
+      expect(compiled).not.toContain("const err = err");
+
+      const honoApp = (await import(`${entry}?t=${Date.now()}`)).default;
+      const pyrisApp = (await import(`${out}?t=${Date.now()}`)).default;
+
+      const check = async (label: string, req: Request) => {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(pRes.headers.get("content-type")?.split(";")[0], `${label} content-type`).toBe(
+          hRes.headers.get("content-type")?.split(";")[0],
+        );
+        expect(pRes.headers.get("x-powered-by"), `${label} x-powered-by`).toBe(hRes.headers.get("x-powered-by"));
+        expect(pRes.headers.get("x-api"), `${label} x-api`).toBe(hRes.headers.get("x-api"));
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check("http-exc ok", new Request("http://localhost/api/http-exc?ok=1"));
+      await check("http-exc throw", new Request("http://localhost/api/http-exc"));
+      await check("http-exc throw HEAD", new Request("http://localhost/api/http-exc", { method: "HEAD" }));
+      await check("rethrow-err wrap", new Request("http://localhost/api/rethrow-err?wrap=1"));
+      await check("rethrow-err throw (TDZ-safe)", new Request("http://localhost/api/rethrow-err"));
+      await check("rethrow-err HEAD", new Request("http://localhost/api/rethrow-err", { method: "HEAD" }));
+      await check("plain-err text", new Request("http://localhost/api/plain-err"));
+      await check("plain-err json", new Request("http://localhost/api/plain-err?fmt=json"));
+      await check("plain-no-api", new Request("http://localhost/plain-no-api"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

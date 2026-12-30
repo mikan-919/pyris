@@ -2306,3 +2306,161 @@ export default app;
         );
     }
 }
+
+#[test]
+fn multi_step_on_error_throw_fusion_and_soundness_fallbacks() {
+    // 1. Multi-step arrow onError with custom error param `e`, helper calls inside steps,
+    //    and TDZ-safe `catch (err) { throw err; }` under poweredBy() + pre-next c.header().
+    let src_arrow = r#"
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono();
+app.use("*", poweredBy());
+app.use("/api/*", async (c, next) => {
+  c.header("x-api", "v1");
+  await next();
+});
+app.onError((e, c) => {
+  if (e instanceof HTTPException) {
+    return c.json({ error: e.message, status: e.status }, e.status);
+  }
+  const fmt = c.req.query("fmt") ?? "text";
+  if (fmt === "json") {
+    return c.json({ error: e.message }, 500);
+  }
+  return c.text(e.message, 500);
+});
+app.get("/api/rethrow", () => {
+  try {
+    throw new HTTPException(418, { message: "teapot" });
+  } catch (err) {
+    throw err;
+  }
+});
+export default app;
+"#;
+    let out = compile_source(src_arrow, "c59_arrow.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context for multi-step onError:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("const err = err"),
+        "must not emit TDZ `const err = err`:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("function __pyris_jstr(")
+            && out.code.contains("function __pyris_jkv(")
+            && out.code.contains("function __pyris_query("),
+        "must emit helpers used inside onError steps:\n{}",
+        out.code
+    );
+
+    // 2. Non-arrow function expression onError
+    let src_fn = r#"
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono();
+app.use("*", poweredBy());
+app.onError(function(error, c) {
+  if (error instanceof HTTPException) {
+    return c.text(error.message, error.status);
+  }
+  return c.text("internal", 500);
+});
+app.get("/a", () => {
+  throw new HTTPException(401, { message: "unauth" });
+});
+export default app;
+"#;
+    let out_fn = compile_source(src_fn, "c59_fn.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out_fn.report.context_eliminated,
+        "expected Zero-Context for function expression onError:\n{}",
+        out_fn.code
+    );
+
+    // 3. Soundness fallbacks
+    for (name, src_bad) in [
+        (
+            "async_on_error",
+            r#"
+import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+const app = new Hono();
+app.use("*", poweredBy());
+app.onError(async (e, c) => c.text(e.message, 500));
+app.get("/a", () => { throw new Error("x"); });
+export default app;
+"#,
+        ),
+        (
+            "destructured_err_param",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.onError(({ message }, c) => c.text(message, 500));
+app.get("/a", () => { throw new Error("x"); });
+export default app;
+"#,
+        ),
+        (
+            "rethrow_inside_on_error",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.onError((err, c) => { throw err; });
+app.get("/a", () => { throw new Error("x"); });
+export default app;
+"#,
+        ),
+        (
+            "reserved_err_param_name",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.onError((request, c) => c.text(request.message, 500));
+app.get("/a", () => { throw new Error("x"); });
+export default app;
+"#,
+        ),
+        (
+            "function_expr_this_on_error",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.onError(function(err, c) { return c.text(String(this), 500); });
+app.get("/a", () => { throw new Error("x"); });
+export default app;
+"#,
+        ),
+        (
+            "dynamic_header_mw_with_throw",
+            r#"
+import { Hono } from "hono";
+import { requestId } from "hono/request-id";
+const app = new Hono();
+app.use("*", requestId());
+app.onError((e, c) => c.text(e.message, 500));
+app.get("/a", () => { throw new Error("x"); });
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}

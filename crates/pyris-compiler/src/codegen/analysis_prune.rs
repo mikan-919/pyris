@@ -2,9 +2,14 @@
 
 use std::collections::HashSet;
 
+use oxc_allocator::Allocator;
+use oxc_parser::Parser;
+use oxc_span::{GetSpan, SourceType};
+
 use crate::ir::AppIR;
 use crate::jsx_aot::{self, JsxContext};
 
+use super::inliner::{InlineKind, InlineResponse, try_inline_dynamic_parts_with_jsx};
 use super::middleware_fusion::{
     CustomMwStep, HonoValidatorGuard, is_prunable_official_mw_import,
 };
@@ -380,4 +385,141 @@ mod tests {
             "({ sid: __PYRIS_MW_val[\"sid\"] })"
         )));
     }
+}
+
+pub(super) fn can_inline_not_found_body(app: &AppIR, jsx_ctx: &JsxContext) -> Option<InlineResponse> {
+    if !app.dynamic_stmts.is_empty() {
+        return None;
+    }
+    can_inline_not_found_for_explicit_call(app, jsx_ctx)
+}
+
+/// Zero-Context inlinable custom `app.notFound(...)` body usable for explicit `c.notFound()`
+/// calls inside static Zero-Context route handlers (even in hybrid apps with unrelated dynamic statements).
+pub(super) fn can_inline_not_found_for_explicit_call(
+    app: &AppIR,
+    jsx_ctx: &JsxContext,
+) -> Option<InlineResponse> {
+    if app.dynamic_stmts.iter().any(|s| s.contains(".notFound(")) {
+        return None;
+    }
+    let nf = app.not_found.as_ref()?;
+    let inlined = try_inline_dynamic_parts_with_jsx(&nf.js_code, &[], jsx_ctx, None)?;
+    if inlined.is_async
+        || !inlined.preamble.is_empty()
+        || !inlined.steps.is_empty()
+        || !inlined.dyn_headers.is_empty()
+        || matches!(
+            inlined.kind,
+            InlineKind::RedirectDynamic | InlineKind::Throw
+        )
+        || super::inliner::contains_throw(&inlined)
+    {
+        return None;
+    }
+    Some(inlined)
+}
+
+pub(super) fn can_inline_not_found(app: &AppIR, jsx_ctx: &JsxContext) -> Option<InlineResponse> {
+    if !app.middlewares.is_empty() {
+        return None;
+    }
+    can_inline_not_found_body(app, jsx_ctx)
+}
+
+// Optimization 39 & Cycle 59: Zero-context inlining for `(err, c) => ...` / `function(err, c) { ... }` onError handlers
+pub(super) fn can_inline_on_error(app: &AppIR, jsx_ctx: &JsxContext) -> Option<InlineResponse> {
+    use oxc_ast::ast::{BindingPattern, Expression, Statement};
+    let oe = app.on_error.as_ref()?;
+    let wrapped = format!("({});", oe.js_code);
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return None;
+    }
+    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+        return None;
+    };
+    let expr = match &stmt.expression {
+        Expression::ParenthesizedExpression(p) => &p.expression,
+        other => other,
+    };
+    let (params, body_src, arrow_expr) = match expr {
+        Expression::ArrowFunctionExpression(arrow) => {
+            if arrow.r#async || arrow.params.items.len() != 2 {
+                return None;
+            }
+            let src = &wrapped[arrow.body.span().start as usize..arrow.body.span().end as usize];
+            (&arrow.params.items, src, arrow.body.as_expression())
+        }
+        Expression::FunctionExpression(func) => {
+            if func.r#async || func.generator || func.params.items.len() != 2 {
+                return None;
+            }
+            let body = func.body.as_ref()?;
+            let src = &wrapped[body.span.start as usize..body.span.end as usize];
+            if src.contains("this") {
+                return None;
+            }
+            (&func.params.items, src, None)
+        }
+        _ => return None,
+    };
+    let BindingPattern::BindingIdentifier(err_id) = &params[0].pattern else {
+        return None;
+    };
+    let BindingPattern::BindingIdentifier(c_id) = &params[1].pattern else {
+        return None;
+    };
+    let err_name = err_id.name.as_str();
+    let c_name = c_id.name.as_str();
+    let needs_err_alias = err_name != "err" && body_src.contains(err_name);
+    if needs_err_alias
+        && (err_name == c_name
+            || matches!(
+                err_name,
+                "request"
+                    | "pathname"
+                    | "env"
+                    | "executionCtx"
+                    | "__isHead"
+                    | "__url"
+                    | "__pathStart"
+                    | "__queryStart"
+            ))
+    {
+        return None;
+    }
+    let alias_prefix = if needs_err_alias {
+        format!("const {err_name} = err; ")
+    } else {
+        String::new()
+    };
+    let synthetic = if let Some(Expression::ConditionalExpression(cond)) = arrow_expr {
+        let test_src = &wrapped[cond.test.span().start as usize..cond.test.span().end as usize];
+        let cons_src =
+            &wrapped[cond.consequent.span().start as usize..cond.consequent.span().end as usize];
+        let alt_src =
+            &wrapped[cond.alternate.span().start as usize..cond.alternate.span().end as usize];
+        format!("({c_name}) => {{ {alias_prefix}if ({test_src}) {{ return {cons_src}; }} return {alt_src}; }}")
+    } else if needs_err_alias {
+        if arrow_expr.is_some() {
+            format!("({c_name}) => {{ {alias_prefix}return {body_src}; }}")
+        } else if let Some(inner) = body_src.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            format!("({c_name}) => {{ {alias_prefix}{inner} }}")
+        } else {
+            return None;
+        }
+    } else {
+        format!("({c_name}) => {body_src}")
+    };
+    let inlined = try_inline_dynamic_parts_with_jsx(&synthetic, &[], jsx_ctx, None)?;
+    if inlined.is_async
+        || !inlined.preamble.is_empty()
+        || matches!(inlined.kind, InlineKind::RedirectDynamic | InlineKind::RawResponse)
+        || super::inliner::contains_throw(&inlined)
+    {
+        return None;
+    }
+    Some(inlined)
 }

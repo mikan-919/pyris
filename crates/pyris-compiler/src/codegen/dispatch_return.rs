@@ -244,9 +244,31 @@ fn build_inlined_return_stmt_inner(
             .iter()
             .any(|m| !m.pre.is_empty() || !m.post.is_empty() || !m.post_delete.is_empty());
         if has_static_hdr_mw {
-            let oe = inlined_on_error.filter(|oe| oe.steps.is_empty())?;
+            let oe = inlined_on_error?;
+            let oe_steps = super::dispatch_inlined::emit_inlined_steps(
+                &oe.steps,
+                mws,
+                head_aware,
+                header_pool,
+                None,
+            )?;
             let oe_ret = build_inlined_return_stmt(oe, mws, head_aware, header_pool, None)?;
-            return Some(format!("{{ const err = {}; {oe_ret} }}", res.body_expr));
+            let body = if oe_steps.is_empty() {
+                oe_ret
+            } else {
+                format!("{} {oe_ret}", oe_steps.join(" "))
+            };
+            let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+            let bytes = res.body_expr.as_bytes();
+            let refs_err = res.body_expr.match_indices("err").any(|(idx, _)| {
+                (idx == 0 || !is_ident_byte(bytes[idx - 1]))
+                    && (idx + 3 >= bytes.len() || !is_ident_byte(bytes[idx + 3]))
+            });
+            return Some(if refs_err {
+                format!("return ((err) => {{ {body} }})({});", res.body_expr)
+            } else {
+                format!("{{ const err = {}; {body} }}", res.body_expr)
+            });
         }
         return Some(format!("throw {};", res.body_expr));
     }

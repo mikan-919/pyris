@@ -29,7 +29,7 @@ use super::middleware_fusion::{
 };
 use super::middleware_types::sha1_hex;
 
-fn emit_inlined_steps(
+pub(super) fn emit_inlined_steps(
     steps: &[InlinedStep],
     mws: &[StaticHeaderMw],
     head_aware: bool,

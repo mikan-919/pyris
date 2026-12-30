@@ -2,10 +2,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use oxc_allocator::Allocator;
-use oxc_parser::Parser;
-use oxc_span::{GetSpan, SourceType};
-
 use crate::ir::{AppIR, HttpMethod, RouteEntry};
 use crate::jsx_aot::{self, JsxContext};
 use crate::path::PathSegment;
@@ -16,7 +12,7 @@ use super::analysis_prune::{
     KnownImportFeatures, apply_known_import_features, hono_validator_needs_cookie_obj,
 };
 use super::dispatch::try_inline_chain;
-use super::inliner::{InlineKind, InlineResponse, InlinedStep, try_inline_dynamic_parts_with_jsx};
+use super::inliner::{InlineKind, InlineResponse, InlinedStep};
 use super::middleware_fusion::{
     CustomMwStep, OfficialMwBindings, collect_official_mw_bindings,
     extract_static_header_middleware,
@@ -941,103 +937,10 @@ pub(super) fn find_disjoint_fusable_404_mws(
     plan
 }
 
-pub(super) fn can_inline_not_found_body(app: &AppIR, jsx_ctx: &JsxContext) -> Option<InlineResponse> {
-    if !app.dynamic_stmts.is_empty() {
-        return None;
-    }
-    can_inline_not_found_for_explicit_call(app, jsx_ctx)
-}
-
-/// Zero-Context inlinable custom `app.notFound(...)` body usable for explicit `c.notFound()`
-/// calls inside static Zero-Context route handlers (even in hybrid apps with unrelated dynamic statements).
-pub(super) fn can_inline_not_found_for_explicit_call(
-    app: &AppIR,
-    jsx_ctx: &JsxContext,
-) -> Option<InlineResponse> {
-    if app.dynamic_stmts.iter().any(|s| s.contains(".notFound(")) {
-        return None;
-    }
-    let nf = app.not_found.as_ref()?;
-    let inlined = try_inline_dynamic_parts_with_jsx(&nf.js_code, &[], jsx_ctx, None)?;
-    if inlined.is_async
-        || !inlined.preamble.is_empty()
-        || !inlined.steps.is_empty()
-        || !inlined.dyn_headers.is_empty()
-        || matches!(
-            inlined.kind,
-            InlineKind::RedirectDynamic | InlineKind::Throw
-        )
-        || super::inliner::contains_throw(&inlined)
-    {
-        return None;
-    }
-    Some(inlined)
-}
-
-pub(super) fn can_inline_not_found(app: &AppIR, jsx_ctx: &JsxContext) -> Option<InlineResponse> {
-    if !app.middlewares.is_empty() {
-        return None;
-    }
-    can_inline_not_found_body(app, jsx_ctx)
-}
-
-// Optimization 39: Zero-context inlining for simple `(err, c) => c.json(...)` / `c.text(...)` onError handlers
-pub(super) fn can_inline_on_error(app: &AppIR, jsx_ctx: &JsxContext) -> Option<InlineResponse> {
-    use oxc_ast::ast::{BindingPattern, Expression, Statement};
-    let oe = app.on_error.as_ref()?;
-    let wrapped = format!("({});", oe.js_code);
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
-    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
-        return None;
-    }
-    let Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
-        return None;
-    };
-    let expr = match &stmt.expression {
-        Expression::ParenthesizedExpression(p) => &p.expression,
-        other => other,
-    };
-    let Expression::ArrowFunctionExpression(arrow) = expr else {
-        return None;
-    };
-    if arrow.r#async || arrow.params.items.len() != 2 {
-        return None;
-    }
-    let BindingPattern::BindingIdentifier(err_id) = &arrow.params.items[0].pattern else {
-        return None;
-    };
-    let BindingPattern::BindingIdentifier(c_id) = &arrow.params.items[1].pattern else {
-        return None;
-    };
-    let body_src = &wrapped[arrow.body.span().start as usize..arrow.body.span().end as usize];
-    let err_name = err_id.name.as_str();
-    if err_name != "err" && body_src.contains(err_name) {
-        return None;
-    }
-    let synthetic = if let Some(Expression::ConditionalExpression(cond)) = arrow.body.as_expression() {
-        let test_src = &wrapped[cond.test.span().start as usize..cond.test.span().end as usize];
-        let cons_src =
-            &wrapped[cond.consequent.span().start as usize..cond.consequent.span().end as usize];
-        let alt_src =
-            &wrapped[cond.alternate.span().start as usize..cond.alternate.span().end as usize];
-        format!(
-            "({}) => {{ if ({test_src}) {{ return {cons_src}; }} return {alt_src}; }}",
-            c_id.name.as_str()
-        )
-    } else {
-        format!("({}) => {body_src}", c_id.name.as_str())
-    };
-    let inlined = try_inline_dynamic_parts_with_jsx(&synthetic, &[], jsx_ctx, None)?;
-    if inlined.is_async
-        || !inlined.preamble.is_empty()
-        || matches!(inlined.kind, InlineKind::RedirectDynamic | InlineKind::RawResponse)
-        || super::inliner::contains_throw(&inlined)
-    {
-        return None;
-    }
-    Some(inlined)
-}
+pub(super) use super::analysis_prune::{
+    can_inline_not_found, can_inline_not_found_body, can_inline_not_found_for_explicit_call,
+    can_inline_on_error,
+};
 
 pub(super) fn analyze_runtime_features(
     app: &AppIR,
@@ -1591,94 +1494,70 @@ pub(super) fn analyze_runtime_features(
     } else {
         None
     };
-    if let Some(nf_inlined) = &inlined_nf {
-        if nf_inlined.has_user_call {
-            has_user_call = true;
-        }
-        if nf_inlined.status == 200 && nf_inlined.extra_headers.is_empty() {
-            match nf_inlined.kind {
-                InlineKind::Json => needs_json_const = true,
-                InlineKind::Html => needs_html_const = true,
-                _ => {}
-            }
-        }
-        if nf_inlined.body_expr.contains("__pyris_jstr(") {
-            needs_jstr = true;
-        }
-        if nf_inlined.body_expr.contains("__pyris_jnum(") {
-            needs_jnum = true;
-        }
-        if nf_inlined.body_expr.contains("__pyris_jkv(") {
-            needs_jkv = true;
-            needs_jstr = true;
-        }
-        if nf_inlined.body_expr.contains("__pyris_hesc(") {
-            needs_hesc = true;
-        }
-        if nf_inlined.body_expr.contains("__pyris_hchild(") {
-            needs_hchild = true;
-            needs_hesc = true;
-        }
-        if nf_inlined.body_expr.contains("__pyris_query(") {
-            needs_query_helper = true;
-        }
-        if nf_inlined.body_expr.contains("__pyris_queries(") {
-            needs_queries_helper = true;
-        }
-        if nf_inlined.body_expr.contains("__pyris_query_all(") {
-            needs_query_all_helper = true;
-        }
-        if nf_inlined.body_expr.contains("__pyris_queries_all(") {
-            needs_queries_all_helper = true;
-        }
-        if nf_inlined.body_expr.contains("__pyris_get_cookie(") {
-            needs_cookie_helper = true;
-        }
-        if nf_inlined.body_expr.contains("__pyris_cookies_obj(") {
-            needs_cookie_obj_helper = true;
-        }
-    } else if let Some(nf) = &app.not_found {
-        all_non_inlined_code.push_str(&nf.js_code);
-        all_non_inlined_code.push('\n');
-    }
     let inlined_oe = can_inline_on_error(app, jsx_ctx);
-    if let Some(oe_inlined) = &inlined_oe {
-        if oe_inlined.has_user_call {
-            has_user_call = true;
-        }
-        if oe_inlined.status == 200 && oe_inlined.extra_headers.is_empty() {
-            match oe_inlined.kind {
-                InlineKind::Json => needs_json_const = true,
-                InlineKind::Html => needs_html_const = true,
-                _ => {}
+    for (inlined_opt, raw_opt) in [(&inlined_nf, &app.not_found), (&inlined_oe, &app.on_error)] {
+        if let Some(ir) = inlined_opt {
+            if ir.has_user_call {
+                has_user_call = true;
             }
+            let is_json_200 = |r: &InlineResponse| {
+                r.status == 200
+                    && r.status_expr.is_none()
+                    && r.extra_headers.is_empty()
+                    && matches!(r.kind, InlineKind::Json)
+            };
+            let is_html_200 = |r: &InlineResponse| {
+                r.status == 200
+                    && r.status_expr.is_none()
+                    && r.extra_headers.is_empty()
+                    && matches!(r.kind, InlineKind::Html)
+            };
+            if is_json_200(ir) || super::inliner::steps_any_response(&ir.steps, &is_json_200) {
+                needs_json_const = true;
+            }
+            if is_html_200(ir) || super::inliner::steps_any_response(&ir.steps, &is_html_200) {
+                needs_html_const = true;
+            }
+            let has_tok = |t: &str| super::inliner_placeholder::inline_response_contains_token(ir, t);
+            if has_tok("__pyris_jstr(") {
+                needs_jstr = true;
+            }
+            if has_tok("__pyris_jnum(") {
+                needs_jnum = true;
+            }
+            if has_tok("__pyris_jkv(") {
+                needs_jkv = true;
+                needs_jstr = true;
+            }
+            if has_tok("__pyris_hesc(") {
+                needs_hesc = true;
+            }
+            if has_tok("__pyris_hchild(") {
+                needs_hchild = true;
+                needs_hesc = true;
+            }
+            if has_tok("__pyris_query(") {
+                needs_query_helper = true;
+            }
+            if has_tok("__pyris_queries(") {
+                needs_queries_helper = true;
+            }
+            if has_tok("__pyris_query_all(") {
+                needs_query_all_helper = true;
+            }
+            if has_tok("__pyris_queries_all(") {
+                needs_queries_all_helper = true;
+            }
+            if has_tok("__pyris_get_cookie(") {
+                needs_cookie_helper = true;
+            }
+            if has_tok("__pyris_cookies_obj(") {
+                needs_cookie_obj_helper = true;
+            }
+        } else if let Some(raw) = raw_opt {
+            all_non_inlined_code.push_str(&raw.js_code);
+            all_non_inlined_code.push('\n');
         }
-        if oe_inlined.body_expr.contains("__pyris_jstr(") {
-            needs_jstr = true;
-        }
-        if oe_inlined.body_expr.contains("__pyris_jnum(") {
-            needs_jnum = true;
-        }
-        if oe_inlined.body_expr.contains("__pyris_jkv(") {
-            needs_jkv = true;
-            needs_jstr = true;
-        }
-        if oe_inlined.body_expr.contains("__pyris_hesc(") {
-            needs_hesc = true;
-        }
-        if oe_inlined.body_expr.contains("__pyris_hchild(") {
-            needs_hchild = true;
-            needs_hesc = true;
-        }
-        if oe_inlined.body_expr.contains("__pyris_query(") {
-            needs_query_helper = true;
-        }
-        if oe_inlined.body_expr.contains("__pyris_queries(") {
-            needs_queries_helper = true;
-        }
-    } else if let Some(oe) = &app.on_error {
-        all_non_inlined_code.push_str(&oe.js_code);
-        all_non_inlined_code.push('\n');
     }
     for se in &app.sub_on_errors {
         all_non_inlined_code.push_str(&se.js_code);
