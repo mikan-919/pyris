@@ -2,6 +2,17 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.70] - 2026-12-31
+
+### Changed
+- **Preventive `< 2,500`-line codegen module splits (`codegen/middleware_fusion.rs`, `codegen/middleware_official.rs`, `codegen/analysis.rs`, `codegen/analysis_404.rs`, `codegen/mod.rs`)**:
+  - Extracted official Hono built-in middleware factory extractors from `codegen/middleware_fusion.rs` (`2,430 → 762` lines) into `codegen/middleware_official.rs` (`1,688` lines).
+  - Extracted 404 middleware fusion & disjoint 404 planning (`can_fuse_404_middlewares`, `Disjoint404Plan`, `is_nested_mw_path`, `find_disjoint_fusable_404_mws`) from `codegen/analysis.rs` (`2,386 → 1,642` lines) into `codegen/analysis_404.rs` (`763` lines), keeping all `codegen/*.rs` modules below the `2,500`-line cap (max `2,347` lines in `dispatch.rs`, `0` dead symbols, `0` clone groups).
+
+### Testing
+- **Periodic seismic mutation-testing audit (`crates/pyris-compiler/tests/yusaburi_inliner_helpers.rs`)**:
+  - Audited `codegen/middleware_custom_ctrl.rs`, `codegen/inliner_lift_cf.rs`, and `codegen/inliner_types.rs` (24 stratified micro-mutants) and added 4 targeted boundary tests covering pre-`next()` single-statement/empty-block guards, reserved runtime identifier shadowing (`request`), returning `try/catch` local `HTTPException` interception, and `IfBranch` alternate-branch 404 bailout under `trimTrailingSlash()`, raising mutation kill rate from `19/24 (79.2%)` to `23/24 (95.8% raw)` / `100.0%` effective (`0` hollow tests, `0` unwaived survivors, `1` grounded equivalent mutant at `inliner_lift_cf.rs:202`).
+
 ## [1.1.69] - 2026-12-31
 
 ### Added
