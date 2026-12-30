@@ -584,7 +584,7 @@ pub(super) fn try_inline_chain(
     if form2_spec.is_some() && official_mw.has_on_error {
         super::define_handler::mark_dh_resp_throw_on_error(&mut inlined, form2_http_exc.as_deref());
     }
-    if !static_mws.is_empty()
+    if super::dispatch_return::mws_have_headers(&static_mws)
         && matches!(inlined.kind, InlineKind::RedirectDynamic | InlineKind::RawResponse)
     {
         return None;

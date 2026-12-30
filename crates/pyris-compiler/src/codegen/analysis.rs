@@ -213,8 +213,27 @@ pub(super) fn can_fuse_404_middlewares(
     if !app.dynamic_stmts.is_empty() || app.middlewares.is_empty() {
         return false;
     }
-    if app.not_found.is_some() && can_inline_not_found_body(app, jsx_ctx).is_none() {
-        return false;
+    if app.not_found.is_some() {
+        let Some(nf) = can_inline_not_found_body(app, jsx_ctx) else {
+            return false;
+        };
+        if matches!(nf.kind, InlineKind::RawResponse)
+            && app.middlewares.iter().any(|mw| {
+                mw.handlers.iter().any(|h| {
+                    handler_code_map.get(&h.id).is_none_or(|mc| {
+                        extract_static_header_middleware(mc, official_mw).is_none_or(|m| {
+                            !m.pre.is_empty()
+                                || !m.post.is_empty()
+                                || !m.post_delete.is_empty()
+                                || m.cors.is_some()
+                                || !m.request_ids.is_empty()
+                        })
+                    })
+                })
+            })
+        {
+            return false;
+        }
     }
     let all_pure_static = app.middlewares.iter().all(|mw| {
         mw.except_paths.is_empty()
@@ -946,7 +965,7 @@ pub(super) fn can_inline_not_found_for_explicit_call(
         || !inlined.dyn_headers.is_empty()
         || matches!(
             inlined.kind,
-            InlineKind::RedirectDynamic | InlineKind::RawResponse | InlineKind::Throw
+            InlineKind::RedirectDynamic | InlineKind::Throw
         )
         || super::inliner::contains_throw(&inlined)
     {

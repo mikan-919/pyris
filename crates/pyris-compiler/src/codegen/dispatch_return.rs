@@ -222,6 +222,16 @@ pub(super) fn build_inlined_return_stmt(
     Some(wrap_return_with_lang_cookie(stmt, dyn_lang_cookie))
 }
 
+pub(super) fn mws_have_headers(mws: &[StaticHeaderMw]) -> bool {
+    mws.iter().any(|m| {
+        !m.pre.is_empty()
+            || !m.post.is_empty()
+            || !m.post_delete.is_empty()
+            || m.cors.is_some()
+            || !m.request_ids.is_empty()
+    })
+}
+
 fn build_inlined_return_stmt_inner(
     res: &InlineResponse,
     mws: &[StaticHeaderMw],
@@ -355,6 +365,13 @@ fn build_inlined_return_stmt_inner(
         });
     }
 
+    if matches!(res.kind, InlineKind::RawResponse)
+        && !mws_have_headers(mws)
+        && res.extra_headers.is_empty()
+        && res.dyn_headers.is_empty()
+    {
+        return Some(format!("return {body_expr};"));
+    }
     if matches!(res.kind, InlineKind::RedirectDynamic | InlineKind::RawResponse) {
         return None;
     }

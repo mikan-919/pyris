@@ -405,9 +405,10 @@ pub(super) fn parse_inline_return_expr<'a>(
     if let Expression::NewExpression(ne) = ret_expr {
         if matches!(&ne.callee, Expression::Identifier(id) if id.name.as_str() == "Response")
             && ne.arguments.len() <= 2
-            && preamble_items.is_empty()
+            && extra_headers.is_empty()
+            && pre_status.is_none()
         {
-            let mut status = pre_status.unwrap_or(200);
+            let mut status = 200;
             if ne.arguments.len() == 2 {
                 let (st, hdrs) = parse_static_response_init(&ne.arguments[1])?;
                 status = st;
@@ -432,6 +433,7 @@ pub(super) fn parse_inline_return_expr<'a>(
                     replacements,
                 )?)
             };
+            let preamble = render_preamble_items(preamble_items);
             return Some(InlineResponse {
                 kind: InlineKind::Body,
                 body_expr,
@@ -439,7 +441,7 @@ pub(super) fn parse_inline_return_expr<'a>(
                 status_expr: None,
                 extra_headers,
                 dyn_headers: Vec::new(),
-                preamble: Vec::new(),
+                preamble,
                 steps: Vec::new(),
                 has_user_call: *has_user_call,
                 is_async: false,
@@ -624,9 +626,10 @@ pub(super) fn parse_inline_return_expr<'a>(
     if obj.name.as_str() == "Response"
         && mem.property.name.as_str() == "json"
         && (1..=2).contains(&call.arguments.len())
-        && preamble_items.is_empty()
+        && extra_headers.is_empty()
+        && pre_status.is_none()
     {
-        let mut status = pre_status.unwrap_or(200);
+        let mut status = 200;
         if call.arguments.len() == 2 {
             let (st, hdrs) = parse_static_response_init(&call.arguments[1])?;
             status = st;
@@ -662,6 +665,7 @@ pub(super) fn parse_inline_return_expr<'a>(
         } else {
             format!("JSON.stringify({})", inline_fast_decode_calls(&rewritten))
         };
+        let preamble = render_preamble_items(preamble_items);
         return Some(InlineResponse {
             kind: InlineKind::Json,
             body_expr: body,
@@ -669,7 +673,74 @@ pub(super) fn parse_inline_return_expr<'a>(
             status_expr: None,
             extra_headers,
             dyn_headers: Vec::new(),
-            preamble: Vec::new(),
+            preamble,
+            steps: Vec::new(),
+            has_user_call: *has_user_call,
+            is_async: false,
+        });
+    }
+
+    if obj.name.as_str() == "Response"
+        && mem.property.name.as_str() == "redirect"
+        && (1..=2).contains(&call.arguments.len())
+        && extra_headers.is_empty()
+        && pre_status.is_none()
+    {
+        let url_expr = call.arguments[0].as_expression()?;
+        let mut url_repls = Vec::new();
+        if !collect_ctx_replacements(url_expr, ctx, &mut url_repls, has_user_call) {
+            return None;
+        }
+        let url_js = inline_fast_decode_calls(&apply_span_replacements(
+            wrapped,
+            url_expr.span(),
+            url_repls,
+        )?);
+        let body_expr = if call.arguments.len() == 2 {
+            let st_expr = call.arguments[1].as_expression()?;
+            let mut st_repls = Vec::new();
+            if !collect_ctx_replacements(st_expr, ctx, &mut st_repls, has_user_call) {
+                return None;
+            }
+            let st_js = inline_fast_decode_calls(&apply_span_replacements(
+                wrapped,
+                st_expr.span(),
+                st_repls,
+            )?);
+            format!("Response.redirect({url_js}, {st_js})")
+        } else {
+            format!("Response.redirect({url_js})")
+        };
+        let preamble = render_preamble_items(preamble_items);
+        return Some(InlineResponse {
+            kind: InlineKind::RawResponse,
+            body_expr,
+            status: 302,
+            status_expr: None,
+            extra_headers: Vec::new(),
+            dyn_headers: Vec::new(),
+            preamble,
+            steps: Vec::new(),
+            has_user_call: *has_user_call,
+            is_async: false,
+        });
+    }
+
+    if obj.name.as_str() == "Response"
+        && mem.property.name.as_str() == "error"
+        && call.arguments.is_empty()
+        && extra_headers.is_empty()
+        && pre_status.is_none()
+    {
+        let preamble = render_preamble_items(preamble_items);
+        return Some(InlineResponse {
+            kind: InlineKind::RawResponse,
+            body_expr: "Response.error()".to_string(),
+            status: 0,
+            status_expr: None,
+            extra_headers: Vec::new(),
+            dyn_headers: Vec::new(),
+            preamble,
             steps: Vec::new(),
             has_user_call: *has_user_call,
             is_async: false,

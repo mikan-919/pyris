@@ -1601,3 +1601,109 @@ export default app;
         );
     }
 }
+
+#[test]
+fn web_response_redirect_error_and_preamble_fusion_with_soundness_fallbacks() {
+    let src_ok = r#"
+import { Hono } from "hono";
+const app = new Hono<{ Variables: { u: string } }>();
+app.use("/u/*", async (c, next) => {
+  const u = c.req.header("x-u");
+  if (!u) return Response.redirect("https://example.com/login", 302);
+  c.set("u", u);
+  await next();
+});
+app.get("/r1", () => Response.redirect("https://example.com/a"));
+app.get("/r2/:id", (c) => {
+  const id = c.req.param("id");
+  return Response.redirect(`https://example.com/items/${id}`, 307);
+});
+app.get("/u/home", (c) => Response.redirect(`https://example.com/${c.get("u")}`, 308));
+app.get("/err", () => Response.error());
+app.get("/pj/:id", (c) => { const id = c.req.param("id"); return Response.json({ id }, { status: 201 }); });
+app.get("/pn/:id", (c) => { const id = c.req.param("id"); return new Response(id, { status: 202 }); });
+app.notFound(() => Response.redirect("https://example.com/404", 302));
+export default app;
+"#;
+    let out_ok = compile_source(src_ok, "web_resp_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out_ok.report.context_eliminated,
+        "expected Zero-Context fusion:\n{}",
+        out_ok.code
+    );
+    assert!(out_ok.code.contains("Response.redirect("));
+    assert!(out_ok.code.contains("Response.error()"));
+    assert!(!out_ok.code.contains("__PyrisContext"));
+
+    for (name, src_bad) in [
+        (
+            "redirect_with_c_header",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => { c.header("x-a", "1"); return Response.redirect("https://example.com/a", 302); });
+export default app;
+"#,
+        ),
+        (
+            "redirect_with_c_status",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => { c.status(201); return Response.redirect("https://example.com/a", 302); });
+export default app;
+"#,
+        ),
+        (
+            "redirect_with_spread",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+const args: [string, number] = ["https://example.com/a", 301];
+app.get("/a", () => Response.redirect(...args));
+export default app;
+"#,
+        ),
+        (
+            "redirect_with_header_mw",
+            r#"
+import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+const app = new Hono();
+app.use("*", poweredBy());
+app.get("/a", () => Response.redirect("https://example.com/a", 301));
+export default app;
+"#,
+        ),
+        (
+            "not_found_redirect_with_header_mw",
+            r#"
+import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+const app = new Hono();
+app.use("*", poweredBy());
+app.get("/a", (c) => c.text("ok"));
+app.notFound(() => Response.redirect("https://example.com/404", 302));
+export default app;
+"#,
+        ),
+        (
+            "error_with_extra_arg",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", () => (Response as any).error(1));
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}

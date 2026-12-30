@@ -1724,4 +1724,96 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Response.redirect, Response.error, and preamble Response.json/new Response fuse under Zero-Context with Hono v5 parity", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const dir = new URL("./dist/web-resp-parity", import.meta.url).pathname;
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.out.js`;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+
+const app = new Hono<{ Variables: { user: string } }>();
+
+app.use("/auth/*", async (c, next) => {
+  const u = c.req.header("x-user");
+  if (!u) {
+    return Response.redirect("https://example.com/login", 302);
+  }
+  c.set("user", u);
+  await next();
+});
+
+app.get("/r-default", () => Response.redirect("https://example.com/default"));
+app.get("/r-301", () => Response.redirect("https://example.com/moved", 301));
+app.get("/r-param/:id", (c) => {
+  const id = c.req.param("id");
+  const mode = c.req.query("mode") || "view";
+  if (mode === "deny") {
+    return Response.redirect("https://example.com/denied", 303);
+  }
+  return Response.redirect(\`https://example.com/items/\${id}/\${mode}\`, 307);
+});
+app.get("/auth/home", (c) => {
+  const user = c.get("user");
+  return Response.redirect(\`https://example.com/u/\${user}\`, 308);
+});
+app.get("/r-error", () => Response.error());
+app.get("/preamble-json/:id", (c) => {
+  const id = c.req.param("id");
+  return Response.json({ id, ok: true }, { status: 201 });
+});
+app.get("/preamble-new/:id", (c) => {
+  const id = c.req.param("id");
+  return new Response(\`raw:\${id}\`, { status: 202, headers: { "x-raw": "yes" } });
+});
+app.notFound(() => Response.redirect("https://example.com/404", 302));
+
+export default app;
+`,
+      );
+
+      const proc = Bun.spawnSync([bin, "build", entry, "--fail-on-fallback", "-o", out], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(proc.exitCode, `stderr:\n${proc.stderr.toString()}\nstdout:\n${proc.stdout.toString()}`).toBe(0);
+      const compiled = readFileSync(out, "utf8");
+      expect(compiled).not.toContain("__PyrisContext");
+
+      const honoApp = (await import(`${entry}?t=${Date.now()}`)).default;
+      const pyrisApp = (await import(`${out}?t=${Date.now()}`)).default;
+
+      const check = async (label: string, req: Request) => {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(pRes.type, `${label} type`).toBe(hRes.type);
+        expect(pRes.headers.get("location"), `${label} location`).toBe(hRes.headers.get("location"));
+        expect(pRes.headers.get("x-raw"), `${label} x-raw`).toBe(hRes.headers.get("x-raw"));
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check("r-default GET", new Request("http://localhost/r-default"));
+      await check("r-default HEAD", new Request("http://localhost/r-default", { method: "HEAD" }));
+      await check("r-301", new Request("http://localhost/r-301"));
+      await check("r-param default", new Request("http://localhost/r-param/42"));
+      await check("r-param deny", new Request("http://localhost/r-param/42?mode=deny"));
+      await check("auth guard redirect", new Request("http://localhost/auth/home"));
+      await check(
+        "auth ok redirect",
+        new Request("http://localhost/auth/home", { headers: { "x-user": "alice" } }),
+      );
+      await check("r-error", new Request("http://localhost/r-error"));
+      await check("preamble-json", new Request("http://localhost/preamble-json/99"));
+      await check("preamble-new", new Request("http://localhost/preamble-new/77"));
+      await check("notFound redirect", new Request("http://localhost/does-not-exist"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
