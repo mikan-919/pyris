@@ -33,6 +33,7 @@ pub(super) struct InlineCtx<'a> {
     pub(super) inlined_not_found: Option<&'a InlineResponse>,
     pub(super) post_res_var: Option<&'a str>,
     pub(super) finalized: Option<bool>,
+    pub(super) error_expr: Option<&'a str>,
 }
 
 
@@ -99,6 +100,7 @@ pub(super) fn parse_mw_guard_response<'a>(
     c_name: &str,
     local_renames: &[(String, String)],
     pre_headers: Vec<(String, String)>,
+    pre_dyn_headers: Vec<(String, String)>,
     official_mw: Option<&OfficialMwBindings>,
     wrapped: &str,
 ) -> Option<(InlineResponse, bool, bool)> {
@@ -119,13 +121,14 @@ pub(super) fn parse_mw_guard_response<'a>(
         inlined_not_found: None,
         post_res_var: None,
         finalized: Some(false),
+        error_expr: Some("undefined"),
     };
     let empty_jsx = JsxContext::default();
     let mut has_user_call = false;
     match stmt {
         Statement::ReturnStatement(rs) => {
             let er_expr = rs.argument.as_ref()?;
-            let res = parse_inline_return_expr(
+            let mut res = parse_inline_return_expr(
                 er_expr,
                 ctx,
                 wrapped,
@@ -141,6 +144,14 @@ pub(super) fn parse_mw_guard_response<'a>(
             if matches!(res.kind, InlineKind::RedirectDynamic) || res.is_async {
                 return None;
             }
+            if !pre_dyn_headers.is_empty() {
+                let mut merged: Vec<(String, String, bool)> = pre_dyn_headers
+                    .into_iter()
+                    .map(|(k, v)| (k, v, false))
+                    .collect();
+                merged.extend(res.dyn_headers);
+                res.dyn_headers = merged;
+            }
             Some((res, has_user_call, false))
         }
         Statement::ThrowStatement(ts) => {
@@ -153,6 +164,14 @@ pub(super) fn parse_mw_guard_response<'a>(
                 let mut merged = pre_headers;
                 merged.extend(res.extra_headers);
                 res.extra_headers = merged;
+            }
+            if !pre_dyn_headers.is_empty() {
+                let mut merged: Vec<(String, String, bool)> = pre_dyn_headers
+                    .into_iter()
+                    .map(|(k, v)| (k, v, false))
+                    .collect();
+                merged.extend(res.dyn_headers);
+                res.dyn_headers = merged;
             }
             Some((res, has_user_call, true))
         }

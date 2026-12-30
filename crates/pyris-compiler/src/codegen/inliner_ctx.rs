@@ -396,6 +396,7 @@ pub(super) fn collect_ctx_replacements(
                             *has_user_call = true;
                         }),
                         "finalized" => ctx.finalized.map(|v| if v { "true" } else { "false" }),
+                        "error" => ctx.error_expr,
                         _ => None,
                     };
                     if let Some(rep) = replacement {

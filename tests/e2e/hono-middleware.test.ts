@@ -3534,4 +3534,101 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("c.error across app.onError, pre-next middlewares, routes, hono/combine predicates, and notFound fuses Zero-Context with Hono v5 parity", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./dist/c-error-parity", import.meta.url).pathname;
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.out.js`;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { except } from "hono/combine";
+import { HTTPException } from "hono/http-exception";
+
+const app = new Hono();
+
+app.use("/ok", async (c, next) => {
+  c.header("x-pre-err", String(c.error));
+  if (c.req.header("x-guard") === "1") {
+    return c.text("guard:" + String(c.error), 403);
+  }
+  await next();
+});
+
+app.use(
+  "/ex/*",
+  except(
+    (c) => c.error !== undefined,
+    async (c, next) => {
+      await next();
+      c.header("x-ex", "ran");
+    },
+  ),
+);
+
+app.onError((e, c) => {
+  return c.text("oe:" + String(c.error === e) + ":" + (c.error?.message ?? "none"), 500);
+});
+
+app.notFound((c) => c.text("nf:" + String(c.error), 404));
+
+app.get("/ok", (c) => c.text("ok:" + String(c.error)));
+app.get("/ex/hit", (c) => c.text("ex:" + String(c.error)));
+app.get("/boom", (c) => {
+  throw new Error("kaboom");
+});
+app.get("/http-ex", (c) => {
+  throw new HTTPException(418, { message: "teapot" });
+});
+app.get("/explicit-nf", (c) => c.notFound());
+
+export default app;
+`,
+      );
+
+      const res = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stderr: "pipe",
+        stdout: "pipe",
+      });
+      if (res.exitCode !== 0) {
+        throw new Error(
+          `pyris build --fail-on-fallback failed:\n${res.stdout.toString()}\n${res.stderr.toString()}`,
+        );
+      }
+
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+
+      const pyrisMod = await import(`${out}?t=${Date.now()}`);
+      const pyrisApp = pyrisMod.default;
+      const honoMod = await import(`${entry}?t=${Date.now()}`);
+      const honoApp = honoMod.default;
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        for (const h of ["x-pre-err", "x-ex"]) {
+          expect(pRes.headers.get(h), `${label} ${h}`).toBe(hRes.headers.get(h));
+        }
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check("ok", new Request("http://localhost/ok"));
+      await check("ok HEAD", new Request("http://localhost/ok", { method: "HEAD" }));
+      await check("guard", new Request("http://localhost/ok", { headers: { "x-guard": "1" } }));
+      await check("except hit", new Request("http://localhost/ex/hit"));
+      await check("boom", new Request("http://localhost/boom"));
+      await check("http-ex", new Request("http://localhost/http-ex"));
+      await check("explicit-nf", new Request("http://localhost/explicit-nf"));
+      await check("missing 404", new Request("http://localhost/missing"));
+      await check("missing HEAD", new Request("http://localhost/missing", { method: "HEAD" }));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -33,6 +33,7 @@ fn rewrite_safe_ctx_expr_inner<'a>(
         inlined_not_found: None,
         post_res_var,
         finalized: Some(post_res_var.is_some()),
+        error_expr: if post_res_var.is_some() { None } else { Some("undefined") },
     };
     let mut reps = Vec::new();
     let mut has_user_call = false;
@@ -364,6 +365,7 @@ pub(super) fn rewrite_mw_callback_fn<'a>(
         inlined_not_found: None,
         post_res_var: None,
         finalized: Some(false),
+        error_expr: Some("undefined"),
     };
     let mut reps = Vec::new();
     let mut has_user_call = false;

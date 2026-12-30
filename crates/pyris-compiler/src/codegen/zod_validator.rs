@@ -366,6 +366,7 @@ fn parse_zod_validator_hook(
                     c_name,
                     &local_renames,
                     Vec::new(),
+                    Vec::new(),
                     Some(official),
                     wrapped,
                 )?;
@@ -400,6 +401,7 @@ fn parse_zod_validator_hook(
                                 stmt,
                                 c_name,
                                 &local_renames,
+                                Vec::new(),
                                 Vec::new(),
                                 Some(official),
                                 wrapped,

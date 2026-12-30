@@ -519,7 +519,17 @@ pub(super) fn can_inline_on_error(app: &AppIR, jsx_ctx: &JsxContext) -> Option<I
     } else {
         format!("({c_name}) => {body_src}")
     };
-    let inlined = try_inline_dynamic_parts_with_jsx(&synthetic, &[], jsx_ctx, None)?;
+    let mut inlined = try_inline_dynamic_parts_with_jsx(&synthetic, &[], jsx_ctx, None)?;
+    if inlined.steps.is_empty()
+        && needs_err_alias
+        && inlined.preamble.len() == 1
+        && inlined.preamble[0] == format!("const {err_name} = err;")
+    {
+        let alias_stmt = inlined.preamble.remove(0);
+        inlined
+            .steps
+            .push(super::inliner::InlinedStep::Stmt(alias_stmt));
+    }
     if inlined.is_async
         || !inlined.preamble.is_empty()
         || matches!(inlined.kind, InlineKind::RedirectDynamic | InlineKind::RawResponse)

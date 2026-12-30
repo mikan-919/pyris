@@ -335,6 +335,7 @@ fn parse_custom_pre_slice_stmts<'a>(
                     c_name,
                     &local_renames,
                     pre_cond.pre.clone(),
+                    pre_cond.pre_dyn.clone(),
                     Some(official),
                     wrapped,
                 )?;
@@ -592,6 +593,7 @@ pub(super) fn parse_custom_pre_if_stmt<'a>(
             c_name,
             local_renames,
             pre_cond.pre.clone(),
+            pre_cond.pre_dyn.clone(),
             Some(official),
             wrapped,
         ) {
