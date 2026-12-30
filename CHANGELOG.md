@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.56] - 2026-12-30
+
+### Added
+- **Zero-Context AOT fusion for `try` / `catch` / `finally` statements (terminal, non-terminal, and loop/switch/branch-nested) with early `return` / `throw` (`codegen/inliner.rs`, `codegen/inliner_lift.rs`, `codegen/dispatch_inlined.rs`, `codegen/inliner_placeholder.rs`, `codegen/analysis.rs`, `codegen/define_handler.rs`)**:
+  - Added recursive `InlinedStep::TryBlock { try_body, catch, finally_body }`, `lift_returning_try_stmt()`, and `steps_definitely_terminate()` to fuse terminal `try`/`catch`/`finally` (including `finally`-only cleanup and `finally` return override), non-terminal `try`/`finally` with early `return` + fall-through mutations, and loop/switch/branch-nested `try`/`catch`/`finally` with `break`/`continue`/early `return` under Zero-Context with 0 B bloat on unused apps.
+  - Preserves exact JS exception semantics by tracking `in_try_with_catch` so `throw` (including `throw new HTTPException(...)`) inside a `try` guarded by a `catch` emits a genuine JS `throw` caught by `catch` rather than short-circuiting to an early `Response`, while rethrows from `catch` still route cleanly to `app.onError`.
+  - Preserves soundness by safely falling back to `__PyrisContext` on `c.header()`/`c.status()` mutations inside `try` or `finally`, `catch (c)` shadowing, `catch` destructuring patterns, `var` declarations inside `try`/`catch`/`finally`, and non-terminating terminal `try` statements.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 41 assertions across 5 routes) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `try_catch_finally_early_return_zero_context_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.55] - 2026-12-30
 
 ### Added
