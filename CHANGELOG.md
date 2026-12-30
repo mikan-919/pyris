@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.53] - 2026-12-30
+
+### Added
+- **Zero-Context AOT fusion for non-terminal `switch` statements with early `return` / `throw` and `break` / fall-through in route handlers (`codegen/inliner.rs`, `codegen/inliner_lift.rs`, `codegen/dispatch_inlined.rs`, `codegen/inliner_placeholder.rs`, `codegen/analysis.rs`, `codegen/define_handler.rs`)**:
+  - Added recursive `InlinedStep::Switch { discriminant, cases }` and `lift_returning_switch_stmt()` (sharing `lift_control_flow_body_stmt()` with `lift_returning_loop_stmt()` for zero clones) to fuse non-terminal `switch` statements at route top level and inside loops—supporting `case` / `default`, empty fall-through cases, block-scoped `{ ... }` cases, unlabeled `break` (and `continue` inside enclosing loops), direct `return c.*` / `Response.*` / `throw new HTTPException(...)`, `if (...) return/throw`, branch-local `c.header()` / `c.status()` on straight-line terminal cases, `c.var` promotion, and fused middleware headers (`poweredBy()`) with `HEAD` stripping under Zero-Context with 0 B bloat on unused apps.
+  - Preserves soundness by safely falling back to `__PyrisContext` on labeled `break`, `var` declarations, `c.header()` / `c.status()` mutations inside non-terminal / fall-through cases, `c`-shadowing bindings, and `continue` in top-level `switch` statements.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 46 assertions) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `non_terminal_switch_early_return_zero_context_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.52] - 2026-12-30
 
 ### Added
