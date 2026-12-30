@@ -2,6 +2,18 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.69] - 2026-12-31
+
+### Added
+- **Zero-Context AOT fusion for `c.finalized` across routes, custom middlewares, `hono/combine` predicates, and `app.notFound` (`codegen/inliner_types.rs`, `codegen/inliner_ctx.rs`, `codegen/inliner.rs`, `codegen/inliner_mw.rs`, `codegen/dispatch_chain.rs`, `codegen/middleware_custom.rs`)**:
+  - Added compile-time `finalized: Option<bool>` state on `InlineCtx` so `c.finalized` folds statically to `false` in pre-`next()` middlewares, early-return guards, `hono/combine` predicates, official middleware callbacks, route handlers, and `app.notFound` (both 404 dispatch and explicit `c.notFound()`), and to `true` in post-`next()` middlewares (preserving Hono v5's invariant that `c.finalized` remains `true` even after `c.res = undefined`), with 0 B bloat on unused apps.
+  - Preserves soundness by safely falling back to `__PyrisContext` when `c.finalized` is read inside `app.onError` (where pre- vs. post-`next()` throw state varies), inside `catch` of a `try { await next(); } catch` wrapper, or when assigned (`c.finalized = ...`).
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 49 assertions across pre/post-`next()` middlewares, early-return guard, `hono/combine` `except()`, multi-handler routes, post-`next()` `c.res = undefined`, explicit `c.notFound()`, 404, and `HEAD`) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `c_finalized_zero_context_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
+### Fixed
+- **HEAD body stripping on Zero-Context 404 / custom `app.notFound` responses (`codegen/dispatch_not_found.rs`, `codegen/dispatch.rs`)**:
+  - Propagated `head_aware` (`has_get && !has_head`) into `emit_unified_404_middlewares` and standalone inlined `app.notFound` so `HEAD` requests hitting 404 or custom `notFound` handlers strip the response body identically to Hono v5.
+
 ## [1.1.68] - 2026-12-31
 
 ### Added
