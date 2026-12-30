@@ -2,6 +2,16 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.58] - 2026-12-30
+
+### Added
+- **Seismic mutation-testing coverage (`@yusaburi`) & file-cap audit for `codegen/middleware_patterns.rs`, `codegen/inliner_resp.rs`, and `codegen/dispatch_chain.rs` (`19/23 = 82.6% → 22/23 = 95.7%` raw kill rate, `100.0%` effective with 1 line-grounded equivalent capacity-hint invariant at `dispatch_chain.rs:102`, `342/342` Rust strong tests, `0` hollow / `0` weak)**:
+  - Added compiler integration suite `crates/pyris-compiler/tests/yusaburi_mw_patterns_dispatch.rs` with 3 targeted oracle tests guarding `is_safe_custom_mw_destructure_pattern` in `codegen/middleware_patterns.rs`:
+    - `custom_mw_destructuring_shadowing_next_falls_back_safely` (verifies custom middleware destructuring that shadows the `next` parameter falls back safely to `__PyrisContext`).
+    - `custom_mw_destructuring_shadowing_outer_binding_falls_back_safely` (verifies custom middleware destructuring that shadows an outer `c.set` / middleware binding falls back safely to `__PyrisContext`).
+    - `custom_mw_destructuring_duplicate_binding_name_falls_back_safely` (verifies custom middleware destructuring with duplicate binding names falls back safely to `__PyrisContext`).
+  - Audited single-file line-count caps across all `crates/pyris-compiler/src/codegen/*.rs` (`runtime.rs`: `2,491`, `analysis.rs`: `2,369`, all `< 2,500`) and verified zero dead code / zero structural clones via `@karikomi` (`64` modules, `59,034` SLOC, `dead=0`, `clones=0`).
+
 ## [1.1.57] - 2026-12-30
 
 ### Added
