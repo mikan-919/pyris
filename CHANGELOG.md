@@ -2,6 +2,16 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.50] - 2026-12-30
+
+### Added
+- **Seismic mutation-testing coverage (`@yusaburi`) & architecture audit (`@mitori`) for `codegen/inliner_ctx.rs`, `codegen/dispatch_inlined.rs`, and `codegen/analysis.rs` (`17/24 = 70.8% → 20/24 = 83.3%` raw kill rate, `100.0%` effective with 4 line-grounded equivalent invariants, `324/324` Rust strong tests + `94/94` E2E strong tests, `0` hollow / `0` weak)**:
+  - Added compiler integration suite `crates/pyris-compiler/tests/yusaburi_analysis_dispatch_inlined.rs` with 4 targeted oracle tests:
+    - `custom_post_if_without_else_c_res_replace_preserves_trailing_head_strip`: verifies trailing `HEAD` body stripping (`__isHead ? new Response(null, __cpr) : __cpr`) when a post-`next()` `if` without an `else` branch replaces `c.res` (`dispatch_inlined.rs`).
+    - `custom_post_try_finally_without_catch_preserves_try_body`: verifies `try_steps` are preserved inside `try { ... } finally { ... }` when a post-`next()` `try`/`finally` block omits `catch` (`dispatch_inlined.rs`).
+    - `two_overlapping_param_scoped_powered_by_middlewares_do_not_fuse_404`: verifies `can_fuse_404_middlewares` falls through and preserves `__PyrisContext` fallback for multiple overlapping param-scoped pure-static middlewares (`analysis.rs`).
+    - `disjoint_404_with_unfused_scoped_mw_keeps_context_uneliminated`: verifies unfused scoped middlewares alongside fusable disjoint 404 middlewares keep `__PyrisContext` uneliminated (`analysis.rs`).
+
 ## [1.1.49] - 2026-12-30
 
 ### Added
