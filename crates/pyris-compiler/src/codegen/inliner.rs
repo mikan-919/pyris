@@ -1054,7 +1054,24 @@ pub(super) fn try_inline_dynamic_parts_full(
                         make_ctx!(),
                         &wrapped,
                         &mut has_user_call,
-                    ) {
+                    )
+                    .or_else(|| {
+                        super::inliner_loop_ctx::lift_conditional_ctx_loop_or_labeled(
+                            stmt,
+                            make_ctx!(&[]),
+                            &wrapped,
+                            c_name,
+                            official_mw,
+                            pre_status,
+                            &mut pre_status_expr,
+                            &mut extra_headers,
+                            &mut dyn_headers,
+                            &mut active_promoted_vars,
+                            &mut handler_ctx_vars,
+                            &mut cond_var_counter,
+                            &mut has_user_call,
+                        )
+                    }) {
                         InlinedStep::Stmt(lifted)
                     } else {
                         super::inliner_lift::lift_returning_loop_stmt(
@@ -1339,26 +1356,44 @@ pub(super) fn try_inline_dynamic_parts_full(
                         false,
                         false,
                     )
-                    .or_else(|| {
-                        let Statement::BlockStatement(blk) = stmt else {
-                            return None;
-                        };
-                        super::inliner_lift::lift_conditional_ctx_block(
-                            blk,
-                            make_ctx!(&[]),
-                            &wrapped,
-                            c_name,
-                            official_mw,
-                            pre_status,
-                            &mut pre_status_expr,
-                            &mut extra_headers,
-                            &mut dyn_headers,
-                            &mut active_promoted_vars,
-                            &mut handler_ctx_vars,
-                            &mut cond_var_counter,
-                            &mut has_user_call,
-                        )
-                        .map(InlinedStep::Stmt)
+                    .or_else(|| match stmt {
+                        Statement::BlockStatement(blk) => {
+                            super::inliner_lift::lift_conditional_ctx_block(
+                                blk,
+                                make_ctx!(&[]),
+                                &wrapped,
+                                c_name,
+                                official_mw,
+                                pre_status,
+                                &mut pre_status_expr,
+                                &mut extra_headers,
+                                &mut dyn_headers,
+                                &mut active_promoted_vars,
+                                &mut handler_ctx_vars,
+                                &mut cond_var_counter,
+                                &mut has_user_call,
+                            )
+                            .map(InlinedStep::Stmt)
+                        }
+                        Statement::LabeledStatement(_) => {
+                            super::inliner_loop_ctx::lift_conditional_ctx_loop_or_labeled(
+                                stmt,
+                                make_ctx!(&[]),
+                                &wrapped,
+                                c_name,
+                                official_mw,
+                                pre_status,
+                                &mut pre_status_expr,
+                                &mut extra_headers,
+                                &mut dyn_headers,
+                                &mut active_promoted_vars,
+                                &mut handler_ctx_vars,
+                                &mut cond_var_counter,
+                                &mut has_user_call,
+                            )
+                            .map(InlinedStep::Stmt)
+                        }
+                        _ => None,
                     })?;
                     if steps.is_empty() && !preamble_items.is_empty() {
                         for s in render_preamble_items(std::mem::take(&mut preamble_items)) {

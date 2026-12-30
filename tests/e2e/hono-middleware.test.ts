@@ -3088,4 +3088,139 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("route-handler loops and labeled blocks mutating c.header, c.status, c.set, setCookie, and deleteCookie fuse to Zero-Context and match Hono v5", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const dir = new URL("./dist/cycle67-route-loop-ctx", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.out.js`;
+    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    try {
+      writeFileSync(
+        entry,
+        `
+import { Hono } from "hono";
+import { setCookie, deleteCookie } from "hono/cookie";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono<{ Variables: { lastTag?: string; total?: number } }>();
+app.use("*", poweredBy());
+
+app.get("/loop-all", (c) => {
+  c.header("X-Last", "init");
+  setCookie(c, "pre", "0", { path: "/" });
+  const raw = c.req.query("tags");
+  const tags = raw ? raw.split(",") : [];
+  for (const t of tags) {
+    if (t === "skip") continue;
+    c.header("X-Tag", t, { append: true });
+    c.header("X-Last", t);
+    setCookie(c, "tag", t, { path: "/" });
+    if (t === "created") c.status(201);
+    c.set("lastTag", t);
+  }
+  if (c.req.query("del") === "1") {
+    deleteCookie(c, "old", { path: "/" });
+  }
+  return c.json({ last: c.get("lastTag") ?? "none" });
+});
+
+app.get("/while-do", (c) => {
+  const n = Number(c.req.query("n") ?? "2");
+  let i = 0;
+  let sum = 0;
+  while (i < n) {
+    c.header("X-Step", String(i), { append: true });
+    sum += i;
+    i++;
+  }
+  do {
+    c.header("X-Final", String(sum));
+    c.set("total", sum);
+  } while (false);
+  return c.json({ total: c.get("total") });
+});
+
+app.get("/labeled-blk", (c) => {
+  c.header("X-Blk", "init");
+  blk: {
+    c.header("X-Blk", "step1");
+    if (c.req.query("stop") === "1") break blk;
+    c.header("X-Blk", "step2");
+    c.status(202);
+  }
+  return c.text("blk-ok");
+});
+
+app.get("/labeled-loop", (c) => {
+  outer: for (let i = 0; i < 3; i++) {
+    for (let j = 0; j < 2; j++) {
+      c.header("X-Pair", i + "-" + j, { append: true });
+      if (i === 1 && j === 0) break outer;
+    }
+  }
+  return c.text("pairs-ok");
+});
+
+export default app;
+`,
+      );
+
+      const buildRes = Bun.spawnSync(
+        [bin, "build", entry, "-o", out, "--fail-on-fallback"],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      expect(
+        buildRes.exitCode,
+        `pyris build failed:\n${buildRes.stderr.toString()}\n${buildRes.stdout.toString()}`,
+      ).toBe(0);
+      const code = readFileSync(out, "utf-8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("hono/cookie");
+
+      const pyrisMod = await import(`${out}?t=${Date.now()}`);
+      const pyrisApp = pyrisMod.default;
+      const honoMod = await import(`${entry}?t=${Date.now()}`);
+      const honoApp = honoMod.default;
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        for (const h of [
+          "x-powered-by",
+          "x-tag",
+          "x-last",
+          "x-step",
+          "x-final",
+          "x-blk",
+          "x-pair",
+        ]) {
+          expect(pRes.headers.get(h), `${label} ${h}`).toBe(hRes.headers.get(h));
+        }
+        expect(pRes.headers.getSetCookie(), `${label} set-cookie`).toEqual(
+          hRes.headers.getSetCookie(),
+        );
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check("loop-all empty (0 iterations)", new Request("http://localhost/loop-all"));
+      await check(
+        "loop-all multi + skip + created + del",
+        new Request("http://localhost/loop-all?tags=a,skip,created,b&del=1"),
+      );
+      await check(
+        "loop-all HEAD",
+        new Request("http://localhost/loop-all?tags=x,y", { method: "HEAD" }),
+      );
+      await check("while-do n=0", new Request("http://localhost/while-do?n=0"));
+      await check("while-do n=3", new Request("http://localhost/while-do?n=3"));
+      await check("labeled-blk stop=1", new Request("http://localhost/labeled-blk?stop=1"));
+      await check("labeled-blk full", new Request("http://localhost/labeled-blk"));
+      await check("labeled-loop break outer", new Request("http://localhost/labeled-loop"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

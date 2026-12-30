@@ -24,6 +24,7 @@ mod inliner_cookie;
 mod inliner_ctx;
 mod inliner_jsx;
 mod inliner_lift;
+mod inliner_loop_ctx;
 mod inliner_mw;
 mod inliner_placeholder;
 mod inliner_resp;

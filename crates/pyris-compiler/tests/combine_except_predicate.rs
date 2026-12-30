@@ -2562,12 +2562,12 @@ export default app;
 "#,
         ),
         (
-            "c_header_inside_labeled_block",
+            "c_header_undefined_delete_inside_labeled_block",
             r#"
 import { Hono } from "hono";
 const app = new Hono();
 app.get("/a", (c) => {
-  lbl: { c.header("x-a", "1"); break lbl; }
+  lbl: { c.header("x-a", undefined); break lbl; }
   return c.text("ok");
 });
 export default app;
@@ -2966,6 +2966,172 @@ app.use("*", async (c, next) => {
   await next();
 });
 app.get("/a", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}
+
+#[test]
+fn route_loop_and_labeled_ctx_mutations_zero_context_and_soundness_fallbacks() {
+    let src_ok = r#"
+import { Hono } from "hono";
+import { setCookie, deleteCookie } from "hono/cookie";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono();
+app.use("*", poweredBy());
+
+app.get("/loop-all", (c) => {
+  c.header("X-Last", "init");
+  const tags = (c.req.query("tags") ?? "a,b").split(",");
+  for (const t of tags) {
+    if (t === "skip") continue;
+    c.header("X-Tag", t, { append: true });
+    c.header("X-Last", t);
+    setCookie(c, "c_tag", t, { path: "/" });
+    if (t === "err") c.status(202);
+    c.set("lastTag", t);
+  }
+  if (c.req.query("del") === "1") {
+    deleteCookie(c, "old", { path: "/" });
+  }
+  return c.json({ last: c.get("lastTag") ?? null });
+});
+
+app.get("/while-do", (c) => {
+  let i = 0;
+  while (i < 2) {
+    c.header("X-W", String(i), { append: true });
+    i++;
+  }
+  do {
+    c.header("X-D", String(i));
+    i++;
+  } while (i < 3);
+  return c.text("ok");
+});
+
+app.get("/labeled-blk", (c) => {
+  c.header("X-Blk", "0");
+  blk: {
+    c.header("X-Blk", "1");
+    if (c.req.query("stop") === "1") break blk;
+    c.header("X-Blk", "2");
+    c.status(201);
+  }
+  return c.text("blk");
+});
+
+app.get("/labeled-loop", (c) => {
+  outer: for (let i = 0; i < 3; i++) {
+    for (let j = 0; j < 2; j++) {
+      c.header("X-Pair", `${i}-${j}`, { append: true });
+      if (i === 1 && j === 0) break outer;
+    }
+  }
+  return c.text("pairs");
+});
+
+export default app;
+"#;
+    let out = compile_source(
+        src_ok,
+        "route_loop_labeled_ctx.ts",
+        &CompileOptions::default(),
+    )
+    .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected 100% Zero-Context for route loop & labeled ctx mutations:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("hono/cookie"),
+        "hono/cookie import should be pruned:\n{}",
+        out.code
+    );
+
+    // Soundness fallbacks
+    for (name, src_bad) in [
+        (
+            "loop_header_content_type_fallback",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  for (let i = 0; i < 2; i++) {
+    c.header("content-type", "text/custom");
+  }
+  return c.text("ok");
+});
+export default app;
+"#,
+        ),
+        (
+            "loop_header_undefined_delete_fallback",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  for (let i = 0; i < 2; i++) {
+    c.header("x-a", undefined);
+  }
+  return c.text("ok");
+});
+export default app;
+"#,
+        ),
+        (
+            "loop_header_append_and_overwrite_same_key_fallback",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  for (let i = 0; i < 2; i++) {
+    c.header("x-a", String(i), { append: true });
+    c.header("x-a", "final");
+  }
+  return c.text("ok");
+});
+export default app;
+"#,
+        ),
+        (
+            "loop_set_read_same_key_inside_loop_fallback",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  c.set("k", "init");
+  for (let i = 0; i < 2; i++) {
+    const prev = c.get("k");
+    c.set("k", prev + i);
+  }
+  return c.text(String(c.get("k")));
+});
+export default app;
+"#,
+        ),
+        (
+            "loop_dynamic_header_key_fallback",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  for (const k of ["x-a", "x-b"]) {
+    c.header(k, "1");
+  }
+  return c.text("ok");
+});
 export default app;
 "#,
         ),

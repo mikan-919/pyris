@@ -166,6 +166,10 @@ pub(super) fn wrap_return_with_dyn_headers(
         } else if definitely_string {
             let method = if *append { "append" } else { "set" };
             ops.push_str(&format!("__r.headers.{method}({k:?}, {v_expr}); "));
+        } else if trimmed.starts_with("__pyris_cha") {
+            ops.push_str(&format!(
+                "for (const __hv{idx} of {trimmed}) __r.headers.append({k:?}, __hv{idx}); "
+            ));
         } else if trimmed.starts_with("__pyris_chd") {
             let method = if *append { "append" } else { "set" };
             ops.push_str(&format!(
