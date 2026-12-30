@@ -2,6 +2,17 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.66] - 2026-12-31
+
+### Changed
+- **Preventive `< 2,500`-line module cap splits for `codegen/middleware_custom.rs` and `codegen/inliner_lift.rs` (`codegen/middleware_custom_ctrl.rs`, `codegen/inliner_lift_cf.rs`, `codegen/mod.rs`)**:
+  - Extracted `PreCondHeaders` and custom pre/post-`next()` control-flow parsers (`parse_custom_pre_*`, `parse_custom_switch_*`, `parse_custom_loop_*`, `parse_custom_post_switch_stmt`, `parse_custom_post_loop_stmt`) from `codegen/middleware_custom.rs` (`2,470 → 1,155` lines) into `codegen/middleware_custom_ctrl.rs` (`1,329` lines), re-exported through `middleware_custom.rs`.
+  - Extracted route-handler loop and returning control-flow lifting helpers (`rewrite_loop_expr`, `parse_route_loop_*`, `parse_loop_branch_terminal`, `lift_control_flow_body_stmt`, `lift_returning_{loop,if,switch,try,block}_stmt`) from `codegen/inliner_lift.rs` (`2,421 → 1,406` lines) into `codegen/inliner_lift_cf.rs` (`1,030` lines), re-exported through `inliner_lift.rs`.
+
+### Testing
+- **Periodic `@yusaburi` seismic mutation-testing audit across `codegen/inliner_loop_ctx.rs`, `codegen/middleware_combine.rs`, and `codegen/middleware_bindings.rs` (`crates/pyris-compiler/tests/yusaburi_inliner_helpers.rs`)**:
+  - Added boundary oracle tests `nested_two_arg_except_middleware_eliminates_context` (nested 2-arg predicate `except()` wrapping `every()`) and `loop_ctx_set_distinct_keys_allocate_separate_vars` (distinct hoisted `__pyris_cvN` bindings for multiple `c.set()` keys in route loops), driving `@yusaburi` kill score from `22/24 (91.7%)` to `24/24 (100.0%)` with `357/357` strong Rust tests (`0` weak, `0` hollow) and `0` dead symbols / `0` clones via `@karikomi`.
+
 ## [1.1.65] - 2026-12-31
 
 ### Added
