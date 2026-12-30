@@ -2,6 +2,21 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.54] - 2026-12-30
+
+### Added
+- **Seismic mutation-testing coverage (`@yusaburi`) & architecture audit (`@mitori`) for `codegen/inliner_lift.rs`, `codegen/inliner.rs`, and `codegen/dispatch.rs` (`13/24 = 54.2% → 23/24 = 95.8%` raw kill rate, `100.0%` effective with 1 line-grounded equivalent invariant, `336/336` Rust strong tests + `94/94` E2E strong tests, `0` hollow / `0` weak)**:
+  - Added compiler integration suite `crates/pyris-compiler/tests/yusaburi_inliner_dispatch.rs` with 9 targeted oracle tests covering:
+    - `returning_for_loop_with_uninitialized_let_header_fuses_zero_context` (`inliner_lift.rs` uninitialized `let` loop header fusion).
+    - `non_returning_for_of_identifier_target_allows_local_var_and_rejects_c_reassignment` (`inliner_lift.rs` `for..of` identifier target guard against reassigning `c`).
+    - `proxy_init_does_not_rewrite_non_context_req_property_to_request` (`inliner.rs` `proxy()` init `req` rewriting guard).
+    - `throw_route_under_request_id_middleware_falls_back_safely` (`inliner.rs` `InlineKind::Throw` detection under dynamic-header middleware).
+    - `get_method_branch_is_ordered_before_alphabetically_earlier_methods` (`dispatch.rs` `GET` priority ordering ahead of `DELETE`).
+    - `async_fallback_without_on_error_uses_pyris_err_not_on_error` (`dispatch.rs` `async_catch` fallback routing without `app.onError`).
+    - `static_route_with_fused_middleware_keeps_mutable_let_pathname_for_decoding` (`dispatch.rs` mutable `let pathname` emission when URI decoding is required).
+    - `two_static_get_and_all_routes_use_direct_if_instead_of_switch` (`dispatch.rs` 2-route `if` vs `switch` threshold).
+    - `three_static_routes_emit_unique_switch_cases_without_duplicating_last_path` (`dispatch.rs` 3-route `switch` case uniqueness).
+
 ## [1.1.53] - 2026-12-30
 
 ### Added
