@@ -2,6 +2,17 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.61] - 2026-12-30
+
+### Added
+- **Zero-Context AOT fusion for non-returning `switch`, lexical block `{ ... }`, and `try` / `catch` / `finally` statements mutating `c.header(...)`, `c.status(...)`, `c.set(...)`, `setCookie(...)`, or `deleteCookie(...)` (`codegen/inliner_lift.rs`, `codegen/inliner.rs`)**:
+  - Extracted shared branch-lifting helpers (`LiftedCondBranch`, `lift_cond_branch_slice`, `hoist_cond_branch_mutations`) from `lift_conditional_ctx_if` and added `lift_conditional_ctx_switch` (supporting empty fall-through `case "a": case "b":` and block-scoped `case "c": { ... break; }`), `lift_conditional_ctx_block`, and `lift_conditional_ctx_try` with full `poweredBy()` middleware header merging, `HEAD` body stripping, and 0 B bloat on unused apps.
+  - Preserves soundness by safely falling back to `__PyrisContext` on non-empty `switch` fall-through, `try` blocks with non-tail context mutations, cross-block `c.get`/`c.var` reads after earlier `c.set`, and earlier `append` headers followed by later non-append `set` or dynamic-key mutations.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 74 assertions across 3 routes) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `non_terminal_control_flow_ctx_mutations_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
+### Fixed
+- **Static `c.header(key, val)` followed by conditional override in `hoist_cond_branch_mutations` (`codegen/inliner_lift.rs`)**: Promoted prior static `extra_headers` entries into hoisted `let __pyris_chdN = <val>;` bindings and removed them from `extra_headers` whenever a subsequent conditional `if` / `switch` / `{ ... }` / `try` overrides the same header key, preventing downstream return-arg header filtering from dropping the conditional override.
+
 ## [1.1.60] - 2026-12-30
 
 ### Added
