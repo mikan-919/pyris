@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.49] - 2026-12-30
+
+### Added
+- **Zero-Context AOT fusion for `c.var` destructuring (`const`/`let { k, k2: alias, k3 = def } = c.var`) and static string bracket access (`c.var["key"]`) (`codegen/inliner_ctx.rs`, `codegen/inliner.rs`, `codegen/inliner_lift.rs`, `codegen/middleware_fusion.rs`, `codegen/middleware_custom.rs`)**:
+  - Added static string literal support for `c.var["key"]` (including hyphenated/namespaced keys like `c.var["x-tenant-id"]`) alongside `c.var.key` in `inliner_ctx.rs`.
+  - Added shared `try_rewrite_c_var_object_destruct_init()` helper to fuse `const` / `let` object destructuring of `c.var` (including aliases, default values, nested object/array patterns with pure empty `{}` / `[]` defaults, and string-literal keys) across route handlers (top-level and lifted `if`/`try`/loop blocks) and custom middlewares (pre-`next()` top-level/nested and post-`next()`), lowering directly to promoted middleware locals / `__PYRIS_MW_VAR_<key>__` placeholders with zero new runtime helpers and 0 B bloat on unused apps.
+  - Preserves soundness by safely falling back to `__PyrisContext` on `...rest` patterns, bare `c.var` escape, computed destructuring keys, dynamic bracket keys, unset keys in route handlers, and `var` declarations.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 17 assertions) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `c_var_destructuring_and_bracket_access_with_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.48] - 2026-12-30
 
 ### Added
