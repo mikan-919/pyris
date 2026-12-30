@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.67] - 2026-12-31
+
+### Added
+- **Zero-Context AOT fusion for `c.req.routeIndex` across routes, middlewares, `hono/route` helpers, and `notFound` (`codegen/inliner_types.rs`, `codegen/inliner_ctx.rs`, `codegen/inliner_placeholder.rs`, `codegen/inliner_mw.rs`, `codegen/inliner.rs`, `codegen/inliner_resp.rs`, `codegen/dispatch_chain.rs`, `codegen/dispatch_not_found.rs`, `codegen/analysis.rs`, `codegen/analysis_prune.rs`, `codegen/middleware_bindings.rs`, `codegen/runtime_mw.rs`)**:
+  - Added compile-time `RouteIndexMode` (`None` / `Exact(usize)` / `Placeholder`) and per-middleware `__PYRIS_MW_ROUTE_IDX__` resolution so `c.req.routeIndex` folds directly to its exact Hono v5 `matchedRoutes` integer index across route handlers, custom pre-`next()` and post-`next()` middlewares (preserving Hono v5's `.finally()` restoration semantics), multi-handler routes, same-path `next()` fallthrough routes, `app.notFound(...)` (both 404 dispatch and explicit `c.notFound()`), and `hono/route` `routePath(c, c.req.routeIndex)` / `baseRoutePath(c, c.req.routeIndex)` / `basePath(c, c.req.routeIndex)` with automatic `hono/route` import pruning and 0 B bloat on unused apps.
+  - Added `__PyrisRequest` fallback initialization (`this.routeIndex = 0;` under `req_route_meta`) and guarded `hono/combine` (`except()`/`every()`) and `defineHandler` Form 2 chains where registered slot counts differ so those cases safely fall back to `__PyrisContext`.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 59 assertions across pre/post-`next()` middlewares, multi-handler, same-path fallthrough, `hono/route`, explicit `c.notFound()`, 404, and `HEAD`) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `route_index_zero_context_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.66] - 2026-12-31
 
 ### Changed
