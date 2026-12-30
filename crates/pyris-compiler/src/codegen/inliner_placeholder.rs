@@ -222,6 +222,19 @@ fn resolve_mw_var_placeholders_in_steps(
                     resolve_mw_var_placeholders_in_steps(alt, promoted_vars, params);
                 }
             }
+            InlinedStep::TryBlock {
+                try_body,
+                catch,
+                finally_body,
+            } => {
+                resolve_mw_var_placeholders_in_steps(try_body, promoted_vars, params);
+                if let Some((_, cb)) = catch {
+                    resolve_mw_var_placeholders_in_steps(cb, promoted_vars, params);
+                }
+                if let Some(fb) = finally_body {
+                    resolve_mw_var_placeholders_in_steps(fb, promoted_vars, params);
+                }
+            }
         }
     }
 }
@@ -290,6 +303,19 @@ fn steps_contain_token(steps: &[InlinedStep], token: &str) -> bool {
                 || alternate
                     .as_deref()
                     .is_some_and(|alt| steps_contain_token(alt, token))
+        }
+        InlinedStep::TryBlock {
+            try_body,
+            catch,
+            finally_body,
+        } => {
+            steps_contain_token(try_body, token)
+                || catch
+                    .as_ref()
+                    .is_some_and(|(_, cb)| steps_contain_token(cb, token))
+                || finally_body
+                    .as_deref()
+                    .is_some_and(|fb| steps_contain_token(fb, token))
         }
     })
 }

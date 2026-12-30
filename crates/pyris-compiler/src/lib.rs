@@ -3590,7 +3590,7 @@ app.get("/search", (c) => {
     return c.json({ q: c.req.query("q") ?? "" });
   } catch {
     return c.text("err", 500);
-  } finally {}
+  } finally { var _fb = 1; }
 });
 export default app;
 "#;
@@ -3618,7 +3618,7 @@ app.get("/tags", (c) => {
     return c.json({ tags: c.req.queries("tag") ?? [] });
   } catch {
     return c.text("err", 500);
-  } finally {}
+  } finally { var _fb = 1; }
 });
 export default app;
 "#;

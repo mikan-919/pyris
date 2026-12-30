@@ -1446,30 +1446,17 @@ pub(super) fn analyze_runtime_features(
                                 }
                                 check_res(res, all_expr, needs_json, needs_html);
                             }
-                            InlinedStep::Loop {
-                                header,
-                                do_cond,
-                                body,
-                            } => {
+                            InlinedStep::Loop { header, do_cond, body } => {
                                 all_expr.push(' ');
                                 all_expr.push_str(header);
-                                if let Some(dc) = do_cond {
-                                    all_expr.push(' ');
-                                    all_expr.push_str(dc);
-                                }
+                                if let Some(dc) = do_cond { all_expr.push(' '); all_expr.push_str(dc); }
                                 scan_steps(body, no_static_mws, all_expr, needs_json, needs_html);
                             }
-                            InlinedStep::Switch {
-                                discriminant,
-                                cases,
-                            } => {
+                            InlinedStep::Switch { discriminant, cases } => {
                                 all_expr.push(' ');
                                 all_expr.push_str(discriminant);
                                 for (test, _, body) in cases {
-                                    if let Some(t) = test {
-                                        all_expr.push(' ');
-                                        all_expr.push_str(t);
-                                    }
+                                    if let Some(t) = test { all_expr.push(' '); all_expr.push_str(t); }
                                     scan_steps(body, no_static_mws, all_expr, needs_json, needs_html);
                                 }
                             }
@@ -1478,6 +1465,11 @@ pub(super) fn analyze_runtime_features(
                                 all_expr.push_str(test);
                                 scan_steps(consequent, no_static_mws, all_expr, needs_json, needs_html);
                                 if let Some(alt) = alternate { scan_steps(alt, no_static_mws, all_expr, needs_json, needs_html); }
+                            }
+                            InlinedStep::TryBlock { try_body, catch, finally_body } => {
+                                scan_steps(try_body, no_static_mws, all_expr, needs_json, needs_html);
+                                if let Some((_, cb)) = catch { scan_steps(cb, no_static_mws, all_expr, needs_json, needs_html); }
+                                if let Some(fb) = finally_body { scan_steps(fb, no_static_mws, all_expr, needs_json, needs_html); }
                             }
                         }
                     }

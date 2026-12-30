@@ -2254,4 +2254,164 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("fuses try/catch/finally (terminal, non-terminal, throw-in-try, finally-return, loop-nested) Zero-Context with Hono v5 parity", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./dist/cycle58-try-finally", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/compiled.mjs`;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono<{ Variables: { role: string } }>();
+app.use("*", poweredBy());
+app.use("*", async (c, next) => {
+  c.set("role", c.req.header("x-role") ?? "guest");
+  await next();
+});
+app.onError((err, c) =>
+  c.text(
+    err instanceof HTTPException ? "onError:" + err.status + ":" + err.message : "onError:500",
+    err instanceof HTTPException ? err.status : 500,
+  ),
+);
+
+let finallyCount = 0;
+
+// 1) Terminal try/catch/finally with early return in try, catch return, and finally side effect
+app.get("/try-catch-finally", (c) => {
+  let stage = "start";
+  try {
+    const raw = c.req.query("json") ?? "";
+    if (!raw) return c.json({ ok: false, reason: "empty", role: c.var.role }, 400);
+    const parsed = JSON.parse(raw);
+    stage = "parsed";
+    return c.json({ ok: true, parsed, stage, role: c.var.role });
+  } catch (e) {
+    return c.json({ ok: false, stage, caught: true }, 422);
+  } finally {
+    finallyCount += 1;
+  }
+});
+
+// 2) Non-terminal try/finally (no catch) with early return and fall-through mutation
+app.get("/try-only-finally", (c) => {
+  let log = "";
+  try {
+    const mode = c.req.query("mode");
+    if (mode === "fast") return c.text("fast:" + c.var.role);
+    log = "normal";
+  } finally {
+    log += ":done";
+  }
+  return c.text(log + ":" + c.var.role);
+});
+
+// 3) Throw HTTPException inside try must be caught by catch (and optionally rethrown to onError)
+app.get("/try-throw-catch", (c) => {
+  const mode = c.req.query("mode") ?? "ok";
+  try {
+    if (mode === "catch" || mode === "rethrow") {
+      throw new HTTPException(403, { message: "denied" });
+    }
+    return c.text("ok:" + mode);
+  } catch (e) {
+    if (mode === "rethrow") throw e;
+    if (e instanceof HTTPException) {
+      return c.text("caught-http:" + e.status + ":" + e.message, 418);
+    }
+    return c.text("caught-other", 500);
+  } finally {
+    void 0;
+  }
+});
+
+// 4) finally return overrides try return
+app.get("/finally-override", (c) => {
+  try {
+    return c.text("from-try");
+  } finally {
+    return c.text("from-finally:" + c.var.role, 201);
+  }
+});
+
+// 5) Loop-nested try/catch/finally with continue, break, and early return
+app.post("/loop-try-finally", async (c) => {
+  const items = (await c.req.json()) as string[];
+  const ok: number[] = [];
+  let finRuns = 0;
+  for (const raw of items) {
+    try {
+      if (raw === "STOP") break;
+      const v = JSON.parse(raw);
+      if (v && typeof v === "object" && v.abort) {
+        return c.json({ aborted: true, ok, finRuns }, 422);
+      }
+      ok.push(Number(v));
+    } catch {
+      continue;
+    } finally {
+      finRuns += 1;
+    }
+  }
+  return c.json({ aborted: false, ok, finRuns });
+});
+
+export default app;
+`,
+      );
+
+      const proc = Bun.spawnSync([bin, "build", entry, "--fail-on-fallback", "-o", out], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(proc.exitCode, `stderr:\n${proc.stderr.toString()}\nstdout:\n${proc.stdout.toString()}`).toBe(0);
+      const compiled = readFileSync(out, "utf8");
+      expect(compiled).not.toContain("__PyrisContext");
+
+      const honoApp = (await import(`${entry}?t=${Date.now()}`)).default;
+      const pyrisApp = (await import(`${out}?t=${Date.now()}`)).default;
+
+      const check = async (label: string, req: Request) => {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(pRes.headers.get("x-powered-by"), `${label} x-powered-by`).toBe(hRes.headers.get("x-powered-by"));
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      const postJson = (path: string, body: unknown) =>
+        new Request(`http://localhost${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+
+      await check("try-catch-finally empty", new Request("http://localhost/try-catch-finally"));
+      await check("try-catch-finally empty HEAD", new Request("http://localhost/try-catch-finally", { method: "HEAD" }));
+      await check("try-catch-finally valid", new Request("http://localhost/try-catch-finally?json=%7B%22a%22%3A1%7D", { headers: { "x-role": "admin" } }));
+      await check("try-catch-finally invalid", new Request("http://localhost/try-catch-finally?json=%7Bbad"));
+
+      await check("try-only-finally fast", new Request("http://localhost/try-only-finally?mode=fast", { headers: { "x-role": "ops" } }));
+      await check("try-only-finally normal", new Request("http://localhost/try-only-finally?mode=norm", { headers: { "x-role": "ops" } }));
+
+      await check("try-throw-catch ok", new Request("http://localhost/try-throw-catch"));
+      await check("try-throw-catch caught", new Request("http://localhost/try-throw-catch?mode=catch"));
+      await check("try-throw-catch rethrow", new Request("http://localhost/try-throw-catch?mode=rethrow"));
+
+      await check("finally-override", new Request("http://localhost/finally-override", { headers: { "x-role": "vip" } }));
+      await check("finally-override HEAD", new Request("http://localhost/finally-override", { method: "HEAD" }));
+
+      await check("loop-try-finally parse+skip+break", postJson("/loop-try-finally", ["1", "{bad", "2", "STOP", "9"]));
+      await check("loop-try-finally abort", postJson("/loop-try-finally", ["5", "{\"abort\":true}", "8"]));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

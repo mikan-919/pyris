@@ -192,6 +192,45 @@ fn emit_inlined_steps(
                     step_stmts.push(format!("if ({test}) {{ {} }}", cons_stmts.join(" ")));
                 }
             }
+            InlinedStep::TryBlock {
+                try_body,
+                catch,
+                finally_body,
+            } => {
+                let try_stmts = emit_inlined_steps(
+                    try_body,
+                    mws,
+                    head_aware,
+                    header_pool,
+                    inlined_on_error,
+                )?;
+                let mut code = format!("try {{ {} }}", try_stmts.join(" "));
+                if let Some((cv, cb)) = catch {
+                    let catch_stmts = emit_inlined_steps(
+                        cb,
+                        mws,
+                        head_aware,
+                        header_pool,
+                        inlined_on_error,
+                    )?;
+                    if let Some(v) = cv {
+                        code.push_str(&format!(" catch ({v}) {{ {} }}", catch_stmts.join(" ")));
+                    } else {
+                        code.push_str(&format!(" catch {{ {} }}", catch_stmts.join(" ")));
+                    }
+                }
+                if let Some(fb) = finally_body {
+                    let fin_stmts = emit_inlined_steps(
+                        fb,
+                        mws,
+                        head_aware,
+                        header_pool,
+                        inlined_on_error,
+                    )?;
+                    code.push_str(&format!(" finally {{ {} }}", fin_stmts.join(" ")));
+                }
+                step_stmts.push(code);
+            }
         }
     }
     Some(step_stmts)

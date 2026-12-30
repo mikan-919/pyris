@@ -70,6 +70,19 @@ fn mark_dh_resp_throw_on_error_steps(steps: &mut [InlinedStep], http_exc_ident: 
                     mark_dh_resp_throw_on_error_steps(alt, http_exc_ident);
                 }
             }
+            InlinedStep::TryBlock {
+                try_body,
+                catch,
+                finally_body,
+            } => {
+                mark_dh_resp_throw_on_error_steps(try_body, http_exc_ident);
+                if let Some((_, cb)) = catch {
+                    mark_dh_resp_throw_on_error_steps(cb, http_exc_ident);
+                }
+                if let Some(fb) = finally_body {
+                    mark_dh_resp_throw_on_error_steps(fb, http_exc_ident);
+                }
+            }
             InlinedStep::Stmt(_) => {}
         }
     }

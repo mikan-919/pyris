@@ -2141,3 +2141,168 @@ export default app;
         );
     }
 }
+
+#[test]
+fn try_catch_finally_early_return_zero_context_and_soundness_fallbacks() {
+    let src_ok = r#"
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { poweredBy } from "hono/powered-by";
+const app = new Hono();
+app.use("*", poweredBy());
+app.get("/a", (c) => {
+  let cleaned = false;
+  try {
+    const q = c.req.query("q") ?? "";
+    if (!q) return c.json({ ok: false }, 400);
+    return c.json({ ok: true, v: JSON.parse(q) });
+  } catch (e) {
+    return c.json({ ok: false, err: String(e) }, 422);
+  } finally {
+    cleaned = true;
+  }
+});
+app.get("/b", (c) => {
+  let log = "";
+  try {
+    if (c.req.query("fast")) return c.text("fast");
+    log = "norm";
+  } finally {
+    log += ":fin";
+  }
+  return c.text(log);
+});
+app.get("/c", (c) => {
+  try {
+    if (c.req.query("bad")) throw new HTTPException(403, { message: "no" });
+    return c.text("ok");
+  } catch (e) {
+    if (e instanceof HTTPException) return c.text("caught:" + e.status, 418);
+    return c.text("other", 500);
+  } finally {
+    void 0;
+  }
+});
+export default app;
+"#;
+    let out = compile_source(src_ok, "try_finally_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context fusion for try/catch/finally:\n{}",
+        out.code
+    );
+    assert!(!out.code.contains("__PyrisContext"));
+
+    for (name, src_bad) in [
+        (
+            "c_header_in_try_with_catch",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  try {
+    c.header("x-a", "1");
+    const v = JSON.parse(c.req.query("q") ?? "");
+    return c.json(v);
+  } catch {
+    return c.text("err", 500);
+  } finally {
+    void 0;
+  }
+});
+export default app;
+"#,
+        ),
+        (
+            "c_header_in_finally",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  try {
+    return c.text("ok");
+  } finally {
+    c.header("x-fin", "1");
+  }
+});
+export default app;
+"#,
+        ),
+        (
+            "catch_c_shadowing",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  try {
+    JSON.parse(c.req.query("q") ?? "");
+    return c.text("ok");
+  } catch (c) {
+    return new Response(String(c));
+  } finally {
+    void 0;
+  }
+});
+export default app;
+"#,
+        ),
+        (
+            "catch_destructuring",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  try {
+    JSON.parse(c.req.query("q") ?? "");
+    return c.text("ok");
+  } catch ({ message }: any) {
+    return c.text(String(message), 400);
+  } finally {
+    void 0;
+  }
+});
+export default app;
+"#,
+        ),
+        (
+            "var_in_try_finally",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  try {
+    var x = 1;
+    return c.text(String(x));
+  } finally {
+    void 0;
+  }
+});
+export default app;
+"#,
+        ),
+        (
+            "non_terminating_terminal_try",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  try {
+    if (c.req.query("q")) return c.text("ok");
+  } finally {
+    void 0;
+  }
+});
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}

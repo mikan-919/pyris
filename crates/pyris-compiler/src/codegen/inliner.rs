@@ -198,7 +198,46 @@ pub(super) fn steps_have_early_return(steps: &[InlinedStep]) -> bool {
                     .as_deref()
                     .is_some_and(steps_have_early_return)
         }
+        InlinedStep::TryBlock {
+            try_body,
+            catch,
+            finally_body,
+        } => {
+            steps_have_early_return(try_body)
+                || catch
+                    .as_ref()
+                    .is_some_and(|(_, cb)| steps_have_early_return(cb))
+                || finally_body
+                    .as_deref()
+                    .is_some_and(steps_have_early_return)
+        }
     })
+}
+
+pub(super) fn steps_definitely_terminate(steps: &[InlinedStep]) -> bool {
+    match steps.last() {
+        Some(InlinedStep::EarlyReturn(er)) => er.cond.is_empty(),
+        Some(InlinedStep::Stmt(s)) => s.starts_with("throw "),
+        Some(InlinedStep::IfBranch {
+            consequent,
+            alternate: Some(alt),
+            ..
+        }) => steps_definitely_terminate(consequent) && steps_definitely_terminate(alt),
+        Some(InlinedStep::TryBlock {
+            try_body,
+            catch,
+            finally_body,
+        }) => {
+            finally_body
+                .as_deref()
+                .is_some_and(steps_definitely_terminate)
+                || (steps_definitely_terminate(try_body)
+                    && catch
+                        .as_ref()
+                        .is_none_or(|(_, cb)| steps_definitely_terminate(cb)))
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn steps_any_response(
@@ -222,6 +261,19 @@ pub(super) fn steps_any_response(
                 || alternate
                     .as_deref()
                     .is_some_and(|alt| steps_any_response(alt, pred))
+        }
+        InlinedStep::TryBlock {
+            try_body,
+            catch,
+            finally_body,
+        } => {
+            steps_any_response(try_body, pred)
+                || catch
+                    .as_ref()
+                    .is_some_and(|(_, cb)| steps_any_response(cb, pred))
+                || finally_body
+                    .as_deref()
+                    .is_some_and(|fb| steps_any_response(fb, pred))
         }
     })
 }
@@ -265,6 +317,11 @@ pub(super) enum InlinedStep {
         test: String,
         consequent: Vec<InlinedStep>,
         alternate: Option<Vec<InlinedStep>>,
+    },
+    TryBlock {
+        try_body: Vec<InlinedStep>,
+        catch: Option<(Option<String>, Vec<InlinedStep>)>,
+        finally_body: Option<Vec<InlinedStep>>,
     },
 }
 
@@ -1188,6 +1245,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 renderer_mw,
                                 false,
                                 false,
+                                false,
                             )?
                         };
                         if steps.is_empty() && !preamble_items.is_empty() {
@@ -1403,6 +1461,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                             &mut has_user_call,
                             jsx_ctx,
                             renderer_mw,
+                            false,
                         )?
                     };
                     if steps.is_empty() && !preamble_items.is_empty() {
@@ -1436,6 +1495,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                             &mut has_user_call,
                             jsx_ctx,
                             renderer_mw,
+                            false,
                             false,
                         )?
                     };
@@ -1578,18 +1638,40 @@ pub(super) fn try_inline_dynamic_parts_full(
                             res: Box::new(catch_res),
                         });
                     } else {
-                        let lifted = lift_rewritten_non_returning_stmt(
+                        let step = if let Some(lifted) = lift_rewritten_non_returning_stmt(
                             stmt,
                             make_ctx!(),
                             &wrapped,
                             &mut has_user_call,
-                        )?;
+                        ) {
+                            InlinedStep::Stmt(lifted)
+                        } else {
+                            super::inliner_lift::lift_returning_try_stmt(
+                                ts,
+                                make_ctx!(),
+                                &wrapped,
+                                c_name,
+                                official_mw,
+                                pre_status,
+                                &pre_status_expr,
+                                &extra_headers,
+                                &dyn_headers,
+                                &active_promoted_vars,
+                                &mut cond_var_counter,
+                                &mut has_user_call,
+                                jsx_ctx,
+                                renderer_mw,
+                                false,
+                                false,
+                                false,
+                            )?
+                        };
                         if steps.is_empty() && !preamble_items.is_empty() {
                             for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
                                 steps.push(InlinedStep::Stmt(s));
                             }
                         }
-                        steps.push(InlinedStep::Stmt(lifted));
+                        steps.push(step);
                     }
                 }
                 _ => return None,
@@ -2028,7 +2110,13 @@ pub(super) fn try_inline_dynamic_parts_full(
                 }
             }
             // Round 99 (v0.7.14): Terminal `try { [const ...] return c.xxx(...); } catch [(e)] { return/throw ...; }`
-            Statement::TryStatement(ts) if ts.finalizer.is_none() => {
+            Statement::TryStatement(ts)
+                if ts.finalizer.is_none()
+                    && ts.handler.as_ref().is_some_and(|h| h.body.body.len() == 1)
+                    && matches!(ts.block.body.last(), Some(Statement::ReturnStatement(_)))
+                    && ts.block.body[..ts.block.body.len() - 1]
+                        .iter()
+                        .all(|s| matches!(s, Statement::VariableDeclaration(_))) => {
                 let handler = ts.handler.as_ref()?;
                 let catch_var = if let Some(param) = &handler.param {
                     let BindingPattern::BindingIdentifier(id) = &param.pattern else {
@@ -2168,6 +2256,50 @@ pub(super) fn try_inline_dynamic_parts_full(
                     }
                     _ => return None,
                 }
+            }
+            // Cycle 58: General terminal `try` / `catch` / `finally` where all paths terminate
+            Statement::TryStatement(ts) => {
+                let try_step = super::inliner_lift::lift_returning_try_stmt(
+                    ts,
+                    make_ctx!(),
+                    &wrapped,
+                    c_name,
+                    official_mw,
+                    pre_status,
+                    &pre_status_expr,
+                    &extra_headers,
+                    &dyn_headers,
+                    &active_promoted_vars,
+                    &mut cond_var_counter,
+                    &mut has_user_call,
+                    jsx_ctx,
+                    renderer_mw,
+                    false,
+                    false,
+                    false,
+                )?;
+                if !steps_definitely_terminate(std::slice::from_ref(&try_step)) {
+                    return None;
+                }
+                if steps.is_empty() && !preamble_items.is_empty() {
+                    for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
+                        steps.push(InlinedStep::Stmt(s));
+                    }
+                }
+                steps.push(try_step);
+                final_throw_res = Some(InlineResponse {
+                    kind: InlineKind::Body,
+                    body_expr: "null".to_string(),
+                    status: 204,
+                    status_expr: None,
+                    extra_headers: Vec::new(),
+                    dyn_headers: Vec::new(),
+                    preamble: Vec::new(),
+                    steps: Vec::new(),
+                    has_user_call: true,
+                    is_async: false,
+                });
+                None
             }
             _ => return None,
         }

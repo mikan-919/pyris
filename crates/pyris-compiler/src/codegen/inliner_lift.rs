@@ -1070,6 +1070,7 @@ fn lift_control_flow_body_stmt(
     renderer_mw: Option<&JsxRendererMw>,
     allow_break: bool,
     allow_continue: bool,
+    in_try_with_catch: bool,
 ) -> Option<InlinedStep> {
     use oxc_ast::ast::Statement;
     match st {
@@ -1084,6 +1085,11 @@ fn lift_control_flow_body_stmt(
                 return None;
             }
             Some(InlinedStep::Stmt("continue;".to_string()))
+        }
+        Statement::ThrowStatement(ts) if in_try_with_catch => {
+            let arg_js = rewrite_loop_expr(&ts.argument, ctx, wrapped, has_user_call)?;
+            *has_user_call = true;
+            Some(InlinedStep::Stmt(format!("throw {arg_js};")))
         }
         Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => {
             let res = parse_loop_branch_terminal(
@@ -1105,17 +1111,15 @@ fn lift_control_flow_body_stmt(
             }))
         }
         Statement::IfStatement(ifs) => {
+            let is_term = |s: &Statement<'_>| {
+                matches!(s, Statement::ReturnStatement(_))
+                    || (!in_try_with_catch && matches!(s, Statement::ThrowStatement(_)))
+            };
             let returning_branch = if ifs.alternate.is_none() {
                 match &ifs.consequent {
-                    Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => {
-                        Some((&[][..], &ifs.consequent))
-                    }
+                    s if is_term(s) => Some((&[][..], &ifs.consequent)),
                     Statement::BlockStatement(b) => b.body.last().and_then(|last| {
-                        matches!(
-                            last,
-                            Statement::ReturnStatement(_) | Statement::ThrowStatement(_)
-                        )
-                        .then_some((&b.body[..b.body.len() - 1], last))
+                        is_term(last).then_some((&b.body[..b.body.len() - 1], last))
                     }),
                     _ => None,
                 }
@@ -1190,6 +1194,7 @@ fn lift_control_flow_body_stmt(
                     renderer_mw,
                     allow_break,
                     allow_continue,
+                    in_try_with_catch,
                 )
             }
         }
@@ -1217,6 +1222,7 @@ fn lift_control_flow_body_stmt(
                     has_user_call,
                     jsx_ctx,
                     renderer_mw,
+                    in_try_with_catch,
                 )
             }
         }
@@ -1241,6 +1247,33 @@ fn lift_control_flow_body_stmt(
                     jsx_ctx,
                     renderer_mw,
                     allow_continue,
+                    in_try_with_catch,
+                )
+            }
+        }
+        Statement::TryStatement(ts) => {
+            if let Some(lifted) = lift_rewritten_non_returning_stmt(st, ctx, wrapped, has_user_call)
+            {
+                Some(InlinedStep::Stmt(lifted))
+            } else {
+                lift_returning_try_stmt(
+                    ts,
+                    ctx,
+                    wrapped,
+                    c_name,
+                    official_mw,
+                    pre_status,
+                    pre_status_expr,
+                    extra_headers,
+                    dyn_headers,
+                    active_promoted_vars,
+                    cond_var_counter,
+                    has_user_call,
+                    jsx_ctx,
+                    renderer_mw,
+                    allow_break,
+                    allow_continue,
+                    in_try_with_catch,
                 )
             }
         }
@@ -1269,6 +1302,7 @@ pub(super) fn lift_returning_loop_stmt(
     has_user_call: &mut bool,
     jsx_ctx: &JsxContext,
     renderer_mw: Option<&JsxRendererMw>,
+    in_try_with_catch: bool,
 ) -> Option<InlinedStep> {
     use oxc_ast::ast::Statement;
     let (header, do_cond, body_stmt) =
@@ -1296,6 +1330,7 @@ pub(super) fn lift_returning_loop_stmt(
             renderer_mw,
             true,
             true,
+            in_try_with_catch,
         )?);
     }
     *has_user_call = true;
@@ -1327,13 +1362,13 @@ fn lift_control_flow_branch_steps(
     renderer_mw: Option<&JsxRendererMw>,
     allow_break: bool,
     allow_continue: bool,
+    in_try_with_catch: bool,
 ) -> Option<Vec<InlinedStep>> {
     use oxc_ast::ast::Statement;
     if let Some((last, prefix)) = stmts_slice.split_last() {
-        if matches!(
-            last,
-            Statement::ReturnStatement(_) | Statement::ThrowStatement(_)
-        ) {
+        let is_term = matches!(last, Statement::ReturnStatement(_))
+            || (!in_try_with_catch && matches!(last, Statement::ThrowStatement(_)));
+        if is_term {
             let mut er_stmts: Vec<String> = Vec::with_capacity(prefix.len());
             let mut er_status = pre_status;
             let mut er_status_expr = pre_status_expr.clone();
@@ -1402,6 +1437,7 @@ fn lift_control_flow_branch_steps(
             renderer_mw,
             allow_break,
             allow_continue,
+            in_try_with_catch,
         )?);
     }
     Some(branch_steps)
@@ -1428,6 +1464,7 @@ pub(super) fn lift_returning_if_stmt(
     renderer_mw: Option<&JsxRendererMw>,
     allow_break: bool,
     allow_continue: bool,
+    in_try_with_catch: bool,
 ) -> Option<InlinedStep> {
     use oxc_ast::ast::Statement;
     let test = rewrite_loop_expr(&if_stmt.test, ctx, wrapped, has_user_call)?;
@@ -1452,6 +1489,7 @@ pub(super) fn lift_returning_if_stmt(
         renderer_mw,
         allow_break,
         allow_continue,
+        in_try_with_catch,
     )?;
     let alternate = match &if_stmt.alternate {
         None => None,
@@ -1472,6 +1510,7 @@ pub(super) fn lift_returning_if_stmt(
             renderer_mw,
             allow_break,
             allow_continue,
+            in_try_with_catch,
         )?]),
         Some(alt) => {
             let alt_slice: &[Statement<'_>] = match alt {
@@ -1495,6 +1534,7 @@ pub(super) fn lift_returning_if_stmt(
                 renderer_mw,
                 allow_break,
                 allow_continue,
+                in_try_with_catch,
             )?)
         }
     };
@@ -1526,6 +1566,7 @@ pub(super) fn lift_returning_switch_stmt(
     jsx_ctx: &JsxContext,
     renderer_mw: Option<&JsxRendererMw>,
     allow_continue: bool,
+    in_try_with_catch: bool,
 ) -> Option<InlinedStep> {
     use oxc_ast::ast::Statement;
     let Statement::SwitchStatement(sw) = stmt else {
@@ -1560,6 +1601,7 @@ pub(super) fn lift_returning_switch_stmt(
             renderer_mw,
             true,
             allow_continue,
+            in_try_with_catch,
         )?;
         cases.push((test_js, scoped, case_steps));
     }
@@ -1567,5 +1609,124 @@ pub(super) fn lift_returning_switch_stmt(
     Some(InlinedStep::Switch {
         discriminant,
         cases,
+    })
+}
+
+/// Cycle 58: Lift a `try` / `catch` / `finally` statement (terminal, non-terminal, or nested
+/// inside loops/switches/branches) into `InlinedStep::TryBlock`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lift_returning_try_stmt(
+    ts: &oxc_ast::ast::TryStatement<'_>,
+    ctx: InlineCtx<'_>,
+    wrapped: &str,
+    c_name: &str,
+    official_mw: Option<&OfficialMwBindings>,
+    pre_status: Option<u16>,
+    pre_status_expr: &Option<String>,
+    extra_headers: &[(String, String)],
+    dyn_headers: &[(String, String, bool)],
+    active_promoted_vars: &[(String, String)],
+    cond_var_counter: &mut usize,
+    has_user_call: &mut bool,
+    jsx_ctx: &JsxContext,
+    renderer_mw: Option<&JsxRendererMw>,
+    allow_break: bool,
+    allow_continue: bool,
+    in_try_with_catch: bool,
+) -> Option<InlinedStep> {
+    use oxc_ast::ast::BindingPattern;
+    let inner_try_caught = in_try_with_catch || ts.handler.is_some();
+    let mut try_body: Vec<InlinedStep> = Vec::with_capacity(ts.block.body.len());
+    for st in &ts.block.body {
+        try_body.push(lift_control_flow_body_stmt(
+            st,
+            ctx,
+            wrapped,
+            c_name,
+            official_mw,
+            pre_status,
+            pre_status_expr,
+            extra_headers,
+            dyn_headers,
+            active_promoted_vars,
+            cond_var_counter,
+            has_user_call,
+            jsx_ctx,
+            renderer_mw,
+            allow_break,
+            allow_continue,
+            inner_try_caught,
+        )?);
+    }
+    let catch = match &ts.handler {
+        None => None,
+        Some(h) => {
+            let catch_var = match &h.param {
+                None => None,
+                Some(cp) => match &cp.pattern {
+                    BindingPattern::BindingIdentifier(id) if id.name.as_str() != c_name => {
+                        Some(id.name.to_string())
+                    }
+                    _ => return None,
+                },
+            };
+            let mut catch_body: Vec<InlinedStep> = Vec::with_capacity(h.body.body.len());
+            for st in &h.body.body {
+                catch_body.push(lift_control_flow_body_stmt(
+                    st,
+                    ctx,
+                    wrapped,
+                    c_name,
+                    official_mw,
+                    pre_status,
+                    pre_status_expr,
+                    extra_headers,
+                    dyn_headers,
+                    active_promoted_vars,
+                    cond_var_counter,
+                    has_user_call,
+                    jsx_ctx,
+                    renderer_mw,
+                    allow_break,
+                    allow_continue,
+                    in_try_with_catch,
+                )?);
+            }
+            Some((catch_var, catch_body))
+        }
+    };
+    let finally_body = match &ts.finalizer {
+        None => None,
+        Some(fin) => {
+            let mut fin_steps: Vec<InlinedStep> = Vec::with_capacity(fin.body.len());
+            for st in &fin.body {
+                fin_steps.push(lift_control_flow_body_stmt(
+                    st,
+                    ctx,
+                    wrapped,
+                    c_name,
+                    official_mw,
+                    pre_status,
+                    pre_status_expr,
+                    extra_headers,
+                    dyn_headers,
+                    active_promoted_vars,
+                    cond_var_counter,
+                    has_user_call,
+                    jsx_ctx,
+                    renderer_mw,
+                    allow_break,
+                    allow_continue,
+                    in_try_with_catch,
+                )?);
+            }
+            Some(fin_steps)
+        }
+    };
+    *has_user_call = true;
+    Some(InlinedStep::TryBlock {
+        try_body,
+        catch,
+        finally_body,
     })
 }
