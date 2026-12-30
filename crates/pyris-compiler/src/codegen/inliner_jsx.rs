@@ -295,3 +295,23 @@ fn inline_top_level_hmap_loops(body_expr: &mut String, preamble: &mut Vec<String
     new_expr.push_str(&wrapped[cursor..end_limit]);
     *body_expr = new_expr;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::optimize_inlined_body;
+
+    #[test]
+    fn optimize_inlined_body_handles_truncated_hesc_and_multi_stmt_hmap_safely() {
+        let mut truncated = String::from("__pyris_hesc_dec(__s0");
+        let mut preamble = Vec::new();
+        optimize_inlined_body(&mut truncated, &mut preamble);
+        assert_eq!(truncated, "__pyris_hesc_dec(__s0");
+        assert!(preamble.is_empty());
+
+        let mut multi_stmt = String::from("__pyris_hmap(a, (x) => x)); __pyris_hmap(b, (y) => y");
+        let orig = multi_stmt.clone();
+        optimize_inlined_body(&mut multi_stmt, &mut preamble);
+        assert_eq!(multi_stmt, orig);
+        assert!(preamble.is_empty());
+    }
+}

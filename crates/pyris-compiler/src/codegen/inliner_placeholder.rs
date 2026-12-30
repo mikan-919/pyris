@@ -512,3 +512,35 @@ pub(super) fn expr_has_await(expr: &oxc_ast::ast::Expression<'_>) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Allocator, Parser, SourceType, expr_has_await, resolve_mw_var_placeholders, simplify_header_coalesce};
+
+    #[test]
+    fn placeholder_and_header_coalesce_edge_guards() {
+        let trailing_eq = "(request.headers.get(\"x\") ?? undefined) ===";
+        assert_eq!(simplify_header_coalesce(trailing_eq), trailing_eq);
+
+        assert_eq!(
+            simplify_header_coalesce("(request.headers.get(\"x\") ?? undefined) === true;"),
+            "request.headers.get(\"x\") === true;"
+        );
+
+        let malformed_hex = "__PYRIS_MW_GET_0__+__PYRIS_MW_GET___";
+        assert_eq!(
+            resolve_mw_var_placeholders(malformed_hex, &[], &[]),
+            malformed_hex
+        );
+
+        let alloc = Allocator::default();
+        let parsed = Parser::new(&alloc, "async function g() { return 1 + (await f()); }", SourceType::mjs()).parse();
+        let oxc_ast::ast::Statement::FunctionDeclaration(fd) = &parsed.program.body[0] else {
+            panic!("expected function declaration");
+        };
+        let oxc_ast::ast::Statement::ReturnStatement(rs) = &fd.body.as_ref().unwrap().statements[0] else {
+            panic!("expected return statement");
+        };
+        assert!(expr_has_await(rs.argument.as_ref().unwrap()));
+    }
+}

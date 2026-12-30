@@ -27,6 +27,7 @@ mod inliner_lift;
 mod inliner_mw;
 mod inliner_placeholder;
 mod inliner_resp;
+mod inliner_types;
 mod json_aot;
 mod middleware_auth;
 mod middleware_bindings;
@@ -36,6 +37,7 @@ mod middleware_fusion;
 mod middleware_patterns;
 mod middleware_types;
 mod runtime;
+mod runtime_mw;
 mod zod_validator;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
