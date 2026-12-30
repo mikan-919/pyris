@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.59] - 2026-12-30
+
+### Added
+- **Zero-Context AOT fusion for lexical block scopes `{ ... }` (non-terminal, terminal, empty, and nested inside loops / `switch` / `if` / `try`) (`codegen/inliner.rs`, `codegen/inliner_lift.rs`, `codegen/dispatch_inlined.rs`, `codegen/inliner_placeholder.rs`, `codegen/analysis.rs`, `codegen/define_handler.rs`)**:
+  - Added recursive `InlinedStep::Block(Vec<InlinedStep>)` and `lift_returning_block_stmt()` alongside the fast-path non-returning `Statement::BlockStatement` lifting in `lift_simple_block_stmt()`, preserving JS lexical scoping (`const`/`let` shadowing), outer `let` mutations, empty `{}` blocks, early `return c.*` / `throw new HTTPException(...)` (routed to fused `app.onError`), `c.var` promotion, `poweredBy()` middleware header merging, `HEAD` body stripping, and nested loop `break`/`continue` and `try`/`catch` exception boundaries with 0 B bloat on unused apps.
+  - Preserves soundness by safely falling back to `__PyrisContext` on `var` declarations inside blocks, `c`-shadowing bindings, `c.header()`/`c.status()` mutations inside non-terminal blocks, and non-terminating terminal blocks.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 38 assertions across 3 routes) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `block_scope_zero_context_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.58] - 2026-12-30
 
 ### Added
