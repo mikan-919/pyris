@@ -238,6 +238,13 @@ fn resolve_mw_var_placeholders_in_steps(
             InlinedStep::Block(body) => {
                 resolve_mw_var_placeholders_in_steps(body, promoted_vars, params);
             }
+            InlinedStep::Labeled { body, .. } => {
+                resolve_mw_var_placeholders_in_steps(
+                    std::slice::from_mut(body.as_mut()),
+                    promoted_vars,
+                    params,
+                );
+            }
         }
     }
 }
@@ -321,6 +328,9 @@ fn steps_contain_token(steps: &[InlinedStep], token: &str) -> bool {
                     .is_some_and(|fb| steps_contain_token(fb, token))
         }
         InlinedStep::Block(body) => steps_contain_token(body, token),
+        InlinedStep::Labeled { body, .. } => {
+            steps_contain_token(std::slice::from_ref(body.as_ref()), token)
+        }
     })
 }
 

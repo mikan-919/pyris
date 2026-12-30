@@ -1377,6 +1377,9 @@ pub(super) fn analyze_runtime_features(
                             InlinedStep::Block(body) => {
                                 scan_steps(body, no_static_mws, all_expr, needs_json, needs_html);
                             }
+                            InlinedStep::Labeled { body, .. } => {
+                                scan_steps(std::slice::from_ref(body.as_ref()), no_static_mws, all_expr, needs_json, needs_html);
+                            }
                         }
                     }
                 }

@@ -2637,4 +2637,117 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("fuses labeled loops and labeled blocks (break/continue label + early return/throw) Zero-Context with Hono v5 parity", async () => {
+    const { mkdirSync, rmSync, writeFileSync, readFileSync } = await import("node:fs");
+    const dir = new URL("./dist/cycle62-labeled-stmt", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/compiled.mjs`;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono<{ Variables: { tag: string } }>();
+app.use("*", poweredBy());
+app.use("*", async (c, next) => {
+  c.set("tag", c.req.header("x-tag") ?? "none");
+  await next();
+});
+app.onError((err, c) => {
+  if (err instanceof HTTPException) {
+    return c.json({ err: err.message, status: err.status }, err.status);
+  }
+  return c.text(\`err:\${err.message}\`, 500);
+});
+
+// 1. Labeled nested loops with break outer, continue outer, early return & throw HTTPException
+app.get("/matrix", (c) => {
+  const stopAt = Number(c.req.query("stop") ?? "0");
+  const hitAt = Number(c.req.query("hit") ?? "0");
+  const denyAt = Number(c.req.query("deny") ?? "0");
+  const visited: string[] = [];
+  outer: for (let r = 1; r <= 3; r++) {
+    for (let col = 1; col <= 3; col++) {
+      const code = r * 10 + col;
+      if (code === 12) continue outer;
+      if (code === stopAt) break outer;
+      if (code === hitAt) {
+        return c.json({ hit: code, visited, tag: c.get("tag") }, 201);
+      }
+      if (code === denyAt) {
+        throw new HTTPException(403, { message: \`blocked:\${code}\` });
+      }
+      visited.push(\`\${r}-\${col}\`);
+    }
+  }
+  return c.json({ visited, tag: c.get("tag") });
+});
+
+// 2. Non-returning labeled loop (fast-path lift) + labeled block with break label
+app.get("/labeled-block", (c) => {
+  const mode = c.req.query("mode") ?? "run";
+  let result = "init";
+  let count = 0;
+  scan: for (let i = 0; i < 3; i++) {
+    for (let j = 0; j < 3; j++) {
+      count++;
+      if (i === 1 && j === 1) break scan;
+    }
+  }
+  block: {
+    if (mode === "skip") {
+      result = "skipped";
+      break block;
+    }
+    if (mode === "early") {
+      return c.json({ mode, count, tag: c.get("tag") });
+    }
+    result = \`done:\${mode}\`;
+  }
+  return c.json({ result, count, tag: c.get("tag") });
+});
+
+export default app;
+`,
+      );
+
+      const proc = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(proc.exitCode, `stderr:\n${proc.stderr.toString()}\nstdout:\n${proc.stdout.toString()}`).toBe(0);
+      const compiled = readFileSync(out, "utf8");
+      expect(compiled).not.toContain("__PyrisContext");
+
+      const honoApp = (await import(`${entry}?t=${Date.now()}`)).default;
+      const pyrisApp = (await import(`${out}?t=${Date.now()}`)).default;
+
+      const check = async (label: string, req: Request) => {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(pRes.headers.get("content-type")?.split(";")[0], `${label} content-type`).toBe(
+          hRes.headers.get("content-type")?.split(";")[0],
+        );
+        expect(pRes.headers.get("x-powered-by"), `${label} x-powered-by`).toBe(hRes.headers.get("x-powered-by"));
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check("matrix full (continue outer)", new Request("http://localhost/matrix", { headers: { "x-tag": "t1" } }));
+      await check("matrix break outer", new Request("http://localhost/matrix?stop=22"));
+      await check("matrix early return", new Request("http://localhost/matrix?hit=23", { headers: { "x-tag": "t2" } }));
+      await check("matrix early return HEAD", new Request("http://localhost/matrix?hit=23", { method: "HEAD" }));
+      await check("matrix deny HTTPException", new Request("http://localhost/matrix?deny=31"));
+      await check("labeled-block normal", new Request("http://localhost/labeled-block?mode=ok", { headers: { "x-tag": "t3" } }));
+      await check("labeled-block break", new Request("http://localhost/labeled-block?mode=skip"));
+      await check("labeled-block early", new Request("http://localhost/labeled-block?mode=early"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

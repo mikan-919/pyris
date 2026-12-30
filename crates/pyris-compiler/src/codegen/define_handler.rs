@@ -86,6 +86,9 @@ fn mark_dh_resp_throw_on_error_steps(steps: &mut [InlinedStep], http_exc_ident: 
             InlinedStep::Block(body) => {
                 mark_dh_resp_throw_on_error_steps(body, http_exc_ident);
             }
+            InlinedStep::Labeled { body, .. } => {
+                mark_dh_resp_throw_on_error_steps(std::slice::from_mut(body.as_mut()), http_exc_ident);
+            }
             InlinedStep::Stmt(_) => {}
         }
     }

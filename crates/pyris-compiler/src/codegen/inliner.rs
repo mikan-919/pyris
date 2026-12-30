@@ -212,6 +212,9 @@ pub(super) fn steps_have_early_return(steps: &[InlinedStep]) -> bool {
                     .is_some_and(steps_have_early_return)
         }
         InlinedStep::Block(body) => steps_have_early_return(body),
+        InlinedStep::Labeled { body, .. } => {
+            steps_have_early_return(std::slice::from_ref(body.as_ref()))
+        }
     })
 }
 
@@ -278,6 +281,9 @@ pub(super) fn steps_any_response(
                     .is_some_and(|fb| steps_any_response(fb, pred))
         }
         InlinedStep::Block(body) => steps_any_response(body, pred),
+        InlinedStep::Labeled { body, .. } => {
+            steps_any_response(std::slice::from_ref(body.as_ref()), pred)
+        }
     })
 }
 
@@ -327,6 +333,10 @@ pub(super) enum InlinedStep {
         finally_body: Option<Vec<InlinedStep>>,
     },
     Block(Vec<InlinedStep>),
+    Labeled {
+        label: String,
+        body: Box<InlinedStep>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1678,35 +1688,26 @@ pub(super) fn try_inline_dynamic_parts_full(
                         steps.push(step);
                     }
                 }
-                Statement::BlockStatement(blk) => {
-                    let step = if let Some(lifted) = lift_rewritten_non_returning_stmt(
+                Statement::BlockStatement(_) | Statement::LabeledStatement(_) => {
+                    let step = super::inliner_lift::lift_control_flow_body_stmt(
                         stmt,
                         make_ctx!(),
                         &wrapped,
+                        c_name,
+                        official_mw,
+                        pre_status,
+                        &pre_status_expr,
+                        &extra_headers,
+                        &dyn_headers,
+                        &active_promoted_vars,
+                        &mut cond_var_counter,
                         &mut has_user_call,
-                    ) {
-                        InlinedStep::Stmt(lifted)
-                    } else {
-                        super::inliner_lift::lift_returning_block_stmt(
-                            blk,
-                            make_ctx!(),
-                            &wrapped,
-                            c_name,
-                            official_mw,
-                            pre_status,
-                            &pre_status_expr,
-                            &extra_headers,
-                            &dyn_headers,
-                            &active_promoted_vars,
-                            &mut cond_var_counter,
-                            &mut has_user_call,
-                            jsx_ctx,
-                            renderer_mw,
-                            false,
-                            false,
-                            false,
-                        )?
-                    };
+                        jsx_ctx,
+                        renderer_mw,
+                        false,
+                        false,
+                        false,
+                    )?;
                     if steps.is_empty() && !preamble_items.is_empty() {
                         for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
                             steps.push(InlinedStep::Stmt(s));

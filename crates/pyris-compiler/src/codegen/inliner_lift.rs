@@ -88,7 +88,8 @@ pub(super) fn lift_simple_block_stmt(
         | Statement::DoWhileStatement(_)
         | Statement::SwitchStatement(_)
         | Statement::TryStatement(_)
-        | Statement::BlockStatement(_) => {
+        | Statement::BlockStatement(_)
+        | Statement::LabeledStatement(_) => {
             lift_rewritten_non_returning_stmt(stmt, ctx, wrapped, has_user_call)
         }
         _ => None,
@@ -170,6 +171,9 @@ pub(super) fn collect_stmt_ctx_replacements(
             .body
             .iter()
             .all(|s| collect_stmt_ctx_replacements(s, ctx, out, has_user_call, allow_return_throw)),
+        Statement::LabeledStatement(ls) => {
+            collect_stmt_ctx_replacements(&ls.body, ctx, out, has_user_call, allow_return_throw)
+        }
         Statement::EmptyStatement(_)
         | Statement::BreakStatement(_)
         | Statement::ContinueStatement(_) => true,
@@ -1054,7 +1058,7 @@ fn parse_loop_branch_terminal(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn lift_control_flow_body_stmt(
+pub(super) fn lift_control_flow_body_stmt(
     st: &oxc_ast::ast::Statement<'_>,
     ctx: InlineCtx<'_>,
     wrapped: &str,
@@ -1076,16 +1080,24 @@ fn lift_control_flow_body_stmt(
     use oxc_ast::ast::Statement;
     match st {
         Statement::BreakStatement(bs) => {
-            if !allow_break || bs.label.is_some() {
+            if !allow_break {
                 return None;
             }
-            Some(InlinedStep::Stmt("break;".to_string()))
+            let stmt = match &bs.label {
+                Some(lbl) => format!("break {};", lbl.name),
+                None => "break;".to_string(),
+            };
+            Some(InlinedStep::Stmt(stmt))
         }
         Statement::ContinueStatement(cs) => {
-            if !allow_continue || cs.label.is_some() {
+            if !allow_continue {
                 return None;
             }
-            Some(InlinedStep::Stmt("continue;".to_string()))
+            let stmt = match &cs.label {
+                Some(lbl) => format!("continue {};", lbl.name),
+                None => "continue;".to_string(),
+            };
+            Some(InlinedStep::Stmt(stmt))
         }
         Statement::ThrowStatement(ts) if in_try_with_catch => {
             let arg_js = rewrite_loop_expr(&ts.argument, ctx, wrapped, has_user_call)?;
@@ -1302,6 +1314,45 @@ fn lift_control_flow_body_stmt(
                     allow_continue,
                     in_try_with_catch,
                 )
+            }
+        }
+        Statement::LabeledStatement(ls) => {
+            if let Some(lifted) = lift_rewritten_non_returning_stmt(st, ctx, wrapped, has_user_call)
+            {
+                Some(InlinedStep::Stmt(lifted))
+            } else {
+                let is_loop = matches!(
+                    ls.body,
+                    Statement::ForStatement(_)
+                        | Statement::ForOfStatement(_)
+                        | Statement::ForInStatement(_)
+                        | Statement::WhileStatement(_)
+                        | Statement::DoWhileStatement(_)
+                );
+                let inner = lift_control_flow_body_stmt(
+                    &ls.body,
+                    ctx,
+                    wrapped,
+                    c_name,
+                    official_mw,
+                    pre_status,
+                    pre_status_expr,
+                    extra_headers,
+                    dyn_headers,
+                    active_promoted_vars,
+                    cond_var_counter,
+                    has_user_call,
+                    jsx_ctx,
+                    renderer_mw,
+                    true,
+                    allow_continue || is_loop,
+                    in_try_with_catch,
+                )?;
+                *has_user_call = true;
+                Some(InlinedStep::Labeled {
+                    label: ls.label.name.to_string(),
+                    body: Box::new(inner),
+                })
             }
         }
         _ => {

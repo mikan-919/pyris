@@ -1806,21 +1806,6 @@ export default app;
 "#,
         ),
         (
-            "labeled_break_in_returning_loop",
-            r#"
-import { Hono } from "hono";
-const app = new Hono();
-app.get("/a", (c) => {
-  outer: for (let i = 0; i < 3; i++) {
-    if (i === 1) break outer;
-    if (i === 2) return c.text("two");
-  }
-  return c.text("done");
-});
-export default app;
-"#,
-        ),
-        (
             "var_in_returning_loop_header",
             r#"
 import { Hono } from "hono";
@@ -1921,23 +1906,6 @@ export default app;
     );
 
     for (name, src_bad) in [
-        (
-            "labeled_break_in_switch",
-            r#"
-import { Hono } from "hono";
-const app = new Hono();
-app.get("/a/:k", (c) => {
-  outer: switch (c.req.param("k")) {
-    case "x":
-      break outer;
-    case "y":
-      return c.text("y");
-  }
-  return c.text("done");
-});
-export default app;
-"#,
-        ),
         (
             "var_in_returning_switch",
             r#"
@@ -2541,6 +2509,91 @@ const app = new Hono();
 app.get("/a", (c) => {
   {
     if (c.req.query("x")) return c.text("x");
+  }
+});
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}
+
+#[test]
+fn labeled_statement_zero_context_and_soundness_fallbacks() {
+    let src_ok = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/loop", (c) => {
+  let acc = 0;
+  outer: for (let i = 0; i < 3; i++) {
+    for (let j = 0; j < 3; j++) {
+      if (j === 1) continue outer;
+      if (i === 2) return c.json({ acc });
+      acc++;
+    }
+  }
+  return c.json({ acc });
+});
+app.get("/blk", (c) => {
+  let x = "a";
+  done: {
+    if (c.req.query("skip")) break done;
+    if (c.req.query("early")) return c.text("early");
+    x = "b";
+  }
+  return c.text(x);
+});
+export default app;
+"#;
+    let out_ok = compile_source(src_ok, "labeled_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out_ok.report.context_eliminated,
+        "expected Zero-Context fusion for labeled statements:\n{}",
+        out_ok.code
+    );
+
+    for (name, src_bad) in [
+        (
+            "var_inside_labeled_block",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  lbl: { var leaked = 1; break lbl; }
+  return c.text(String(leaked));
+});
+export default app;
+"#,
+        ),
+        (
+            "c_header_inside_labeled_block",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  lbl: { c.header("x-a", "1"); break lbl; }
+  return c.text("ok");
+});
+export default app;
+"#,
+        ),
+        (
+            "terminal_labeled_block_with_break",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => {
+  lbl: {
+    if (c.req.query("skip")) break lbl;
+    return c.text("ok");
   }
 });
 export default app;

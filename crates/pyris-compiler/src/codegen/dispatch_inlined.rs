@@ -241,6 +241,16 @@ pub(super) fn emit_inlined_steps(
                 )?;
                 step_stmts.push(format!("{{ {} }}", blk_stmts.join(" ")));
             }
+            InlinedStep::Labeled { label, body } => {
+                let lbl_stmts = emit_inlined_steps(
+                    std::slice::from_ref(body.as_ref()),
+                    mws,
+                    head_aware,
+                    header_pool,
+                    inlined_on_error,
+                )?;
+                step_stmts.push(format!("{label}: {}", lbl_stmts.join(" ")));
+            }
         }
     }
     Some(step_stmts)
