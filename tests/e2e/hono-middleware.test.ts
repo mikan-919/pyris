@@ -2865,4 +2865,100 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("custom pre/post-next middleware setCookie and deleteCookie fuse to Zero-Context and match Hono v5", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const dir = new URL("./dist/cycle65-mw-cookie", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/compiled.mjs`;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+    try {
+      writeFileSync(
+        entry,
+        `
+import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+import { getCookie, setCookie, deleteCookie } from "hono/cookie";
+
+const app = new Hono();
+app.use("*", poweredBy());
+
+app.use("/pre/*", async (c, next) => {
+  const tag = c.req.header("x-tag") ?? "anon";
+  setCookie(c, "mw_static", "v1", { httpOnly: true, path: "/" });
+  setCookie(c, "mw_dyn", tag, { sameSite: "Lax" });
+  deleteCookie(c, "mw_old", { path: "/" });
+  await next();
+});
+app.get("/pre/ok", (c) => {
+  setCookie(c, "route_c", "r1");
+  return c.text("pre-ok");
+});
+
+app.use("/post/*", async (c, next) => {
+  const existing = getCookie(c, "sid");
+  await next();
+  if (!existing) {
+    setCookie(c, "sid", c.req.header("x-user") ?? "guest", { httpOnly: true, sameSite: "Strict" });
+  } else {
+    setCookie(c, "seen", existing, { path: "/" });
+  }
+  if (c.req.header("x-logout") === "1") {
+    deleteCookie(c, "sid", { path: "/" });
+  }
+});
+app.get("/post/ok", (c) => {
+  setCookie(c, "inner", "i1");
+  return c.text("post-ok");
+});
+
+export default app;
+`,
+      );
+
+      const proc = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(proc.exitCode, `stderr:\n${proc.stderr.toString()}\nstdout:\n${proc.stdout.toString()}`).toBe(0);
+      const compiled = readFileSync(out, "utf8");
+      expect(compiled).not.toContain("__PyrisContext");
+      expect(compiled).not.toContain("hono/cookie");
+
+      const honoApp = (await import(`${entry}?t=${Date.now()}`)).default;
+      const pyrisApp = (await import(`${out}?t=${Date.now()}`)).default;
+
+      const check = async (label: string, req: Request) => {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(pRes.headers.get("content-type")?.split(";")[0], `${label} content-type`).toBe(
+          hRes.headers.get("content-type")?.split(";")[0],
+        );
+        expect(pRes.headers.get("x-powered-by"), `${label} x-powered-by`).toBe(hRes.headers.get("x-powered-by"));
+        expect(pRes.headers.getSetCookie(), `${label} set-cookie`).toEqual(hRes.headers.getSetCookie());
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check("pre default", new Request("http://localhost/pre/ok"));
+      await check(
+        "pre custom tag",
+        new Request("http://localhost/pre/ok", { headers: { "x-tag": "a b/c" } }),
+      );
+      await check("pre HEAD", new Request("http://localhost/pre/ok", { method: "HEAD" }));
+      await check("post new session", new Request("http://localhost/post/ok", { headers: { "x-user": "alice" } }));
+      await check(
+        "post existing cookie",
+        new Request("http://localhost/post/ok", { headers: { cookie: "sid=s123" } }),
+      );
+      await check(
+        "post logout delete",
+        new Request("http://localhost/post/ok", { headers: { cookie: "sid=s123", "x-logout": "1" } }),
+      );
+      await check("post HEAD", new Request("http://localhost/post/ok", { method: "HEAD" }));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

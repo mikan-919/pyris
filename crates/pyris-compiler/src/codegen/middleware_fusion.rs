@@ -2123,6 +2123,44 @@ pub(super) fn extract_static_header_middleware(
                     custom_steps.push(CustomMwStep::Stmt(format!("{rewritten};")));
                 }
                 Expression::CallExpression(call) => {
+                    if !seen_next {
+                        if let Some(parsed) = super::inliner_cookie::parse_cookie_mutation_call(
+                            call, c_name, official,
+                        ) {
+                            let val_js = match parsed.ok()? {
+                                super::inliner_cookie::ParsedCookieCall::Static(cookie) => {
+                                    format!("{cookie:?}")
+                                }
+                                super::inliner_cookie::ParsedCookieCall::Dynamic {
+                                    final_name,
+                                    val_expr,
+                                    attrs_suffix,
+                                } => {
+                                    let (rewritten, used_call, used_await) =
+                                        super::inliner::rewrite_safe_ctx_expr(
+                                            val_expr,
+                                            c_name,
+                                            &local_renames,
+                                            is_async_fn,
+                                            Some(official),
+                                            &wrapped,
+                                        )?;
+                                    if (used_await || (is_async_fn && used_call))
+                                        && custom_steps_first_async_idx.is_none()
+                                    {
+                                        custom_steps_first_async_idx = Some(custom_steps.len());
+                                    }
+                                    custom_steps_has_user_call |= used_call;
+                                    custom_steps_is_async |= used_await;
+                                    format!(
+                                        "{final_name:?} + \"=\" + encodeURIComponent({rewritten}) + {attrs_suffix:?}"
+                                    )
+                                }
+                            };
+                            pre_dyn.push(("set-cookie".to_string(), val_js));
+                            continue;
+                        }
+                    }
                     let Expression::StaticMemberExpression(mem) = &call.callee else {
                         return None;
                     };
@@ -2245,6 +2283,11 @@ pub(super) fn extract_static_header_middleware(
     }
 
     if !seen_next {
+        return None;
+    }
+    if pre_dyn.iter().any(|(k, _)| k == "set-cookie")
+        && custom_steps.iter().any(CustomMwStep::has_any_guard)
+    {
         return None;
     }
     Some(StaticHeaderMw {

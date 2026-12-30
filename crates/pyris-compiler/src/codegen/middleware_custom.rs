@@ -365,6 +365,41 @@ pub(super) fn parse_custom_post_stmt(
                 return None;
             }
             if let Expression::CallExpression(call) = &es.expression {
+                if let Some(parsed) =
+                    super::inliner_cookie::parse_cookie_mutation_call(call, c_name, official)
+                {
+                    let val_expr = match parsed.ok()? {
+                        super::inliner_cookie::ParsedCookieCall::Static(cookie) => {
+                            format!("{cookie:?}")
+                        }
+                        super::inliner_cookie::ParsedCookieCall::Dynamic {
+                            final_name,
+                            val_expr,
+                            attrs_suffix,
+                        } => {
+                            let (v_js, v_call, v_await) =
+                                super::inliner::rewrite_safe_post_ctx_expr(
+                                    val_expr,
+                                    c_name,
+                                    local_renames,
+                                    is_async_fn,
+                                    Some(official),
+                                    wrapped,
+                                )?;
+                            *has_user_call |= v_call;
+                            *is_async |= v_await;
+                            format!(
+                                "{final_name:?} + \"=\" + encodeURIComponent({v_js}) + {attrs_suffix:?}"
+                            )
+                        }
+                    };
+                    out_steps.push(CustomPostStep::SetHeader {
+                        key_expr: "\"Set-Cookie\"".to_string(),
+                        val_expr,
+                        append: true,
+                    });
+                    return Some(());
+                }
                 if let Expression::StaticMemberExpression(mem) = &call.callee {
                     if matches!(&mem.object, Expression::Identifier(id) if id.name.as_str() == c_name)
                     {

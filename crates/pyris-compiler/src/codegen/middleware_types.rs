@@ -260,9 +260,9 @@ pub(super) enum CustomMwStep {
 }
 
 impl CustomMwStep {
-    pub(super) fn has_throw_guard(&self) -> bool {
+    pub(super) fn has_guard(&self, throw_only: bool) -> bool {
         match self {
-            Self::Guard { is_throw, .. } => *is_throw,
+            Self::Guard { is_throw, .. } => !throw_only || *is_throw,
             Self::If {
                 then_steps,
                 else_steps,
@@ -270,25 +270,33 @@ impl CustomMwStep {
             } => then_steps
                 .iter()
                 .chain(else_steps.iter())
-                .any(Self::has_throw_guard),
+                .any(|s| s.has_guard(throw_only)),
             Self::Try {
                 try_steps,
                 catch_clause,
                 finally_steps,
                 ..
             } => {
-                try_steps.iter().any(Self::has_throw_guard)
+                try_steps.iter().any(|s| s.has_guard(throw_only))
                     || catch_clause
                         .as_ref()
-                        .is_some_and(|(_, cs)| cs.iter().any(Self::has_throw_guard))
-                    || finally_steps.iter().any(Self::has_throw_guard)
+                        .is_some_and(|(_, cs)| cs.iter().any(|s| s.has_guard(throw_only)))
+                    || finally_steps.iter().any(|s| s.has_guard(throw_only))
             }
             Self::Switch { cases, .. } => cases
                 .iter()
-                .any(|(_, cs, _)| cs.iter().any(Self::has_throw_guard)),
-            Self::Loop { body_steps, .. } => body_steps.iter().any(Self::has_throw_guard),
+                .any(|(_, cs, _)| cs.iter().any(|s| s.has_guard(throw_only))),
+            Self::Loop { body_steps, .. } => body_steps.iter().any(|s| s.has_guard(throw_only)),
             _ => false,
         }
+    }
+
+    pub(super) fn has_throw_guard(&self) -> bool {
+        self.has_guard(true)
+    }
+
+    pub(super) fn has_any_guard(&self) -> bool {
+        self.has_guard(false)
     }
 
     pub(super) fn push_all_exprs(&self, buf: &mut String) {

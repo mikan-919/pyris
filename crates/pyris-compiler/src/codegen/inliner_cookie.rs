@@ -228,3 +228,89 @@ pub(super) fn serialize_static_cookie(
     let (final_name, attrs) = serialize_static_cookie_parts(name, opt_arg, is_delete)?;
     Some(format!("{final_name}={}{attrs}", encode_uri_component(value)))
 }
+
+/// Parsed `setCookie(c, name, val, opt?)` or `deleteCookie(c, name, opt?)` call.
+pub(super) enum ParsedCookieCall<'a> {
+    /// Fully static serialized `Set-Cookie` header value.
+    Static(String),
+    /// Dynamic cookie value expression with pre-serialized name and attributes suffix.
+    Dynamic {
+        final_name: String,
+        val_expr: &'a oxc_ast::ast::Expression<'a>,
+        attrs_suffix: String,
+    },
+}
+
+/// Checks whether `call` is an official `hono/cookie` `setCookie(c, ...)` or `deleteCookie(c, ...)`
+/// mutation targeting `c_name`.
+/// - `None`: not a `setCookie`/`deleteCookie` call.
+/// - `Some(Ok(...))`: statically serializable cookie mutation.
+/// - `Some(Err(()))`: recognized cookie call with unsupported dynamic name/options (caller must fall back).
+pub(super) fn parse_cookie_mutation_call<'a>(
+    call: &'a oxc_ast::ast::CallExpression<'a>,
+    c_name: &str,
+    official: &super::middleware_fusion::OfficialMwBindings,
+) -> Option<Result<ParsedCookieCall<'a>, ()>> {
+    use oxc_ast::ast::Expression;
+    let Expression::Identifier(fn_id) = &call.callee else {
+        return None;
+    };
+    let fn_name = fn_id.name.as_str();
+    let is_set = official.cookie_set.contains(fn_name);
+    let is_del = official.cookie_delete.contains(fn_name);
+    if !is_set && !is_del {
+        return None;
+    }
+    let valid_arity = if is_set {
+        call.arguments.len() == 3 || call.arguments.len() == 4
+    } else {
+        call.arguments.len() == 2 || call.arguments.len() == 3
+    };
+    if !valid_arity {
+        return Some(Err(()));
+    }
+    if !matches!(
+        call.arguments[0].as_expression(),
+        Some(Expression::Identifier(id)) if id.name.as_str() == c_name
+    ) {
+        return Some(Err(()));
+    }
+    let Some(Expression::StringLiteral(n_lit)) = call.arguments[1].as_expression() else {
+        return Some(Err(()));
+    };
+    let Some(name_str) = n_lit.value.as_str() else {
+        return Some(Err(()));
+    };
+    if is_del {
+        let Some(cookie) = serialize_static_cookie(name_str, "", call.arguments.get(2), true)
+        else {
+            return Some(Err(()));
+        };
+        return Some(Ok(ParsedCookieCall::Static(cookie)));
+    }
+    let Some(val_expr) = call.arguments[2].as_expression() else {
+        return Some(Err(()));
+    };
+    if let Expression::StringLiteral(v_lit) = val_expr {
+        let Some(val_str) = v_lit.value.as_str() else {
+            return Some(Err(()));
+        };
+        let Some(cookie) =
+            serialize_static_cookie(name_str, val_str, call.arguments.get(3), false)
+        else {
+            return Some(Err(()));
+        };
+        Some(Ok(ParsedCookieCall::Static(cookie)))
+    } else {
+        let Some((final_name, attrs_suffix)) =
+            serialize_static_cookie_parts(name_str, call.arguments.get(3), false)
+        else {
+            return Some(Err(()));
+        };
+        Some(Ok(ParsedCookieCall::Dynamic {
+            final_name,
+            val_expr,
+            attrs_suffix,
+        }))
+    }
+}

@@ -656,6 +656,19 @@ pub(super) fn try_inline_chain(
             }
         }
         if !combined_pre_dyn.is_empty() {
+            // Preserve Hono v5 Set-Cookie ordering: pre-next middleware Set-Cookie headers must
+            // appear before static Set-Cookie headers emitted by the route handler (`extra_headers`).
+            if combined_pre_dyn.iter().any(|(k, _, _)| k == "set-cookie") {
+                let mut remaining_extra = Vec::with_capacity(inlined.extra_headers.len());
+                for (ek, ev) in inlined.extra_headers.drain(..) {
+                    if ek.eq_ignore_ascii_case("set-cookie") {
+                        combined_pre_dyn.push(("set-cookie".to_string(), format!("{ev:?}"), true));
+                    } else {
+                        remaining_extra.push((ek, ev));
+                    }
+                }
+                inlined.extra_headers = remaining_extra;
+            }
             combined_pre_dyn.append(&mut inlined.dyn_headers);
             inlined.dyn_headers = combined_pre_dyn;
         }

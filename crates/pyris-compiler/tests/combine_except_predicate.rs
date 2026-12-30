@@ -2732,3 +2732,97 @@ export default app;
         );
     }
 }
+
+#[test]
+fn custom_middleware_set_delete_cookie_zero_context_and_soundness_fallbacks() {
+    let ok_src = r#"
+import { Hono } from "hono";
+import { setCookie, deleteCookie, getCookie } from "hono/cookie";
+const app = new Hono();
+app.use("/p/*", async (c, next) => {
+  setCookie(c, "a", "1", { httpOnly: true });
+  setCookie(c, "b", c.req.header("x-b") ?? "2");
+  deleteCookie(c, "old");
+  await next();
+});
+app.use("/q/*", async (c, next) => {
+  const sid = getCookie(c, "sid");
+  await next();
+  if (!sid) {
+    setCookie(c, "sid", "new", { sameSite: "Lax" });
+  } else {
+    deleteCookie(c, "sid", { path: "/" });
+  }
+});
+app.get("/p/x", (c) => c.text("p"));
+app.get("/q/x", (c) => c.text("q"));
+export default app;
+"#;
+    let out = compile_source(ok_src, "mw_cookie_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "custom pre/post middleware setCookie/deleteCookie must compile Zero-Context:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("hono/cookie"),
+        "unused hono/cookie import should be pruned:\n{}",
+        out.code
+    );
+
+    for (name, src_bad) in [
+        (
+            "pre_mw_dynamic_cookie_name",
+            r#"
+import { Hono } from "hono";
+import { setCookie } from "hono/cookie";
+const app = new Hono();
+app.use("*", async (c, next) => {
+  const n = c.req.header("x-name") ?? "k";
+  setCookie(c, n, "v");
+  await next();
+});
+app.get("/a", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "post_mw_dynamic_cookie_opts",
+            r#"
+import { Hono } from "hono";
+import { setCookie } from "hono/cookie";
+const app = new Hono();
+app.use("*", async (c, next) => {
+  await next();
+  setCookie(c, "k", "v", { expires: new Date() });
+});
+app.get("/a", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "pre_mw_cookie_before_early_guard",
+            r#"
+import { Hono } from "hono";
+import { setCookie } from "hono/cookie";
+const app = new Hono();
+app.use("*", async (c, next) => {
+  setCookie(c, "pre", "1");
+  if (c.req.header("x-stop")) return c.text("stop", 401);
+  await next();
+});
+app.get("/a", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}
