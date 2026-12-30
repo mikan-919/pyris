@@ -359,69 +359,58 @@ pub(super) fn try_inline_dynamic_parts_full(
                     if is_async {
                         if let Expression::AwaitExpression(aw) = &es.expression {
                             if let Expression::CallExpression(call) = &aw.argument {
-                                if let Expression::Identifier(fn_id) = &call.callee {
-                                    if official_mw
-                                        .is_some_and(|m| m.cookie_set_signed.contains(fn_id.name.as_str()))
-                                        && (call.arguments.len() == 4 || call.arguments.len() == 5)
-                                    {
-                                        if !matches!(call.arguments[0].as_expression(), Some(Expression::Identifier(id)) if id.name.as_str() == c_name) {
-                                            return None;
-                                        }
-                                        let Some(Expression::StringLiteral(n_lit)) =
-                                            call.arguments[1].as_expression()
-                                        else {
-                                            return None;
-                                        };
-                                        let (final_name, attrs_suffix) =
-                                            serialize_static_cookie_parts(
-                                                n_lit.value.as_str()?,
-                                                call.arguments.get(4),
-                                                false,
-                                            )?;
-                                        let val_expr = call.arguments[2].as_expression()?;
-                                        let sec_expr = call.arguments[3].as_expression()?;
-                                        let mut v_reps = Vec::new();
-                                        if !collect_ctx_replacements(
-                                            val_expr,
-                                            make_ctx!(),
-                                            &mut v_reps,
-                                            &mut has_user_call,
-                                        ) {
-                                            return None;
-                                        }
-                                        let val_js = inline_fast_decode_calls(
-                                            &apply_span_replacements(&wrapped, val_expr.span(), v_reps)?,
-                                        );
-                                        let mut s_reps = Vec::new();
-                                        if !collect_ctx_replacements(
-                                            sec_expr,
-                                            make_ctx!(),
-                                            &mut s_reps,
-                                            &mut has_user_call,
-                                        ) {
-                                            return None;
-                                        }
-                                        let sec_js = inline_fast_decode_calls(
-                                            &apply_span_replacements(&wrapped, sec_expr.span(), s_reps)?,
-                                        );
-                                        let sc_var = format!("__pyris_sc_{sc_counter}");
-                                        sc_counter += 1;
-                                        let init_expr = format!(
-                                            "await __pyris_sign_cookie({final_name:?}, {val_js}, {sec_js}, {attrs_suffix:?})"
-                                        );
-                                        if steps.is_empty() {
-                                            preamble_items.push(PreambleItem::Const {
-                                                lhs: sc_var.clone(),
-                                                init: init_expr,
-                                            });
-                                        } else {
-                                            steps.push(InlinedStep::Stmt(format!(
-                                                "const {sc_var} = {init_expr};"
-                                            )));
-                                        }
-                                        dyn_headers.push(("set-cookie".to_string(), sc_var, true));
-                                        continue;
+                                if let Some(parsed_res) = official_mw.and_then(|m| {
+                                    super::inliner_cookie::parse_signed_cookie_mutation_call(
+                                        call, c_name, m,
+                                    )
+                                }) {
+                                    let super::inliner_cookie::ParsedSignedCookieCall {
+                                        final_name,
+                                        val_expr,
+                                        sec_expr,
+                                        attrs_suffix,
+                                    } = parsed_res.ok()?;
+                                    let mut v_reps = Vec::new();
+                                    if !collect_ctx_replacements(
+                                        val_expr,
+                                        make_ctx!(),
+                                        &mut v_reps,
+                                        &mut has_user_call,
+                                    ) {
+                                        return None;
                                     }
+                                    let val_js = inline_fast_decode_calls(
+                                        &apply_span_replacements(&wrapped, val_expr.span(), v_reps)?,
+                                    );
+                                    let mut s_reps = Vec::new();
+                                    if !collect_ctx_replacements(
+                                        sec_expr,
+                                        make_ctx!(),
+                                        &mut s_reps,
+                                        &mut has_user_call,
+                                    ) {
+                                        return None;
+                                    }
+                                    let sec_js = inline_fast_decode_calls(
+                                        &apply_span_replacements(&wrapped, sec_expr.span(), s_reps)?,
+                                    );
+                                    let sc_var = format!("__pyris_sc_{sc_counter}");
+                                    sc_counter += 1;
+                                    let init_expr = format!(
+                                        "await __pyris_sign_cookie({final_name:?}, {val_js}, {sec_js}, {attrs_suffix:?})"
+                                    );
+                                    if steps.is_empty() {
+                                        preamble_items.push(PreambleItem::Const {
+                                            lhs: sc_var.clone(),
+                                            init: init_expr,
+                                        });
+                                    } else {
+                                        steps.push(InlinedStep::Stmt(format!(
+                                            "const {sc_var} = {init_expr};"
+                                        )));
+                                    }
+                                    dyn_headers.push(("set-cookie".to_string(), sc_var, true));
+                                    continue;
                                 }
                             }
                             let mut reps = Vec::new();

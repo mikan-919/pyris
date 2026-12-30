@@ -3310,4 +3310,109 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("setSignedCookie in custom pre/post-next middlewares, pre-next control flow, and route loops fuses Zero-Context with Hono v5 parity", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const dir = new URL("./dist/cycle70-signed-cookie", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.compiled.js`;
+    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+import { setSignedCookie, getSignedCookie } from "hono/cookie";
+
+const SECRET = "pyris-c70-secret-key";
+const app = new Hono<{ Variables: { sid: string } }>();
+app.use("*", poweredBy());
+
+app.use("/mw/*", async (c, next) => {
+  const sid = (await getSignedCookie(c, SECRET, "sid")) || "anon";
+  c.set("sid", sid);
+  await setSignedCookie(c, "pre_s", sid, SECRET, { httpOnly: true, path: "/" });
+  if (c.req.header("x-opt") === "1") {
+    await setSignedCookie(c, "cond_s", "yes", SECRET, { sameSite: "Lax", path: "/" });
+  }
+  await next();
+  await setSignedCookie(c, "post_s", c.req.header("x-tag") ?? "def", SECRET, { path: "/" });
+  if (c.req.header("x-extra") === "1") {
+    for (const k of ["a", "b"]) {
+      await setSignedCookie(c, "post_loop", k, SECRET, { path: "/" });
+    }
+  }
+});
+
+app.get("/mw/hello", async (c) => {
+  await setSignedCookie(c, "route_s", "r1", SECRET, { path: "/" });
+  return c.json({ sid: c.get("sid") });
+});
+
+app.get("/loop", async (c) => {
+  const items = (c.req.query("items") ?? "x,y").split(",");
+  for (const it of items) {
+    if (it === "skip") continue;
+    await setSignedCookie(c, "item_s", it, SECRET, { httpOnly: true, path: "/" });
+  }
+  return c.text("loop-ok");
+});
+
+export default app;
+`,
+      );
+      const build = Bun.spawnSync([bin, "build", entry, "--fail-on-fallback", "-o", out], {
+        stderr: "pipe",
+        stdout: "pipe",
+      });
+      expect(build.exitCode, build.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("hono/cookie");
+
+      const pyrisMod = await import(`${out}?t=${Date.now()}`);
+      const pyrisApp = pyrisMod.default;
+      const honoMod = await import(`${entry}?t=${Date.now()}`);
+      const honoApp = honoMod.default;
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(pRes.headers.get("x-powered-by"), `${label} x-powered-by`).toBe(
+          hRes.headers.get("x-powered-by"),
+        );
+        expect(pRes.headers.getSetCookie(), `${label} set-cookie`).toEqual(
+          hRes.headers.getSetCookie(),
+        );
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+        return pRes;
+      };
+
+      const first = await check("mw default", new Request("http://localhost/mw/hello"));
+      const preCookie = first.headers.getSetCookie().find((s) => s.startsWith("pre_s="))!.split(";")[0];
+      const sidCookie = preCookie.replace(/^pre_s=/, "sid=");
+
+      await check(
+        "mw with signed sid + cond + extra",
+        new Request("http://localhost/mw/hello", {
+          headers: { cookie: sidCookie, "x-opt": "1", "x-tag": "t1", "x-extra": "1" },
+        }),
+      );
+      await check(
+        "mw HEAD",
+        new Request("http://localhost/mw/hello", {
+          method: "HEAD",
+          headers: { "x-opt": "1" },
+        }),
+      );
+      await check("mw 404", new Request("http://localhost/mw/missing", { headers: { "x-opt": "1" } }));
+      await check("loop default", new Request("http://localhost/loop"));
+      await check("loop skip", new Request("http://localhost/loop?items=a,skip,b"));
+      await check("loop HEAD", new Request("http://localhost/loop?items=z", { method: "HEAD" }));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

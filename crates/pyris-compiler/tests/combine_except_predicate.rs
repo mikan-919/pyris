@@ -3232,3 +3232,137 @@ export default app;
         out_combine.code
     );
 }
+
+#[test]
+fn signed_cookie_middleware_and_loop_zero_context_and_soundness_fallbacks() {
+    let src_ok = r#"
+import { Hono } from "hono";
+import { setSignedCookie, getSignedCookie } from "hono/cookie";
+import { poweredBy } from "hono/powered-by";
+
+const SECRET = "s3cr3t";
+const app = new Hono<{ Variables: { sid: string } }>();
+app.use("*", poweredBy());
+app.use("/mw/*", async (c, next) => {
+  const sid = (await getSignedCookie(c, SECRET, "sid")) || "anon";
+  c.set("sid", sid);
+  await setSignedCookie(c, "pre_s", sid, SECRET, { httpOnly: true, path: "/" });
+  if (c.req.header("x-opt") === "1") {
+    await setSignedCookie(c, "cond_s", "1", SECRET, { sameSite: "Lax", path: "/" });
+  }
+  await next();
+  await setSignedCookie(c, "post_s", "done", SECRET, { path: "/" });
+});
+app.get("/mw/a", (c) => c.json({ sid: c.get("sid") }));
+app.get("/loop", async (c) => {
+  for (const x of ["a", "b"]) {
+    await setSignedCookie(c, "item_s", x, SECRET, { path: "/" });
+  }
+  return c.text("ok");
+});
+export default app;
+"#;
+    let out = compile_source(src_ok, "signed_cookie_mw_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context fusion for setSignedCookie in middlewares & route loops:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("hono/cookie"),
+        "hono/cookie import should be pruned:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("__pyris_sign_cookie(") && out.code.contains("__pyris_get_signed_cookie("),
+        "signed cookie helpers must be emitted:\n{}",
+        out.code
+    );
+
+    for (name, src_bad) in [
+        (
+            "pre_mw_signed_cookie_dynamic_name",
+            r#"
+import { Hono } from "hono";
+import { setSignedCookie } from "hono/cookie";
+const app = new Hono();
+app.use("*", async (c, next) => {
+  const k = c.req.header("x-k") ?? "k";
+  await setSignedCookie(c, k, "v", "sec");
+  await next();
+});
+app.get("/a", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "pre_mw_signed_cookie_with_early_guard",
+            r#"
+import { Hono } from "hono";
+import { setSignedCookie } from "hono/cookie";
+const app = new Hono();
+app.use("*", async (c, next) => {
+  await setSignedCookie(c, "pre", "1", "sec");
+  if (c.req.header("x-stop")) return c.text("stop", 401);
+  await next();
+});
+app.get("/a", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "pre_mw_signed_cookie_in_loop",
+            r#"
+import { Hono } from "hono";
+import { setSignedCookie } from "hono/cookie";
+const app = new Hono();
+app.use("*", async (c, next) => {
+  for (const v of ["a", "b"]) {
+    await setSignedCookie(c, "k", v, "sec");
+  }
+  await next();
+});
+app.get("/a", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "post_mw_signed_cookie_dynamic_opts",
+            r#"
+import { Hono } from "hono";
+import { setSignedCookie } from "hono/cookie";
+const app = new Hono();
+app.use("*", async (c, next) => {
+  await next();
+  await setSignedCookie(c, "k", "v", "sec", { expires: new Date() });
+});
+app.get("/a", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "route_loop_signed_cookie_unawaited",
+            r#"
+import { Hono } from "hono";
+import { setSignedCookie } from "hono/cookie";
+const app = new Hono();
+app.get("/a", async (c) => {
+  for (const v of ["a", "b"]) {
+    setSignedCookie(c, "k", v, "sec");
+  }
+  return c.text("ok");
+});
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}

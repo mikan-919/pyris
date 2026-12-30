@@ -314,3 +314,62 @@ pub(super) fn parse_cookie_mutation_call<'a>(
         }))
     }
 }
+
+/// Parsed `setSignedCookie(c, name, val, secret, opt?)` call.
+pub(super) struct ParsedSignedCookieCall<'a> {
+    pub(super) final_name: String,
+    pub(super) val_expr: &'a oxc_ast::ast::Expression<'a>,
+    pub(super) sec_expr: &'a oxc_ast::ast::Expression<'a>,
+    pub(super) attrs_suffix: String,
+}
+
+/// Checks whether `call` is an official `hono/cookie` `setSignedCookie(c, name, val, secret, opt?)`
+/// mutation targeting `c_name`.
+/// - `None`: not a `setSignedCookie` call.
+/// - `Some(Ok(...))`: statically serializable signed cookie call.
+/// - `Some(Err(()))`: recognized `setSignedCookie` call with unsupported arity/name/options (caller must fall back).
+pub(super) fn parse_signed_cookie_mutation_call<'a>(
+    call: &'a oxc_ast::ast::CallExpression<'a>,
+    c_name: &str,
+    official: &super::middleware_fusion::OfficialMwBindings,
+) -> Option<Result<ParsedSignedCookieCall<'a>, ()>> {
+    use oxc_ast::ast::Expression;
+    let Expression::Identifier(fn_id) = &call.callee else {
+        return None;
+    };
+    if !official.cookie_set_signed.contains(fn_id.name.as_str()) {
+        return None;
+    }
+    if call.arguments.len() != 4 && call.arguments.len() != 5 {
+        return Some(Err(()));
+    }
+    if !matches!(
+        call.arguments[0].as_expression(),
+        Some(Expression::Identifier(id)) if id.name.as_str() == c_name
+    ) {
+        return Some(Err(()));
+    }
+    let Some(Expression::StringLiteral(n_lit)) = call.arguments[1].as_expression() else {
+        return Some(Err(()));
+    };
+    let Some(name_str) = n_lit.value.as_str() else {
+        return Some(Err(()));
+    };
+    let Some((final_name, attrs_suffix)) =
+        serialize_static_cookie_parts(name_str, call.arguments.get(4), false)
+    else {
+        return Some(Err(()));
+    };
+    let Some(val_expr) = call.arguments[2].as_expression() else {
+        return Some(Err(()));
+    };
+    let Some(sec_expr) = call.arguments[3].as_expression() else {
+        return Some(Err(()));
+    };
+    Some(Ok(ParsedSignedCookieCall {
+        final_name,
+        val_expr,
+        sec_expr,
+        attrs_suffix,
+    }))
+}

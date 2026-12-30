@@ -2123,6 +2123,51 @@ pub(super) fn extract_static_header_middleware(
                     if seen_next || !is_async_fn {
                         return None;
                     }
+                    if let Expression::CallExpression(call) = &aw.argument {
+                        if let Some(parsed) =
+                            super::inliner_cookie::parse_signed_cookie_mutation_call(
+                                call, c_name, official,
+                            )
+                        {
+                            let super::inliner_cookie::ParsedSignedCookieCall {
+                                final_name,
+                                val_expr,
+                                sec_expr,
+                                attrs_suffix,
+                            } = parsed.ok()?;
+                            let (v_js, v_call, _) = super::inliner::rewrite_safe_ctx_expr(
+                                val_expr,
+                                c_name,
+                                &local_renames,
+                                true,
+                                Some(official),
+                                &wrapped,
+                            )?;
+                            let (s_js, s_call, _) = super::inliner::rewrite_safe_ctx_expr(
+                                sec_expr,
+                                c_name,
+                                &local_renames,
+                                true,
+                                Some(official),
+                                &wrapped,
+                            )?;
+                            if custom_steps_first_async_idx.is_none() {
+                                custom_steps_first_async_idx = Some(custom_steps.len());
+                            }
+                            custom_steps_has_user_call |= v_call | s_call;
+                            custom_steps_is_async = true;
+                            let ident = format!("__pyris_sc___PYRIS_MW_{post_local_counter}");
+                            post_local_counter += 1;
+                            custom_steps.push(CustomMwStep::LocalConst {
+                                ident: ident.clone(),
+                                expr: format!(
+                                    "await __pyris_sign_cookie({final_name:?}, {v_js}, {s_js}, {attrs_suffix:?})"
+                                ),
+                            });
+                            pre_dyn.push(("set-cookie".to_string(), ident));
+                            continue;
+                        }
+                    }
                     let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_ctx_expr(
                         &es.expression,
                         c_name,

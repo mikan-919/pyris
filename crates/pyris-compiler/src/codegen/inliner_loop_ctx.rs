@@ -460,6 +460,30 @@ fn rewrite_stmt(
             has_user_call,
         ),
         Statement::ExpressionStatement(es) => {
+            if ctx.allow_await {
+                if let Expression::AwaitExpression(aw) = &es.expression {
+                    if let Expression::CallExpression(call) = &aw.argument {
+                        if let Some(parsed) = official_mw.and_then(|official| {
+                            super::inliner_cookie::parse_signed_cookie_mutation_call(
+                                call, c_name, official,
+                            )
+                        }) {
+                            let super::inliner_cookie::ParsedSignedCookieCall {
+                                final_name,
+                                val_expr,
+                                sec_expr,
+                                attrs_suffix,
+                            } = parsed.ok()?;
+                            let val_js = rewrite_expr(val_expr, ctx, wrapped, has_user_call)?;
+                            let sec_js = rewrite_expr(sec_expr, ctx, wrapped, has_user_call)?;
+                            let arr = state.alloc_append_header_var("set-cookie")?;
+                            return Some(format!(
+                                "{arr}.push(await __pyris_sign_cookie({final_name:?}, {val_js}, {sec_js}, {attrs_suffix:?}));"
+                            ));
+                        }
+                    }
+                }
+            }
             if let Expression::CallExpression(call) = &es.expression {
                 if let Some(rewritten) = try_rewrite_ctx_call_stmt(
                     call,

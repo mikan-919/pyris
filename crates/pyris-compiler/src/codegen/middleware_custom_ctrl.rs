@@ -357,6 +357,48 @@ fn parse_custom_pre_slice_stmts<'a>(
                     if !is_async_fn {
                         return None;
                     }
+                    if let Expression::CallExpression(call) = &aw.argument {
+                        if let Some(parsed) =
+                            super::inliner_cookie::parse_signed_cookie_mutation_call(
+                                call, c_name, official,
+                            )
+                        {
+                            let super::inliner_cookie::ParsedSignedCookieCall {
+                                final_name,
+                                val_expr,
+                                sec_expr,
+                                attrs_suffix,
+                            } = parsed.ok()?;
+                            let (v_js, v_call, _) = super::inliner::rewrite_safe_ctx_expr(
+                                val_expr,
+                                c_name,
+                                &local_renames,
+                                true,
+                                Some(official),
+                                wrapped,
+                            )?;
+                            let (s_js, s_call, _) = super::inliner::rewrite_safe_ctx_expr(
+                                sec_expr,
+                                c_name,
+                                &local_renames,
+                                true,
+                                Some(official),
+                                wrapped,
+                            )?;
+                            *has_user_call |= v_call | s_call;
+                            *is_async = true;
+                            let val_js = format!(
+                                "await __pyris_sign_cookie({final_name:?}, {v_js}, {s_js}, {attrs_suffix:?})"
+                            );
+                            let assign_stmt = pre_cond.push_header(
+                                "set-cookie".to_string(),
+                                val_js,
+                                local_counter,
+                            )?;
+                            steps.push(CustomMwStep::Stmt(assign_stmt));
+                            continue;
+                        }
+                    }
                     let (rewritten, used_call, used_await) = super::inliner::rewrite_safe_ctx_expr(
                         &es.expression,
                         c_name,

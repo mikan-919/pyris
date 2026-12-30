@@ -364,6 +364,50 @@ pub(super) fn parse_custom_post_stmt(
             if expr_mentions_ident(&es.expression, next_name) {
                 return None;
             }
+            if is_async_fn {
+                if let Expression::AwaitExpression(aw) = &es.expression {
+                    if let Expression::CallExpression(call) = &aw.argument {
+                        if let Some(parsed) =
+                            super::inliner_cookie::parse_signed_cookie_mutation_call(
+                                call, c_name, official,
+                            )
+                        {
+                            let super::inliner_cookie::ParsedSignedCookieCall {
+                                final_name,
+                                val_expr,
+                                sec_expr,
+                                attrs_suffix,
+                            } = parsed.ok()?;
+                            let (v_js, v_call, _) = super::inliner::rewrite_safe_post_ctx_expr(
+                                val_expr,
+                                c_name,
+                                local_renames,
+                                true,
+                                Some(official),
+                                wrapped,
+                            )?;
+                            let (s_js, s_call, _) = super::inliner::rewrite_safe_post_ctx_expr(
+                                sec_expr,
+                                c_name,
+                                local_renames,
+                                true,
+                                Some(official),
+                                wrapped,
+                            )?;
+                            *has_user_call |= v_call | s_call;
+                            *is_async = true;
+                            out_steps.push(CustomPostStep::SetHeader {
+                                key_expr: "\"Set-Cookie\"".to_string(),
+                                val_expr: format!(
+                                    "await __pyris_sign_cookie({final_name:?}, {v_js}, {s_js}, {attrs_suffix:?})"
+                                ),
+                                append: true,
+                            });
+                            return Some(());
+                        }
+                    }
+                }
+            }
             if let Expression::CallExpression(call) = &es.expression {
                 if let Some(parsed) =
                     super::inliner_cookie::parse_cookie_mutation_call(call, c_name, official)
