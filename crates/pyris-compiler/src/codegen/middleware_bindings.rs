@@ -47,6 +47,7 @@ pub(super) struct OfficialMwBindings {
     pub(super) mount: HashSet<String>,
     pub(super) handler_mw_paths: std::collections::HashMap<String, String>,
     pub(super) handler_route_meta: std::collections::HashMap<String, (String, String, String)>,
+    pub(super) has_combine_except_paths: bool,
     pub(super) app_name: String,
     pub(super) cookie_get: HashSet<String>,
     pub(super) cookie_set: HashSet<String>,
@@ -606,6 +607,9 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
         }
     }
     for mw in &app.middlewares {
+        if !mw.except_paths.is_empty() {
+            out.has_combine_except_paths = true;
+        }
         for h in &mw.handlers {
             out.handler_mw_paths
                 .insert(h.id.clone(), mw.path.raw.clone());

@@ -776,7 +776,28 @@ pub(super) fn parse_inline_return_expr<'a>(
             });
         }
         if let Some(nf) = ctx.inlined_not_found {
-            for (k, v) in &nf.extra_headers {
+            let mut nf_resolved = nf.clone();
+            if nf_resolved
+                .body_expr
+                .contains(super::inliner_placeholder::MW_ROUTE_INDEX_PLACEHOLDER)
+                || nf_resolved.status_expr.as_deref().is_some_and(|s| {
+                    s.contains(super::inliner_placeholder::MW_ROUTE_INDEX_PLACEHOLDER)
+                })
+            {
+                let super::inliner_types::RouteIndexMode::Exact(ridx) = ctx.route_index else {
+                    return None;
+                };
+                let vars = [(
+                    super::inliner_placeholder::MW_ROUTE_INDEX_SENTINEL.to_string(),
+                    ridx.to_string(),
+                )];
+                super::inliner::resolve_mw_var_placeholders_in_response(
+                    &mut nf_resolved,
+                    &vars,
+                    &[],
+                );
+            }
+            for (k, v) in &nf_resolved.extra_headers {
                 if let Some(existing) = extra_headers
                     .iter_mut()
                     .find(|(ek, _)| ek.eq_ignore_ascii_case(k))
@@ -788,10 +809,10 @@ pub(super) fn parse_inline_return_expr<'a>(
             }
             let preamble = render_preamble_items(preamble_items);
             return Some(InlineResponse {
-                kind: nf.kind.clone(),
-                body_expr: nf.body_expr.clone(),
-                status: nf.status,
-                status_expr: nf.status_expr.clone(),
+                kind: nf_resolved.kind,
+                body_expr: nf_resolved.body_expr,
+                status: nf_resolved.status,
+                status_expr: nf_resolved.status_expr,
                 extra_headers,
                 dyn_headers: Vec::new(),
                 preamble,

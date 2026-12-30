@@ -3223,4 +3223,91 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("c.req.routeIndex across routes, pre/post-next middlewares, multi-handler, same-path fallthrough, and 404 fuses Zero-Context with Hono v5 parity", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const dir = new URL("./dist/cycle69-route-index", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.compiled.js`;
+    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { routePath } from "hono/route";
+const app = new Hono();
+app.use("*", async (c, next) => {
+  c.header("x-mw0-pre", String(c.req.routeIndex));
+  await next();
+  c.header("x-mw0-post", String(c.req.routeIndex));
+});
+app.use("/api/*", async (c, next) => {
+  c.header("x-mw1-pre", String(c.req.routeIndex));
+  await next();
+  c.header("x-mw1-post", String(c.req.routeIndex));
+});
+app.get("/plain", (c) => c.json({ idx: c.req.routeIndex, rp: routePath(c, c.req.routeIndex) }));
+app.get("/api/items/:id", (c) =>
+  c.json({ id: c.req.param("id"), idx: c.req.routeIndex, rp: routePath(c, c.req.routeIndex) }),
+);
+app.get(
+  "/multi",
+  async (c, next) => {
+    c.header("x-h1", String(c.req.routeIndex));
+    await next();
+  },
+  (c) => c.json({ idx: c.req.routeIndex }),
+);
+app.get("/same", async (c, next) => {
+  c.header("x-same0", String(c.req.routeIndex));
+  await next();
+});
+app.get("/same", (c) => c.json({ idx: c.req.routeIndex }));
+app.notFound((c) => c.json({ nfIdx: c.req.routeIndex }, 404));
+export default app;
+`,
+      );
+      const build = Bun.spawnSync([bin, "build", entry, "--fail-on-fallback", "-o", out], {
+        stderr: "pipe",
+        stdout: "pipe",
+      });
+      expect(build.exitCode, build.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("hono/route");
+
+      const pyrisMod = await import(`${out}?t=${Date.now()}`);
+      const pyrisApp = pyrisMod.default;
+      const honoMod = await import(`${entry}?t=${Date.now()}`);
+      const honoApp = honoMod.default;
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        for (const h of [
+          "x-mw0-pre",
+          "x-mw0-post",
+          "x-mw1-pre",
+          "x-mw1-post",
+          "x-h1",
+          "x-same0",
+        ]) {
+          expect(pRes.headers.get(h), `${label} ${h}`).toBe(hRes.headers.get(h));
+        }
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check("plain", new Request("http://localhost/plain"));
+      await check("plain HEAD", new Request("http://localhost/plain", { method: "HEAD" }));
+      await check("api param", new Request("http://localhost/api/items/42"));
+      await check("multi", new Request("http://localhost/multi"));
+      await check("same fallthrough", new Request("http://localhost/same"));
+      await check("404 root", new Request("http://localhost/missing"));
+      await check("404 api", new Request("http://localhost/api/missing"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

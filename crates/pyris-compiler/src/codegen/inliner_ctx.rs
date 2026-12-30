@@ -292,8 +292,18 @@ pub(super) fn collect_ctx_replacements(
                             "url" => Some("__url".to_string()),
                             // Optimization 35: Inline `c.req.raw` directly to `request`
                             "raw" => Some("request".to_string()),
-                            // Round 61: Zero-Context `c.req.routePath` and `c.req.matchedRoutes`
+                            // Round 61: Zero-Context `c.req.routePath`, `c.req.matchedRoutes`, and `c.req.routeIndex`
                             "routePath" => ctx.route_path.map(|rp| format!("{rp:?}")),
+                            "routeIndex" => match ctx.route_index {
+                                super::inliner_types::RouteIndexMode::Exact(i) => {
+                                    Some(i.to_string())
+                                }
+                                super::inliner_types::RouteIndexMode::Placeholder => Some(
+                                    super::inliner_placeholder::MW_ROUTE_INDEX_PLACEHOLDER
+                                        .to_string(),
+                                ),
+                                super::inliner_types::RouteIndexMode::None => None,
+                            },
                             "matchedRoutes" => ctx.route_path.map(|rp| {
                                 if rp.is_empty() {
                                     "[]".to_string()
@@ -882,6 +892,22 @@ pub(super) fn collect_ctx_replacements(
                                                 if n.value.fract() == 0.0 =>
                                             {
                                                 Some(-(n.value as isize))
+                                            }
+                                            _ => None,
+                                        }
+                                    }
+                                    Expression::StaticMemberExpression(mem)
+                                        if mem.property.name.as_str() == "routeIndex"
+                                            && matches!(
+                                                &mem.object,
+                                                Expression::StaticMemberExpression(inner)
+                                                    if inner.property.name.as_str() == "req"
+                                                        && matches!(&inner.object, Expression::Identifier(id) if id.name.as_str() == c_name)
+                                            ) =>
+                                    {
+                                        match ctx.route_index {
+                                            super::inliner_types::RouteIndexMode::Exact(i) => {
+                                                Some(i as isize)
                                             }
                                             _ => None,
                                         }

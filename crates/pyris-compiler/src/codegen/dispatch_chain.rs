@@ -103,9 +103,18 @@ pub(super) fn try_inline_chain(
     );
     let mut active_renderer: Option<JsxRendererMw> = None;
 
+    let exact_route_index = !official_mw.has_combine_except_paths
+        && !chain.iter().any(|id| id.contains("__c"))
+        && form2_spec.is_none();
+    let mut mw_route_indices: Vec<Option<usize>> = Vec::with_capacity(
+        chain.len().saturating_sub(1) + form2_spec.map_or(0, |f| f.mws.len() + 1),
+    );
     let mut cors_count = 0usize;
-    for mw_id in &chain[..chain.len().saturating_sub(1)] {
+    for (chain_pos, mw_id) in chain[..chain.len().saturating_sub(1)].iter().enumerate() {
         let mw_code = handler_code_map.get(mw_id)?;
+        if !exact_route_index && mw_code.contains(".routeIndex") {
+            return None;
+        }
         if let Some(mut parsed_mw) = extract_static_header_middleware(mw_code, official_mw) {
             if parsed_mw.cors.is_some() {
                 let _ = allow_non_options_mw;
@@ -130,6 +139,7 @@ pub(super) fn try_inline_chain(
                 }
             }
             static_mws.push(parsed_mw);
+            mw_route_indices.push(exact_route_index.then_some(chain_pos));
         } else if let Some(r) = jsx_aot::extract_jsx_renderer_middleware(mw_code, jsx_ctx) {
             if active_renderer.is_some() {
                 return None;
@@ -191,6 +201,12 @@ pub(super) fn try_inline_chain(
     let mut known_string_vars: Vec<String> = Vec::new();
     let mut var_idx = 0usize;
     for (mw_idx, mw) in static_mws.iter_mut().enumerate() {
+        if let Some(Some(ridx)) = mw_route_indices.get(mw_idx) {
+            promoted_vars.push((
+                super::inliner_placeholder::MW_ROUTE_INDEX_SENTINEL.to_string(),
+                ridx.to_string(),
+            ));
+        }
         for zv in &mut mw.z_validators {
             if valid_targets.iter().any(|t| t == &zv.target) {
                 return None;
@@ -418,6 +434,7 @@ pub(super) fn try_inline_chain(
         for cps in &mut mw.custom_post_steps {
             cps.resolve_placeholders(&promoted_vars, params);
         }
+        promoted_vars.retain(|(k, _)| k != super::inliner_placeholder::MW_ROUTE_INDEX_SENTINEL);
     }
     if request_id_count > 1 {
         return None;
@@ -551,6 +568,11 @@ pub(super) fn try_inline_chain(
     let effective_last_code = form2_spec
         .map(|f| f.final_handler_js.as_str())
         .unwrap_or(last_code.as_str());
+    let route_index_mode = if exact_route_index {
+        super::inliner_types::RouteIndexMode::Exact(chain.len().saturating_sub(1))
+    } else {
+        super::inliner_types::RouteIndexMode::None
+    };
     let mut inlined = try_inline_dynamic_parts_full(
         effective_last_code,
         params,
@@ -561,6 +583,7 @@ pub(super) fn try_inline_chain(
         &known_string_vars,
         Some(official_mw),
         route_path,
+        route_index_mode,
         &matched_routes,
         inlined_not_found,
     )?;

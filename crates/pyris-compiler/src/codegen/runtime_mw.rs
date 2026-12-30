@@ -621,7 +621,7 @@ function __pyris_cookies_obj(req) {
         if f.needs_request {
             out.push_str("\nclass __PyrisRequest {\n  constructor(raw, path, params, routePath) {\n    this.raw = raw;\n    this.path = path;\n    this._p = params;\n");
             if f.req_route_meta {
-                out.push_str("    this._routePath = routePath || \"\";\n");
+                out.push_str("    this._routePath = routePath || \"\";\n    this.routeIndex = 0;\n");
             }
             if f.req_validated {
                 out.push_str("    this._validated = null;\n");

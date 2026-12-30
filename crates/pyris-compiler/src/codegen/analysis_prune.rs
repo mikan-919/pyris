@@ -404,7 +404,7 @@ pub(super) fn can_inline_not_found_for_explicit_call(
         return None;
     }
     let nf = app.not_found.as_ref()?;
-    let inlined = try_inline_dynamic_parts_with_jsx(&nf.js_code, &[], jsx_ctx, None)?;
+    let inlined = super::inliner::try_inline_not_found_with_jsx(&nf.js_code, jsx_ctx)?;
     if inlined.is_async
         || !inlined.preamble.is_empty()
         || !inlined.steps.is_empty()
@@ -424,7 +424,13 @@ pub(super) fn can_inline_not_found(app: &AppIR, jsx_ctx: &JsxContext) -> Option<
     if !app.middlewares.is_empty() {
         return None;
     }
-    can_inline_not_found_body(app, jsx_ctx)
+    let mut nf = can_inline_not_found_body(app, jsx_ctx)?;
+    let nf_vars = [(
+        super::inliner_placeholder::MW_ROUTE_INDEX_SENTINEL.to_string(),
+        "0".to_string(),
+    )];
+    super::inliner::resolve_mw_var_placeholders_in_response(&mut nf, &nf_vars, &[]);
+    Some(nf)
 }
 
 // Optimization 39 & Cycle 59: Zero-context inlining for `(err, c) => ...` / `function(err, c) { ... }` onError handlers

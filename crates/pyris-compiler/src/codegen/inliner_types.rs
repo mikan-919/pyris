@@ -9,6 +9,13 @@ use super::inliner_ctx::collect_ctx_replacements;
 use super::inliner_resp::{parse_http_exception_throw, parse_inline_return_expr};
 use super::middleware_fusion::OfficialMwBindings;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RouteIndexMode {
+    None,
+    Exact(usize),
+    Placeholder,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct InlineCtx<'a> {
     pub(super) c_name: &'a str,
@@ -20,6 +27,7 @@ pub(super) struct InlineCtx<'a> {
     pub(super) local_renames: &'a [(String, String)],
     pub(super) official_mw: Option<&'a OfficialMwBindings>,
     pub(super) route_path: Option<&'a str>,
+    pub(super) route_index: RouteIndexMode,
     pub(super) matched_routes: &'a [(String, String, String)],
     pub(super) allow_mw_var_placeholders: bool,
     pub(super) inlined_not_found: Option<&'a InlineResponse>,
@@ -104,6 +112,7 @@ pub(super) fn parse_mw_guard_response<'a>(
         local_renames,
         official_mw,
         route_path: None,
+        route_index: RouteIndexMode::Placeholder,
         matched_routes: &[],
         allow_mw_var_placeholders: true,
         inlined_not_found: None,

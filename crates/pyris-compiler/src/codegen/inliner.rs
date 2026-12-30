@@ -58,6 +58,27 @@ pub(super) fn try_inline_dynamic_parts_with_jsx(
         &[],
         None,
         None,
+        super::inliner_types::RouteIndexMode::None,
+        &[],
+        None,
+    )
+}
+
+pub(super) fn try_inline_not_found_with_jsx(
+    js_code: &str,
+    jsx_ctx: &JsxContext,
+) -> Option<InlineResponse> {
+    try_inline_dynamic_parts_full(
+        js_code,
+        &[],
+        jsx_ctx,
+        None,
+        &[],
+        &[],
+        &[],
+        None,
+        None,
+        super::inliner_types::RouteIndexMode::Placeholder,
         &[],
         None,
     )
@@ -79,6 +100,7 @@ pub(super) fn try_inline_dynamic_parts_full(
     known_string_vars: &[String],
     official_mw: Option<&OfficialMwBindings>,
     route_path: Option<&str>,
+    route_index: super::inliner_types::RouteIndexMode,
     matched_routes: &[(String, String, String)],
     inlined_not_found: Option<&InlineResponse>,
 ) -> Option<InlineResponse> {
@@ -201,6 +223,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                 local_renames: &[],
                 official_mw,
                 route_path,
+                route_index,
                 matched_routes,
                 allow_mw_var_placeholders: false,
                 inlined_not_found,
@@ -1559,6 +1582,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 local_renames: &[],
                                 official_mw,
                                 route_path,
+                                route_index,
                                 matched_routes,
                                 allow_mw_var_placeholders: false,
                                 inlined_not_found,
@@ -1793,6 +1817,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                     local_renames: &[],
                     official_mw,
                     route_path,
+                    route_index,
                     matched_routes,
                     allow_mw_var_placeholders: false,
                     inlined_not_found,

@@ -14,6 +14,8 @@ use super::inliner::{InlineResponse, InlinedStep, inline_fast_decode_calls};
 const MW_VAR_PLACEHOLDER_PREFIX: &str = "__PYRIS_MW_GET_";
 const MW_PARAM_PLACEHOLDER_PREFIX: &str = "__PYRIS_MW_PARAM_";
 pub(super) const MW_ALL_PARAMS_PLACEHOLDER: &str = "__PYRIS_MW_ALL_PARAMS__";
+pub(super) const MW_ROUTE_INDEX_PLACEHOLDER: &str = "__PYRIS_MW_ROUTE_IDX__";
+pub(super) const MW_ROUTE_INDEX_SENTINEL: &str = "\0__pyris_route_idx";
 const MW_VAR_PLACEHOLDER_SUFFIX: &str = "__";
 
 fn encode_hex_placeholder(prefix: &str, key: &str) -> String {
@@ -100,6 +102,16 @@ pub(super) fn resolve_mw_var_placeholders(
         fields.reverse();
         let all_obj = format!("({{ {} }})", fields.join(", "));
         stage = stage.replace(MW_ALL_PARAMS_PLACEHOLDER, &all_obj);
+    }
+
+    if stage.contains(MW_ROUTE_INDEX_PLACEHOLDER) {
+        if let Some((_, idx_str)) = promoted_vars
+            .iter()
+            .rev()
+            .find(|(k, _)| k == MW_ROUTE_INDEX_SENTINEL)
+        {
+            stage = stage.replace(MW_ROUTE_INDEX_PLACEHOLDER, idx_str);
+        }
     }
 
     if !stage.contains(MW_PARAM_PLACEHOLDER_PREFIX) {

@@ -335,6 +335,10 @@ fn prepare_mws_for_404(
     let mut promoted_vars: Vec<(String, String)> = Vec::new();
     let mut var_idx = 0usize;
     for (mw_idx, mw) in static_mws.iter_mut().enumerate() {
+        promoted_vars.push((
+            super::inliner_placeholder::MW_ROUTE_INDEX_SENTINEL.to_string(),
+            mw_idx.to_string(),
+        ));
         for rid in &mw.request_ids {
             request_id_count += 1;
             promoted_vars.push(("requestId".to_string(), rid.var_name().to_string()));
@@ -472,6 +476,7 @@ fn prepare_mws_for_404(
         for cps in &mut mw.custom_post_steps {
             cps.resolve_placeholders(&promoted_vars, &[]);
         }
+        promoted_vars.retain(|(k, _)| k != super::inliner_placeholder::MW_ROUTE_INDEX_SENTINEL);
     }
     if request_id_count > 1
         || static_mws.iter().map(|m| m.loggers.len()).sum::<usize>() > 1
@@ -573,6 +578,11 @@ fn prepare_mws_for_404(
     }) {
         nf_res.is_async = true;
     }
+    let nf_route_idx_vars = [(
+        super::inliner_placeholder::MW_ROUTE_INDEX_SENTINEL.to_string(),
+        static_mws.len().saturating_sub(1).to_string(),
+    )];
+    resolve_mw_var_placeholders_in_response(&mut nf_res, &nf_route_idx_vars, &[]);
     Some(nf_res)
 }
 
@@ -651,6 +661,9 @@ pub(super) fn emit_unified_404_middlewares(
             let Some(mc) = handler_code_map.get(&h.id) else {
                 return false;
             };
+            if h.id.contains("__c") && mc.contains(".routeIndex") {
+                return false;
+            }
             if let Some(m) = extract_static_header_middleware(mc, official_mw) {
                 if !m.z_validators.is_empty()
                     || !m.hono_validators.is_empty()

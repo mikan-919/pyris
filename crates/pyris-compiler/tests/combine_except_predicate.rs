@@ -3145,3 +3145,90 @@ export default app;
         );
     }
 }
+
+#[test]
+fn route_index_zero_context_and_soundness_fallbacks() {
+    let src_ok = r#"
+import { Hono } from "hono";
+import { routePath, baseRoutePath, basePath } from "hono/route";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono<{ Variables: { preIdx: number } }>();
+app.use("*", poweredBy());
+app.use("*", async (c, next) => {
+  c.set("preIdx", c.req.routeIndex);
+  c.header("x-pre-idx", String(c.req.routeIndex));
+  await next();
+  c.header("x-post-idx", String(c.req.routeIndex));
+});
+app.get("/items/:id", (c) => {
+  return c.json({
+    idx: c.req.routeIndex,
+    pre: c.get("preIdx"),
+    rp: routePath(c, c.req.routeIndex),
+    brp: baseRoutePath(c, c.req.routeIndex),
+    bp: basePath(c, c.req.routeIndex),
+  });
+});
+app.get("/miss", (c) => c.notFound());
+app.notFound((c) => c.json({ nfIdx: c.req.routeIndex }, 404));
+export default app;
+"#;
+    let out = compile_source(src_ok, "route_index_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context fusion for c.req.routeIndex:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("__PYRIS_MW_ROUTE_IDX__"),
+        "placeholder must never leak into generated JS:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("hono/route"),
+        "hono/route import should be pruned when folded:\n{}",
+        out.code
+    );
+
+    // 0-middleware app.notFound with c.req.routeIndex also fuses Zero-Context (index 0).
+    let src_zero_mw = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a", (c) => c.json({ idx: c.req.routeIndex }));
+app.notFound((c) => c.json({ nfIdx: c.req.routeIndex }, 404));
+export default app;
+"#;
+    let out_zero = compile_source(src_zero_mw, "route_index_zero_mw.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out_zero.report.context_eliminated,
+        "expected Zero-Context for 0-mw routeIndex + notFound:\n{}",
+        out_zero.code
+    );
+    assert!(!out_zero.code.contains("__PYRIS_MW_ROUTE_IDX__"));
+
+    // Soundness fallback: combine except() alters registered matchedRoutes slot count.
+    let src_combine = r#"
+import { Hono } from "hono";
+import { except } from "hono/combine";
+import { poweredBy } from "hono/powered-by";
+const app = new Hono();
+app.use("*", except("/skip", poweredBy()));
+app.get("/a", (c) => c.json({ idx: c.req.routeIndex }));
+export default app;
+"#;
+    let out_combine = compile_source(src_combine, "route_index_combine.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        !out_combine.report.context_eliminated,
+        "expected safe fallback when combine except() is paired with c.req.routeIndex:\n{}",
+        out_combine.code
+    );
+    assert!(
+        out_combine.code.contains("this.routeIndex = 0;"),
+        "fallback __PyrisRequest should initialize routeIndex:\n{}",
+        out_combine.code
+    );
+}

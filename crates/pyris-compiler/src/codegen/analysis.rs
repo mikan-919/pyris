@@ -213,6 +213,15 @@ pub(super) fn can_fuse_404_middlewares(
         let Some(nf) = can_inline_not_found_body(app, jsx_ctx) else {
             return false;
         };
+        if nf
+            .body_expr
+            .contains(super::inliner_placeholder::MW_ROUTE_INDEX_PLACEHOLDER)
+            || nf.status_expr.as_deref().is_some_and(|s| {
+                s.contains(super::inliner_placeholder::MW_ROUTE_INDEX_PLACEHOLDER)
+            })
+        {
+            return false;
+        }
         if matches!(nf.kind, InlineKind::RawResponse)
             && app.middlewares.iter().any(|mw| {
                 mw.handlers.iter().any(|h| {
@@ -1724,7 +1733,9 @@ pub(super) fn analyze_runtime_features(
     let req_parse_body = src.contains(".parseBody(");
     let req_validated =
         src.contains(".valid(") || src.contains(".addValidatedData(") || src.contains("bodyCache");
-    let req_route_meta = src.contains(".routePath") || src.contains(".matchedRoutes");
+    let req_route_meta = src.contains(".routePath")
+        || src.contains(".matchedRoutes")
+        || src.contains(".routeIndex");
     let needs_request = imp_f.needs_request
         || src.contains(".req")
         || src.contains(".param(")
