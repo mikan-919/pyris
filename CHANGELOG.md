@@ -2,6 +2,18 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.71] - 2026-12-31
+
+### Added
+- **Zero-Context AOT fusion for `c.error` across `app.onError`, routes, pre-`next()` middlewares, `hono/combine` predicates, and `app.notFound` (`codegen/inliner_types.rs`, `codegen/inliner_ctx.rs`, `codegen/inliner.rs`, `codegen/inliner_mw.rs`, `codegen/dispatch_chain.rs`, `codegen/middleware_custom.rs`, `codegen/analysis_prune.rs`)**:
+  - Added compile-time `error_expr: Option<&'a str>` on `InlineCtx` so `c.error` rewrites to `err` inside `app.onError` (including custom error parameter names like `(e, c) => ...` via single-statement `const {err_name} = err;` preamble-to-step promotion in `can_inline_on_error`), and folds statically to `undefined` inside route handlers, pre-`next()` custom middlewares, early-return guards, `hono/combine` predicates, official middleware callbacks, and `app.notFound` (both 404 dispatch and explicit `c.notFound()`), with 0 B bloat on unused apps.
+  - Preserves soundness by safely falling back to `__PyrisContext` when `c.error` is read inside post-`next()` custom middlewares (where a downstream error may have been caught and attached to `c.error`), inside `catch` of a `try { await next(); } catch` wrapper, or when mutated (`c.error = ...`).
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, across `/ok`, `HEAD /ok`, early-return guard `403`, `hono/combine` `except()`, thrown `Error` / `HTTPException` in `app.onError`, explicit `c.notFound()`, 404, and `HEAD` 404) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `c_error_zero_context_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
+### Fixed
+- **Preserve preceding dynamic pre-`next()` headers on custom middleware early-return guards (`codegen/inliner_types.rs`, `codegen/middleware_custom.rs`, `codegen/middleware_custom_ctrl.rs`, `codegen/zod_validator.rs`)**:
+  - Propagated `pre_cond.pre_dyn` into `parse_mw_guard_response` and prepended it to `res.dyn_headers` for both `return` and `throw new HTTPException(...)` guards so dynamic `c.header(...)` calls set before an early-return guard are preserved identically to Hono v5.
+
 ## [1.1.70] - 2026-12-31
 
 ### Changed
