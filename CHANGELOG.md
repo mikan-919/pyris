@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.64] - 2026-12-31
+
+### Added
+- **Zero-Context AOT fusion for conditional `c.header(k, v)`, `setCookie(c, ...)`, and `deleteCookie(c, ...)` inside custom pre-`next()` middleware control flow (`codegen/middleware_custom.rs`, `codegen/middleware_fusion.rs`, `codegen/dispatch_chain.rs`, `codegen/dispatch_not_found.rs`)**:
+  - Added `PreCondHeaders` hoisting (`let __pyris_chd___PYRIS_MW_{idx}` bindings, promoting prior static `pre` or dynamic `pre_dyn` values into initializers) across custom pre-`next()` `if`/`else if`/`else`, `switch`, `try`/`catch`/`finally`, and loops (`for`/`for..of`/`for..in`/`while`/`do..while`), with automatic `hono/cookie` import pruning and 0 B bloat on unused apps.
+  - Preserves exact Hono v5 header override and `Set-Cookie` ordering across chained pre-`next()` middlewares, route handlers (`dispatch_chain.rs`), and 404 responses (`dispatch_not_found.rs`), while safely falling back to `__PyrisContext` for `"content-type"`, `undefined`/`void 0` deletion, loop `setCookie`/`deleteCookie`/`Set-Cookie`, and pre-`next()` early-return/throw guard combinations.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 83 assertions across `if`/`else`, `switch`, `try`/`catch`, loops, chained overrides, 404, and `HEAD`) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `custom_pre_next_conditional_header_and_cookie_zero_context_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.63] - 2026-12-30
 
 ### Added
