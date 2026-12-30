@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 pub(super) use super::middleware_combine::normalize_combine_middlewares;
 use super::middleware_custom::{
-    parse_custom_post_stmt, parse_custom_pre_if_stmt, parse_hono_validator_fn,
+    PreCondHeaders, parse_custom_post_stmt, parse_custom_pre_if_stmt, parse_hono_validator_fn,
     rewrite_mutable_local_mutation,
 };
 
@@ -1957,6 +1957,7 @@ pub(super) fn extract_static_header_middleware(
             Statement::IfStatement(ifs) if !seen_next => {
                 let mut if_call = false;
                 let mut if_await = false;
+                let mut pre_cond = PreCondHeaders::new(&mut pre, &mut pre_dyn);
                 let step = parse_custom_pre_if_stmt(
                     ifs,
                     false,
@@ -1965,7 +1966,7 @@ pub(super) fn extract_static_header_middleware(
                     is_async_fn,
                     official,
                     &wrapped,
-                    &pre,
+                    &mut pre_cond,
                     &local_renames,
                     &mutable_locals,
                     &mut post_local_counter,
@@ -1979,6 +1980,9 @@ pub(super) fn extract_static_header_middleware(
                 }
                 custom_steps_has_user_call |= if_call;
                 custom_steps_is_async |= if_await;
+                for decl in pre_cond.decls {
+                    custom_steps.push(CustomMwStep::Stmt(decl));
+                }
                 custom_steps.push(step);
             }
             // Cycle 42 & 43: `try { await next(); ... } ...` OR pre-`next()` `try { ... } [catch] [finally]`
@@ -2009,6 +2013,7 @@ pub(super) fn extract_static_header_middleware(
                 } else {
                     let mut try_call = false;
                     let mut try_await = false;
+                    let mut pre_cond = PreCondHeaders::new(&mut pre, &mut pre_dyn);
                     let step = super::middleware_custom::parse_custom_pre_try_stmt(
                         ts,
                         false,
@@ -2017,7 +2022,7 @@ pub(super) fn extract_static_header_middleware(
                         is_async_fn,
                         official,
                         &wrapped,
-                        &pre,
+                        &mut pre_cond,
                         &local_renames,
                         &mutable_locals,
                         &mut post_local_counter,
@@ -2031,12 +2036,16 @@ pub(super) fn extract_static_header_middleware(
                     }
                     custom_steps_has_user_call |= try_call;
                     custom_steps_is_async |= try_await;
+                    for decl in pre_cond.decls {
+                        custom_steps.push(CustomMwStep::Stmt(decl));
+                    }
                     custom_steps.push(step);
                 }
             }
             Statement::SwitchStatement(sw) if !seen_next => {
                 let mut sw_call = false;
                 let mut sw_await = false;
+                let mut pre_cond = PreCondHeaders::new(&mut pre, &mut pre_dyn);
                 let step = super::middleware_custom::parse_custom_pre_switch_stmt(
                     sw,
                     c_name,
@@ -2044,7 +2053,7 @@ pub(super) fn extract_static_header_middleware(
                     is_async_fn,
                     official,
                     &wrapped,
-                    &pre,
+                    &mut pre_cond,
                     &local_renames,
                     &mutable_locals,
                     &mut post_local_counter,
@@ -2056,6 +2065,9 @@ pub(super) fn extract_static_header_middleware(
                 }
                 custom_steps_has_user_call |= sw_call;
                 custom_steps_is_async |= sw_await;
+                for decl in pre_cond.decls {
+                    custom_steps.push(CustomMwStep::Stmt(decl));
+                }
                 custom_steps.push(step);
             }
             Statement::ForStatement(_)
@@ -2067,6 +2079,7 @@ pub(super) fn extract_static_header_middleware(
             {
                 let mut lp_call = false;
                 let mut lp_await = false;
+                let mut pre_cond = PreCondHeaders::new(&mut pre, &mut pre_dyn);
                 let step = super::middleware_custom::parse_custom_pre_loop_stmt(
                     s,
                     c_name,
@@ -2074,7 +2087,7 @@ pub(super) fn extract_static_header_middleware(
                     is_async_fn,
                     official,
                     &wrapped,
-                    &pre,
+                    &mut pre_cond,
                     &local_renames,
                     &mutable_locals,
                     &mut post_local_counter,
@@ -2088,6 +2101,9 @@ pub(super) fn extract_static_header_middleware(
                 }
                 custom_steps_has_user_call |= lp_call;
                 custom_steps_is_async |= lp_await;
+                for decl in pre_cond.decls {
+                    custom_steps.push(CustomMwStep::Stmt(decl));
+                }
                 custom_steps.push(step);
             }
             Statement::ExpressionStatement(es) => match &es.expression {
@@ -2285,7 +2301,9 @@ pub(super) fn extract_static_header_middleware(
     if !seen_next {
         return None;
     }
-    if pre_dyn.iter().any(|(k, _)| k == "set-cookie")
+    if pre_dyn
+        .iter()
+        .any(|(k, v)| k == "set-cookie" || v.starts_with("__pyris_chd"))
         && custom_steps.iter().any(CustomMwStep::has_any_guard)
     {
         return None;

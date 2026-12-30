@@ -779,6 +779,81 @@ pub(super) fn parse_custom_post_try_stmt(
     Some(())
 }
 
+/// Tracks hoisted conditional header/cookie bindings (`let __pyris_chd___PYRIS_MW_N;`) emitted
+/// inside pre-`next()` control-flow (`if`, `switch`, `try`, loops) of a custom middleware.
+pub(super) struct PreCondHeaders<'a> {
+    pub(super) pre: &'a mut Vec<(String, String)>,
+    pub(super) pre_dyn: &'a mut Vec<(String, String)>,
+    pub(super) decls: Vec<String>,
+    pub(super) loop_depth: usize,
+}
+
+impl<'a> PreCondHeaders<'a> {
+    pub(super) fn new(
+        pre: &'a mut Vec<(String, String)>,
+        pre_dyn: &'a mut Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            pre,
+            pre_dyn,
+            decls: Vec::new(),
+            loop_depth: 0,
+        }
+    }
+
+    fn alloc_var(&mut self, local_counter: &mut usize, init: Option<String>) -> String {
+        let idx = *local_counter;
+        *local_counter += 1;
+        let var = format!("__pyris_chd___PYRIS_MW_{idx}");
+        if let Some(init_expr) = init {
+            self.decls.push(format!("let {var} = {init_expr};"));
+        } else {
+            self.decls.push(format!("let {var};"));
+        }
+        var
+    }
+
+    fn push_header(
+        &mut self,
+        low_key: String,
+        val_js: String,
+        local_counter: &mut usize,
+    ) -> Option<String> {
+        if low_key == "set-cookie" {
+            if self.loop_depth > 0 {
+                return None;
+            }
+            let var = self.alloc_var(local_counter, None);
+            self.pre_dyn.push(("set-cookie".to_string(), var.clone()));
+            return Some(format!("{var} = {val_js};"));
+        }
+        if let Some((_, existing)) = self
+            .pre_dyn
+            .iter()
+            .rev()
+            .find(|(k, v)| k == &low_key && v.starts_with("__pyris_chd___PYRIS_MW_"))
+        {
+            return Some(format!("{existing} = {val_js};"));
+        }
+        let mut init: Option<String> = None;
+        if let Some(pos) = self
+            .pre
+            .iter()
+            .rposition(|(pk, _)| pk.eq_ignore_ascii_case(&low_key))
+        {
+            init = Some(format!("{:?}", self.pre[pos].1));
+            self.pre.retain(|(pk, _)| !pk.eq_ignore_ascii_case(&low_key));
+        }
+        if let Some(pos) = self.pre_dyn.iter().rposition(|(dk, _)| dk == &low_key) {
+            init = Some(self.pre_dyn[pos].1.clone());
+            self.pre_dyn.retain(|(dk, _)| dk != &low_key);
+        }
+        let var = self.alloc_var(local_counter, init);
+        self.pre_dyn.push((low_key, var.clone()));
+        Some(format!("{var} = {val_js};"))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_custom_pre_branch_stmts<'a>(
     stmt: &'a oxc_ast::ast::Statement<'a>,
@@ -788,7 +863,7 @@ fn parse_custom_pre_branch_stmts<'a>(
     is_async_fn: bool,
     official: &OfficialMwBindings,
     wrapped: &str,
-    pre: &[(String, String)],
+    pre_cond: &mut PreCondHeaders<'_>,
     parent_renames: &[(String, String)],
     parent_mutable: &[String],
     local_counter: &mut usize,
@@ -808,7 +883,7 @@ fn parse_custom_pre_branch_stmts<'a>(
         is_async_fn,
         official,
         wrapped,
-        pre,
+        pre_cond,
         parent_renames,
         parent_mutable,
         local_counter,
@@ -826,7 +901,7 @@ fn parse_custom_pre_slice_stmts<'a>(
     is_async_fn: bool,
     official: &OfficialMwBindings,
     wrapped: &str,
-    pre: &[(String, String)],
+    pre_cond: &mut PreCondHeaders<'_>,
     parent_renames: &[(String, String)],
     parent_mutable: &[String],
     local_counter: &mut usize,
@@ -959,7 +1034,7 @@ fn parse_custom_pre_slice_stmts<'a>(
                     is_async_fn,
                     official,
                     wrapped,
-                    pre,
+                    pre_cond,
                     &local_renames,
                     &mutable_locals,
                     local_counter,
@@ -976,7 +1051,7 @@ fn parse_custom_pre_slice_stmts<'a>(
                     is_async_fn,
                     official,
                     wrapped,
-                    pre,
+                    pre_cond,
                     &local_renames,
                     &mutable_locals,
                     local_counter,
@@ -992,7 +1067,7 @@ fn parse_custom_pre_slice_stmts<'a>(
                     is_async_fn,
                     official,
                     wrapped,
-                    pre,
+                    pre_cond,
                     &local_renames,
                     &mutable_locals,
                     local_counter,
@@ -1012,7 +1087,7 @@ fn parse_custom_pre_slice_stmts<'a>(
                     is_async_fn,
                     official,
                     wrapped,
-                    pre,
+                    pre_cond,
                     &local_renames,
                     &mutable_locals,
                     local_counter,
@@ -1031,7 +1106,7 @@ fn parse_custom_pre_slice_stmts<'a>(
                     s,
                     c_name,
                     &local_renames,
-                    pre.to_vec(),
+                    pre_cond.pre.clone(),
                     Some(official),
                     wrapped,
                 )?;
@@ -1067,22 +1142,18 @@ fn parse_custom_pre_slice_stmts<'a>(
                     steps.push(CustomMwStep::Stmt(format!("{rewritten};")));
                 }
                 Expression::CallExpression(call) => {
-                    if let Expression::StaticMemberExpression(mem) = &call.callee {
-                        if let Expression::Identifier(obj) = &mem.object {
-                            if obj.name.as_str() == c_name
-                                && mem.property.name.as_str() == "set"
-                                && call.arguments.len() == 2
-                            {
-                                let Some(Expression::StringLiteral(k)) =
-                                    call.arguments[0].as_expression()
-                                else {
-                                    return None;
-                                };
-                                let key = k.value.as_str()?;
-                                if key.is_empty() {
-                                    return None;
-                                }
-                                let val_expr = call.arguments[1].as_expression()?;
+                    if let Some(parsed_cookie) =
+                        super::inliner_cookie::parse_cookie_mutation_call(call, c_name, official)
+                    {
+                        let val_js = match parsed_cookie.ok()? {
+                            super::inliner_cookie::ParsedCookieCall::Static(cookie) => {
+                                format!("{cookie:?}")
+                            }
+                            super::inliner_cookie::ParsedCookieCall::Dynamic {
+                                final_name,
+                                val_expr,
+                                attrs_suffix,
+                            } => {
                                 let (rewritten, used_call, used_await) =
                                     super::inliner::rewrite_safe_ctx_expr(
                                         val_expr,
@@ -1094,11 +1165,88 @@ fn parse_custom_pre_slice_stmts<'a>(
                                     )?;
                                 *has_user_call |= used_call;
                                 *is_async |= used_await;
-                                steps.push(CustomMwStep::SetVar {
-                                    key: key.to_string(),
-                                    expr: rewritten,
-                                });
-                                continue;
+                                format!(
+                                    "{final_name:?} + \"=\" + encodeURIComponent({rewritten}) + {attrs_suffix:?}"
+                                )
+                            }
+                        };
+                        let assign_stmt =
+                            pre_cond.push_header("set-cookie".to_string(), val_js, local_counter)?;
+                        steps.push(CustomMwStep::Stmt(assign_stmt));
+                        continue;
+                    }
+                    if let Expression::StaticMemberExpression(mem) = &call.callee {
+                        if let Expression::Identifier(obj) = &mem.object {
+                            if obj.name.as_str() == c_name && call.arguments.len() == 2 {
+                                match mem.property.name.as_str() {
+                                    "set" => {
+                                        let Some(Expression::StringLiteral(k)) =
+                                            call.arguments[0].as_expression()
+                                        else {
+                                            return None;
+                                        };
+                                        let key = k.value.as_str()?;
+                                        if key.is_empty() {
+                                            return None;
+                                        }
+                                        let val_expr = call.arguments[1].as_expression()?;
+                                        let (rewritten, used_call, used_await) =
+                                            super::inliner::rewrite_safe_ctx_expr(
+                                                val_expr,
+                                                c_name,
+                                                &local_renames,
+                                                is_async_fn,
+                                                Some(official),
+                                                wrapped,
+                                            )?;
+                                        *has_user_call |= used_call;
+                                        *is_async |= used_await;
+                                        steps.push(CustomMwStep::SetVar {
+                                            key: key.to_string(),
+                                            expr: rewritten,
+                                        });
+                                        continue;
+                                    }
+                                    "header" => {
+                                        let Some(Expression::StringLiteral(k)) =
+                                            call.arguments[0].as_expression()
+                                        else {
+                                            return None;
+                                        };
+                                        let key = k.value.as_str()?;
+                                        if key.is_empty() {
+                                            return None;
+                                        }
+                                        let low_key = key.to_ascii_lowercase();
+                                        if low_key == "content-type" {
+                                            return None;
+                                        }
+                                        let val_expr = call.arguments[1].as_expression()?;
+                                        let (rewritten, used_call, used_await) =
+                                            super::inliner::rewrite_safe_ctx_expr(
+                                                val_expr,
+                                                c_name,
+                                                &local_renames,
+                                                is_async_fn,
+                                                Some(official),
+                                                wrapped,
+                                            )?;
+                                        let trimmed = rewritten.trim();
+                                        if trimmed == "undefined" || trimmed == "void 0" {
+                                            return None;
+                                        }
+                                        *has_user_call |= used_call;
+                                        *is_async |= used_await;
+                                        let assign_stmt = pre_cond.push_header(
+                                            low_key,
+                                            rewritten,
+                                            local_counter,
+                                        )?;
+                                        steps.push(CustomMwStep::Stmt(assign_stmt));
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                     }
@@ -1146,7 +1294,7 @@ pub(super) fn parse_custom_pre_if_stmt<'a>(
     is_async_fn: bool,
     official: &OfficialMwBindings,
     wrapped: &str,
-    pre: &[(String, String)],
+    pre_cond: &mut PreCondHeaders<'_>,
     local_renames: &[(String, String)],
     mutable_locals: &[String],
     local_counter: &mut usize,
@@ -1173,7 +1321,7 @@ pub(super) fn parse_custom_pre_if_stmt<'a>(
             inner_stmt,
             c_name,
             local_renames,
-            pre.to_vec(),
+            pre_cond.pre.clone(),
             Some(official),
             wrapped,
         ) {
@@ -1193,7 +1341,7 @@ pub(super) fn parse_custom_pre_if_stmt<'a>(
         is_async_fn,
         official,
         wrapped,
-        pre,
+        pre_cond,
         local_renames,
         mutable_locals,
         local_counter,
@@ -1209,7 +1357,7 @@ pub(super) fn parse_custom_pre_if_stmt<'a>(
             is_async_fn,
             official,
             wrapped,
-            pre,
+            pre_cond,
             local_renames,
             mutable_locals,
             local_counter,
@@ -1240,7 +1388,7 @@ pub(super) fn parse_custom_pre_try_stmt(
     is_async_fn: bool,
     official: &OfficialMwBindings,
     wrapped: &str,
-    pre: &[(String, String)],
+    pre_cond: &mut PreCondHeaders<'_>,
     parent_renames: &[(String, String)],
     parent_mutable: &[String],
     local_counter: &mut usize,
@@ -1256,7 +1404,7 @@ pub(super) fn parse_custom_pre_try_stmt(
         is_async_fn,
         official,
         wrapped,
-        pre,
+        pre_cond,
         parent_renames,
         parent_mutable,
         local_counter,
@@ -1293,7 +1441,7 @@ pub(super) fn parse_custom_pre_try_stmt(
             is_async_fn,
             official,
             wrapped,
-            pre,
+            pre_cond,
             &catch_renames,
             parent_mutable,
             local_counter,
@@ -1314,7 +1462,7 @@ pub(super) fn parse_custom_pre_try_stmt(
             is_async_fn,
             official,
             wrapped,
-            pre,
+            pre_cond,
             parent_renames,
             parent_mutable,
             local_counter,
@@ -1425,7 +1573,7 @@ pub(super) fn parse_custom_pre_switch_stmt(
     is_async_fn: bool,
     official: &OfficialMwBindings,
     wrapped: &str,
-    pre: &[(String, String)],
+    pre_cond: &mut PreCondHeaders<'_>,
     parent_renames: &[(String, String)],
     parent_mutable: &[String],
     local_counter: &mut usize,
@@ -1451,7 +1599,7 @@ pub(super) fn parse_custom_pre_switch_stmt(
                 is_async_fn,
                 official,
                 wrapped,
-                pre,
+                pre_cond,
                 parent_renames,
                 parent_mutable,
                 local_counter,
@@ -1840,7 +1988,7 @@ pub(super) fn parse_custom_pre_loop_stmt<'a>(
     is_async_fn: bool,
     official: &OfficialMwBindings,
     wrapped: &str,
-    pre: &[(String, String)],
+    pre_cond: &mut PreCondHeaders<'_>,
     parent_renames: &[(String, String)],
     parent_mutable: &[String],
     local_counter: &mut usize,
@@ -1862,6 +2010,7 @@ pub(super) fn parse_custom_pre_loop_stmt<'a>(
             has_user_call,
             is_async,
         )?;
+    pre_cond.loop_depth += 1;
     let body_steps = parse_custom_pre_branch_stmts(
         body,
         true,
@@ -1870,13 +2019,15 @@ pub(super) fn parse_custom_pre_loop_stmt<'a>(
         is_async_fn,
         official,
         wrapped,
-        pre,
+        pre_cond,
         &loop_renames,
         &loop_mutable,
         local_counter,
         has_user_call,
         is_async,
-    )?;
+    );
+    pre_cond.loop_depth -= 1;
+    let body_steps = body_steps?;
     Some(CustomMwStep::Loop {
         header_prefix,
         body_steps,

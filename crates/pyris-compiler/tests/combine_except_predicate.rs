@@ -2826,3 +2826,156 @@ export default app;
         );
     }
 }
+
+#[test]
+fn custom_pre_next_conditional_header_and_cookie_zero_context_and_soundness_fallbacks() {
+    let src_ok = r#"
+import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+import { setCookie, deleteCookie } from "hono/cookie";
+
+const app = new Hono();
+app.use("*", poweredBy());
+
+app.use("/if/*", async (c, next) => {
+  c.header("x-mode", "default");
+  if (c.req.header("x-debug") === "1") {
+    c.header("x-mode", "debug");
+    c.header("x-trace", c.req.header("x-id") ?? "none");
+    setCookie(c, "dbg", "on", { httpOnly: true, path: "/" });
+  } else if (c.req.header("x-clear") === "1") {
+    deleteCookie(c, "dbg", { path: "/" });
+  }
+  await next();
+});
+app.get("/if/ok", (c) => {
+  setCookie(c, "route_c", "r1");
+  return c.text("ok");
+});
+
+app.use("/sw/*", async (c, next) => {
+  switch (c.req.header("x-tier")) {
+    case "pro":
+      c.header("x-tier-out", "pro");
+      break;
+    default:
+      c.header("x-tier-out", "free");
+      break;
+  }
+  await next();
+});
+app.get("/sw/ok", (c) => c.text("sw"));
+
+app.use("/try/*", async (c, next) => {
+  try {
+    const parsed = JSON.parse(c.req.header("x-json") ?? "{}");
+    c.header("x-parsed", String(parsed.k ?? "none"));
+  } catch {
+    c.header("x-parsed", "err");
+  }
+  await next();
+});
+app.get("/try/ok", (c) => c.text("try"));
+
+app.use("/loop/*", async (c, next) => {
+  const items = ["a", "b", "c"];
+  for (const item of items) {
+    c.header("x-last", item);
+  }
+  await next();
+});
+app.get("/loop/ok", (c) => c.text("loop"));
+
+export default app;
+"#;
+    let out = compile_source(src_ok, "pre_cond_hdr_cookie.ts", &CompileOptions::default())
+        .expect("pre-next conditional c.header/setCookie/deleteCookie should fuse Zero-Context");
+    assert!(
+        out.report.context_eliminated,
+        "expected context_eliminated:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("__PyrisContext"),
+        "expected no __PyrisContext:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("hono/cookie"),
+        "expected hono/cookie import pruned:\n{}",
+        out.code
+    );
+
+    for (name, src_bad) in [
+        (
+            "pre_cond_hdr_with_early_guard",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("*", async (c, next) => {
+  if (c.req.header("x-a") === "1") {
+    c.header("x-out", "1");
+  }
+  if (c.req.header("x-stop") === "1") return c.text("stop", 403);
+  await next();
+});
+app.get("/a", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "pre_loop_set_cookie_fallback",
+            r#"
+import { Hono } from "hono";
+import { setCookie } from "hono/cookie";
+const app = new Hono();
+app.use("*", async (c, next) => {
+  for (const v of ["a", "b"]) {
+    setCookie(c, "k", v);
+  }
+  await next();
+});
+app.get("/a", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "pre_cond_content_type_fallback",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("*", async (c, next) => {
+  if (c.req.header("x-ct") === "1") {
+    c.header("content-type", "text/custom");
+  }
+  await next();
+});
+app.get("/a", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "pre_cond_undefined_delete_fallback",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("*", async (c, next) => {
+  if (c.req.header("x-del") === "1") {
+    c.header("x-a", undefined);
+  }
+  await next();
+});
+app.get("/a", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}

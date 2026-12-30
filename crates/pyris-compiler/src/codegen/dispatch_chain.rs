@@ -632,7 +632,10 @@ pub(super) fn try_inline_chain(
                 if k != "set-cookie" {
                     let overridden_by_later_mw = static_mws[mw_i + 1..].iter().any(|later| {
                         later.pre.iter().any(|(pk, _)| pk.eq_ignore_ascii_case(k))
-                            || later.pre_dyn.iter().any(|(dk, _)| dk == k)
+                            || later
+                                .pre_dyn
+                                .iter()
+                                .any(|(dk, dv)| dk == k && !dv.starts_with("__pyris_chd"))
                     }) || static_mws.iter().any(|any_mw| {
                         any_mw.post.iter().any(|(pk, _)| pk.eq_ignore_ascii_case(k))
                             || any_mw.post_delete.iter().any(|dk| dk.eq_ignore_ascii_case(k))
@@ -647,7 +650,7 @@ pub(super) fn try_inline_chain(
                         || inlined
                             .dyn_headers
                             .iter()
-                            .any(|(dk, _, app)| !*app && dk == k);
+                            .any(|(dk, dv, app)| !*app && dk == k && !dv.starts_with("__pyris_chd"));
                     if overridden_by_handler {
                         continue;
                     }

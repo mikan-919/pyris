@@ -2961,4 +2961,131 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("custom pre-next conditional c.header, setCookie, and deleteCookie (if/switch/try/loop) fuse to Zero-Context and match Hono v5", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const dir = new URL("./dist/cycle66-pre-cond-hdr", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/compiled.mjs`;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+    try {
+      writeFileSync(
+        entry,
+        `
+import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+import { setCookie, deleteCookie } from "hono/cookie";
+
+const app = new Hono();
+app.use("*", poweredBy());
+
+app.use("/chain/*", async (c, next) => {
+  c.header("x-base", "mw1");
+  c.header("x-override", "mw1-init");
+  await next();
+});
+app.use("/chain/*", async (c, next) => {
+  if (c.req.header("x-debug") === "1") {
+    c.header("x-override", "mw2-debug");
+    c.header("x-trace", c.req.header("x-id") ?? "auto");
+    setCookie(c, "dbg", c.req.header("x-id") ?? "1", { httpOnly: true, path: "/" });
+  } else if (c.req.header("x-clear") === "1") {
+    deleteCookie(c, "dbg", { path: "/" });
+  }
+  await next();
+});
+app.get("/chain/ok", (c) => {
+  setCookie(c, "route_c", "r1");
+  return c.text("chain-ok");
+});
+
+app.use("/ctrl/*", async (c, next) => {
+  c.header("x-mode", "default");
+  switch (c.req.header("x-tier")) {
+    case "pro":
+      c.header("x-mode", "pro");
+      break;
+    case "ent":
+      c.header("x-mode", "enterprise");
+      break;
+  }
+  try {
+    const obj = JSON.parse(c.req.header("x-json") ?? "{}");
+    if (obj.tag) {
+      c.header("x-json-tag", String(obj.tag));
+    }
+  } catch {
+    c.header("x-json-tag", "invalid");
+  }
+  const steps = ["s1", "s2", "s3"];
+  for (const s of steps) {
+    c.header("x-last", s);
+  }
+  await next();
+});
+app.get("/ctrl/ok", (c) => c.text("ctrl-ok"));
+
+export default app;
+`,
+      );
+
+      const proc = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(proc.exitCode, `stderr:\n${proc.stderr.toString()}\nstdout:\n${proc.stdout.toString()}`).toBe(0);
+      const compiled = readFileSync(out, "utf8");
+      expect(compiled).not.toContain("__PyrisContext");
+      expect(compiled).not.toContain("hono/cookie");
+
+      const honoApp = (await import(`${entry}?t=${Date.now()}`)).default;
+      const pyrisApp = (await import(`${out}?t=${Date.now()}`)).default;
+
+      const check = async (label: string, req: Request) => {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        for (const h of [
+          "x-powered-by",
+          "x-base",
+          "x-override",
+          "x-trace",
+          "x-mode",
+          "x-json-tag",
+          "x-last",
+        ]) {
+          expect(pRes.headers.get(h), `${label} ${h}`).toBe(hRes.headers.get(h));
+        }
+        expect(pRes.headers.getSetCookie(), `${label} set-cookie`).toEqual(hRes.headers.getSetCookie());
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check("chain default (no override)", new Request("http://localhost/chain/ok"));
+      await check(
+        "chain debug override + setCookie order",
+        new Request("http://localhost/chain/ok", { headers: { "x-debug": "1", "x-id": "t42" } }),
+      );
+      await check(
+        "chain clear deleteCookie order",
+        new Request("http://localhost/chain/ok", { headers: { "x-clear": "1" } }),
+      );
+      await check(
+        "chain HEAD",
+        new Request("http://localhost/chain/ok", { method: "HEAD", headers: { "x-debug": "1" } }),
+      );
+      await check("chain 404", new Request("http://localhost/chain/missing", { headers: { "x-debug": "1" } }));
+      await check("ctrl default", new Request("http://localhost/ctrl/ok"));
+      await check(
+        "ctrl pro + valid json",
+        new Request("http://localhost/ctrl/ok", { headers: { "x-tier": "pro", "x-json": '{"tag":"v9"}' } }),
+      );
+      await check(
+        "ctrl ent + invalid json",
+        new Request("http://localhost/ctrl/ok", { headers: { "x-tier": "ent", "x-json": "{bad" } }),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
