@@ -1873,3 +1873,149 @@ export default app;
         );
     }
 }
+
+#[test]
+fn non_terminal_switch_early_return_zero_context_and_soundness_fallbacks() {
+    let src_ok = r#"
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+const app = new Hono();
+app.get("/sw/:k", (c) => {
+  const k = c.req.param("k");
+  let tag = "none";
+  switch (k) {
+    case "err":
+      c.header("x-hit", "err");
+      return c.text("bad", 400);
+    case "boom":
+      throw new HTTPException(418, { message: "teapot" });
+    case "a":
+    case "b":
+      tag = "ab";
+      break;
+    case "scoped": {
+      const msg = c.req.query("m") ?? "ok";
+      if (msg === "no") return c.text("no", 403);
+      tag = msg;
+      break;
+    }
+    default:
+      tag = "other";
+      break;
+  }
+  return c.json({ k, tag });
+});
+export default app;
+"#;
+    let out_ok = compile_source(src_ok, "sw_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out_ok.report.context_eliminated,
+        "non-terminal switch with early return/throw should stay Zero-Context:\n{}",
+        out_ok.code
+    );
+    assert!(
+        out_ok.code.contains("switch ("),
+        "compiled output should preserve switch statement:\n{}",
+        out_ok.code
+    );
+
+    for (name, src_bad) in [
+        (
+            "labeled_break_in_switch",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a/:k", (c) => {
+  outer: switch (c.req.param("k")) {
+    case "x":
+      break outer;
+    case "y":
+      return c.text("y");
+  }
+  return c.text("done");
+});
+export default app;
+"#,
+        ),
+        (
+            "var_in_returning_switch",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a/:k", (c) => {
+  switch (c.req.param("k")) {
+    case "x":
+      var leaked = 1;
+      break;
+    case "y":
+      return c.text("y");
+  }
+  return c.text(String(leaked));
+});
+export default app;
+"#,
+        ),
+        (
+            "fallthrough_c_header_mutation_in_switch",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a/:k", (c) => {
+  switch (c.req.param("k")) {
+    case "x":
+      c.header("x-leaked", "1");
+      break;
+    case "y":
+      return c.text("y");
+  }
+  return c.text("done");
+});
+export default app;
+"#,
+        ),
+        (
+            "switch_case_shadowing_c",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a/:k", (c) => {
+  switch (c.req.param("k")) {
+    case "x": {
+      const c = "shadow";
+      if (c === "shadow") return new Response(c);
+      break;
+    }
+  }
+  return c.text("done");
+});
+export default app;
+"#,
+        ),
+        (
+            "continue_in_top_level_switch",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/a/:k", (c) => {
+  switch (c.req.param("k")) {
+    case "x":
+      return c.text("x");
+    case "y":
+      continue;
+  }
+  return c.text("done");
+});
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}

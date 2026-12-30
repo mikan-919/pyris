@@ -1990,4 +1990,131 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Cycle 55: non-terminal switch with early return/throw and break/fall-through stays Zero-Context with Hono v5 parity", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./dist/cycle55-nonterm-switch", import.meta.url).pathname;
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/compiled.mjs`;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono<{ Variables: { role: string } }>();
+app.use("*", poweredBy({ serverName: "Pyris-Switch" }));
+app.use("*", async (c, next) => {
+  c.set("role", c.req.header("x-role") ?? "guest");
+  await next();
+});
+
+app.get("/sw/route/:kind", (c) => {
+  const kind = c.req.param("kind");
+  let tag = "init";
+  switch (kind) {
+    case "err":
+      c.header("x-hit", "err");
+      return c.text("bad", 400);
+    case "boom":
+      throw new HTTPException(418, { message: "teapot" });
+    case "a":
+    case "b":
+      tag = "ab";
+      break;
+    case "guard": {
+      const role = c.get("role");
+      if (role !== "admin") return c.text("denied", 403);
+      tag = "admin-ok";
+      break;
+    }
+    default:
+      tag = "other";
+      break;
+  }
+  return c.json({ kind, tag, role: c.get("role") });
+});
+
+app.post("/sw/loop", async (c) => {
+  const ops = await c.req.json();
+  let sum = 0;
+  for (const op of ops) {
+    switch (op.type) {
+      case "add":
+        sum += op.n;
+        break;
+      case "fail":
+        c.header("x-hit", "fail");
+        return c.json({ error: op.reason, sum }, 422);
+      case "abort":
+        throw new HTTPException(409, { message: "conflict" });
+      default:
+        break;
+    }
+  }
+  return c.json({ sum });
+});
+
+export default app;
+`,
+      );
+
+      const proc = Bun.spawnSync([bin, "build", entry, "--fail-on-fallback", "-o", out], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(proc.exitCode, `stderr:\n${proc.stderr.toString()}\nstdout:\n${proc.stdout.toString()}`).toBe(0);
+      const compiled = readFileSync(out, "utf8");
+      expect(compiled).not.toContain("__PyrisContext");
+
+      const honoApp = (await import(`${entry}?t=${Date.now()}`)).default;
+      const pyrisApp = (await import(`${out}?t=${Date.now()}`)).default;
+
+      const check = async (label: string, req: Request) => {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(pRes.headers.get("x-powered-by"), `${label} x-powered-by`).toBe(hRes.headers.get("x-powered-by"));
+        expect(pRes.headers.get("x-hit"), `${label} x-hit`).toBe(hRes.headers.get("x-hit"));
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      const postJson = (path: string, body: unknown) =>
+        new Request(`http://localhost${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+
+      await check("sw err", new Request("http://localhost/sw/route/err"));
+      await check("sw err HEAD", new Request("http://localhost/sw/route/err", { method: "HEAD" }));
+      await check("sw boom throw 418", new Request("http://localhost/sw/route/boom"));
+      await check("sw fallthrough a", new Request("http://localhost/sw/route/a"));
+      await check("sw fallthrough b", new Request("http://localhost/sw/route/b"));
+      await check("sw guard denied", new Request("http://localhost/sw/route/guard"));
+      await check(
+        "sw guard admin",
+        new Request("http://localhost/sw/route/guard", { headers: { "x-role": "admin" } }),
+      );
+      await check("sw default", new Request("http://localhost/sw/route/unknown"));
+
+      await check(
+        "sw-in-loop sum",
+        postJson("/sw/loop", [{ type: "add", n: 3 }, { type: "noop" }, { type: "add", n: 7 }]),
+      );
+      await check(
+        "sw-in-loop fail",
+        postJson("/sw/loop", [{ type: "add", n: 4 }, { type: "fail", reason: "bad-op" }]),
+      );
+      await check(
+        "sw-in-loop abort",
+        postJson("/sw/loop", [{ type: "add", n: 1 }, { type: "abort" }]),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

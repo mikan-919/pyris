@@ -135,6 +135,39 @@ fn emit_inlined_steps(
                     step_stmts.push(format!("{header} {{ {} }}", body_stmts.join(" ")));
                 }
             }
+            InlinedStep::Switch {
+                discriminant,
+                cases,
+            } => {
+                let mut case_strs = Vec::with_capacity(cases.len());
+                for (test, scoped, body) in cases {
+                    let lbl = match test {
+                        Some(t) => format!("case {t}:"),
+                        None => "default:".to_string(),
+                    };
+                    if body.is_empty() {
+                        case_strs.push(lbl);
+                    } else {
+                        let body_stmts = emit_inlined_steps(
+                            body,
+                            mws,
+                            head_aware,
+                            header_pool,
+                            inlined_on_error,
+                        )?;
+                        let joined = body_stmts.join(" ");
+                        if *scoped {
+                            case_strs.push(format!("{lbl} {{ {joined} }}"));
+                        } else {
+                            case_strs.push(format!("{lbl} {joined}"));
+                        }
+                    }
+                }
+                step_stmts.push(format!(
+                    "switch ({discriminant}) {{ {} }}",
+                    case_strs.join(" ")
+                ));
+            }
         }
     }
     Some(step_stmts)

@@ -55,6 +55,11 @@ fn mark_dh_resp_throw_on_error_steps(steps: &mut [InlinedStep], http_exc_ident: 
             InlinedStep::Loop { body, .. } => {
                 mark_dh_resp_throw_on_error_steps(body, http_exc_ident);
             }
+            InlinedStep::Switch { cases, .. } => {
+                for (_, _, body) in cases {
+                    mark_dh_resp_throw_on_error_steps(body, http_exc_ident);
+                }
+            }
             InlinedStep::Stmt(_) => {}
         }
     }

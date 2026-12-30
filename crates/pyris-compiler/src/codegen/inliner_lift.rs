@@ -1052,6 +1052,184 @@ fn parse_loop_branch_terminal(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn lift_control_flow_body_stmt(
+    st: &oxc_ast::ast::Statement<'_>,
+    ctx: InlineCtx<'_>,
+    wrapped: &str,
+    c_name: &str,
+    official_mw: Option<&OfficialMwBindings>,
+    pre_status: Option<u16>,
+    pre_status_expr: &Option<String>,
+    extra_headers: &[(String, String)],
+    dyn_headers: &[(String, String, bool)],
+    active_promoted_vars: &[(String, String)],
+    cond_var_counter: &mut usize,
+    has_user_call: &mut bool,
+    jsx_ctx: &JsxContext,
+    renderer_mw: Option<&JsxRendererMw>,
+    allow_continue: bool,
+) -> Option<InlinedStep> {
+    use oxc_ast::ast::Statement;
+    match st {
+        Statement::BreakStatement(bs) => {
+            if bs.label.is_some() {
+                return None;
+            }
+            Some(InlinedStep::Stmt("break;".to_string()))
+        }
+        Statement::ContinueStatement(cs) => {
+            if !allow_continue || cs.label.is_some() {
+                return None;
+            }
+            Some(InlinedStep::Stmt("continue;".to_string()))
+        }
+        Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => {
+            let res = parse_loop_branch_terminal(
+                st,
+                ctx,
+                wrapped,
+                pre_status,
+                pre_status_expr.clone(),
+                extra_headers.to_vec(),
+                dyn_headers.to_vec(),
+                has_user_call,
+                jsx_ctx,
+                renderer_mw,
+            )?;
+            Some(InlinedStep::EarlyReturn(EarlyReturn {
+                cond: String::new(),
+                stmts: Vec::new(),
+                res,
+            }))
+        }
+        Statement::IfStatement(ifs) => {
+            let returning_branch = if ifs.alternate.is_none() {
+                match &ifs.consequent {
+                    Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => {
+                        Some((&[][..], &ifs.consequent))
+                    }
+                    Statement::BlockStatement(b) => b.body.last().and_then(|last| {
+                        matches!(
+                            last,
+                            Statement::ReturnStatement(_) | Statement::ThrowStatement(_)
+                        )
+                        .then_some((&b.body[..b.body.len() - 1], last))
+                    }),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some((prefix, term)) = returning_branch {
+                let cond_js = rewrite_loop_expr(&ifs.test, ctx, wrapped, has_user_call)?;
+                let mut er_stmts: Vec<String> = Vec::with_capacity(prefix.len());
+                let mut er_status = pre_status;
+                let mut er_status_expr = pre_status_expr.clone();
+                let mut er_extra_headers = extra_headers.to_vec();
+                let mut er_dyn_headers = dyn_headers.to_vec();
+                let mut er_promoted_vars = active_promoted_vars.to_vec();
+                let mut er_ctx_vars: Vec<(String, String)> = Vec::new();
+                lift_branch_prefix_stmts(
+                    prefix,
+                    ctx,
+                    wrapped,
+                    c_name,
+                    official_mw,
+                    &mut er_status,
+                    &mut er_status_expr,
+                    &mut er_extra_headers,
+                    &mut er_dyn_headers,
+                    &mut er_promoted_vars,
+                    &mut er_ctx_vars,
+                    cond_var_counter,
+                    &mut er_stmts,
+                    has_user_call,
+                )?;
+                let er_ctx = InlineCtx {
+                    promoted_vars: &er_promoted_vars,
+                    ..ctx
+                };
+                let er_res = parse_loop_branch_terminal(
+                    term,
+                    er_ctx,
+                    wrapped,
+                    er_status,
+                    er_status_expr,
+                    er_extra_headers,
+                    er_dyn_headers,
+                    has_user_call,
+                    jsx_ctx,
+                    renderer_mw,
+                )?;
+                Some(InlinedStep::EarlyReturn(EarlyReturn {
+                    cond: cond_js,
+                    stmts: er_stmts,
+                    res: er_res,
+                }))
+            } else {
+                let lifted = lift_simple_block_stmt(st, ctx, wrapped, c_name, has_user_call)?;
+                Some(InlinedStep::Stmt(lifted))
+            }
+        }
+        Statement::ForStatement(_)
+        | Statement::ForOfStatement(_)
+        | Statement::ForInStatement(_)
+        | Statement::WhileStatement(_)
+        | Statement::DoWhileStatement(_) => {
+            if let Some(lifted) = lift_rewritten_non_returning_stmt(st, ctx, wrapped, has_user_call)
+            {
+                Some(InlinedStep::Stmt(lifted))
+            } else {
+                lift_returning_loop_stmt(
+                    st,
+                    ctx,
+                    wrapped,
+                    c_name,
+                    official_mw,
+                    pre_status,
+                    pre_status_expr,
+                    extra_headers,
+                    dyn_headers,
+                    active_promoted_vars,
+                    cond_var_counter,
+                    has_user_call,
+                    jsx_ctx,
+                    renderer_mw,
+                )
+            }
+        }
+        Statement::SwitchStatement(_) => {
+            if let Some(lifted) = lift_rewritten_non_returning_stmt(st, ctx, wrapped, has_user_call)
+            {
+                Some(InlinedStep::Stmt(lifted))
+            } else {
+                lift_returning_switch_stmt(
+                    st,
+                    ctx,
+                    wrapped,
+                    c_name,
+                    official_mw,
+                    pre_status,
+                    pre_status_expr,
+                    extra_headers,
+                    dyn_headers,
+                    active_promoted_vars,
+                    cond_var_counter,
+                    has_user_call,
+                    jsx_ctx,
+                    renderer_mw,
+                    allow_continue,
+                )
+            }
+        }
+        _ => {
+            let lifted = lift_simple_block_stmt(st, ctx, wrapped, c_name, has_user_call)?;
+            Some(InlinedStep::Stmt(lifted))
+        }
+    }
+}
+
 /// Cycle 54: Lift a route-handler loop (`for`, `for..of`, `for..in`, `while`, `do..while`)
 /// containing early `return c.*` / `Response.*` / `throw new HTTPException(...)` into `InlinedStep::Loop`.
 #[allow(clippy::too_many_arguments)]
@@ -1080,87 +1258,107 @@ pub(super) fn lift_returning_loop_stmt(
     };
     let mut body_steps: Vec<InlinedStep> = Vec::with_capacity(body_slice.len());
     for st in body_slice {
-        match st {
-            Statement::BreakStatement(bs) => {
-                if bs.label.is_some() {
-                    return None;
-                }
-                body_steps.push(InlinedStep::Stmt("break;".to_string()));
-            }
-            Statement::ContinueStatement(cs) => {
-                if cs.label.is_some() {
-                    return None;
-                }
-                body_steps.push(InlinedStep::Stmt("continue;".to_string()));
-            }
-            Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => {
-                let res = parse_loop_branch_terminal(
-                    st,
+        body_steps.push(lift_control_flow_body_stmt(
+            st,
+            ctx,
+            wrapped,
+            c_name,
+            official_mw,
+            pre_status,
+            pre_status_expr,
+            extra_headers,
+            dyn_headers,
+            active_promoted_vars,
+            cond_var_counter,
+            has_user_call,
+            jsx_ctx,
+            renderer_mw,
+            true,
+        )?);
+    }
+    *has_user_call = true;
+    Some(InlinedStep::Loop {
+        header,
+        do_cond,
+        body: body_steps,
+    })
+}
+
+/// Cycle 55: Lift a non-terminal `switch` statement (at route top-level or inside a loop)
+/// containing early `return c.*` / `Response.*` / `throw new HTTPException(...)` alongside
+/// `break` / fall-through cases into `InlinedStep::Switch`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lift_returning_switch_stmt(
+    stmt: &oxc_ast::ast::Statement<'_>,
+    ctx: InlineCtx<'_>,
+    wrapped: &str,
+    c_name: &str,
+    official_mw: Option<&OfficialMwBindings>,
+    pre_status: Option<u16>,
+    pre_status_expr: &Option<String>,
+    extra_headers: &[(String, String)],
+    dyn_headers: &[(String, String, bool)],
+    active_promoted_vars: &[(String, String)],
+    cond_var_counter: &mut usize,
+    has_user_call: &mut bool,
+    jsx_ctx: &JsxContext,
+    renderer_mw: Option<&JsxRendererMw>,
+    allow_continue: bool,
+) -> Option<InlinedStep> {
+    use oxc_ast::ast::Statement;
+    let Statement::SwitchStatement(sw) = stmt else {
+        return None;
+    };
+    let discriminant = rewrite_loop_expr(&sw.discriminant, ctx, wrapped, has_user_call)?;
+    let mut cases: Vec<(Option<String>, bool, Vec<InlinedStep>)> =
+        Vec::with_capacity(sw.cases.len());
+    for case in &sw.cases {
+        let test_js = match &case.test {
+            Some(t) => Some(rewrite_loop_expr(t, ctx, wrapped, has_user_call)?),
+            None => None,
+        };
+        let (scoped, stmts_slice): (bool, &[Statement<'_>]) = match case.consequent.as_slice() {
+            [Statement::BlockStatement(b)] => (true, &b.body),
+            other => (false, other),
+        };
+        // Rule A: Straight-line terminal case ending in `return`/`throw` can use branch-local
+        // `c.header()` / `c.status()` / `c.set()` safely because control never leaves via `break`/fall-through.
+        if let Some((last, prefix)) = stmts_slice.split_last() {
+            if matches!(
+                last,
+                Statement::ReturnStatement(_) | Statement::ThrowStatement(_)
+            ) {
+                let mut er_stmts: Vec<String> = Vec::with_capacity(prefix.len());
+                let mut er_status = pre_status;
+                let mut er_status_expr = pre_status_expr.clone();
+                let mut er_extra_headers = extra_headers.to_vec();
+                let mut er_dyn_headers = dyn_headers.to_vec();
+                let mut er_promoted_vars = active_promoted_vars.to_vec();
+                let mut er_ctx_vars: Vec<(String, String)> = Vec::new();
+                if lift_branch_prefix_stmts(
+                    prefix,
                     ctx,
                     wrapped,
-                    pre_status,
-                    pre_status_expr.clone(),
-                    extra_headers.to_vec(),
-                    dyn_headers.to_vec(),
+                    c_name,
+                    official_mw,
+                    &mut er_status,
+                    &mut er_status_expr,
+                    &mut er_extra_headers,
+                    &mut er_dyn_headers,
+                    &mut er_promoted_vars,
+                    &mut er_ctx_vars,
+                    cond_var_counter,
+                    &mut er_stmts,
                     has_user_call,
-                    jsx_ctx,
-                    renderer_mw,
-                )?;
-                body_steps.push(InlinedStep::EarlyReturn(EarlyReturn {
-                    cond: String::new(),
-                    stmts: Vec::new(),
-                    res,
-                }));
-            }
-            Statement::IfStatement(ifs) => {
-                let returning_branch = if ifs.alternate.is_none() {
-                    match &ifs.consequent {
-                        Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => {
-                            Some((&[][..], &ifs.consequent))
-                        }
-                        Statement::BlockStatement(b) => b.body.last().and_then(|last| {
-                            matches!(
-                                last,
-                                Statement::ReturnStatement(_) | Statement::ThrowStatement(_)
-                            )
-                            .then_some((&b.body[..b.body.len() - 1], last))
-                        }),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                if let Some((prefix, term)) = returning_branch {
-                    let cond_js = rewrite_loop_expr(&ifs.test, ctx, wrapped, has_user_call)?;
-                    let mut er_stmts: Vec<String> = Vec::with_capacity(prefix.len());
-                    let mut er_status = pre_status;
-                    let mut er_status_expr = pre_status_expr.clone();
-                    let mut er_extra_headers = extra_headers.to_vec();
-                    let mut er_dyn_headers = dyn_headers.to_vec();
-                    let mut er_promoted_vars = active_promoted_vars.to_vec();
-                    let mut er_ctx_vars: Vec<(String, String)> = Vec::new();
-                    lift_branch_prefix_stmts(
-                        prefix,
-                        ctx,
-                        wrapped,
-                        c_name,
-                        official_mw,
-                        &mut er_status,
-                        &mut er_status_expr,
-                        &mut er_extra_headers,
-                        &mut er_dyn_headers,
-                        &mut er_promoted_vars,
-                        &mut er_ctx_vars,
-                        cond_var_counter,
-                        &mut er_stmts,
-                        has_user_call,
-                    )?;
+                )
+                .is_some()
+                {
                     let er_ctx = InlineCtx {
                         promoted_vars: &er_promoted_vars,
                         ..ctx
                     };
                     let er_res = parse_loop_branch_terminal(
-                        term,
+                        last,
                         er_ctx,
                         wrapped,
                         er_status,
@@ -1171,54 +1369,45 @@ pub(super) fn lift_returning_loop_stmt(
                         jsx_ctx,
                         renderer_mw,
                     )?;
-                    body_steps.push(InlinedStep::EarlyReturn(EarlyReturn {
-                        cond: cond_js,
-                        stmts: er_stmts,
-                        res: er_res,
-                    }));
-                } else {
-                    let lifted = lift_simple_block_stmt(st, ctx, wrapped, c_name, has_user_call)?;
-                    body_steps.push(InlinedStep::Stmt(lifted));
+                    cases.push((
+                        test_js,
+                        scoped,
+                        vec![InlinedStep::EarlyReturn(EarlyReturn {
+                            cond: String::new(),
+                            stmts: er_stmts,
+                            res: er_res,
+                        })],
+                    ));
+                    continue;
                 }
-            }
-            Statement::ForStatement(_)
-            | Statement::ForOfStatement(_)
-            | Statement::ForInStatement(_)
-            | Statement::WhileStatement(_)
-            | Statement::DoWhileStatement(_) => {
-                if let Some(lifted) =
-                    lift_rewritten_non_returning_stmt(st, ctx, wrapped, has_user_call)
-                {
-                    body_steps.push(InlinedStep::Stmt(lifted));
-                } else {
-                    body_steps.push(lift_returning_loop_stmt(
-                        st,
-                        ctx,
-                        wrapped,
-                        c_name,
-                        official_mw,
-                        pre_status,
-                        pre_status_expr,
-                        extra_headers,
-                        dyn_headers,
-                        active_promoted_vars,
-                        cond_var_counter,
-                        has_user_call,
-                        jsx_ctx,
-                        renderer_mw,
-                    )?);
-                }
-            }
-            _ => {
-                let lifted = lift_simple_block_stmt(st, ctx, wrapped, c_name, has_user_call)?;
-                body_steps.push(InlinedStep::Stmt(lifted));
             }
         }
+        // Rule B: General case (`break`, fall-through, `if (...) return`, nested loops/switches).
+        let mut case_steps: Vec<InlinedStep> = Vec::with_capacity(stmts_slice.len());
+        for st in stmts_slice {
+            case_steps.push(lift_control_flow_body_stmt(
+                st,
+                ctx,
+                wrapped,
+                c_name,
+                official_mw,
+                pre_status,
+                pre_status_expr,
+                extra_headers,
+                dyn_headers,
+                active_promoted_vars,
+                cond_var_counter,
+                has_user_call,
+                jsx_ctx,
+                renderer_mw,
+                allow_continue,
+            )?);
+        }
+        cases.push((test_js, scoped, case_steps));
     }
     *has_user_call = true;
-    Some(InlinedStep::Loop {
-        header,
-        do_cond,
-        body: body_steps,
+    Some(InlinedStep::Switch {
+        discriminant,
+        cases,
     })
 }

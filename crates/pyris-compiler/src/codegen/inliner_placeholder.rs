@@ -199,6 +199,18 @@ fn resolve_mw_var_placeholders_in_steps(
                 }
                 resolve_mw_var_placeholders_in_steps(body, promoted_vars, params);
             }
+            InlinedStep::Switch {
+                discriminant,
+                cases,
+            } => {
+                *discriminant = resolve_mw_var_placeholders(discriminant, promoted_vars, params);
+                for (test, _, body) in cases {
+                    if let Some(t) = test {
+                        *t = resolve_mw_var_placeholders(t, promoted_vars, params);
+                    }
+                    resolve_mw_var_placeholders_in_steps(body, promoted_vars, params);
+                }
+            }
         }
     }
 }
@@ -246,6 +258,16 @@ fn steps_contain_token(steps: &[InlinedStep], token: &str) -> bool {
             header.contains(token)
                 || do_cond.as_deref().is_some_and(|c| c.contains(token))
                 || steps_contain_token(body, token)
+        }
+        InlinedStep::Switch {
+            discriminant,
+            cases,
+        } => {
+            discriminant.contains(token)
+                || cases.iter().any(|(test, _, body)| {
+                    test.as_deref().is_some_and(|t| t.contains(token))
+                        || steps_contain_token(body, token)
+                })
         }
     })
 }

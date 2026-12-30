@@ -1459,6 +1459,20 @@ pub(super) fn analyze_runtime_features(
                                 }
                                 scan_steps(body, no_static_mws, all_expr, needs_json, needs_html);
                             }
+                            InlinedStep::Switch {
+                                discriminant,
+                                cases,
+                            } => {
+                                all_expr.push(' ');
+                                all_expr.push_str(discriminant);
+                                for (test, _, body) in cases {
+                                    if let Some(t) = test {
+                                        all_expr.push(' ');
+                                        all_expr.push_str(t);
+                                    }
+                                    scan_steps(body, no_static_mws, all_expr, needs_json, needs_html);
+                                }
+                            }
                         }
                     }
                 }

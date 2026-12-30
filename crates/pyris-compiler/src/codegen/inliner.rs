@@ -185,6 +185,9 @@ pub(super) fn steps_have_early_return(steps: &[InlinedStep]) -> bool {
         | InlinedStep::TryReturn { .. }
         | InlinedStep::TryCatchReturn { .. } => true,
         InlinedStep::Loop { body, .. } => steps_have_early_return(body),
+        InlinedStep::Switch { cases, .. } => {
+            cases.iter().any(|(_, _, body)| steps_have_early_return(body))
+        }
     })
 }
 
@@ -197,6 +200,9 @@ pub(super) fn steps_any_response(
         InlinedStep::EarlyReturn(er) => pred(&er.res),
         InlinedStep::TryReturn { res, .. } | InlinedStep::TryCatchReturn { res, .. } => pred(res),
         InlinedStep::Loop { body, .. } => steps_any_response(body, pred),
+        InlinedStep::Switch { cases, .. } => {
+            cases.iter().any(|(_, _, body)| steps_any_response(body, pred))
+        }
     })
 }
 
@@ -230,6 +236,10 @@ pub(super) enum InlinedStep {
         header: String,
         do_cond: Option<String>,
         body: Vec<InlinedStep>,
+    },
+    Switch {
+        discriminant: String,
+        cases: Vec<(Option<String>, bool, Vec<InlinedStep>)>,
     },
 }
 
@@ -1357,18 +1367,38 @@ pub(super) fn try_inline_dynamic_parts_full(
                     steps.push(step);
                 }
                 Statement::SwitchStatement(_) => {
-                    let lifted = lift_rewritten_non_returning_stmt(
+                    let step = if let Some(lifted) = lift_rewritten_non_returning_stmt(
                         stmt,
                         make_ctx!(),
                         &wrapped,
                         &mut has_user_call,
-                    )?;
+                    ) {
+                        InlinedStep::Stmt(lifted)
+                    } else {
+                        super::inliner_lift::lift_returning_switch_stmt(
+                            stmt,
+                            make_ctx!(),
+                            &wrapped,
+                            c_name,
+                            official_mw,
+                            pre_status,
+                            &pre_status_expr,
+                            &extra_headers,
+                            &dyn_headers,
+                            &active_promoted_vars,
+                            &mut cond_var_counter,
+                            &mut has_user_call,
+                            jsx_ctx,
+                            renderer_mw,
+                            false,
+                        )?
+                    };
                     if steps.is_empty() && !preamble_items.is_empty() {
                         for s in render_preamble_items(std::mem::take(&mut preamble_items)) {
                             steps.push(InlinedStep::Stmt(s));
                         }
                     }
-                    steps.push(InlinedStep::Stmt(lifted));
+                    steps.push(step);
                 }
                 // Round 101 (v0.8.1): Non-terminal `try { ... } catch [(e)] { ... }`
                 // Form B: Guard `try { ... } catch [(e)] { [stmts...] return/throw ...; }` (rewrites `c.req.*` in `try`)
