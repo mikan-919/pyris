@@ -233,7 +233,8 @@ pub(super) fn analyze_runtime_features(
         }
     }
 
-    let official_mw = collect_official_mw_bindings(app);
+    let mut official_mw = collect_official_mw_bindings(app);
+    official_mw.inlined_not_found = can_inline_not_found_for_explicit_call(app, jsx_ctx);
     let fuse_404_mw_raw = can_fuse_404_middlewares(app, handler_code_map, &official_mw, jsx_ctx)
         || super::dispatch_not_found::can_emit_unified_404_middlewares(
             app,
@@ -1450,7 +1451,8 @@ pub(super) fn analyze_inlined_handlers_and_report(
     handler_code_map: &HashMap<String, String>,
     jsx_ctx: &JsxContext,
 ) -> (HashSet<String>, crate::OptimizationReport) {
-    let official_mw = collect_official_mw_bindings(app);
+    let mut official_mw = collect_official_mw_bindings(app);
+    official_mw.inlined_not_found = can_inline_not_found_for_explicit_call(app, jsx_ctx);
     let fuse_404_mw = can_fuse_404_middlewares(app, handler_code_map, &official_mw, jsx_ctx)
         || super::dispatch_not_found::can_emit_unified_404_middlewares(
             app,

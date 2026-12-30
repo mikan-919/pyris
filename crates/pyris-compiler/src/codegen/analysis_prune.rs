@@ -408,7 +408,6 @@ pub(super) fn can_inline_not_found_for_explicit_call(
     if inlined.is_async
         || !inlined.preamble.is_empty()
         || !inlined.steps.is_empty()
-        || !inlined.dyn_headers.is_empty()
         || matches!(
             inlined.kind,
             InlineKind::RedirectDynamic | InlineKind::Throw

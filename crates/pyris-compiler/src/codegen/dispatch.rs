@@ -115,10 +115,11 @@ pub(super) fn emit_fetch_function(
     header_pool: &mut FusedHeaderPool,
     chain_pool: &mut ChainPool,
 ) -> Option<String> {
-    let official_mw = collect_official_mw_bindings(app);
+    let mut official_mw = collect_official_mw_bindings(app);
     let inlined_oe_opt = can_inline_on_error(app, jsx_ctx);
     let inlined_oe_for_throw = inlined_oe_opt.as_ref();
     let inlined_nf_for_call = can_inline_not_found_for_explicit_call(app, jsx_ctx);
+    official_mw.inlined_not_found = inlined_nf_for_call.clone();
     let custom_oe_stmt: Option<String> = inlined_oe_opt.as_ref().map(|oe_inlined| {
         let mut s = String::new();
         emit_inlined_response_with_mws(

@@ -3631,4 +3631,117 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("custom app.notFound (with dynamic headers) fuses Zero-Context in middleware guards, hono/combine, hono/ssg, and routes with Hono v5 parity", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./dist/custom-nf-mw-parity", import.meta.url).pathname;
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.out.js`;
+    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { except } from "hono/combine";
+import { disableSSG, onlySSG } from "hono/ssg";
+
+const app = new Hono();
+
+app.use("*", async (c, next) => {
+  c.header("x-outer-pre", "1");
+  await next();
+  c.header("x-outer-post", String(c.res.status));
+});
+
+app.use("/secret/*", async (c, next) => {
+  c.header("x-inner-static", "yes");
+  c.header("x-inner-dyn", c.req.header("x-tag") ?? "none");
+  if (c.req.header("x-key") !== "ok") {
+    return c.notFound();
+  }
+  await next();
+});
+
+app.use("/comb/*", except((c) => c.req.header("x-bypass") === "1", async (c, next) => {
+  if (c.req.header("x-hide") === "1") return c.notFound();
+  await next();
+}));
+
+app.get("/secret/data", (c) => c.text("top-secret"));
+app.get("/comb/item", (c) => c.text("visible"));
+app.get("/no-ssg", disableSSG(), (c) => c.text("live"));
+app.get("/only-ssg", onlySSG(), (c) => c.text("static"));
+app.get("/route-nf", (c) => {
+  c.header("x-route-pre", "r");
+  return c.notFound();
+});
+
+app.notFound((c) => {
+  c.header("x-nf-tag", "custom");
+  c.header("x-nf-path", c.req.path);
+  return c.json({ missing: c.req.path }, 404);
+});
+
+export default app;
+`,
+      );
+
+      const res = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stderr: "pipe",
+        stdout: "pipe",
+      });
+      if (res.exitCode !== 0) {
+        throw new Error(
+          `pyris build --fail-on-fallback failed:\n${res.stdout.toString()}\n${res.stderr.toString()}`,
+        );
+      }
+
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("hono/ssg");
+      expect(code).not.toContain("hono/combine");
+
+      const pyrisMod = await import(`${out}?t=${Date.now()}`);
+      const pyrisApp = pyrisMod.default;
+      const honoMod = await import(`${entry}?t=${Date.now()}`);
+      const honoApp = honoMod.default;
+
+      const check = async (label: string, req: Request, env: Record<string, unknown> = {}) => {
+        const pRes = await pyrisApp.fetch(req.clone(), env);
+        const hRes = await honoApp.fetch(req.clone(), env);
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        for (const h of [
+          "x-outer-pre",
+          "x-outer-post",
+          "x-inner-static",
+          "x-inner-dyn",
+          "x-route-pre",
+          "x-nf-tag",
+          "x-nf-path",
+          "x-hono-disable-ssg",
+        ]) {
+          expect(pRes.headers.get(h), `${label} ${h}`).toBe(hRes.headers.get(h));
+        }
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check("secret deny", new Request("http://localhost/secret/data", { headers: { "x-tag": "t1" } }));
+      await check("secret deny HEAD", new Request("http://localhost/secret/data", { method: "HEAD", headers: { "x-tag": "t2" } }));
+      await check("secret allow", new Request("http://localhost/secret/data", { headers: { "x-key": "ok", "x-tag": "t3" } }));
+      await check("comb hide", new Request("http://localhost/comb/item", { headers: { "x-hide": "1" } }));
+      await check("comb bypass", new Request("http://localhost/comb/item", { headers: { "x-hide": "1", "x-bypass": "1" } }));
+      await check("no-ssg live", new Request("http://localhost/no-ssg"));
+      await check("no-ssg build", new Request("http://localhost/no-ssg"), { HONO_SSG_CONTEXT: true });
+      await check("only-ssg live", new Request("http://localhost/only-ssg"));
+      await check("only-ssg build", new Request("http://localhost/only-ssg"), { HONO_SSG_CONTEXT: true });
+      await check("route explicit nf", new Request("http://localhost/route-nf"));
+      await check("route explicit nf HEAD", new Request("http://localhost/route-nf", { method: "HEAD" }));
+      await check("missing 404", new Request("http://localhost/missing"));
+      await check("missing HEAD", new Request("http://localhost/missing", { method: "HEAD" }));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

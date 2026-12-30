@@ -3557,3 +3557,90 @@ export default app;
         );
     }
 }
+
+#[test]
+fn custom_not_found_in_middleware_guards_and_soundness_fallbacks() {
+    let src_ok = r#"
+import { Hono } from "hono";
+import { disableSSG, onlySSG } from "hono/ssg";
+const app = new Hono();
+app.use("/secret/*", async (c, next) => {
+  if (c.req.header("x-key") !== "ok") return c.notFound();
+  await next();
+});
+app.get("/secret/data", (c) => c.text("ok"));
+app.get("/no-ssg", disableSSG(), (c) => c.text("live"));
+app.get("/only-ssg", onlySSG(), (c) => c.text("static"));
+app.get("/route-nf", (c) => c.notFound());
+app.notFound((c) => {
+  c.header("x-nf-path", c.req.path);
+  return c.json({ missing: c.req.path }, 404);
+});
+export default app;
+"#;
+    let out_ok = compile_source(src_ok, "custom_nf_mw_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out_ok.report.context_eliminated,
+        "expected Zero-Context for custom app.notFound in mw guards & hono/ssg:\n{:?}\n{}",
+        out_ok.report,
+        out_ok.code
+    );
+    assert!(!out_ok.code.contains("__PyrisContext"));
+
+    for (name, src_bad) in [
+        (
+            "async_custom_not_found_in_mw_guard",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/secret/*", async (c, next) => {
+  if (c.req.header("x-key") !== "ok") return c.notFound();
+  await next();
+});
+app.get("/secret/data", (c) => c.text("ok"));
+app.notFound(async (c) => c.text(await Promise.resolve("async-nf"), 404));
+export default app;
+"#,
+        ),
+        (
+            "route_index_custom_not_found_in_mw_guard",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/secret/*", async (c, next) => {
+  if (c.req.header("x-key") !== "ok") return c.notFound();
+  await next();
+});
+app.get("/secret/data", (c) => c.text("ok"));
+app.notFound((c) => c.json({ idx: c.req.routeIndex }, 404));
+export default app;
+"#,
+        ),
+        (
+            "stepped_custom_not_found_in_mw_guard",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/secret/*", async (c, next) => {
+  if (c.req.header("x-key") !== "ok") return c.notFound();
+  await next();
+});
+app.get("/secret/data", (c) => c.text("ok"));
+app.notFound((c) => {
+  if (c.req.header("accept") === "application/json") return c.json({ nf: true }, 404);
+  return c.text("nf", 404);
+});
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}

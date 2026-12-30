@@ -1103,6 +1103,41 @@ fn ssg_not_found_response(extra_headers: Vec<(String, String)>) -> super::inline
     }
 }
 
+fn ssg_not_found_response_for(
+    official: &OfficialMwBindings,
+    mut extra_headers: Vec<(String, String)>,
+) -> Option<super::inliner::InlineResponse> {
+    if !official.has_custom_not_found {
+        return Some(ssg_not_found_response(extra_headers));
+    }
+    let nf = official.inlined_not_found.as_ref()?;
+    if nf
+        .body_expr
+        .contains(super::inliner_placeholder::MW_ROUTE_INDEX_PLACEHOLDER)
+        || nf.status_expr.as_deref().is_some_and(|s| {
+            s.contains(super::inliner_placeholder::MW_ROUTE_INDEX_PLACEHOLDER)
+        })
+        || nf.dyn_headers.iter().any(|(_, v, _)| {
+            v.contains(super::inliner_placeholder::MW_ROUTE_INDEX_PLACEHOLDER)
+        })
+    {
+        return None;
+    }
+    let mut nf_cloned = nf.clone();
+    for (k, v) in &nf_cloned.extra_headers {
+        if let Some(existing) = extra_headers
+            .iter_mut()
+            .find(|(ek, _)| ek.eq_ignore_ascii_case(k))
+        {
+            existing.1 = v.clone();
+        } else {
+            extra_headers.push((k.clone(), v.clone()));
+        }
+    }
+    nf_cloned.extra_headers = extra_headers;
+    Some(nf_cloned)
+}
+
 /// Extract Zero-Context AOT guards for `hono/ssg` middlewares:
 /// `disableSSG()`, `onlySSG()`, and `ssgParams([...]` / `() => [...]` / `async () => [...]`).
 pub(super) fn extract_ssg_middleware(
@@ -1112,20 +1147,18 @@ pub(super) fn extract_ssg_middleware(
     wrapped: &str,
 ) -> Option<StaticHeaderMw> {
     use oxc_ast::ast::Expression;
-    if official.has_custom_not_found {
-        return None;
-    }
     if official.disable_ssg.contains(name) {
         if !call.arguments.is_empty() {
             return None;
         }
+        let res = ssg_not_found_response_for(
+            official,
+            vec![("x-hono-disable-ssg".to_string(), "true".to_string())],
+        )?;
         return Some(StaticHeaderMw {
             custom_steps: vec![CustomMwStep::Guard {
                 cond: "Boolean(env?.HONO_SSG_CONTEXT)".to_string(),
-                res: ssg_not_found_response(vec![(
-                    "x-hono-disable-ssg".to_string(),
-                    "true".to_string(),
-                )]),
+                res,
                 is_throw: false,
             }],
             ..Default::default()
@@ -1135,10 +1168,11 @@ pub(super) fn extract_ssg_middleware(
         if !call.arguments.is_empty() {
             return None;
         }
+        let res = ssg_not_found_response_for(official, Vec::new())?;
         return Some(StaticHeaderMw {
             custom_steps: vec![CustomMwStep::Guard {
                 cond: "!env?.HONO_SSG_CONTEXT".to_string(),
-                res: ssg_not_found_response(Vec::new()),
+                res,
                 is_throw: false,
             }],
             ..Default::default()

@@ -118,7 +118,7 @@ pub(super) fn parse_mw_guard_response<'a>(
         route_index: RouteIndexMode::Placeholder,
         matched_routes: &[],
         allow_mw_var_placeholders: true,
-        inlined_not_found: None,
+        inlined_not_found: official_mw.and_then(|m| m.inlined_not_found.as_ref()),
         post_res_var: None,
         finalized: Some(false),
         error_expr: Some("undefined"),

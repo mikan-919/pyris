@@ -70,6 +70,7 @@ pub(super) struct OfficialMwBindings {
     pub(super) only_ssg: HashSet<String>,
     pub(super) is_ssg_context: HashSet<String>,
     pub(super) has_custom_not_found: bool,
+    pub(super) inlined_not_found: Option<super::inliner_types::InlineResponse>,
     pub(super) has_on_error: bool,
     pub(super) http_exception: HashSet<String>,
     pub(super) http_exception_class: Option<String>,

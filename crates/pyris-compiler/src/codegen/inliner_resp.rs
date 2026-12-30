@@ -783,6 +783,9 @@ pub(super) fn parse_inline_return_expr<'a>(
                 || nf_resolved.status_expr.as_deref().is_some_and(|s| {
                     s.contains(super::inliner_placeholder::MW_ROUTE_INDEX_PLACEHOLDER)
                 })
+                || nf_resolved.dyn_headers.iter().any(|(_, v, _)| {
+                    v.contains(super::inliner_placeholder::MW_ROUTE_INDEX_PLACEHOLDER)
+                })
             {
                 let super::inliner_types::RouteIndexMode::Exact(ridx) = ctx.route_index else {
                     return None;
@@ -814,7 +817,7 @@ pub(super) fn parse_inline_return_expr<'a>(
                 status: nf_resolved.status,
                 status_expr: nf_resolved.status_expr,
                 extra_headers,
-                dyn_headers: Vec::new(),
+                dyn_headers: nf_resolved.dyn_headers,
                 preamble,
                 steps: Vec::new(),
                 has_user_call: *has_user_call || nf.has_user_call,
