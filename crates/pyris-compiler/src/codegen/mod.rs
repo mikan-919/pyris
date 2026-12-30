@@ -9,6 +9,7 @@
 //! - `runtime`: Tree-shaken `__PyrisContext`, `__PyrisRequest` & HTML/compose helpers
 
 mod analysis;
+mod analysis_404;
 mod analysis_prune;
 mod define_handler;
 mod dispatch;
@@ -37,6 +38,7 @@ mod middleware_combine;
 mod middleware_custom;
 mod middleware_custom_ctrl;
 mod middleware_fusion;
+mod middleware_official;
 mod middleware_patterns;
 mod middleware_types;
 mod runtime;

@@ -228,3 +228,114 @@ export default app;
         out.code
     );
 }
+
+#[test]
+fn pre_next_single_stmt_block_guard_fuses_zero_context() {
+    let src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("*", async (c, next) => {
+  if (c.req.header("x-noop") === "1") {}
+  if (c.req.header("x-deny") === "1") {
+    return c.text("denied", 403);
+  }
+  await next();
+});
+app.get("/ok", (c) => c.text("ok"));
+export default app;
+"#;
+    let out = compile_source(src, "c72_pre_if_block_guard.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "1-stmt and empty block guards in pre-next mw must fuse Zero-Context:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("\"denied\""),
+        "expected guard response body in fused output:\n{}",
+        out.code
+    );
+}
+
+#[test]
+fn reserved_binding_name_request_rejects_zero_context() {
+    let src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/shadow", (c) => {
+  const request = c.req.query("q") ?? "none";
+  return c.text(request);
+});
+export default app;
+"#;
+    let out = compile_source(src, "c72_reserved_binding.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        !out.report.context_eliminated,
+        "binding reserved runtime identifier `request` must safely fall back:\n{}",
+        out.code
+    );
+}
+
+#[test]
+fn returning_try_catch_catches_http_exception_locally() {
+    let src = r#"
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+const app = new Hono();
+app.get("/try-local", (c) => {
+  try {
+    if (c.req.query("boom")) {
+      throw new HTTPException(418, { message: "teapot" });
+    }
+    return c.text("ok");
+  } catch (e) {
+    return c.text("caught:" + (e as Error).message, 418);
+  }
+});
+export default app;
+"#;
+    let out = compile_source(src, "c72_try_catch_local.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "returning try/catch with local HTTPException catch must stay Zero-Context:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("throw new HTTPException(") && out.code.contains("\"caught:\""),
+        "throw inside local try/catch must remain a real JS throw caught by local catch:\n{}",
+        out.code
+    );
+}
+
+#[test]
+fn if_else_404_only_in_alternate_branch_bails_out_with_trim_trailing_slash() {
+    let src = r#"
+import { Hono } from "hono";
+import { trimTrailingSlash } from "hono/trailing-slash";
+const app = new Hono();
+app.use("*", trimTrailingSlash());
+app.get("/alt-404", (c) => {
+  let msg = "a";
+  if (c.req.query("ok")) {
+    msg = "b";
+  } else {
+    msg = "c";
+    if (c.req.query("miss")) {
+      return c.text("missing", 404);
+    }
+  }
+  return c.text(msg);
+});
+export default app;
+"#;
+    let out = compile_source(src, "c72_alt_404.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        !out.report.context_eliminated,
+        "404 return only in else branch of IfBranch must bail out under trimTrailingSlash():\n{}",
+        out.code
+    );
+}
