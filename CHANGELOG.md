@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.65] - 2026-12-31
+
+### Added
+- **Zero-Context AOT fusion for route-handler non-returning loops (`for`, `for..of`, `for..in`, `while`, `do..while`) and labeled statements (`label: { ... }` / `label: for/while/...`) mutating `c.header(...)` (overwrite & `{ append: true }`), `c.status(...)`, `c.set(...)`, `setCookie(...)`, or `deleteCookie(...)` (`codegen/inliner_loop_ctx.rs`, `codegen/inliner.rs`, `codegen/dispatch_return.rs`, `codegen/mod.rs`)**:
+  - Added dedicated transactional submodule `codegen/inliner_loop_ctx.rs` with hoisted mutable status (`__pyris_stN`), overwrite headers (`__pyris_chdN`, promoting prior static `extra_headers`), per-key append arrays (`const __pyris_chaN = []` for multi-iteration `{ append: true }` headers and `setCookie`/`deleteCookie`), and `c.set()` variables (`__pyris_cvN`), preserving nested `if`/`else`/`switch`/`try`/loops/`break`/`continue` semantics, `poweredBy()` merging, `HEAD` body stripping, and `hono/cookie` import pruning at 0 B bloat on unused apps.
+  - Preserves soundness by safely falling back to `__PyrisContext` for `"content-type"`, `undefined`/`void 0` header deletion, dynamic header keys, same-key append+overwrite conflicts, and `c.set()` keys read via `c.get`/`c.var` inside the same loop/labeled statement.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 83 assertions across 0-iteration and multi-iteration `for..of`, `while`/`do..while`, `labeled` block/loop `break`, `setCookie`/`deleteCookie`, `poweredBy()`, and `HEAD`) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `route_loop_and_labeled_ctx_mutations_zero_context_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.64] - 2026-12-31
 
 ### Added
