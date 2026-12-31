@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.85] - 2027-01-01
+
+### Added
+- **Zero-Context AOT fusion for pre-`next()` custom middleware `c.header(key, value, { append: true/false })` (`codegen/middleware_types.rs`, `codegen/middleware_fusion.rs`, `codegen/middleware_custom_ctrl.rs`, `codegen/middleware_combine.rs`, `codegen/inliner_types.rs`, `codegen/dispatch_chain.rs`, `codegen/dispatch_not_found.rs`)**:
+  - Upgraded `StaticHeaderMw.pre_dyn` from `Vec<(String, String)>` to `Vec<(String, String, bool)>` and added `parse_header_append_arg` in `codegen/middleware_fusion.rs` (accepting `{ append: true }`, `{ append: false }`, and `{}` while safely rejecting spreads, unknown keys, and non-boolean expressions), unlocking full Zero-Context AOT fusion for static/dynamic pre-`next()` `c.header(..., { append })` calls across sequential statements, conditional pre-`next()` `if`/`switch`/`try`/loops, `hono/combine` `except(cond, customMw)`, outer-to-inner & same-middleware `set -> append` chains, early `return`/`HTTPException` guards, `Set-Cookie` append, route `{ append: true }` & non-append overrides, 404, and `HEAD`.
+  - Preserved exact live `hono@5.0.0` header precedence in `dispatch_chain.rs` and `dispatch_not_found.rs` (emitting `.headers.append(...)` when `append || k == "set-cookie"`, keeping `!*d_app` non-append override semantics, and falling back safely when a pre-`next()` `Vary` append coexists with `cors()`).
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 44 assertions across 10 scenarios with 100% `__PyrisContext` elimination and official import pruning) in `tests/e2e/hono-middleware.test.ts` and compiler integration tests (`pre_next_custom_mw_header_append_and_conditional_fuses_zero_context`, `pre_next_custom_mw_header_append_vary_with_cors_falls_back_safely`) in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.84] - 2027-01-01
 
 ### Added
