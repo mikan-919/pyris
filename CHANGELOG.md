@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.73] - 2026-12-31
+
+### Added
+- **Zero-Context AOT fusion for `hono/route` (`routePath`, `baseRoutePath`, `basePath`) inside custom middlewares and `hono/combine` `except()` predicates (`codegen/inliner_placeholder.rs`, `codegen/inliner_ctx.rs`, `codegen/middleware_types.rs`, `codegen/dispatch_chain.rs`, `codegen/dispatch_not_found.rs`)**:
+  - Added deferred middleware route-metadata placeholders (`MW_ROUTE_PATH_PLACEHOLDER`, `MW_BASE_ROUTE_PATH_PLACEHOLDER`, `MW_BASE_PATH_PLACEHOLDER`) resolved per-middleware from `OfficialMwBindings::handler_route_meta` in both `try_inline_chain` and `prepare_mws_for_404` (including `custom_steps_skip_cond` on 404 paths), folding `routePath(c)`, `routePath(c, c.req.routeIndex)`, `baseRoutePath(c)`, and static `basePath(c)` to compile-time string literals across pre/post-`next()` custom middlewares, early-return guards, `app.route()` + `.basePath()` sub-apps, and `hono/combine` `except()` predicates, while pruning the `hono/route` import with 0 B bloat on unused apps.
+  - Preserves soundness via `StaticHeaderMw::has_unresolved_route_placeholders()` by safely falling back to `__PyrisContext` when `basePath(c)` is called under a dynamic `basePath` containing `:` or `*`, when `routePath`/`baseRoutePath`/`basePath` takes a non-self 2nd index argument (e.g. `-1`), or when `matchedRoutes(c)` is called inside a middleware.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 125 assertions across pre/post-`next()` middlewares, early-return `403` guards, `app.route("/shop", new Hono().basePath("/v1"))` sub-app middlewares, `hono/combine` `except()` predicates, `HEAD`, and 404) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `hono_route_helpers_in_middlewares_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.72] - 2026-12-31
 
 ### Added
