@@ -131,10 +131,15 @@ struct Analyzer<'a> {
     mw_identity_fns: Vec<String>,
     define_handler_fns: Vec<String>,
     compose_handlers_fns: Vec<String>,
+    /// Tracked local names imported from `"hono/combine"` -> `"every" | "some" | "except"`.
+    combine_fns: HashMap<String, &'static str>,
     /// Tracked `const f = createFactory(...)` / `new Factory(...)` (with optional `defaultAppOptions` & `initApp`).
     factories: HashMap<String, FactoryInit<'a>>,
-    /// Tracked `const mw = createMiddleware(fn)` / `defineMiddleware(fn)` / `f.createMiddleware(fn)`.
+    /// Tracked `const mw = createMiddleware(fn)` / `defineMiddleware(fn)` / `f.createMiddleware(fn)`
+    /// as well as top-level `const` / `function` handlers, middlewares, and pure factory bindings.
     mw_bindings: HashMap<String, String>,
+    /// Names from `mw_bindings` that were actually substituted into a route/middleware/combine site.
+    used_mw_bindings: std::cell::RefCell<HashSet<String>>,
     /// Tracked `const h = defineHandler(...)` / `f.defineHandler(...)` / `composeHandlers(...)`.
     handler_chain_bindings: HashMap<String, Vec<String>>,
     /// `const h = defineHandler({ ... })(...mws, final)` -> `(original_js, DefineHandlerForm2)`
@@ -147,6 +152,10 @@ struct Analyzer<'a> {
     /// Candidate top-level `const` declarations in `passthrough_stmts` that can be pruned in
     /// `finish()` if their bound variable is never referenced elsewhere: `(var_name, stmt_idx)`.
     prunable_var_stmts: Vec<(String, usize)>,
+    /// Candidate top-level plain `const` / `function` declarations in `passthrough_stmts` that can
+    /// be pruned in `finish()` ONLY if they were actually substituted via `mw_bindings` AND are
+    /// never referenced elsewhere: `(var_name, stmt_idx)`.
+    prunable_inlined_stmts: Vec<(String, usize)>,
     apps: HashMap<String, AppState>,
     app_order: Vec<String>,
     order_counter: usize,
@@ -173,13 +182,16 @@ impl<'a> Analyzer<'a> {
             mw_identity_fns: Vec::new(),
             define_handler_fns: Vec::new(),
             compose_handlers_fns: Vec::new(),
+            combine_fns: HashMap::new(),
             factories: HashMap::new(),
             mw_bindings: HashMap::new(),
+            used_mw_bindings: std::cell::RefCell::new(HashSet::new()),
             handler_chain_bindings: HashMap::new(),
             form2_bindings: HashMap::new(),
             handler_list_bindings: HashMap::new(),
             prunable_external_imports: Vec::new(),
             prunable_var_stmts: Vec::new(),
+            prunable_inlined_stmts: Vec::new(),
             apps: HashMap::new(),
             app_order: Vec::new(),
             order_counter: 0,
@@ -390,6 +402,7 @@ impl<'a> Analyzer<'a> {
         tmp.order_counter = self.order_counter;
         tmp.handler_counter = self.handler_counter;
         tmp.mw_bindings = self.mw_bindings.clone();
+        tmp.combine_fns = self.combine_fns.clone();
         tmp.handler_chain_bindings = self.handler_chain_bindings.clone();
         tmp.handler_list_bindings = self.handler_list_bindings.clone();
         tmp.apps
@@ -397,6 +410,9 @@ impl<'a> Analyzer<'a> {
         if !tmp.apply_factory_init_fn("__ext_app", FactoryInitFn::Expr(init_expr)) {
             return false;
         }
+        self.used_mw_bindings
+            .borrow_mut()
+            .extend(tmp.used_mw_bindings.into_inner());
         self.order_counter = tmp.order_counter;
         self.handler_counter = tmp.handler_counter;
         if let (Some(src_state), Some(dst_state)) =
@@ -534,11 +550,164 @@ impl<'a> Analyzer<'a> {
         let unwrapped = self.unwrap_mw_identity_expr(expr);
         if let Expression::Identifier(id) = unwrapped {
             if let Some(bound_js) = self.mw_bindings.get(id.name.as_str()) {
+                self.used_mw_bindings
+                    .borrow_mut()
+                    .insert(id.name.to_string());
                 return bound_js.clone();
+            }
+        }
+        if let Expression::CallExpression(call) = unwrapped {
+            if let Some(resolved) = self.resolve_combine_call_js(call) {
+                return resolved;
             }
         }
         let span = unwrapped.span();
         self.slice(span.start, span.end).trim().to_string()
+    }
+
+    fn resolve_combine_call_js(&self, call: &'a CallExpression<'a>) -> Option<String> {
+        let Expression::Identifier(callee_id) = strip_parens(&call.callee) else {
+            return None;
+        };
+        let kind = *self.combine_fns.get(callee_id.name.as_str())?;
+        if call.arguments.is_empty() {
+            return None;
+        }
+        let mut resolved_args = Vec::with_capacity(call.arguments.len());
+        for (idx, arg) in call.arguments.iter().enumerate() {
+            let arg_expr = arg.as_expression()?;
+            if kind == "except" && idx == 0 {
+                resolved_args.push(self.resolve_except_cond_js(arg_expr)?);
+            } else {
+                resolved_args.push(self.resolve_handler_js(arg_expr));
+            }
+        }
+        Some(format!(
+            "{}({})",
+            callee_id.name.as_str(),
+            resolved_args.join(", ")
+        ))
+    }
+
+    fn resolve_except_cond_js(&self, expr: &'a Expression<'a>) -> Option<String> {
+        match strip_parens(expr) {
+            Expression::Identifier(id) => {
+                if let Some(bound_js) = self.mw_bindings.get(id.name.as_str()) {
+                    self.used_mw_bindings
+                        .borrow_mut()
+                        .insert(id.name.to_string());
+                    return Some(bound_js.clone());
+                }
+                Some(id.name.to_string())
+            }
+            Expression::ArrayExpression(arr) => {
+                let mut elems = Vec::with_capacity(arr.elements.len());
+                for elem in &arr.elements {
+                    let elem_expr = elem.as_expression()?;
+                    elems.push(self.resolve_except_cond_js(elem_expr)?);
+                }
+                Some(format!("[{}]", elems.join(", ")))
+            }
+            other => {
+                let sp = other.span();
+                Some(self.slice(sp.start, sp.end).trim().to_string())
+            }
+        }
+    }
+
+    fn is_pure_mw_factory_call(&self, call: &'a CallExpression<'a>) -> bool {
+        let Expression::Identifier(callee_id) = strip_parens(&call.callee) else {
+            return false;
+        };
+        let Some((_, pkg, _)) = self.imported_idents.get(callee_id.name.as_str()) else {
+            return false;
+        };
+        let is_known_mw_pkg = matches!(
+            pkg.as_str(),
+            "hono/combine"
+                | "hono/cors"
+                | "hono/powered-by"
+                | "hono/secure-headers"
+                | "hono/etag"
+                | "hono/bearer-auth"
+                | "hono/basic-auth"
+                | "hono/csrf"
+                | "hono/body-limit"
+                | "hono/request-id"
+                | "hono/cache"
+                | "hono/compress"
+                | "hono/pretty-json"
+                | "hono/trailing-slash"
+                | "hono/method-override"
+                | "hono/language"
+                | "hono/timing"
+                | "hono/logger"
+                | "hono/jwt"
+                | "hono/ssg"
+                | "hono/validator"
+                | "hono/timeout"
+                | "hono/ip-restriction"
+                | "hono/context-storage"
+                | "@hono/zod-validator"
+        );
+        if !is_known_mw_pkg {
+            return false;
+        }
+        call.arguments
+            .iter()
+            .all(|arg| arg.as_expression().is_some_and(|e| self.is_pure_factory_expr(e)))
+    }
+
+    fn is_pure_factory_expr(&self, expr: &'a Expression<'a>) -> bool {
+        match strip_parens(expr) {
+            Expression::StringLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::RegExpLiteral(_)
+            | Expression::BigIntLiteral(_)
+            | Expression::Identifier(_)
+            | Expression::ArrowFunctionExpression(_)
+            | Expression::FunctionExpression(_) => true,
+            Expression::TemplateLiteral(tpl) => {
+                tpl.expressions.iter().all(|e| self.is_pure_factory_expr(e))
+            }
+            Expression::ArrayExpression(arr) => arr
+                .elements
+                .iter()
+                .all(|el| el.as_expression().is_some_and(|e| self.is_pure_factory_expr(e))),
+            Expression::ObjectExpression(obj) => obj.properties.iter().all(|prop| {
+                let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                    return false;
+                };
+                let key_ok = p
+                    .key
+                    .as_expression()
+                    .is_none_or(|e| self.is_pure_factory_expr(e));
+                key_ok && self.is_pure_factory_expr(&p.value)
+            }),
+            Expression::UnaryExpression(u) => {
+                !matches!(u.operator, oxc_ast::ast::UnaryOperator::Delete)
+                    && self.is_pure_factory_expr(&u.argument)
+            }
+            Expression::BinaryExpression(b) => {
+                self.is_pure_factory_expr(&b.left) && self.is_pure_factory_expr(&b.right)
+            }
+            Expression::LogicalExpression(l) => {
+                self.is_pure_factory_expr(&l.left) && self.is_pure_factory_expr(&l.right)
+            }
+            Expression::ConditionalExpression(c) => {
+                self.is_pure_factory_expr(&c.test)
+                    && self.is_pure_factory_expr(&c.consequent)
+                    && self.is_pure_factory_expr(&c.alternate)
+            }
+            Expression::StaticMemberExpression(m) => self.is_pure_factory_expr(&m.object),
+            Expression::CallExpression(inner) => {
+                self.is_pure_mw_factory_call(inner)
+                    || self.unwrap_mw_identity_expr(expr).span() != strip_parens(expr).span()
+            }
+            _ => false,
+        }
     }
 
     fn resolve_handler_chain_js(&self, expr: &'a Expression<'a>) -> Vec<String> {
@@ -550,12 +719,8 @@ impl<'a> Analyzer<'a> {
             if let Some(chain) = self.handler_chain_bindings.get(id.name.as_str()) {
                 return chain.clone();
             }
-            if let Some(bound_js) = self.mw_bindings.get(id.name.as_str()) {
-                return vec![bound_js.clone()];
-            }
         }
-        let span = unwrapped.span();
-        vec![self.slice(span.start, span.end).trim().to_string()]
+        vec![self.resolve_handler_js(unwrapped)]
     }
 
     fn try_extract_define_handler_form2(&self, expr: &'a Expression<'a>) -> Option<DefineHandlerForm2> {
@@ -790,6 +955,36 @@ impl<'a> Analyzer<'a> {
     }
 
     fn analyze_program(&mut self, stmts: &'a [Statement<'a>]) {
+        // Pre-register top-level hoisted function declarations (plain & exported)
+        // so handlers/middlewares declared below `app.get(...)` / `app.onError(...)` resolve cleanly.
+        for stmt in stmts {
+            let fn_decl = match stmt {
+                Statement::FunctionDeclaration(f) => Some(f.as_ref()),
+                Statement::ExportDeclaration(e) => match &e.declaration {
+                    Declaration::FunctionDeclaration(f) => Some(f.as_ref()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(f) = fn_decl {
+                if !f.generator {
+                    if let Some(id) = &f.id {
+                        let name = id.name.as_str();
+                        if !has_reassignment(self.source, name) {
+                            let sp = f.span();
+                            let id_sp = id.span;
+                            let after_id = self.slice(id_sp.end, sp.end);
+                            let fn_js = if !crate::jsx_aot::contains_ident(after_id, name) {
+                                format!("{}{}", self.slice(sp.start, id_sp.start).trim_end(), after_id)
+                            } else {
+                                self.slice(sp.start, sp.end).trim().to_string()
+                            };
+                            self.mw_bindings.insert(name.to_string(), fn_js);
+                        }
+                    }
+                }
+            }
+        }
         for stmt in stmts {
             self.analyze_stmt(stmt);
         }
@@ -876,6 +1071,19 @@ impl<'a> Analyzer<'a> {
                                             }
                                             "composeHandlers" => {
                                                 self.compose_handlers_fns.push(local.clone());
+                                            }
+                                            _ => {}
+                                        }
+                                    } else if pkg == "hono/combine" {
+                                        match imported_str {
+                                            "every" => {
+                                                self.combine_fns.insert(local.clone(), "every");
+                                            }
+                                            "some" => {
+                                                self.combine_fns.insert(local.clone(), "some");
+                                            }
+                                            "except" => {
+                                                self.combine_fns.insert(local.clone(), "except");
                                             }
                                             _ => {}
                                         }
@@ -969,6 +1177,32 @@ impl<'a> Analyzer<'a> {
                         self.dynamic_stmts.push(text);
                     } else {
                         self.passthrough_stmts.push(text);
+                    }
+                }
+            }
+            Statement::FunctionDeclaration(fn_decl) => {
+                let sp = fn_decl.span();
+                let text = self.slice(sp.start, sp.end).to_string();
+                if self.references_known_app(&text) {
+                    if let Some(id) = &fn_decl.id {
+                        self.mw_bindings.remove(id.name.as_str());
+                    }
+                    self.diagnostics.push(Diagnostic::warning(
+                        "W001",
+                        "Control-flow or dynamic Hono registration detected; routing via hybrid runtime fallback",
+                        Some((sp.start, sp.end)),
+                    ));
+                    self.dynamic_stmts.push(text);
+                } else {
+                    let idx = self.passthrough_stmts.len();
+                    self.passthrough_stmts.push(text);
+                    if !fn_decl.generator {
+                        if let Some(id) = &fn_decl.id {
+                            let name = id.name.to_string();
+                            if self.mw_bindings.contains_key(&name) {
+                                self.prunable_inlined_stmts.push((name, idx));
+                            }
+                        }
                     }
                 }
             }
@@ -1222,6 +1456,33 @@ impl<'a> Analyzer<'a> {
                     .push(format!("const {var_name} = [{}];", items.join(", ")));
                 self.prunable_var_stmts.push((var_name, idx));
                 return true;
+            }
+        }
+
+        // Case 4: Top-level `const` bound to a function literal or pure Hono middleware/combine
+        // factory call (exported bindings stay in `passthrough_stmts` and are never pruned).
+        if var_decl.kind == VariableDeclarationKind::Const {
+            let stripped = strip_parens(init);
+            let bound_js = match stripped {
+                Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
+                    let sp = stripped.span();
+                    Some(self.slice(sp.start, sp.end).trim().to_string())
+                }
+                Expression::CallExpression(call) if self.is_pure_mw_factory_call(call) => {
+                    Some(self.resolve_handler_js(stripped))
+                }
+                _ => None,
+            };
+            if let Some(js) = bound_js {
+                self.mw_bindings.insert(var_name.clone(), js);
+                if !is_exported {
+                    let idx = self.passthrough_stmts.len();
+                    let sp = var_decl.span();
+                    self.passthrough_stmts
+                        .push(self.slice(sp.start, sp.end).to_string());
+                    self.prunable_inlined_stmts.push((var_name, idx));
+                    return true;
+                }
             }
         }
 
@@ -1751,7 +2012,10 @@ impl<'a> Analyzer<'a> {
 
         // Collect all handler & dynamic code once for dead-binding and external-import pruning.
         let mut handler_and_dyn_code = String::new();
-        if !self.prunable_var_stmts.is_empty() || !self.prunable_external_imports.is_empty() {
+        if !self.prunable_var_stmts.is_empty()
+            || !self.prunable_inlined_stmts.is_empty()
+            || !self.prunable_external_imports.is_empty()
+        {
             for s in &self.dynamic_stmts {
                 handler_and_dyn_code.push_str(s);
                 handler_and_dyn_code.push('\n');
@@ -1783,26 +2047,38 @@ impl<'a> Analyzer<'a> {
         }
 
         // Prune dead `const factory = createFactory()`, `const mw = createMiddleware(...)`,
-        // `const h = defineHandler(...)`, and `const handlers = factory.createHandlers(...)`
-        // declarations that are no longer referenced after AOT unwrapping/expansion.
+        // `const h = defineHandler(...)`, `const handlers = factory.createHandlers(...)`,
+        // and substituted top-level `const` / `function` handler/middleware bindings that are
+        // no longer referenced after AOT unwrapping/expansion.
         let mut dropped_stmt_indices = HashSet::<usize>::new();
-        if !self.prunable_var_stmts.is_empty() {
+        let used_bindings = self.used_mw_bindings.borrow();
+        let mut all_prunable: Vec<(&str, usize)> = self
+            .prunable_var_stmts
+            .iter()
+            .map(|(n, i)| (n.as_str(), *i))
+            .collect();
+        for (n, i) in &self.prunable_inlined_stmts {
+            if used_bindings.contains(n) {
+                all_prunable.push((n.as_str(), *i));
+            }
+        }
+        if !all_prunable.is_empty() {
             loop {
                 let mut changed = false;
-                for (var_name, stmt_idx) in &self.prunable_var_stmts {
-                    if dropped_stmt_indices.contains(stmt_idx) {
+                for &(var_name, stmt_idx) in &all_prunable {
+                    if dropped_stmt_indices.contains(&stmt_idx) {
                         continue;
                     }
                     let used_in_handlers =
                         crate::jsx_aot::contains_ident(&handler_and_dyn_code, var_name);
                     let used_in_other_stmts =
                         self.passthrough_stmts.iter().enumerate().any(|(i, s)| {
-                            i != *stmt_idx
+                            i != stmt_idx
                                 && !dropped_stmt_indices.contains(&i)
                                 && crate::jsx_aot::contains_ident(s, var_name)
                         });
                     if !used_in_handlers && !used_in_other_stmts {
-                        dropped_stmt_indices.insert(*stmt_idx);
+                        dropped_stmt_indices.insert(stmt_idx);
                         changed = true;
                     }
                 }
@@ -1811,6 +2087,7 @@ impl<'a> Analyzer<'a> {
                 }
             }
         }
+        drop(used_bindings);
         let passthrough_stmts: Vec<String> = self
             .passthrough_stmts
             .into_iter()
@@ -2141,4 +2418,68 @@ pub fn analyze_source_with_external(
     analyzer.seed_external_bindings(external);
     analyzer.analyze_program(&parsed.program.body);
     analyzer.finish(target_export)
+}
+
+/// Conservative check whether identifier `name` appears as an assignment or update target
+/// anywhere in `source` (used to keep mutable top-level `function` declarations sound).
+fn has_reassignment(source: &str, name: &str) -> bool {
+    let bytes = source.as_bytes();
+    let nbytes = name.as_bytes();
+    let nlen = nbytes.len();
+    if nlen == 0 || bytes.len() < nlen {
+        return false;
+    }
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut i = 0;
+    while i + nlen <= bytes.len() {
+        if &bytes[i..i + nlen] == nbytes {
+            let prev_ok = i == 0 || !is_ident(bytes[i - 1]);
+            let next_ok = i + nlen == bytes.len() || !is_ident(bytes[i + nlen]);
+            if prev_ok && next_ok {
+                // Prefix ++ / --
+                let mut p = i;
+                while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+                    p -= 1;
+                }
+                if p >= 2 && (&bytes[p - 2..p] == b"++" || &bytes[p - 2..p] == b"--") {
+                    return true;
+                }
+                // Suffix assignment or ++ / --
+                let mut q = i + nlen;
+                while q < bytes.len() && bytes[q].is_ascii_whitespace() {
+                    q += 1;
+                }
+                let rest = &bytes[q..];
+                if rest.starts_with(b"++") || rest.starts_with(b"--") {
+                    return true;
+                }
+                if rest.starts_with(b"=") && !rest.starts_with(b"==") && !rest.starts_with(b"=>") {
+                    return true;
+                }
+                for op in [
+                    &b"+="[..],
+                    b"-=",
+                    b"*=",
+                    b"/=",
+                    b"%=",
+                    b"&=",
+                    b"|=",
+                    b"^=",
+                    b"&&=",
+                    b"||=",
+                    b"??=",
+                    b"<<=",
+                    b">>=",
+                    b"**=",
+                    b">>>=",
+                ] {
+                    if rest.starts_with(op) {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
 }

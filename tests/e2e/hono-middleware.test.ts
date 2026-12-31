@@ -4949,4 +4949,178 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("fuses top-level named const/function handlers, middlewares, official factories, and hono/combine inner identifiers into Zero-Context AOT", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./.tmp-named-bindings", import.meta.url).pathname;
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.out.js`;
+    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { cors } from "hono/cors";
+import { poweredBy } from "hono/powered-by";
+import { bearerAuth } from "hono/bearer-auth";
+import { every, some, except } from "hono/combine";
+import { createMiddleware } from "hono/factory";
+
+const app = new Hono();
+
+// 1. Named official middleware factory bindings
+const brandMw = poweredBy({ serverName: "PyrisNamed" });
+const apiCors = cors({ origin: "https://example.com" });
+const tokenAuth = bearerAuth({ token: "secret-tok" });
+
+// 2. Named custom middlewares (const arrow, createMiddleware, async function)
+const addTrace = async (c: any, next: any) => {
+  c.header("X-Trace", c.req.header("x-req-id") ?? "none");
+  await next();
+};
+const addAudit = createMiddleware(async (c, next) => {
+  await next();
+  c.header("X-Audited", "1");
+});
+async function requireAdmin(c: any, next: any) {
+  if (c.req.header("x-role") !== "admin") {
+    return c.json({ err: "forbidden" }, 403);
+  }
+  c.header("X-Admin", "yes");
+  await next();
+}
+
+// 3. Named predicates & auth middlewares for hono/combine
+const isPublic = (c: any) => c.req.header("x-public") === "1";
+const keyAuthA = bearerAuth({ token: "alpha-tok" });
+const keyAuthB = bearerAuth({ token: "beta-tok" });
+
+// 4. Composed hono/combine bindings referencing named middlewares & predicates
+const everyStack = every(addTrace, addAudit);
+const guardedAdmin = except([isPublic, "/admin/open"], requireAdmin);
+const anyKey = some(keyAuthA, keyAuthB);
+
+app.use("*", brandMw);
+app.use("/api/*", apiCors);
+app.use("/api/*", everyStack);
+app.use("/admin/*", guardedAdmin);
+app.use("/multi/*", anyKey);
+app.use("/bearer/*", except(isPublic, tokenAuth));
+
+// 5. Named route handlers (const arrow, exported const, hoisted function decl)
+const getApiInfo = (c: any) => c.json({ ok: true, id: c.req.param("id") });
+export const exportedPing = (c: any) => c.text("pong");
+const routeLocalMw = async (c: any, next: any) => {
+  c.header("X-Route-Mw", "on");
+  await next();
+};
+
+app.get("/api/items/:id", routeLocalMw, getApiInfo);
+app.get("/ping", exportedPing);
+app.get("/hoisted/:name", hoistedHello);
+app.get("/admin/secret", (c) => c.text("secret-ok"));
+app.get("/admin/open", (c) => c.text("open-ok"));
+app.get("/multi/data", (c) => c.text("multi-ok"));
+app.get("/bearer/data", (c) => c.text("bearer-ok"));
+
+// 6. Named notFound handler
+const customNotFound = (c: any) => c.json({ missing: c.req.path }, 404);
+app.notFound(customNotFound);
+
+function hoistedHello(c: any) {
+  return c.text(\`hello:\${c.req.param("name")}\`);
+}
+
+export default app;
+`,
+      );
+
+      const res = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("hono/combine");
+      expect(code).not.toContain("hono/cors");
+      expect(code).not.toContain("hono/powered-by");
+      expect(code).not.toContain("hono/bearer-auth");
+      expect(code).not.toContain("hono/factory");
+      // Exported binding must remain exported
+      expect(code).toContain("export const exportedPing");
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const normHeaders = (r: Response) => {
+        const entries = [...r.headers.entries()]
+          .filter(([k]) => k !== "content-type")
+          .sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+        const ct = (r.headers.get("content-type") ?? "text/plain")
+          .toLowerCase()
+          .replace(/;\s*charset=utf-8/i, "");
+        return [...entries, ["content-type", ct]];
+      };
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(normHeaders(pRes), `${label} headers`).toEqual(normHeaders(hRes));
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check("api item", new Request("http://localhost/api/items/42", { headers: { Origin: "https://example.com", "x-req-id": "r1" } }));
+      await check("api item HEAD", new Request("http://localhost/api/items/42", { method: "HEAD", headers: { "x-req-id": "r2" } }));
+      await check("ping", new Request("http://localhost/ping"));
+      await check("hoisted", new Request("http://localhost/hoisted/pyris"));
+      await check("admin denied", new Request("http://localhost/admin/secret"));
+      await check("admin ok", new Request("http://localhost/admin/secret", { headers: { "x-role": "admin" } }));
+      await check("admin bypass pred", new Request("http://localhost/admin/secret", { headers: { "x-public": "1" } }));
+      await check("admin bypass path", new Request("http://localhost/admin/open"));
+      await check("multi alpha", new Request("http://localhost/multi/data", { headers: { Authorization: "Bearer alpha-tok" } }));
+      await check("multi beta", new Request("http://localhost/multi/data", { headers: { Authorization: "Bearer beta-tok" } }));
+      await check("multi denied", new Request("http://localhost/multi/data", { headers: { Authorization: "Bearer gamma-tok" } }));
+      await check("bearer ok", new Request("http://localhost/bearer/data", { headers: { Authorization: "Bearer secret-tok" } }));
+      await check("bearer denied", new Request("http://localhost/bearer/data"));
+      await check("bearer bypass", new Request("http://localhost/bearer/data", { headers: { "x-public": "1" } }));
+      await check("notFound", new Request("http://localhost/nope"));
+      await check("notFound HEAD", new Request("http://localhost/nope", { method: "HEAD" }));
+
+      // Also verify named hoisted function `app.onError(handleAppError)` Zero-Context fusion
+      const errEntry = `${dir}/err-app.ts`;
+      const errOut = `${dir}/err-app.out.js`;
+      writeFileSync(
+        errEntry,
+        `import { Hono } from "hono";
+const app = new Hono();
+const boomRoute = () => {
+  throw new Error("kaboom");
+};
+app.get("/boom", boomRoute);
+app.onError(handleAppError);
+function handleAppError(err: Error, c: any) {
+  return c.json({ error: err.message }, 500);
+}
+export default app;
+`,
+      );
+      const errRes = Bun.spawnSync([bin, "build", errEntry, "-o", errOut, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(errRes.exitCode, errRes.stderr.toString()).toBe(0);
+      expect(readFileSync(errOut, "utf8")).not.toContain("__PyrisContext");
+      const { default: pErrApp } = await import(`${errOut}?t=${Date.now()}`);
+      const { default: hErrApp } = await import(`${errEntry}?t=${Date.now()}`);
+      const pErr = await pErrApp.fetch(new Request("http://localhost/boom"));
+      const hErr = await hErrApp.fetch(new Request("http://localhost/boom"));
+      expect(pErr.status).toBe(hErr.status);
+      expect(await pErr.text()).toBe(await hErr.text());
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

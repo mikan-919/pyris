@@ -4643,4 +4643,103 @@ export default app;
     );
 }
 
+#[test]
+fn named_const_function_and_combine_inner_bindings_zero_context_and_soundness() {
+    // 1. Named const/function handlers, middlewares, pure official factories, hono/combine inner ids,
+    //    dead-binding pruning, and exported binding preservation.
+    let src_ok = r#"
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+import { bearerAuth } from "hono/bearer-auth";
+import { every, some, except } from "hono/combine";
+const app = new Hono();
+const helper = (x: string) => x.toUpperCase();
+const apiCors = cors({ origin: "https://example.com" });
+const authA = bearerAuth({ token: "a" });
+const authB = bearerAuth({ token: "b" });
+const isPub = (c: any) => c.req.header("x-pub") === "1";
+const addHdr = async (c: any, next: any) => { c.header("X-Add", "1"); await next(); };
+const combined = every(apiCors, addHdr);
+const anyAuth = some(authA, authB);
+const guarded = except([isPub, "/open"], anyAuth);
+app.use("/api/*", combined);
+app.use("/api/*", guarded);
+export const exportedHandler = (c: any) => c.text(helper("ok"));
+app.get("/api/x", exportedHandler);
+app.get("/hoisted", hoistedFn);
+function hoistedFn(c: any) { return c.text("hoisted"); }
+export default app;
+"#;
+    let out_ok = compile_source(src_ok, "named_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out_ok.report.context_eliminated,
+        "expected Zero-Context fusion for named const/function/combine bindings:\n{}",
+        out_ok.code
+    );
+    assert!(!out_ok.code.contains("__PyrisContext"));
+    assert!(!out_ok.code.contains("hono/combine"));
+    assert!(!out_ok.code.contains("hono/cors"));
+    assert!(!out_ok.code.contains("hono/bearer-auth"));
+    assert!(
+        out_ok.code.contains("export const exportedHandler"),
+        "exported binding must stay exported:\n{}",
+        out_ok.code
+    );
+    assert!(
+        out_ok.code.contains("const helper ="),
+        "unrelated helper function must never be pruned:\n{}",
+        out_ok.code
+    );
+    assert!(
+        !out_ok.code.contains("const combined =") && !out_ok.code.contains("function hoistedFn"),
+        "fully substituted private bindings should be pruned:\n{}",
+        out_ok.code
+    );
+
+    // 2. Soundness: reassigned `function` declaration must NOT be inlined.
+    let src_reassigned = r#"
+import { Hono } from "hono";
+const app = new Hono();
+function mutableHandler(c: any) { return c.text("v1"); }
+mutableHandler = (c: any) => c.text("v2");
+app.get("/m", mutableHandler);
+export default app;
+"#;
+    let out_reassigned =
+        compile_source(src_reassigned, "named_reassigned.ts", &CompileOptions::default())
+            .expect("compile_source should succeed");
+    assert!(
+        !out_reassigned.report.context_eliminated,
+        "reassigned function declaration must fall back safely:\n{}",
+        out_reassigned.code
+    );
+
+    // 3. Soundness: impure official factory call (unknown call expression in args) must NOT be inlined.
+    let src_impure = r#"
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+const app = new Hono();
+declare function computeOrigin(): string;
+const dynCors = cors({ origin: computeOrigin() });
+app.use("/a/*", dynCors);
+app.use("/b/*", dynCors);
+app.get("/a/1", (c) => c.text("ok"));
+export default app;
+"#;
+    let out_impure = compile_source(src_impure, "named_impure.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        !out_impure.report.context_eliminated,
+        "impure factory call must not be duplicated/inlined:\n{}",
+        out_impure.code
+    );
+    assert!(
+        out_impure.code.contains("const dynCors = cors("),
+        "impure factory binding must remain intact:\n{}",
+        out_impure.code
+    );
+}
+
+
 
