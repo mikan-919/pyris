@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.75] - 2026-12-31
+
+### Added
+- **Zero-Context AOT fusion for `c.req.valid("<target>")` inside custom middlewares and `hono/combine` `except()` predicates (`codegen/inliner_placeholder.rs`, `codegen/inliner_ctx.rs`, `codegen/dispatch_chain.rs`, `codegen/dispatch_inlined.rs`, `codegen/middleware_types.rs`)**:
+  - Added deferred validated-payload placeholders (`MW_VALID_PLACEHOLDER_PREFIX` / `MW_VALID_SENTINEL_PREFIX`) resolved in `try_inline_chain` whenever a preceding `@hono/zod-validator` (`zValidator`), `hono/validator` (`validator`), or Hono v5 `defineHandler` Form 2 populated that target (`json`, `query`, `param`, `header`, `cookie`, `form`), enabling Zero-Context fusion across pre-`next()` / post-`next()` custom middlewares, early-return guards, `c.set()` promotion, and `hono/combine` `except()` predicates/bodies with 0 B bloat on unused apps.
+  - Automatically hoists `let __pyris_valid_<target>;` out of `async_guards` into `hoisted_let_decls` when post-`next()` custom middleware steps reference a validated payload, preserving lexical scope across the `.then(...)` post-middleware continuation.
+  - Preserves soundness by falling back to `__PyrisContext` whenever `c.req.valid("<target>")` is read without a preceding validator for that target (including pre-validator middlewares) or inside an official middleware `skip_cond`.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 60 assertions across `zValidator("json")`, `validator("query")`, `defineHandler` Form 2, pre/post-`next()` custom middlewares, early-return `403` guard, `c.set()` promotion, `hono/combine` `except()`, and `HEAD`) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `c_req_valid_in_middlewares_and_soundness_fallbacks` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.74] - 2026-12-31
 
 ### Changed
