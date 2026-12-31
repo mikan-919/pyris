@@ -4242,10 +4242,15 @@ export default app;
         "expected static X-Multi array to fold into \"v1, v2\":\n{}",
         out.code
     );
-    // Dynamic array emits set + append (not array literal passed to headers.set)
+    // Dynamic array emits set (for index 0) + append (for index > 0), not array literal passed to headers.set
+    assert!(
+        out.code.contains(".set(\"set-cookie\", \"a=1\")"),
+        "expected dynamic Set-Cookie array index 0 to emit headers.set (clearing prior Set-Cookie):\n{}",
+        out.code
+    );
     assert!(
         out.code.contains(".append(\"set-cookie\""),
-        "expected dynamic Set-Cookie array to emit headers.append:\n{}",
+        "expected dynamic Set-Cookie array index > 0 to emit headers.append:\n{}",
         out.code
     );
     // Dynamic variable emits Array.isArray guard
@@ -4269,5 +4274,74 @@ export default app;
         !out_fb.report.context_eliminated,
         "expected safe fallback for spread element in HeaderRecord array:\n{}",
         out_fb.code
+    );
+}
+
+#[test]
+fn inline_throw_on_error_tdz_err_identifier_boundary_detection() {
+    // Non-zero index `err` inside ternary expression (`idx > 0`, preceded by space)
+    // must trigger IIFE `((err) => ...)` (avoids `{ const err = ...; }` TDZ ReferenceError)
+    let src_tdz = r#"
+import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+const app = new Hono();
+app.use("*", poweredBy());
+app.onError((e, c) => c.text("caught:" + e.message, 500));
+app.get("/paren", (c) => {
+  try {
+    if (c.req.query("x")) throw new Error("boom");
+    return c.text("ok");
+  } catch (err) {
+    throw c.req.query("a") ? err : new Error("alt");
+  }
+});
+export default app;
+"#;
+    let out_tdz = compile_source(src_tdz, "throw_tdz_paren.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out_tdz.report.context_eliminated,
+        "expected Zero-Context for parenthesized rethrow:\n{}",
+        out_tdz.code
+    );
+    assert!(
+        out_tdz.code.contains("return ((err) => {"),
+        "expected TDZ-safe IIFE wrapper for `throw (err)`:\n{}",
+        out_tdz.code
+    );
+
+    // Identifiers `_err` and `$err` must NOT be misclassified as bare `err`
+    let src_ident = r#"
+import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+const app = new Hono();
+app.use("*", poweredBy());
+app.onError((e, c) => c.text("caught:" + e.message, 500));
+app.get("/under", () => {
+  const _err = new Error("u");
+  throw _err;
+});
+app.get("/dollar", () => {
+  const $err = new Error("d");
+  throw $err;
+});
+export default app;
+"#;
+    let out_ident = compile_source(src_ident, "throw_ident_bound.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out_ident.report.context_eliminated,
+        "expected Zero-Context for _err / $err throws:\n{}",
+        out_ident.code
+    );
+    assert!(
+        out_ident.code.contains("{ const err = _err;"),
+        "expected direct block binding for `_err` (not IIFE):\n{}",
+        out_ident.code
+    );
+    assert!(
+        out_ident.code.contains("{ const err = $err;"),
+        "expected direct block binding for `$err` (not IIFE):\n{}",
+        out_ident.code
     );
 }
