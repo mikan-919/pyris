@@ -2,6 +2,16 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.79] - 2026-12-31
+
+### Added
+- **Zero-Context AOT fusion for dynamic `res.headers` and dynamic `status` in `new HTTPException(statusExpr, { message?, res: new Response(...) | Response.json(...) })` with `hono/http-exception` import pruning (`codegen/inliner_resp.rs`, `codegen/dispatch_return.rs`)**:
+  - Upgraded `parse_http_exception_res_expr` from static-only init parsing to `parse_response_init_expr`, enabling dynamic header values (query/header/path/local `const` expressions) in both `res: new Response(body?, { headers })` and `res: Response.json(data, { headers })`, while normalizing dynamic `Set-Cookie` entries to append (`append = true`) and preserving `Response.json`'s default `content-type: application/json;charset=utf-8` unless overridden.
+  - Extended `parse_http_exception_throw` to lower dynamic `status` expressions (unwrapping TypeScript assertions like `code as any` with `((expr) ?? 500)` fallback matching Hono v5's `HTTPException` default) into `InlineResponse.status_expr`, and updated `merge_preceding_headers_into_http_exception` so dynamic `res.headers` override colliding preceding `c.header(...)` keys while preserving `Set-Cookie` appends.
+  - Fixed `emit_custom_guard_return` (`codegen/dispatch_return.rs`) to rewrite `__PYRIS_MW_` local variable prefixes inside `dyn_headers` keys and values, eliminating `ReferenceError` when custom middleware early-return guards reference local `const` bindings inside dynamic response headers.
+  - Preserves soundness by falling back safely whenever `res`'s init object carries a dynamic `status` expression (which `HTTPException` ignores, preventing side-effect drops).
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 36 assertions across custom middleware guards with local `const` headers, dynamic `Response.json`/`new Response` headers with preceding `c.header()`/`Set-Cookie`, dynamic `status` with `res` and `message`, and `HEAD`) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `http_exception_dynamic_res_headers_and_status_fuses_zero_context` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.78] - 2026-12-31
 
 ### Testing
