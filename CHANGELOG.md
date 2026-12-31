@@ -2,6 +2,17 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.74] - 2026-12-31
+
+### Changed
+- **Preventive `< 2,500`-line codegen modularization (`codegen/dispatch_404.rs`, `codegen/dispatch_inlined_steps.rs`, `codegen/dispatch.rs`, `codegen/dispatch_inlined.rs`, `codegen/mod.rs`)**:
+  - Extracted hybrid dynamic fallback, `OPTIONS` preflight, and 404 middleware fusion assembly (`emit_404_and_fallback`) from `codegen/dispatch.rs` (`2,348 → 590` lines) into `codegen/dispatch_404.rs` (`1,813` lines).
+  - Extracted inlined step flattening (`emit_inlined_steps`) and custom post-middleware JS emission (`custom_post_uses_set_res`, `emit_custom_post_steps_js`) from `codegen/dispatch_inlined.rs` (`2,322 → 1,933` lines) into `codegen/dispatch_inlined_steps.rs` (`399` lines), bringing the largest `codegen/*.rs` module down to `2,162` lines (`inliner.rs`) with `0` dead symbols and `0` structural clones.
+
+### Testing
+- **Periodic `@yusaburi` seismic mutation-testing audit (`codegen/middleware_official.rs`, `codegen/analysis_404.rs`, `codegen/middleware_types.rs`)**:
+  - Hardened mutation kill coverage from `18/23 (78.3%)` (5 survivors) to **`23/23 (100.0%)`** (`0` survivors, `374/374` strong Rust tests, `0` weak / `0` hollow) by adding targeted boundary tests for `is_nested_mw_path`, `find_disjoint_fusable_404_mws` missing-handler-code rejection, `CustomMwStep::collect_set_var_keys`, `CustomMwStep::check_guard_consts`, and compiler integration tests in `crates/pyris-compiler/tests/yusaburi_c76_codegen_mw.rs`.
+
 ## [1.1.73] - 2026-12-31
 
 ### Added
