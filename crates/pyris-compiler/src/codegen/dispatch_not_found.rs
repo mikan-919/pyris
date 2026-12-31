@@ -877,5 +877,33 @@ mod tests {
             guards[1]
         );
     }
+
+    #[test]
+    fn emit_sync_404_guards_hoists_pre_cond_header_decl_outside_skip_cond() {
+        let mw = StaticHeaderMw {
+            pre_dyn: vec![("x-nf".to_string(), "__pyris_chd___pyris_nf0_0".to_string(), false)],
+            custom_steps: vec![CustomMwStep::Stmt(
+                "let __pyris_chd___PYRIS_MW_0 = \"v\";".to_string(),
+            )],
+            custom_steps_skip_cond: Some("request.headers.get(\"x-skip\") === \"1\"".to_string()),
+            ..Default::default()
+        };
+        let mut pool = FusedHeaderPool::default();
+        let mut guards = Vec::new();
+        emit_sync_404_guards(&mw, &[], "__pyris_nf0_", "__ba0", &mut pool, &mut guards);
+        assert_eq!(
+            guards.first().map(String::as_str),
+            Some("let __pyris_chd___pyris_nf0_0;"),
+            "hoisted pre-cond header decl must appear before skip guard, got: {:?}",
+            guards
+        );
+        assert!(
+            guards
+                .get(1)
+                .is_some_and(|g| g.contains("if (!(") && g.contains("__pyris_chd___pyris_nf0_0 = \"v\";")),
+            "skip guard body must assign hoisted __pyris_chd var without re-declaring let, got: {:?}",
+            guards
+        );
+    }
 }
 

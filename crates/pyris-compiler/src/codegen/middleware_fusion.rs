@@ -819,6 +819,49 @@ mod tests {
             "syntax-error snippet must be rejected"
         );
     }
+
+    #[test]
+    fn extract_static_header_mw_function_expression_arity_and_post_receiver_guard() {
+        let official = OfficialMwBindings::default();
+
+        // Valid 2-param non-generator FunctionExpression must fuse.
+        let valid_fn = extract_static_header_middleware(
+            r#"async function (c, next) { c.header("X-Fn", "1"); await next(); }"#,
+            &official,
+        )
+        .expect("2-param FunctionExpression must fuse");
+        assert_eq!(valid_fn.pre, vec![("X-Fn".to_string(), "1".to_string())]);
+
+        // 1-param non-generator FunctionExpression and generator FunctionExpression must be rejected.
+        assert!(
+            extract_static_header_middleware(
+                r#"async function (c) { c.header("X-Fn", "1"); }"#,
+                &official,
+            )
+            .is_none(),
+            "1-param FunctionExpression must not fuse"
+        );
+        assert!(
+            extract_static_header_middleware(
+                r#"async function* (c, next) { c.header("X-Fn", "1"); await next(); }"#,
+                &official,
+            )
+            .is_none(),
+            "generator FunctionExpression must not fuse"
+        );
+
+        // Post-next `other.header("K", "V")` on a non-context receiver must never fold into `post`.
+        if let Some(mw) = extract_static_header_middleware(
+            r#"async (c, next) => { await next(); other.header("X-Other", "val"); }"#,
+            &official,
+        ) {
+            assert!(
+                mw.post.is_empty(),
+                "non-context receiver other.header(...) must not fold into static post headers: {:?}",
+                mw.post
+            );
+        }
+    }
 }
 
 

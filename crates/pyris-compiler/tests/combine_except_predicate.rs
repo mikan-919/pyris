@@ -4508,3 +4508,139 @@ export default app;
     );
 }
 
+#[test]
+fn yusaburi_c88_combine_except_nested_multi_guard_array_pred_and_404_hoist_jwt() {
+    // 1. Multi-mw except(c1, poweredBy(), except(c2, every(secureHeaders(), requestId()))) (hits collect_except_leaves L777),
+    //    multi-guard except(pred, bearerAuth, basicAuth) (hits build_except_some_branches L570),
+    //    and 2-element array condition except(["/multi/open", pred], ...) (hits L122).
+    let src = r#"
+import { Hono } from "hono";
+import { except, every } from "hono/combine";
+import { poweredBy } from "hono/powered-by";
+import { secureHeaders } from "hono/secure-headers";
+import { requestId } from "hono/request-id";
+import { bearerAuth } from "hono/bearer-auth";
+import { basicAuth } from "hono/basic-auth";
+
+const app = new Hono();
+app.use(
+  "/nested/*",
+  except(
+    (c) => c.req.header("x-outer") === "1",
+    poweredBy(),
+    except(
+      (c) => c.req.header("x-inner") === "1",
+      every(secureHeaders(), requestId())
+    )
+  )
+);
+app.use(
+  "/multi/*",
+  except(
+    ["/multi/open", (c) => c.req.header("x-bypass") === "1"],
+    bearerAuth({ token: "secret-tok" }),
+    basicAuth({ username: "admin", password: "pw" })
+  )
+);
+app.get("/nested/item", (c) => c.text("n"));
+app.get("/multi/open", (c) => c.text("open"));
+app.get("/multi/priv", (c) => c.text("priv"));
+export default app;
+"#;
+    let out = compile_source(src, "yusaburi_c88_combine.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context fusion for nested except() + every() + multi-guard + array condition:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("x-outer") && out.code.contains("x-inner"),
+        "both outer and inner nested except() predicates must be emitted:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("/multi/open") && out.code.contains("x-bypass"),
+        "both array condition elements (/multi/open and x-bypass) must be emitted:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("Bearer") && out.code.contains("Basic"),
+        "both bearerAuth and basicAuth guards in multi-guard except() must be emitted:\n{}",
+        out.code
+    );
+
+    // 2. Scoped unified 404 path (emit_sync_404_guards L82): except(pred, customMw) pre-next header hoist.
+    let src_nf_hoist = r#"
+import { Hono } from "hono";
+import { except } from "hono/combine";
+
+const app = new Hono();
+app.use(
+  "/scoped/*",
+  except((c) => c.req.header("x-skip") === "1", async (c, next) => {
+    c.header("X-NF", c.req.header("x-id") ?? "0");
+    await next();
+  })
+);
+app.get("/scoped/ok", (c) => c.text("ok"));
+export default app;
+"#;
+    let out_nf_hoist =
+        compile_source(src_nf_hoist, "yusaburi_c88_nf_hoist.ts", &CompileOptions::default())
+            .expect("compile_source should succeed");
+    assert!(
+        out_nf_hoist.report.context_eliminated,
+        "expected Zero-Context fusion for scoped except(pred, customMw) + unified 404:\n{}",
+        out_nf_hoist.code
+    );
+    let last_route_end = out_nf_hoist
+        .code
+        .find("if (pathname === \"/scoped/ok\")")
+        .and_then(|pos| out_nf_hoist.code[pos..].find("\n    }\n").map(|off| pos + off))
+        .unwrap_or(0);
+    let nf_tail = &out_nf_hoist.code[last_route_end..];
+    let decl_pos = nf_tail.find("let __pyris_chd").expect("404 branch must declare let __pyris_chd");
+    let skip_pos = nf_tail.find("if (!(").expect("404 branch must contain skip guard");
+    assert!(
+        decl_pos < skip_pos,
+        "unified 404 branch must hoist `let __pyris_chd...;` BEFORE `if (!(` skip guard:\n{}",
+        nf_tail
+    );
+
+    // 3. Global 404 path: single jwt() promoted payload variable name (`__pyris_jwt_0`) consumed by a downstream middleware.
+    let src_nf_jwt = r#"
+import { Hono } from "hono";
+import { jwt } from "hono/jwt";
+
+const app = new Hono();
+app.use("*", jwt({ secret: "s3cr3t", alg: "HS256" }));
+app.use("*", async (c, next) => {
+  c.header("X-Sub", String(c.get("jwtPayload")));
+  await next();
+});
+app.get("/ok", (c) => c.json({ payload: c.get("jwtPayload") }));
+export default app;
+"#;
+    let out_nf_jwt =
+        compile_source(src_nf_jwt, "yusaburi_c88_nf_jwt.ts", &CompileOptions::default())
+            .expect("compile_source should succeed");
+    assert!(
+        out_nf_jwt.report.context_eliminated,
+        "expected Zero-Context fusion for global jwt + downstream custom mw on 404:\n{}",
+        out_nf_jwt.code
+    );
+    let jwt_route_end = out_nf_jwt
+        .code
+        .find("if (pathname === \"/ok\")")
+        .and_then(|pos| out_nf_jwt.code[pos..].find("\n    }\n").map(|off| pos + off))
+        .unwrap_or(0);
+    let jwt_nf_tail = &out_nf_jwt.code[jwt_route_end..];
+    assert!(
+        jwt_nf_tail.contains("String(__pyris_jwt_0)") && !jwt_nf_tail.contains("__pyris_jwt_0_0"),
+        "single jwt() in 404 handler must bind promoted jwtPayload to __pyris_jwt_0:\n{}",
+        jwt_nf_tail
+    );
+}
+
+
