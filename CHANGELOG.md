@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.76] - 2026-12-31
+
+### Fixed
+- **Hono v5 `HTTPException` header preservation & `Content-Type` parity across Zero-Context and `__PyrisContext` fallback (`codegen/inliner_resp.rs`, `codegen/inliner.rs`, `codegen/inliner_lift_cf.rs`, `codegen/mod.rs`, `codegen/analysis.rs`)**:
+  - Changed `parse_http_exception_throw` from `InlineKind::Text` to `InlineKind::Body` so Zero-Context `HTTPException` responses no longer inject a spurious `content-type: text/plain; charset=UTF-8` header when middleware or route headers are present, matching Hono v5's `HTTPException.getResponse()` + `c.newResponse(res.body, res)` semantics.
+  - Threaded preceding static `extra_headers` (`c.header(...)` / `Set-Cookie`) and dynamic `dyn_headers` through `parse_throw_stmt` across all route-handler throw sites (terminal throws, early-return `if`, `if/else`, `switch`, `try/catch`, and loops), preserving every preceding header on Zero-Context `HTTPException` throws with 0 B bloat on unused apps.
+  - Updated fallback default `__pyris_on_error` (`codegen/mod.rs`) to merge context headers via `c.newResponse(__r.body, __r)` (and enabled `ctx_new_response` in `codegen/analysis.rs` when no custom `app.onError` is registered), fixing header loss on custom `HTTPException({ res })` and rethrown `HTTPException` in `__PyrisContext` routes.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 57 assertions across Zero-Context static/dynamic headers, explicit `Content-Type`, appended `Set-Cookie`, `switch`/`if-else`/loop throws, custom middleware guards, `HEAD`, and `__PyrisContext` fallback `res`/rethrow) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `http_exception_preserves_headers_and_omits_spurious_content_type` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.75] - 2026-12-31
 
 ### Added
