@@ -776,7 +776,17 @@ pub(super) fn emit_custom_guard_return(
         status: res.status,
         status_expr: res.status_expr.as_ref().map(|s| s.replace("__PYRIS_MW_", mw_prefix)),
         extra_headers: res.extra_headers.clone(),
-        dyn_headers: res.dyn_headers.clone(),
+        dyn_headers: res
+            .dyn_headers
+            .iter()
+            .map(|(k, v, append)| {
+                (
+                    k.replace("__PYRIS_MW_", mw_prefix),
+                    v.replace("__PYRIS_MW_", mw_prefix),
+                    *append,
+                )
+            })
+            .collect(),
         preamble: Vec::new(),
         steps: Vec::new(),
         has_user_call: res.has_user_call,

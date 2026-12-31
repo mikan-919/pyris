@@ -244,26 +244,62 @@ pub(super) fn render_preamble_items(items: Vec<PreambleItem>) -> Vec<String> {
         .collect()
 }
 
-/// Cycle 79: Parse `new Response(body?, init?)` or `Response.json(data, init?)` inside
-/// `new HTTPException(status, { res })`. Returns `(body_expr, res_headers)` where
-/// `Response.json(...)` adds `"content-type": "application/json;charset=utf-8"` unless overridden.
+fn unwrap_ts_expr<'a>(mut expr: &'a oxc_ast::ast::Expression<'a>) -> &'a oxc_ast::ast::Expression<'a> {
+    use oxc_ast::ast::Expression;
+    loop {
+        match expr {
+            Expression::TSAsExpression(e) => expr = &e.expression,
+            Expression::TSSatisfiesExpression(e) => expr = &e.expression,
+            Expression::TSNonNullExpression(e) => expr = &e.expression,
+            Expression::ParenthesizedExpression(e) => expr = &e.expression,
+            _ => return expr,
+        }
+    }
+}
+
+/// Cycle 79 + Cycle 81: Parse `new Response(body?, init?)` or `Response.json(data, init?)` inside
+/// `new HTTPException(status, { res })`. Returns `(body_expr, res_static_headers, res_dyn_headers)`
+/// where `Response.json(...)` adds `"content-type": "application/json;charset=utf-8"` unless overridden.
 fn parse_http_exception_res_expr<'a>(
     expr: &'a oxc_ast::ast::Expression<'a>,
     ctx: InlineCtx<'_>,
     wrapped: &str,
     has_user_call: &mut bool,
-) -> Option<(String, Vec<(String, String)>)> {
+) -> Option<(String, Vec<(String, String)>, Vec<(String, String, bool)>)> {
     use oxc_ast::ast::Expression;
     use std::collections::HashSet;
+
+    let parse_init_headers = |arg: &'a oxc_ast::ast::Argument<'a>,
+                              has_user_call: &mut bool|
+     -> Option<(Vec<(String, String)>, Vec<(String, String, bool)>)> {
+        let Expression::ObjectExpression(init_obj) = arg.as_expression()? else {
+            return None;
+        };
+        let (_, res_status_expr, static_hdrs, mut dyn_hdrs) =
+            parse_response_init_expr(init_obj, ctx, wrapped, has_user_call)?;
+        // HTTPException ignores `res.status`; bail if `res` init has a dynamic status expression
+        // so dropping it cannot skip side effects.
+        if res_status_expr.is_some() {
+            return None;
+        }
+        // Hono's `c.newResponse(res.body, res)` appends `Set-Cookie` headers rather than
+        // replacing preceding `c.header("Set-Cookie", ...)` values.
+        for (k, _, append) in &mut dyn_hdrs {
+            if k.eq_ignore_ascii_case("set-cookie") {
+                *append = true;
+            }
+        }
+        Some((static_hdrs, dyn_hdrs))
+    };
 
     if let Expression::NewExpression(ne) = expr {
         if matches!(&ne.callee, Expression::Identifier(id) if id.name.as_str() == "Response")
             && ne.arguments.len() <= 2
         {
-            let res_hdrs = if ne.arguments.len() == 2 {
-                parse_static_response_init(&ne.arguments[1])?.1
+            let (res_static_hdrs, res_dyn_hdrs) = if ne.arguments.len() == 2 {
+                parse_init_headers(&ne.arguments[1], has_user_call)?
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
             let body_expr = if ne.arguments.is_empty() {
                 "null".to_string()
@@ -275,7 +311,7 @@ fn parse_http_exception_res_expr<'a>(
                 }
                 inline_fast_decode_calls(&apply_span_replacements(wrapped, arg_expr.span(), reps)?)
             };
-            return Some((body_expr, res_hdrs));
+            return Some((body_expr, res_static_hdrs, res_dyn_hdrs));
         }
         return None;
     }
@@ -291,16 +327,19 @@ fn parse_http_exception_res_expr<'a>(
             && mem.property.name.as_str() == "json"
             && (1..=2).contains(&call.arguments.len())
         {
-            let mut res_hdrs = if call.arguments.len() == 2 {
-                parse_static_response_init(&call.arguments[1])?.1
+            let (mut res_static_hdrs, res_dyn_hdrs) = if call.arguments.len() == 2 {
+                parse_init_headers(&call.arguments[1], has_user_call)?
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
-            if !res_hdrs
+            let has_ct = res_static_hdrs
                 .iter()
                 .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-            {
-                res_hdrs.push((
+                || res_dyn_hdrs
+                    .iter()
+                    .any(|(k, _, _)| k.eq_ignore_ascii_case("content-type"));
+            if !has_ct {
+                res_static_hdrs.push((
                     "content-type".to_string(),
                     "application/json;charset=utf-8".to_string(),
                 ));
@@ -335,7 +374,7 @@ fn parse_http_exception_res_expr<'a>(
             } else {
                 format!("JSON.stringify({})", inline_fast_decode_calls(&rewritten))
             };
-            return Some((body_expr, res_hdrs));
+            return Some((body_expr, res_static_hdrs, res_dyn_hdrs));
         }
     }
 
@@ -351,21 +390,24 @@ pub(super) fn merge_preceding_headers_into_http_exception(
     pre_dyn: Vec<(String, String, bool)>,
 ) {
     let res_hdrs = std::mem::take(&mut res.extra_headers);
-    for (rk, _) in &res_hdrs {
-        if !rk.eq_ignore_ascii_case("set-cookie") {
-            pre_extra.retain(|(ek, _)| !ek.eq_ignore_ascii_case(rk));
-        }
-    }
+    let res_dyn = std::mem::take(&mut res.dyn_headers);
+    let overrides_key = |key: &str| {
+        !key.eq_ignore_ascii_case("set-cookie")
+            && (res_hdrs
+                .iter()
+                .any(|(rk, _)| !rk.eq_ignore_ascii_case("set-cookie") && rk.eq_ignore_ascii_case(key))
+                || res_dyn.iter().any(|(rk, _, append)| {
+                    !*append
+                        && !rk.starts_with('\0')
+                        && !rk.eq_ignore_ascii_case("set-cookie")
+                        && rk.eq_ignore_ascii_case(key)
+                }))
+    };
+    pre_extra.retain(|(ek, _)| !overrides_key(ek));
     let has_dyn_key = pre_dyn.iter().any(|(dk, _, _)| dk.starts_with('\0'));
     let mut merged_dyn: Vec<(String, String, bool)> = pre_dyn
         .into_iter()
-        .filter(|(dk, _, append)| {
-            *append
-                || dk.starts_with('\0')
-                || !res_hdrs
-                    .iter()
-                    .any(|(rk, _)| !rk.eq_ignore_ascii_case("set-cookie") && rk.eq_ignore_ascii_case(dk))
-        })
+        .filter(|(dk, _, append)| *append || dk.starts_with('\0') || !overrides_key(dk))
         .collect();
     if has_dyn_key {
         for (k, v) in res_hdrs {
@@ -375,14 +417,15 @@ pub(super) fn merge_preceding_headers_into_http_exception(
     } else {
         pre_extra.extend(res_hdrs);
     }
-    merged_dyn.extend(std::mem::take(&mut res.dyn_headers));
+    merged_dyn.extend(res_dyn);
     res.extra_headers = pre_extra;
     res.dyn_headers = merged_dyn;
 }
 
-/// Round 20 + Cycle 79: Lower `new HTTPException(status?, { message?, res?, cause? })`
+/// Round 20 + Cycle 79 + Cycle 81: Lower `new HTTPException(status?, { message?, res?, cause? })`
 /// (from `hono/http-exception`) directly to a Zero-Context `InlineKind::Body` response when no
-/// custom `app.onError` is registered. Supports `res: new Response(...)` and `res: Response.json(...)`.
+/// custom `app.onError` is registered. Supports dynamic `status`, `res: new Response(...)`, and
+/// `res: Response.json(...)` with static or dynamic `headers`.
 pub(super) fn parse_http_exception_throw<'a>(
     arg: &'a oxc_ast::ast::Expression<'a>,
     ctx: InlineCtx<'_>,
@@ -405,13 +448,26 @@ pub(super) fn parse_http_exception_throw<'a>(
     if ne.arguments.len() > 2 {
         return None;
     }
-    let status = if ne.arguments.is_empty() {
-        500
+    let (status, status_expr) = if ne.arguments.is_empty() {
+        (500, None)
+    } else if let Some(s) = parse_static_status_arg(&ne.arguments[0]) {
+        (s, None)
     } else {
-        parse_static_status_arg(&ne.arguments[0])?
+        let status_arg = unwrap_ts_expr(ne.arguments[0].as_expression()?);
+        let mut reps = Vec::new();
+        if !collect_ctx_replacements(status_arg, ctx, &mut reps, has_user_call) {
+            return None;
+        }
+        let rewritten = inline_fast_decode_calls(&apply_span_replacements(
+            wrapped,
+            status_arg.span(),
+            reps,
+        )?);
+        (500, Some(format!("(({rewritten}) ?? 500)")))
     };
     let mut body_expr = "\"\"".to_string();
-    let mut res_override: Option<(String, Vec<(String, String)>)> = None;
+    let mut res_override: Option<(String, Vec<(String, String)>, Vec<(String, String, bool)>)> =
+        None;
     let mut has_non_pure_message = false;
     if ne.arguments.len() == 2 {
         let Some(Expression::ObjectExpression(obj)) = ne.arguments[1].as_expression() else {
@@ -485,22 +541,23 @@ pub(super) fn parse_http_exception_throw<'a>(
             }
         }
     }
-    let extra_headers = if let Some((res_body, res_hdrs)) = res_override {
-        if has_non_pure_message {
-            return None;
-        }
-        body_expr = res_body;
-        res_hdrs
-    } else {
-        Vec::new()
-    };
+    let (extra_headers, dyn_headers) =
+        if let Some((res_body, res_static_hdrs, res_dyn_hdrs)) = res_override {
+            if has_non_pure_message {
+                return None;
+            }
+            body_expr = res_body;
+            (res_static_hdrs, res_dyn_hdrs)
+        } else {
+            (Vec::new(), Vec::new())
+        };
     Some(InlineResponse {
         kind: InlineKind::Body,
         body_expr,
         status,
-        status_expr: None,
+        status_expr,
         extra_headers,
-        dyn_headers: Vec::new(),
+        dyn_headers,
         preamble: Vec::new(),
         steps: Vec::new(),
         has_user_call: *has_user_call,

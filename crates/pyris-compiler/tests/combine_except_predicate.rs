@@ -4057,3 +4057,86 @@ export default app;
         out_fb.code
     );
 }
+
+#[test]
+fn http_exception_dynamic_res_headers_and_status_fuses_zero_context() {
+    let src_zc = r#"
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono();
+app.use("*", poweredBy());
+app.use("/g/*", async (c, next) => {
+  const retry = c.req.header("x-retry") ?? "60";
+  if (c.req.header("x-limit") === "1") {
+    throw new HTTPException(429, {
+      res: Response.json(
+        { error: "rate-limited" },
+        { status: 400, headers: { "Retry-After": retry, "X-Path": c.req.path } }
+      ),
+    });
+  }
+  await next();
+});
+app.get("/g/ok", (c) => c.text("ok"));
+app.get("/dyn-raw", (c) => {
+  c.header("X-Same", "from-ctx");
+  c.header("Set-Cookie", "a=1", { append: true });
+  throw new HTTPException(403, {
+    res: new Response("denied", {
+      headers: {
+        "X-Same": c.req.query("v") ?? "from-res",
+        "Set-Cookie": "b=" + (c.req.query("b") ?? "2"),
+      },
+    }),
+  });
+});
+app.get("/dyn-status", (c) => {
+  const code = c.req.query("hard") === "1" ? 503 : 422;
+  throw new HTTPException(code as any, {
+    res: Response.json({ code }, { headers: { "X-Code": String(code) } }),
+  });
+});
+export default app;
+"#;
+    let out_zc = compile_source(src_zc, "http_exc_dyn_zc.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out_zc.report.context_eliminated,
+        "expected Zero-Context for dynamic HTTPException res.headers + status:\n{}",
+        out_zc.code
+    );
+    assert!(
+        !out_zc.code.contains("hono/http-exception"),
+        "expected hono/http-exception import pruned:\n{}",
+        out_zc.code
+    );
+    assert!(
+        !out_zc.code.contains("__PYRIS_MW_"),
+        "expected custom guard local variable rewritten in dyn_headers:\n{}",
+        out_zc.code
+    );
+
+    // Soundness: dynamic `status` inside `res` init falls back safely so side effects aren't dropped
+    let src_fb = r#"
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+declare function sideEffectStatus(): number;
+const app = new Hono();
+app.get("/side-effect", (c) => {
+  c.header("X-Pre", "1");
+  throw new HTTPException(429, {
+    res: new Response("x", { status: sideEffectStatus() }),
+  });
+});
+export default app;
+"#;
+    let out_fb = compile_source(src_fb, "http_exc_dyn_fb.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        !out_fb.report.context_eliminated,
+        "expected safe fallback when res init has dynamic status expression:\n{}",
+        out_fb.code
+    );
+}

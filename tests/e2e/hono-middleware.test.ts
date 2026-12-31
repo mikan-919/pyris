@@ -4326,4 +4326,126 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Cycle 81: Zero-Context HTTPException dynamic res.headers, dynamic status, and custom guard local headers", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./dist/http-exc-dyn-fusion", import.meta.url).pathname;
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.out.js`;
+    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono();
+app.use("*", poweredBy());
+app.use("/guarded/*", async (c, next) => {
+  const retry = c.req.header("x-retry") ?? "60";
+  if (c.req.header("x-limit") === "1") {
+    throw new HTTPException(429, {
+      res: Response.json(
+        { error: "rate-limited", path: c.req.path },
+        { status: 400, headers: { "Retry-After": retry, "X-Path": c.req.path, "X-Guard": "mw" } }
+      ),
+    });
+  }
+  await next();
+});
+
+app.get("/guarded/data", (c) => c.text("ok", 200, { "content-type": "text/plain; charset=UTF-8" }));
+
+app.get("/dyn-json-hdrs", (c) => {
+  c.header("X-Pre", "1");
+  c.header("X-Same", "from-ctx");
+  c.header("Set-Cookie", "a=1", { append: true });
+  throw new HTTPException(429, {
+    res: Response.json(
+      { error: "rate" },
+      {
+        status: 400,
+        headers: {
+          "X-Same": c.req.query("same") ?? "from-res",
+          "Retry-After": c.req.query("r") ?? "30",
+          "Set-Cookie": "b=" + (c.req.query("b") ?? "2"),
+        },
+      }
+    ),
+  });
+});
+
+app.get("/dyn-raw-hdrs", (c) => {
+  c.header("X-Pre", "1");
+  c.header("X-Same", c.req.query("old") ?? "old");
+  throw new HTTPException(403, {
+    res: new Response("denied:" + (c.req.query("who") ?? "x"), {
+      status: 400,
+      headers: {
+        "X-Same": c.req.query("new") ?? "new",
+        "X-Static": "ok",
+      },
+    }),
+  });
+});
+
+app.get("/dyn-status", (c) => {
+  c.header("X-Pre", "1");
+  const code = c.req.query("hard") === "1" ? 503 : 422;
+  throw new HTTPException(code as any, {
+    res: Response.json({ code }, { headers: { "X-Code": String(code) } }),
+  });
+});
+
+app.get("/dyn-status-msg", (c) => {
+  const code = c.req.query("c") === "404" ? 404 : 400;
+  throw new HTTPException(code as any, { message: "err:" + code });
+});
+
+export default app;
+`
+      );
+
+      const res = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("hono/http-exception");
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const sortedHeaders = (r: Response) =>
+        [...r.headers.entries()].sort((a, b) =>
+          a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])
+        );
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(sortedHeaders(pRes), `${label} headers`).toEqual(sortedHeaders(hRes));
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check("guarded limit", new Request("http://localhost/guarded/data", { headers: { "x-limit": "1", "x-retry": "90" } }));
+      await check("guarded limit HEAD", new Request("http://localhost/guarded/data", { method: "HEAD", headers: { "x-limit": "1", "x-retry": "90" } }));
+      await check("guarded ok", new Request("http://localhost/guarded/data"));
+      await check("dyn-json-hdrs", new Request("http://localhost/dyn-json-hdrs?same=win&r=45&b=9"));
+      await check("dyn-json-hdrs HEAD", new Request("http://localhost/dyn-json-hdrs?same=win&r=45&b=9", { method: "HEAD" }));
+      await check("dyn-raw-hdrs", new Request("http://localhost/dyn-raw-hdrs?old=a&new=b&who=bob"));
+      await check("dyn-status 503", new Request("http://localhost/dyn-status?hard=1"));
+      await check("dyn-status 422", new Request("http://localhost/dyn-status?hard=0"));
+      await check("dyn-status HEAD", new Request("http://localhost/dyn-status?hard=1", { method: "HEAD" }));
+      await check("dyn-status-msg 404", new Request("http://localhost/dyn-status-msg?c=404"));
+      await check("dyn-status-msg 400", new Request("http://localhost/dyn-status-msg?c=other"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
