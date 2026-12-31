@@ -2,6 +2,19 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.91] - 2027-01-01
+
+### Added
+- **Cross-file `export const` configuration constant folding into Zero-Context AOT (`crates/pyris-compiler/src/handler_helpers.rs`, `analyzer.rs`, `project.rs`, `ir.rs`, `codegen/middleware_bindings.rs`, `codegen/middleware_official.rs`, `codegen/analysis_prune.rs`, `codegen/mod.rs`)**:
+  - Extended `extract_module_handler_exports` and `ExternalBindings` to evaluate side-effect-free cross-file `export const` strings, non-negative integers (including constant arithmetic like `2 * KB`), string arrays (with `source_mutates_const_array` mutation checks), `export { ... }` aliases, `export default` primitives/arrays, and transitive barrel re-exports (`export { ... } from "./..."`, `export * from "./..."`), propagating them through `AppIR.external_consts` (with conflict-safe sub-app merging in `project.rs`) into `OfficialMwBindings`.
+  - Upgraded `poweredBy({ serverName })` in `codegen/middleware_official.rs` to use `official.resolve_const_str` so both local and cross-file `const` server names fuse to Zero-Context AOT alongside `cors`, `bearerAuth`, `basicAuth`, `jwt`, `bodyLimit`, `timeout`, `csrf`, `compress`, `cache`, `prettyJSON`, `languageDetector`, and `ipRestriction`.
+  - Added `is_prunable_imported_const_import` in `codegen/analysis_prune.rs` with a post-codegen `fetch_buf` safety net in `codegen/mod.rs`, automatically pruning relative config/barrel imports once all their constants are folded while preserving any import still referenced in emitted route handlers (`ReferenceError`-free).
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 27 assertions across `./config.ts`, `./barrel.ts`, `./runtime-const.ts`, `./sub.ts`, `./app.ts`) in `tests/e2e/multi.test.ts` and unit soundness test `extracts_cross_file_const_values_and_rejects_mutated_or_side_effectful` in `crates/pyris-compiler/src/handler_helpers.rs`.
+
+### Fixed
+- **Outer `cors()` `Vary: Origin` header preserved on `bodyLimit` `413 Payload Too Large` and plain-text status guard returns (`crates/pyris-compiler/src/codegen/dispatch_guards.rs`)**:
+  - Updated `emit_plain_text_status_hdr` to apply `append_vary_header(&mut h, "Origin")` when an outer non-wildcard `cors()` middleware (`skip_cond.is_none()`) wraps an inner early-return guard such as `bodyLimit`, matching `hono@5.0.0` response headers.
+
 ## [1.1.90] - 2027-01-01
 
 ### Changed
