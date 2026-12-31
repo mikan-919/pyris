@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.84] - 2027-01-01
+
+### Added
+- **Zero-Context AOT fusion for `hono/combine` `except(cond, customMw)` with pre-`next()` `c.header(...)` / `setCookie(...)` + early `return`/`HTTPException` guards and unified 404 static `except_paths` (`codegen/middleware_combine.rs`, `codegen/middleware_fusion.rs`, `codegen/middleware_types.rs`, `codegen/inliner_types.rs`, `codegen/dispatch_inlined.rs`, `codegen/dispatch_404.rs`, `codegen/dispatch_not_found.rs`)**:
+  - Added `lift_pre_headers_into_custom_steps` in `codegen/middleware_combine.rs` and hoisted `let __pyris_chd...` declarations outside `if (!(skip_js === true))` in `dispatch_inlined.rs`, `dispatch_404.rs`, and `dispatch_not_found.rs`, unlocking full Zero-Context AOT fusion for `except(pred, customMw)` and nested `except(pred1, except(pred2, customMw))` with static/dynamic pre-`next()` `c.header(...)`, `setCookie(...)`, early `return`/`HTTPException` guards, and post-`next()` `c.header(...)`.
+  - Preserved `append = (k == "set-cookie")` when merging `pre_dyn_headers` into early `ReturnStatement` and `ThrowStatement` guards in `parse_mw_guard_response` (`codegen/inliner_types.rs`), removing the legacy rejection of `setCookie`/`setSignedCookie` or conditional pre-`next()` headers combined with early guards in `codegen/middleware_fusion.rs` (and pruning unused `CustomMwStep::has_any_guard`).
+  - Extended `emit_unified_404_middlewares` (`codegen/dispatch_not_found.rs`) to fuse simple static `except_paths` (e.g., `except("/c/open", customMw)`) via specificity-ordered scope branches so 404 handling eliminates `__PyrisContext` and prunes `hono/combine`, `hono/http-exception`, and `hono/cookie` imports completely.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 100% `__PyrisContext` elimination and import pruning across predicate/static/nested `except()`, pre-`next()` `c.header`/`setCookie`, early `c.json`/`HTTPException` guards, post-`next()` `c.header`, 404, and `HEAD`) in `tests/e2e/combine-except.test.ts` and compiler integration test `except_custom_mw_with_pre_headers_setcookie_and_early_guard_fuses_zero_context` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.83] - 2026-12-31
 
 ### Added
