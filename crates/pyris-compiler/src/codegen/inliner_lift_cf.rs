@@ -2,7 +2,7 @@
 //! lifting into `InlinedStep` extracted from `inliner_lift.rs`.
 
 use super::inliner::{
-    EarlyReturn, InlineCtx, InlineKind, InlineResponse, InlinedStep, apply_span_replacements,
+    EarlyReturn, InlineCtx, InlineResponse, InlinedStep, apply_span_replacements,
     collect_ctx_replacements, inline_fast_decode_calls, is_safe_binding_pattern,
 };
 use super::inliner_lift::{
@@ -193,9 +193,6 @@ fn parse_loop_branch_terminal(
                 renderer_mw,
                 false,
             )?;
-            if matches!(r.kind, InlineKind::RedirectDynamic) {
-                return None;
-            }
             let has_dyn_key = er_dyn_headers.iter().any(|(dk, _, _)| dk.starts_with('\0'));
             let mut trailing_arg_hdrs: Vec<(String, String, bool)> = Vec::new();
             if has_dyn_key && r.extra_headers.len() > prev_extra_len {

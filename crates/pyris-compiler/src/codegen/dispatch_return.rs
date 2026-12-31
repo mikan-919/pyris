@@ -229,7 +229,37 @@ pub(super) fn build_inlined_return_stmt(
     if matches!(res.kind, InlineKind::Throw) {
         return Some(stmt);
     }
-    let stmt = wrap_return_with_dyn_headers(stmt, &res.dyn_headers);
+    let mw_post_handles_location = mws.iter().any(|m| {
+        m.post.iter().any(|(k, _)| k.eq_ignore_ascii_case("location"))
+            || m.post_delete
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case("location"))
+    });
+    let is_fused_redirect_dyn = matches!(res.kind, InlineKind::RedirectDynamic)
+        && !(mws.is_empty() && res.extra_headers.is_empty() && res.dyn_headers.is_empty());
+    let static_redir_override = match &res.kind {
+        InlineKind::RedirectStatic(loc)
+            if !mw_post_handles_location
+                && res
+                    .dyn_headers
+                    .iter()
+                    .any(|(k, _, _)| k.eq_ignore_ascii_case("location")) =>
+        {
+            Some(format!("{loc:?}"))
+        }
+        _ => None,
+    };
+    let stmt = if is_fused_redirect_dyn && !mw_post_handles_location {
+        let mut dyn_hdrs = res.dyn_headers.clone();
+        dyn_hdrs.push(("location".to_string(), res.body_expr.clone(), false));
+        wrap_return_with_dyn_headers(stmt, &dyn_hdrs)
+    } else if let Some(loc_lit) = static_redir_override {
+        let mut dyn_hdrs = res.dyn_headers.clone();
+        dyn_hdrs.push(("location".to_string(), loc_lit, false));
+        wrap_return_with_dyn_headers(stmt, &dyn_hdrs)
+    } else {
+        wrap_return_with_dyn_headers(stmt, &res.dyn_headers)
+    };
     let dyn_lang_cookie = mws.iter().rev().find_map(|m| {
         m.language_detectors
             .iter()
@@ -411,9 +441,17 @@ fn build_inlined_return_stmt_inner(
     {
         return Some(format!("return {body_expr};"));
     }
-    if matches!(res.kind, InlineKind::RedirectDynamic | InlineKind::RawResponse) {
+    if matches!(res.kind, InlineKind::RawResponse) {
         return None;
     }
+    // For RedirectDynamic on the fused path, `res.body_expr` carries the dynamic Location URL
+    // (applied via `wrap_return_with_dyn_headers` in `build_inlined_return_stmt`), while the HTTP
+    // response body itself must always be `null`.
+    let body_expr: &str = if matches!(res.kind, InlineKind::RedirectDynamic) {
+        "null"
+    } else {
+        body_expr.as_str()
+    };
     let mut headers = BTreeMap::new();
     let mut dyn_req_id_hdr: Option<(String, bool)> = None;
     let mut dyn_cors_origin: Option<&CorsOrigin> = None;

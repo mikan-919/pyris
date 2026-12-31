@@ -4345,3 +4345,57 @@ export default app;
         out_ident.code
     );
 }
+
+#[test]
+fn redirect_dynamic_fuses_with_middlewares_headers_and_post_location_override() {
+    let src = r#"
+import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+import { setCookie } from "hono/cookie";
+
+const app = new Hono();
+app.use("*", poweredBy());
+
+app.get("/dyn/:id", (c) => {
+  c.header("Location", "/old");
+  c.header("Set-Cookie", "a=1", { append: true });
+  setCookie(c, "b", "2");
+  return c.redirect("/items/" + c.req.param("id"), 307);
+});
+
+app.use("/post-loc/*", async (c, next) => {
+  await next();
+  c.header("Location", "/post-wins");
+});
+app.get("/post-loc/:id", (c) => c.redirect("/ignored/" + c.req.param("id")));
+
+app.get("/dyn-status/:id", (c) => {
+  const st = c.req.query("p") === "1" ? 301 : 302;
+  return c.redirect("/go/" + c.req.param("id"), st);
+});
+
+export default app;
+"#;
+    let out = compile_source(src, "redirect_dyn_fused.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected 100% Zero-Context for fused RedirectDynamic:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("/old"),
+        "preceding static Location header must be stripped on c.redirect():\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("new Response(null,"),
+        "fused RedirectDynamic must emit null HTTP response body:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("__r.headers.set(\"location\","),
+        "fused RedirectDynamic must set location header dynamically:\n{}",
+        out.code
+    );
+}

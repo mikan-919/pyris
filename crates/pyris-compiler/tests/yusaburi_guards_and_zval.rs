@@ -89,7 +89,8 @@ app.post(
   "/raw-hook",
   zValidator("json", z.object({ a: z.string() }), (result, c) => {
     if (!result.success) {
-      return c.redirect("/err/" + String(result.success));
+      const r = new Response("err", { status: 400 });
+      return r;
     }
   }),
   (c) => c.json(c.req.valid("json"))

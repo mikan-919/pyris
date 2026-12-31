@@ -639,7 +639,7 @@ pub(super) fn try_inline_chain(
         super::define_handler::mark_dh_resp_throw_on_error(&mut inlined, form2_http_exc.as_deref());
     }
     if super::dispatch_return::mws_have_headers(&static_mws)
-        && matches!(inlined.kind, InlineKind::RedirectDynamic | InlineKind::RawResponse)
+        && matches!(inlined.kind, InlineKind::RawResponse)
     {
         return None;
     }
@@ -687,7 +687,7 @@ pub(super) fn try_inline_chain(
     if static_mws.iter().any(|m| !m.pre_dyn.is_empty()) {
         if matches!(
             inlined.kind,
-            InlineKind::RedirectDynamic | InlineKind::RawResponse | InlineKind::Throw
+            InlineKind::RawResponse | InlineKind::Throw
         ) || super::inliner::contains_throw(&inlined)
             || !inlined
                 .steps

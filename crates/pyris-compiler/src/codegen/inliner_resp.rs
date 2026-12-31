@@ -1317,6 +1317,8 @@ pub(super) fn parse_inline_return_expr<'a>(
     let arg_expr = call.arguments[0].as_expression()?;
 
     if method_name == "redirect" {
+        // Hono's `c.redirect(location, status?)` always overrides any preceding `c.header("Location", ...)`.
+        extra_headers.retain(|(ek, _)| !ek.eq_ignore_ascii_case("location"));
         if status_expr.is_none() {
             if let Expression::StringLiteral(s) = arg_expr {
                 let loc = s.value.as_str()?.to_string();
@@ -1334,9 +1336,6 @@ pub(super) fn parse_inline_return_expr<'a>(
                     is_async: false,
                 });
             }
-        }
-        if !extra_headers.is_empty() {
-            return None;
         }
         let mut replacements: Vec<(usize, usize, String)> = Vec::new();
         if !collect_ctx_replacements(
@@ -1358,7 +1357,7 @@ pub(super) fn parse_inline_return_expr<'a>(
             body_expr: rewritten,
             status,
             status_expr,
-            extra_headers: Vec::new(),
+            extra_headers,
             dyn_headers: Vec::new(),
             preamble,
             steps: Vec::new(),

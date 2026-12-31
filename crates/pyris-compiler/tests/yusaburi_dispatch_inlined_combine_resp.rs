@@ -83,7 +83,7 @@ export default app;
 
 #[test]
 fn dispatch_inlined_unfusible_guard_and_if_step_return_false_and_fallback_safely() {
-    // Dynamic c.redirect(...) inside a custom guard preceded by poweredBy() cannot be emitted
+    // Raw `new Response(...)` inside a custom guard preceded by poweredBy() cannot be emitted
     // by emit_custom_guard_return(), so emit_inlined_response_with_mws() must return false and
     // fall back to __PyrisContext rather than emitting an empty/dropped route handler.
     let guard_src = r#"
@@ -94,7 +94,7 @@ const app = new Hono();
 app.use("*", poweredBy());
 app.use("*", async (c, next) => {
   if (!c.req.header("x-auth")) {
-    return c.redirect(c.req.query("next") || "/login");
+    return Response.redirect(c.req.query("next") || "https://example.com/login");
   }
   await next();
 });
@@ -104,7 +104,7 @@ export default app;
     let g_res = compile_source(guard_src, "app.ts", &CompileOptions::default()).expect("compile guard fallback");
     assert!(
         g_res.code.contains("__PyrisContext"),
-        "unfusible dynamic redirect guard with outer poweredBy must fall back to __PyrisContext:\n{}",
+        "unfusible raw Response guard with outer poweredBy must fall back to __PyrisContext:\n{}",
         g_res.code
     );
     assert!(
@@ -113,7 +113,7 @@ export default app;
         g_res.code
     );
 
-    // Same unfusible dynamic redirect nested inside CustomMwStep::If must also return false and fall back.
+    // Same unfusible raw Response nested inside CustomMwStep::If must also return false and fall back.
     let if_src = r#"
 import { Hono } from "hono";
 import { poweredBy } from "hono/powered-by";
@@ -123,7 +123,7 @@ app.use("*", poweredBy());
 app.use("*", async (c, next) => {
   if (c.req.header("x-check") === "1") {
     if (!c.req.header("x-auth")) {
-      return c.redirect(c.req.query("next") || "/login");
+      return Response.redirect(c.req.query("next") || "https://example.com/login");
     }
     c.set("checked", "yes");
   }

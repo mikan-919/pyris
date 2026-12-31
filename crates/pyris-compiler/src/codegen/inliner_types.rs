@@ -144,7 +144,7 @@ pub(super) fn parse_mw_guard_response<'a>(
                 None,
                 false,
             )?;
-            if matches!(res.kind, InlineKind::RedirectDynamic) || res.is_async {
+            if res.is_async {
                 return None;
             }
             if !pre_dyn_headers.is_empty() {

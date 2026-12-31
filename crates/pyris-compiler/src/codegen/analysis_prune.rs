@@ -531,7 +531,7 @@ pub(super) fn can_inline_on_error(app: &AppIR, jsx_ctx: &JsxContext) -> Option<I
     }
     if inlined.is_async
         || !inlined.preamble.is_empty()
-        || matches!(inlined.kind, InlineKind::RedirectDynamic | InlineKind::RawResponse)
+        || matches!(inlined.kind, InlineKind::RawResponse)
         || super::inliner::contains_throw(&inlined)
     {
         return None;

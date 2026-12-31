@@ -181,9 +181,8 @@ export default app;
 }
 
 #[test]
-fn zod_validator_hook_with_dynamic_redirect_guard_falls_back() {
-    // Kills mut-024 (zod_validator.rs:580: `emit_custom_guard_return` returning `None`
-    // must return `false` from `emit_zod_validator_guard`, triggering safe fallback).
+fn zod_validator_hook_with_dynamic_redirect_guard_fuses_zero_ctx() {
+    // Cycle 85: zValidator hook returning dynamic `c.redirect(dest)` now fuses into 100% Zero-Context AOT.
     let src = r#"
 import { Hono } from "hono";
 import { zValidator } from "@hono/zod-validator";
@@ -203,8 +202,13 @@ export default app;
     let out = compile_source(src, "zv_hook_dyn_redir.ts", &CompileOptions::default())
         .expect("compile_source should succeed");
     assert!(
-        !out.report.context_eliminated,
-        "zValidator hook with dynamic redirect status must safely fall back:\n{}",
+        out.report.context_eliminated,
+        "zValidator hook with dynamic redirect must fuse into Zero-Context AOT:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("location: __pyris_zv0_dest"),
+        "fused zValidator dynamic redirect must set dynamic location header:\n{}",
         out.code
     );
 }

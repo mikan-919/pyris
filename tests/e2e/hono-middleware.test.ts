@@ -4690,4 +4690,136 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Cycle 85: fused dynamic c.redirect() with headers, setCookie, middlewares, and dynamic status matches Hono", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./dist/redirect-dyn-fusion", import.meta.url).pathname;
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.out.js`;
+    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { poweredBy } from "hono/powered-by";
+import { secureHeaders } from "hono/secure-headers";
+import { cors } from "hono/cors";
+import { requestId } from "hono/request-id";
+import { setCookie } from "hono/cookie";
+
+const app = new Hono();
+app.use("*", poweredBy());
+app.use("/sec/*", secureHeaders());
+app.use("/cors/*", cors({ origin: "https://app.example", credentials: true }));
+app.use("/rid/*", requestId());
+
+app.use("/guard/*", async (c, next) => {
+  c.header("X-Guard", "checked");
+  if (!c.req.header("authorization")) {
+    return c.redirect("/login?next=" + encodeURIComponent(c.req.path), 302);
+  }
+  await next();
+});
+
+app.get("/dyn/:id", (c) => {
+  c.header("Location", "/stale-static");
+  c.header("X-From", "handler");
+  c.header("Set-Cookie", "a=1", { append: true });
+  setCookie(c, "b", "2");
+  return c.redirect("/items/" + c.req.param("id"), 307);
+});
+
+app.get("/dyn-override/:id", (c) => {
+  c.header("Location", "/stale/" + c.req.param("id"));
+  c.header("X-Tag", "v-" + c.req.param("id"));
+  return c.redirect("/fresh/" + c.req.param("id"));
+});
+
+app.get("/dyn-status/:id", (c) => {
+  const code = c.req.query("perm") === "1" ? 301 : 302;
+  c.header("X-Mode", "dyn-status");
+  return c.redirect("/target/" + c.req.param("id"), code);
+});
+
+app.get("/static-dyn-status", (c) => {
+  const code = c.req.query("perm") === "1" ? 308 : 307;
+  return c.redirect("/fixed", code);
+});
+
+app.get("/url-obj/:id", (c) => {
+  return c.redirect(new URL("https://example.com/u/" + c.req.param("id")));
+});
+
+app.get("/sec/go/:id", (c) => c.redirect("/sec-dest/" + c.req.param("id")));
+app.get("/cors/go/:id", (c) => c.redirect("/cors-dest/" + c.req.param("id"), 303));
+app.get("/rid/go/:id", (c) => c.redirect("/rid-dest/" + c.req.param("id")));
+app.get("/branch/:id", (c) => {
+  if (c.req.query("v2") === "1") {
+    return c.redirect("/v2/" + c.req.param("id"), 307);
+  }
+  return c.redirect("/v1/" + c.req.param("id"), 302);
+});
+app.get("/guard/secret", (c) => c.text("ok"));
+
+export default app;
+`
+      );
+
+      const res = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const sortedHeaders = (r: Response) =>
+        [...r.headers.entries()]
+          .filter(([k]) => k !== "x-request-id")
+          .sort((a, b) =>
+            a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])
+          );
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(sortedHeaders(pRes), `${label} headers`).toEqual(sortedHeaders(hRes));
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check("dyn", new Request("http://localhost/dyn/42"));
+      await check("dyn HEAD", new Request("http://localhost/dyn/42", { method: "HEAD" }));
+      await check("dyn-override", new Request("http://localhost/dyn-override/99"));
+      await check("dyn-status 301", new Request("http://localhost/dyn-status/7?perm=1"));
+      await check("dyn-status 302", new Request("http://localhost/dyn-status/7"));
+      await check("static-dyn-status", new Request("http://localhost/static-dyn-status?perm=1"));
+      await check("url-obj", new Request("http://localhost/url-obj/abc"));
+      await check("sec", new Request("http://localhost/sec/go/1"));
+      await check(
+        "cors",
+        new Request("http://localhost/cors/go/2", {
+          headers: { origin: "https://app.example" },
+        })
+      );
+      await check("rid", new Request("http://localhost/rid/go/3"));
+      const ridRes = await pyrisApp.fetch(new Request("http://localhost/rid/go/3"));
+      expect(ridRes.headers.get("x-request-id")).toBeTruthy();
+      await check("guard redir", new Request("http://localhost/guard/secret"));
+      await check("branch v2", new Request("http://localhost/branch/11?v2=1"));
+      await check("branch v1", new Request("http://localhost/branch/11"));
+      await check(
+        "guard pass",
+        new Request("http://localhost/guard/secret", {
+          headers: { authorization: "Bearer tok" },
+        })
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

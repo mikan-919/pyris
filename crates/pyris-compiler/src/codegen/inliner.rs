@@ -945,9 +945,6 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 renderer_mw,
                                 false,
                             )?;
-                            if matches!(r.kind, InlineKind::RedirectDynamic) {
-                                return None;
-                            }
                             let has_dyn_key = er_dyn_headers.iter().any(|(dk, _, _)| dk.starts_with('\0'));
                             let mut trailing_arg_hdrs: Vec<(String, String, bool)> = Vec::new();
                             if has_dyn_key && r.extra_headers.len() > prev_extra_len {
@@ -1258,9 +1255,6 @@ pub(super) fn try_inline_dynamic_parts_full(
                                     renderer_mw,
                                     false,
                                 )?;
-                                if matches!(r.kind, InlineKind::RedirectDynamic) {
-                                    return None;
-                                }
                                 let has_dyn_key =
                                     c_dyn_headers.iter().any(|(dk, _, _)| dk.starts_with('\0'));
                                 let mut trailing_arg_hdrs: Vec<(String, String, bool)> = Vec::new();
@@ -1521,9 +1515,6 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 renderer_mw,
                                 false,
                             )?;
-                            if matches!(r.kind, InlineKind::RedirectDynamic) {
-                                return None;
-                            }
                             let has_dyn_key =
                                 br_dyn_headers.iter().any(|(dk, _, _)| dk.starts_with('\0'));
                             let mut trailing_arg_hdrs: Vec<(String, String, bool)> = Vec::new();
@@ -1773,9 +1764,6 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 renderer_mw,
                                 false,
                             )?;
-                            if matches!(r.kind, InlineKind::RedirectDynamic) {
-                                return None;
-                            }
                             let has_dyn_key =
                                 br_dyn_headers.iter().any(|(dk, _, _)| dk.starts_with('\0'));
                             let mut trailing_arg_hdrs: Vec<(String, String, bool)> = Vec::new();
@@ -1991,9 +1979,6 @@ pub(super) fn try_inline_dynamic_parts_full(
                     renderer_mw,
                     true,
                 )?;
-                if matches!(try_res.kind, InlineKind::RedirectDynamic) {
-                    return None;
-                }
                 if try_async {
                     try_res.is_async = true;
                 }
