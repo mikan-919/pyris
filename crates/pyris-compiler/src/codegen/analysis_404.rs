@@ -756,5 +756,47 @@ pub(super) fn find_disjoint_fusable_404_mws(
     plan
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{HandlerExpr, MiddlewareEntry};
+
+    #[test]
+    fn is_nested_mw_path_exact_and_disjoint_static_paths() {
+        assert!(is_nested_mw_path("/admin", "/admin"));
+        assert!(!is_nested_mw_path("/other", "/admin"));
+        assert!(!is_nested_mw_path("/admin/panel", "/admin"));
+        assert!(is_nested_mw_path("/api/v1", "/api/*"));
+        assert!(is_nested_mw_path("/api", "/api/*"));
+        assert!(!is_nested_mw_path("/apiv2", "/api/*"));
+    }
+
+    #[test]
+    fn find_disjoint_fusable_404_mws_rejects_missing_handler_code() {
+        let mut app = AppIR::new("app".to_string());
+        app.middlewares.push(MiddlewareEntry {
+            path: crate::path::parse_path("/api/*").unwrap(),
+            handlers: vec![HandlerExpr {
+                id: "__mw_missing".to_string(),
+                js_code: "externalMw".to_string(),
+                from_module_scope: false,
+                form2: None,
+            }],
+            order: 0,
+            base_path: String::new(),
+            except_paths: Vec::new(),
+        });
+        let handler_code_map = HashMap::new();
+        let official_mw = OfficialMwBindings::default();
+        let jsx_ctx = JsxContext::default();
+        let plan = find_disjoint_fusable_404_mws(&app, &handler_code_map, &official_mw, &jsx_ctx);
+        assert!(
+            plan.is_empty(),
+            "middleware missing from handler_code_map must never be marked fusable"
+        );
+    }
+}
+
+
 
 

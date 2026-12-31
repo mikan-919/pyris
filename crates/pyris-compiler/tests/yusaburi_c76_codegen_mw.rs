@@ -1,0 +1,97 @@
+//! Cycle 76 (@yusaburi seismic audit): Targeted boundary oracle tests for
+//! `codegen/middleware_types.rs`, `codegen/analysis_404.rs`, and `codegen/middleware_official.rs`.
+
+use pyris_compiler::{CompileOptions, compile_source};
+
+#[test]
+fn custom_guard_at_mw_idx_zero_emits_json_200_const() {
+    let src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/check", async (c, next) => {
+  if (c.req.header("x-fast") === "1") {
+    return c.json({ ok: true });
+  }
+  await next();
+});
+app.get("/check", (c) => c.text("slow"));
+export default app;
+"#;
+    let out = compile_source(src, "c76_guard_mw_idx_zero.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "custom guard returning c.json at mw_idx 0 must stay Zero-Context:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("__JSON_200"),
+        "expected __JSON_200 const for mw_idx == 0 status-200 JSON guard:\n{}",
+        out.code
+    );
+}
+
+#[test]
+fn custom_middleware_multiple_distinct_set_var_keys_both_collected() {
+    let src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/multi", async (c, next) => {
+  const a = c.req.header("x-a") ?? "da";
+  const b = c.req.header("x-b") ?? "db";
+  c.set("firstKey", a);
+  c.set("secondKey", b);
+  await next();
+});
+app.get("/multi", (c) => {
+  const x = c.get("firstKey");
+  const y = c.get("secondKey");
+  return c.text(`${x}:${y}`);
+});
+export default app;
+"#;
+    let out = compile_source(src, "c76_multi_set_var_keys.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "custom middleware setting two distinct keys must stay Zero-Context:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("x-a") && out.code.contains("x-b"),
+        "both x-a and x-b header reads must be fused into generated code:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("c.get(\"secondKey\")"),
+        "secondKey must be collected and substituted, not left as c.get():\n{}",
+        out.code
+    );
+}
+
+#[test]
+fn same_static_path_nested_404_middlewares_fuse_alongside_unfused_sibling() {
+    let src = r#"
+import { Hono } from "hono";
+import { etag } from "hono/etag";
+const app = new Hono();
+app.use("/other/*", etag());
+app.use("/admin", async (c, next) => {
+  if (!c.req.header("x-admin")) return c.text("denied", 403);
+  await next();
+});
+app.use("/admin", async (c, next) => {
+  await next();
+  c.header("x-admin-layer", "2");
+});
+app.get("/health", (c) => c.text("ok"));
+export default app;
+"#;
+    let out = compile_source(src, "c76_same_static_path_404.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.code.contains("x-admin-layer"),
+        "expected fused /admin 404 middleware header in generated code:\n{}",
+        out.code
+    );
+}

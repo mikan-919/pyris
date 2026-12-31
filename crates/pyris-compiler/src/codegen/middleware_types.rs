@@ -1668,4 +1668,54 @@ mod tests {
         };
         assert!(with_post_step.custom_steps_use_var_placeholders());
     }
+
+    #[test]
+    fn custom_mw_step_collect_set_var_keys_dedups_and_preserves_distinct_keys() {
+        let mut keys = Vec::new();
+        let s1 = CustomMwStep::SetVar {
+            key: "alpha".to_string(),
+            expr: "\"1\"".to_string(),
+        };
+        let s2 = CustomMwStep::SetVar {
+            key: "beta".to_string(),
+            expr: "\"2\"".to_string(),
+        };
+        let s3 = CustomMwStep::SetVar {
+            key: "alpha".to_string(),
+            expr: "\"3\"".to_string(),
+        };
+        s1.collect_set_var_keys(&mut keys);
+        s2.collect_set_var_keys(&mut keys);
+        s3.collect_set_var_keys(&mut keys);
+        assert_eq!(keys, vec!["alpha".to_string(), "beta".to_string()]);
+    }
+
+    #[test]
+    fn custom_mw_step_check_guard_consts_only_marks_mw_idx_zero() {
+        let guard = CustomMwStep::Guard {
+            cond: "true".to_string(),
+            res: super::super::inliner::InlineResponse {
+                kind: super::super::inliner::InlineKind::Json,
+                body_expr: "\"{\\\"ok\\\":true}\"".to_string(),
+                status: 200,
+                status_expr: None,
+                extra_headers: Vec::new(),
+                dyn_headers: Vec::new(),
+                preamble: Vec::new(),
+                steps: Vec::new(),
+                has_user_call: false,
+                is_async: false,
+            },
+            is_throw: false,
+        };
+        let (mut json0, mut html0) = (false, false);
+        guard.check_guard_consts(0, &mut json0, &mut html0);
+        assert!(json0);
+        assert!(!html0);
+
+        let (mut json1, mut html1) = (false, false);
+        guard.check_guard_consts(1, &mut json1, &mut html1);
+        assert!(!json1);
+        assert!(!html1);
+    }
 }
