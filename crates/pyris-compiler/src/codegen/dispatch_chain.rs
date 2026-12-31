@@ -251,12 +251,28 @@ pub(super) fn try_inline_chain(
                     resolve_mw_var_placeholders_in_response(tail_res, &promoted_vars, params);
                 }
             }
+            promoted_vars.push((
+                format!(
+                    "{}{}",
+                    super::inliner_placeholder::MW_VALID_SENTINEL_PREFIX,
+                    zv.target
+                ),
+                format!("__pyris_valid_{}", zv.target),
+            ));
         }
         for hv in &mw.hono_validators {
             if valid_targets.iter().any(|t| t == &hv.target) {
                 return None;
             }
             valid_targets.push(hv.target.clone());
+            promoted_vars.push((
+                format!(
+                    "{}{}",
+                    super::inliner_placeholder::MW_VALID_SENTINEL_PREFIX,
+                    hv.target
+                ),
+                format!("__pyris_valid_{}", hv.target),
+            ));
         }
         if let Some(dh) = &mw.define_handler_form2 {
             for (target, _) in &dh.inputs {
@@ -265,9 +281,25 @@ pub(super) fn try_inline_chain(
                         if !valid_targets.iter().any(|t| t == sub) {
                             valid_targets.push(sub.to_string());
                         }
+                        promoted_vars.push((
+                            format!(
+                                "{}{sub}",
+                                super::inliner_placeholder::MW_VALID_SENTINEL_PREFIX
+                            ),
+                            format!("__pyris_valid_{sub}"),
+                        ));
                     }
-                } else if !valid_targets.iter().any(|t| t == target) {
-                    valid_targets.push(target.clone());
+                } else {
+                    if !valid_targets.iter().any(|t| t == target) {
+                        valid_targets.push(target.clone());
+                    }
+                    promoted_vars.push((
+                        format!(
+                            "{}{target}",
+                            super::inliner_placeholder::MW_VALID_SENTINEL_PREFIX
+                        ),
+                        format!("__pyris_valid_{target}"),
+                    ));
                 }
             }
         }

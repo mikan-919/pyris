@@ -974,6 +974,40 @@ pub(super) fn emit_inlined_response_with_mws(
         }
     }
 
+    // Hoist `__pyris_valid_<target>` out of `async_guards` into `hoisted_let_decls`
+    // whenever any post-`next()` custom middleware step reads `c.req.valid("<target>")`.
+    if !async_guards.is_empty() && !custom_post_splits.is_empty() {
+        let mut post_buf = String::new();
+        for mw in mws {
+            for cps in &mw.custom_post_steps {
+                cps.push_all_exprs(&mut post_buf);
+            }
+        }
+        for target in ["json", "query", "param", "header", "cookie", "form"] {
+            let var_name = format!("__pyris_valid_{target}");
+            if post_buf.contains(&var_name) {
+                let const_pat = format!("const {var_name} =");
+                let let_pat = format!("let {var_name};");
+                let mut hoisted = false;
+                for g in &mut async_guards {
+                    if g.contains(&const_pat) {
+                        *g = g.replace(&const_pat, &format!("{var_name} ="));
+                        hoisted = true;
+                    }
+                    if g.contains(&let_pat) {
+                        *g = g
+                            .replace(&format!("{let_pat} "), "")
+                            .replace(&let_pat, "");
+                        hoisted = true;
+                    }
+                }
+                if hoisted {
+                    hoisted_let_decls.push(format!("let {var_name};"));
+                }
+            }
+        }
+    }
+
     let Some(step_stmts) = emit_inlined_steps(
         &inlined.steps,
         mws,

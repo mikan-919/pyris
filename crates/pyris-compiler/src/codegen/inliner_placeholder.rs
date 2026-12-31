@@ -13,6 +13,8 @@ use super::inliner::{InlineResponse, InlinedStep, inline_fast_decode_calls};
 
 const MW_VAR_PLACEHOLDER_PREFIX: &str = "__PYRIS_MW_GET_";
 const MW_PARAM_PLACEHOLDER_PREFIX: &str = "__PYRIS_MW_PARAM_";
+pub(super) const MW_VALID_PLACEHOLDER_PREFIX: &str = "__PYRIS_MW_VALID_";
+pub(super) const MW_VALID_SENTINEL_PREFIX: &str = "\0__pyris_valid_";
 pub(super) const MW_ALL_PARAMS_PLACEHOLDER: &str = "__PYRIS_MW_ALL_PARAMS__";
 pub(super) const MW_ROUTE_INDEX_PLACEHOLDER: &str = "__PYRIS_MW_ROUTE_IDX__";
 pub(super) const MW_ROUTE_INDEX_SENTINEL: &str = "\0__pyris_route_idx";
@@ -28,12 +30,14 @@ pub(super) fn contains_unresolved_mw_route_placeholder(s: &str) -> bool {
     s.contains(MW_ROUTE_PATH_PLACEHOLDER)
         || s.contains(MW_BASE_ROUTE_PATH_PLACEHOLDER)
         || s.contains(MW_BASE_PATH_PLACEHOLDER)
+        || s.contains(MW_VALID_PLACEHOLDER_PREFIX)
 }
 
 pub(super) fn inline_response_has_unresolved_mw_route_placeholder(res: &InlineResponse) -> bool {
     inline_response_contains_token(res, MW_ROUTE_PATH_PLACEHOLDER)
         || inline_response_contains_token(res, MW_BASE_ROUTE_PATH_PLACEHOLDER)
         || inline_response_contains_token(res, MW_BASE_PATH_PLACEHOLDER)
+        || inline_response_contains_token(res, MW_VALID_PLACEHOLDER_PREFIX)
 }
 
 pub(super) fn push_mw_route_meta_sentinels(
@@ -78,6 +82,10 @@ pub(super) fn encode_mw_var_placeholder(key: &str) -> String {
 
 pub(super) fn encode_mw_param_placeholder(key: &str) -> String {
     encode_hex_placeholder(MW_PARAM_PLACEHOLDER_PREFIX, key)
+}
+
+pub(super) fn encode_mw_valid_placeholder(target: &str) -> String {
+    encode_hex_placeholder(MW_VALID_PLACEHOLDER_PREFIX, target)
 }
 
 fn decode_hex_key(hex: &str) -> Option<String> {
@@ -155,6 +163,37 @@ pub(super) fn resolve_mw_var_placeholders(
                 stage = stage.replace(ph, val_str);
             }
         }
+    }
+
+    if stage.contains(MW_VALID_PLACEHOLDER_PREFIX) {
+        let mut out = String::with_capacity(stage.len());
+        let mut rest = stage.as_str();
+        while let Some(pos) = rest.find(MW_VALID_PLACEHOLDER_PREFIX) {
+            out.push_str(&rest[..pos]);
+            let after_prefix = &rest[pos + MW_VALID_PLACEHOLDER_PREFIX.len()..];
+            if let Some(end) = after_prefix.find(MW_VAR_PLACEHOLDER_SUFFIX) {
+                let hex = &after_prefix[..end];
+                if let Some(target) = decode_hex_key(hex) {
+                    let sentinel = format!("{MW_VALID_SENTINEL_PREFIX}{target}");
+                    if let Some((_, val_expr)) =
+                        promoted_vars.iter().rev().find(|(k, _)| k == &sentinel)
+                    {
+                        out.push_str(val_expr);
+                    } else {
+                        // Leave unresolved so caller safely falls back to __PyrisContext.
+                        out.push_str(MW_VALID_PLACEHOLDER_PREFIX);
+                        out.push_str(hex);
+                        out.push_str(MW_VAR_PLACEHOLDER_SUFFIX);
+                    }
+                    rest = &after_prefix[end + MW_VAR_PLACEHOLDER_SUFFIX.len()..];
+                    continue;
+                }
+            }
+            out.push_str(MW_VALID_PLACEHOLDER_PREFIX);
+            rest = after_prefix;
+        }
+        out.push_str(rest);
+        stage = out;
     }
 
     if !stage.contains(MW_PARAM_PLACEHOLDER_PREFIX) {

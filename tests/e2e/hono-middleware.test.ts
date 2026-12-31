@@ -3858,4 +3858,137 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("fuses c.req.valid() in custom middlewares and except() predicates after zValidator and hono/validator with live Hono parity", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./dist/mw-valid-parity", import.meta.url).pathname;
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.out.js`;
+    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { zValidator } from "@hono/zod-validator";
+import { validator } from "hono/validator";
+import { except } from "hono/combine";
+import { z } from "zod";
+
+const app = new Hono();
+
+const itemSchema = z.object({
+  name: z.string().min(1),
+  role: z.string().default("user"),
+  skipAudit: z.boolean().optional(),
+});
+
+const querySchema = z.object({
+  tag: z.string().default("none"),
+});
+
+app.post(
+  "/items",
+  zValidator("json", itemSchema),
+  zValidator("query", querySchema),
+  async (c, next) => {
+    const body = c.req.valid("json");
+    const q = c.req.valid("query");
+    if (body.role === "banned") {
+      return c.json({ denied: body.name, tag: q.tag }, 403);
+    }
+    c.set("actor", \`\${body.name}:\${body.role}\`);
+    c.header("x-pre-valid", \`\${body.name}@\${q.tag}\`);
+    await next();
+    c.header("x-post-valid", c.req.valid("json").name);
+  },
+  except(
+    (c) => !!c.req.valid("json").skipAudit,
+    async (c, next) => {
+      await next();
+      c.header("x-audit-valid", c.req.valid("json").role);
+    },
+  ),
+  (c) => {
+    const body = c.req.valid("json");
+    const q = c.req.valid("query");
+    return c.json({ ok: true, actor: c.get("actor"), name: body.name, tag: q.tag });
+  },
+);
+
+app.get(
+  "/search",
+  validator("query", (value, c) => {
+    const term = value["q"];
+    if (!term || typeof term !== "string") {
+      return c.text("missing q", 400);
+    }
+    return { term: term.toUpperCase() };
+  }),
+  async (c, next) => {
+    const v = c.req.valid("query");
+    if (v.term === "FORBIDDEN") {
+      return c.text("nope", 403);
+    }
+    c.header("x-search-pre", v.term);
+    await next();
+    c.header("x-search-post", c.req.valid("query").term);
+  },
+  (c) => c.text(\`found:\${c.req.valid("query").term}\`),
+);
+
+export default app;
+`,
+      );
+
+      const res = Bun.spawnSync(
+        [bin, "build", entry, "-o", out, "--fail-on-fallback"],
+      );
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("hono/combine");
+      expect(code).not.toContain("hono/validator");
+
+      const pyrisMod = await import(`${out}?t=${Date.now()}`);
+      const pyrisApp = pyrisMod.default;
+      const honoMod = await import(`${entry}?t=${Date.now()}`);
+      const honoApp = honoMod.default;
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        for (const h of [
+          "x-pre-valid",
+          "x-post-valid",
+          "x-audit-valid",
+          "x-search-pre",
+          "x-search-post",
+        ]) {
+          expect(pRes.headers.get(h), `${label} ${h}`).toBe(hRes.headers.get(h));
+        }
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      const postJson = (url: string, body: unknown) =>
+        new Request(url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+
+      await check("items ok + audit", postJson("http://localhost/items?tag=v1", { name: "alice", role: "admin" }));
+      await check("items ok skipAudit", postJson("http://localhost/items?tag=v2", { name: "bob", skipAudit: true }));
+      await check("items banned 403", postJson("http://localhost/items?tag=v3", { name: "eve", role: "banned" }));
+      await check("items invalid 400", postJson("http://localhost/items", { name: "" }));
+      await check("search ok", new Request("http://localhost/search?q=pyris"));
+      await check("search HEAD", new Request("http://localhost/search?q=pyris", { method: "HEAD" }));
+      await check("search forbidden 403", new Request("http://localhost/search?q=forbidden"));
+      await check("search missing 400", new Request("http://localhost/search"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

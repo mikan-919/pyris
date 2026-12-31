@@ -1556,7 +1556,57 @@ impl StaticHeaderMw {
         if self.pre_dyn.iter().any(|(_, expr)| has_rp(expr)) {
             return true;
         }
-        if self.custom_steps_skip_cond.as_deref().is_some_and(has_rp) {
+        if self.custom_steps_skip_cond.as_deref().is_some_and(has_rp)
+            || self
+                .cors
+                .as_ref()
+                .and_then(|c| c.skip_cond.as_deref())
+                .is_some_and(has_rp)
+            || self
+                .timeouts
+                .iter()
+                .any(|x| x.skip_cond.as_deref().is_some_and(has_rp))
+            || self
+                .etags
+                .iter()
+                .any(|x| x.skip_cond.as_deref().is_some_and(has_rp))
+            || self
+                .compresses
+                .iter()
+                .any(|x| x.skip_cond.as_deref().is_some_and(has_rp))
+            || self
+                .loggers
+                .iter()
+                .any(|x| x.skip_cond.as_deref().is_some_and(has_rp))
+            || self
+                .timings
+                .iter()
+                .any(|x| x.skip_cond.as_deref().is_some_and(has_rp))
+            || self
+                .pretty_jsons
+                .iter()
+                .any(|x| x.skip_cond.as_deref().is_some_and(has_rp))
+            || self
+                .request_ids
+                .iter()
+                .any(|x| x.skip_cond.as_deref().is_some_and(has_rp))
+            || self
+                .trailing_slashes
+                .iter()
+                .any(|x| x.skip_cond.as_deref().is_some_and(has_rp))
+            || self
+                .language_detectors
+                .iter()
+                .any(|x| x.skip_cond.as_deref().is_some_and(has_rp))
+            || self
+                .caches
+                .iter()
+                .any(|x| x.skip_cond.as_deref().is_some_and(has_rp))
+            || self
+                .method_overrides
+                .iter()
+                .any(|x| x.skip_cond.as_deref().is_some_and(has_rp))
+        {
             return true;
         }
         if self.some_guards.iter().any(|branches| {

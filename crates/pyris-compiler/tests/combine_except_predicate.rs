@@ -3793,3 +3793,137 @@ export default app;
         );
     }
 }
+
+#[test]
+fn c_req_valid_in_middlewares_and_soundness_fallbacks() {
+    let src_ok = r#"
+import { Hono } from "hono";
+import { zValidator } from "@hono/zod-validator";
+import { validator } from "hono/validator";
+import { except } from "hono/combine";
+import { z } from "zod";
+const app = new Hono();
+const bodySchema = z.object({ name: z.string(), skip: z.boolean().optional() });
+app.post(
+  "/items",
+  zValidator("json", bodySchema),
+  async (c, next) => {
+    const v = c.req.valid("json");
+    if (v.name === "ban") return c.text("denied", 403);
+    c.set("actor", v.name);
+    await next();
+    c.header("x-post-name", c.req.valid("json").name);
+  },
+  except(
+    (c) => !!c.req.valid("json").skip,
+    async (c, next) => {
+      await next();
+      c.header("x-audit", c.req.valid("json").name);
+    },
+  ),
+  (c) => c.json({ actor: c.get("actor"), name: c.req.valid("json").name }),
+);
+app.get(
+  "/search",
+  validator("query", (value, c) => {
+    const q = value["q"];
+    if (!q || typeof q !== "string") return c.text("bad", 400);
+    return { q };
+  }),
+  async (c, next) => {
+    c.header("x-q", c.req.valid("query").q);
+    await next();
+  },
+  (c) => c.text(c.req.valid("query").q),
+);
+export default app;
+"#;
+    let out = compile_source(
+        src_ok,
+        "mw_valid_zero_ctx.ts",
+        &CompileOptions::default(),
+    )
+    .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context fusion for c.req.valid() in custom middlewares:\n{}",
+        out.code
+    );
+    assert!(!out.code.contains("__PyrisContext"));
+    assert!(!out.code.contains("__PYRIS_MW_VALID_"));
+    assert!(
+        out.code.contains("let __pyris_valid_json;"),
+        "expected __pyris_valid_json hoisted for post-next() middleware:\n{}",
+        out.code
+    );
+
+    for (name, src_bad) in [
+        (
+            "valid_before_validator",
+            r#"
+import { Hono } from "hono";
+import { zValidator } from "@hono/zod-validator";
+import { z } from "zod";
+const app = new Hono();
+const schema = z.object({ name: z.string() });
+app.post(
+  "/items",
+  async (c, next) => {
+    await next();
+    const v = c.req.valid("json");
+    if (v) c.header("x-outer", v.name);
+  },
+  zValidator("json", schema),
+  (c) => c.text(c.req.valid("json").name),
+);
+export default app;
+"#,
+        ),
+        (
+            "valid_without_any_validator",
+            r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.use("/api/*", async (c, next) => {
+  const v = c.req.valid("json");
+  c.header("x-v", String(v));
+  await next();
+});
+app.get("/api/a", (c) => c.text("a"));
+export default app;
+"#,
+        ),
+        (
+            "valid_in_official_except_skip_cond",
+            r#"
+import { Hono } from "hono";
+import { zValidator } from "@hono/zod-validator";
+import { except } from "hono/combine";
+import { etag } from "hono/etag";
+import { z } from "zod";
+const app = new Hono();
+const schema = z.object({ skip: z.boolean().optional() });
+app.post(
+  "/items",
+  zValidator("json", schema),
+  except((c) => !!c.req.valid("json").skip, etag()),
+  (c) => c.text("ok"),
+);
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+        assert!(
+            !out_bad.code.contains("__PYRIS_MW_VALID_"),
+            "expected no leaked __PYRIS_MW_VALID_ placeholder for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}

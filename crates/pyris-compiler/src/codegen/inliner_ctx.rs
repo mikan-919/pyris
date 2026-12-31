@@ -1179,6 +1179,22 @@ pub(super) fn collect_ctx_replacements(
                                     ));
                                     return true;
                                 }
+                                if ctx.allow_mw_var_placeholders
+                                    && matches!(
+                                        target,
+                                        "json" | "query" | "param" | "header" | "cookie" | "form"
+                                    )
+                                {
+                                    let sp = call.span();
+                                    out.push((
+                                        sp.start as usize,
+                                        sp.end as usize,
+                                        super::inliner_placeholder::encode_mw_valid_placeholder(
+                                            target,
+                                        ),
+                                    ));
+                                    return true;
+                                }
                             }
                         }
                         return false;
