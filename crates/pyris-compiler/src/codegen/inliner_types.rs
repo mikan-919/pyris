@@ -6,7 +6,10 @@ use crate::jsx_aot::JsxContext;
 use crate::trie::TrieParam;
 
 use super::inliner_ctx::collect_ctx_replacements;
-use super::inliner_resp::{parse_http_exception_throw, parse_inline_return_expr};
+use super::inliner_resp::{
+    merge_preceding_headers_into_http_exception, parse_http_exception_throw,
+    parse_inline_return_expr,
+};
 use super::middleware_fusion::OfficialMwBindings;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,19 +163,11 @@ pub(super) fn parse_mw_guard_response<'a>(
             if res.is_async {
                 return None;
             }
-            if !pre_headers.is_empty() {
-                let mut merged = pre_headers;
-                merged.extend(res.extra_headers);
-                res.extra_headers = merged;
-            }
-            if !pre_dyn_headers.is_empty() {
-                let mut merged: Vec<(String, String, bool)> = pre_dyn_headers
-                    .into_iter()
-                    .map(|(k, v)| (k, v, false))
-                    .collect();
-                merged.extend(res.dyn_headers);
-                res.dyn_headers = merged;
-            }
+            let pre_dyn: Vec<(String, String, bool)> = pre_dyn_headers
+                .into_iter()
+                .map(|(k, v)| (k, v, false))
+                .collect();
+            merge_preceding_headers_into_http_exception(&mut res, pre_headers, pre_dyn);
             Some((res, has_user_call, true))
         }
         _ => None,

@@ -244,9 +244,145 @@ pub(super) fn render_preamble_items(items: Vec<PreambleItem>) -> Vec<String> {
         .collect()
 }
 
-/// Round 20: Lower `new HTTPException(status?, { message? })` (from `hono/http-exception`)
-/// directly to a Zero-Context `new Response(message, { status })` when no custom `app.onError`
-/// is registered. Bails out if `res` option is provided or options contain unsupported properties.
+/// Cycle 79: Parse `new Response(body?, init?)` or `Response.json(data, init?)` inside
+/// `new HTTPException(status, { res })`. Returns `(body_expr, res_headers)` where
+/// `Response.json(...)` adds `"content-type": "application/json;charset=utf-8"` unless overridden.
+fn parse_http_exception_res_expr<'a>(
+    expr: &'a oxc_ast::ast::Expression<'a>,
+    ctx: InlineCtx<'_>,
+    wrapped: &str,
+    has_user_call: &mut bool,
+) -> Option<(String, Vec<(String, String)>)> {
+    use oxc_ast::ast::Expression;
+    use std::collections::HashSet;
+
+    if let Expression::NewExpression(ne) = expr {
+        if matches!(&ne.callee, Expression::Identifier(id) if id.name.as_str() == "Response")
+            && ne.arguments.len() <= 2
+        {
+            let res_hdrs = if ne.arguments.len() == 2 {
+                parse_static_response_init(&ne.arguments[1])?.1
+            } else {
+                Vec::new()
+            };
+            let body_expr = if ne.arguments.is_empty() {
+                "null".to_string()
+            } else {
+                let arg_expr = ne.arguments[0].as_expression()?;
+                let mut reps = Vec::new();
+                if !collect_ctx_replacements(arg_expr, ctx, &mut reps, has_user_call) {
+                    return None;
+                }
+                inline_fast_decode_calls(&apply_span_replacements(wrapped, arg_expr.span(), reps)?)
+            };
+            return Some((body_expr, res_hdrs));
+        }
+        return None;
+    }
+
+    if let Expression::CallExpression(call) = expr {
+        let Expression::StaticMemberExpression(mem) = &call.callee else {
+            return None;
+        };
+        let Expression::Identifier(obj) = &mem.object else {
+            return None;
+        };
+        if obj.name.as_str() == "Response"
+            && mem.property.name.as_str() == "json"
+            && (1..=2).contains(&call.arguments.len())
+        {
+            let mut res_hdrs = if call.arguments.len() == 2 {
+                parse_static_response_init(&call.arguments[1])?.1
+            } else {
+                Vec::new()
+            };
+            if !res_hdrs
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            {
+                res_hdrs.push((
+                    "content-type".to_string(),
+                    "application/json;charset=utf-8".to_string(),
+                ));
+            }
+            let arg_expr = call.arguments[0].as_expression()?;
+            let mut reps = Vec::new();
+            if !collect_ctx_replacements(arg_expr, ctx, &mut reps, has_user_call) {
+                return None;
+            }
+            let rewritten = apply_span_replacements(wrapped, arg_expr.span(), reps)?;
+            let mut safe_raw_vars: HashSet<&str> = ctx
+                .params
+                .iter()
+                .filter(|p| p.safe_raw)
+                .map(|p| p.expr.as_str())
+                .collect();
+            if ctx
+                .promoted_vars
+                .iter()
+                .any(|(_, v)| v == "__pyris_req_id")
+            {
+                safe_raw_vars.insert("__pyris_req_id");
+            }
+            let known_string_vars: HashSet<&str> =
+                ctx.known_string_vars.iter().map(|s| s.as_str()).collect();
+            let body_expr = if let Some(pre) = try_pre_serialize_json_expr(&rewritten) {
+                format!("{pre:?}")
+            } else if let Some(fast_tpl) =
+                try_compile_fast_json_template(&rewritten, &safe_raw_vars, &known_string_vars)
+            {
+                simplify_header_coalesce(&inline_fast_decode_calls(&fast_tpl))
+            } else {
+                format!("JSON.stringify({})", inline_fast_decode_calls(&rewritten))
+            };
+            return Some((body_expr, res_hdrs));
+        }
+    }
+
+    None
+}
+
+/// Merge preceding `c.header()` / `Set-Cookie` mutations under an `HTTPException` response's
+/// own `res.headers` (matching Hono's `c.newResponse(res.body, res)`: `res.headers` overrides
+/// colliding keys while `set-cookie` appends).
+pub(super) fn merge_preceding_headers_into_http_exception(
+    res: &mut InlineResponse,
+    mut pre_extra: Vec<(String, String)>,
+    pre_dyn: Vec<(String, String, bool)>,
+) {
+    let res_hdrs = std::mem::take(&mut res.extra_headers);
+    for (rk, _) in &res_hdrs {
+        if !rk.eq_ignore_ascii_case("set-cookie") {
+            pre_extra.retain(|(ek, _)| !ek.eq_ignore_ascii_case(rk));
+        }
+    }
+    let has_dyn_key = pre_dyn.iter().any(|(dk, _, _)| dk.starts_with('\0'));
+    let mut merged_dyn: Vec<(String, String, bool)> = pre_dyn
+        .into_iter()
+        .filter(|(dk, _, append)| {
+            *append
+                || dk.starts_with('\0')
+                || !res_hdrs
+                    .iter()
+                    .any(|(rk, _)| !rk.eq_ignore_ascii_case("set-cookie") && rk.eq_ignore_ascii_case(dk))
+        })
+        .collect();
+    if has_dyn_key {
+        for (k, v) in res_hdrs {
+            let is_sc = k.eq_ignore_ascii_case("set-cookie");
+            merged_dyn.push((k, format!("{v:?}"), is_sc));
+        }
+    } else {
+        pre_extra.extend(res_hdrs);
+    }
+    merged_dyn.extend(std::mem::take(&mut res.dyn_headers));
+    res.extra_headers = pre_extra;
+    res.dyn_headers = merged_dyn;
+}
+
+/// Round 20 + Cycle 79: Lower `new HTTPException(status?, { message?, res?, cause? })`
+/// (from `hono/http-exception`) directly to a Zero-Context `InlineKind::Body` response when no
+/// custom `app.onError` is registered. Supports `res: new Response(...)` and `res: Response.json(...)`.
 pub(super) fn parse_http_exception_throw<'a>(
     arg: &'a oxc_ast::ast::Expression<'a>,
     ctx: InlineCtx<'_>,
@@ -275,6 +411,8 @@ pub(super) fn parse_http_exception_throw<'a>(
         parse_static_status_arg(&ne.arguments[0])?
     };
     let mut body_expr = "\"\"".to_string();
+    let mut res_override: Option<(String, Vec<(String, String)>)> = None;
+    let mut has_non_pure_message = false;
     if ne.arguments.len() == 2 {
         let Some(Expression::ObjectExpression(obj)) = ne.arguments[1].as_expression() else {
             return None;
@@ -297,6 +435,13 @@ pub(super) fn parse_http_exception_throw<'a>(
                         body_expr = format!("{raw:?}");
                     }
                     other => {
+                        has_non_pure_message = !matches!(
+                            other,
+                            Expression::Identifier(_)
+                                | Expression::NumericLiteral(_)
+                                | Expression::BooleanLiteral(_)
+                                | Expression::NullLiteral(_)
+                        );
                         let mut reps = Vec::new();
                         if !collect_ctx_replacements(other, ctx, &mut reps, has_user_call) {
                             return None;
@@ -313,6 +458,14 @@ pub(super) fn parse_http_exception_throw<'a>(
                         };
                     }
                 },
+                "res" => {
+                    res_override = Some(parse_http_exception_res_expr(
+                        &p.value,
+                        ctx,
+                        wrapped,
+                        has_user_call,
+                    )?);
+                }
                 "cause" => {
                     // `cause` does not affect HTTPException.getResponse(); allow only pure
                     // literals/identifiers so dropping it cannot skip side effects.
@@ -327,17 +480,26 @@ pub(super) fn parse_http_exception_throw<'a>(
                         return None;
                     }
                 }
-                // `res` or unknown options fall back to runtime HTTPException
+                // Unknown options fall back to runtime HTTPException
                 _ => return None,
             }
         }
     }
+    let extra_headers = if let Some((res_body, res_hdrs)) = res_override {
+        if has_non_pure_message {
+            return None;
+        }
+        body_expr = res_body;
+        res_hdrs
+    } else {
+        Vec::new()
+    };
     Some(InlineResponse {
         kind: InlineKind::Body,
         body_expr,
         status,
         status_expr: None,
-        extra_headers: Vec::new(),
+        extra_headers,
         dyn_headers: Vec::new(),
         preamble: Vec::new(),
         steps: Vec::new(),
@@ -363,8 +525,7 @@ pub(super) fn parse_throw_stmt<'a>(
     allow_general_throw: bool,
 ) -> Option<InlineResponse> {
     if let Some(mut res) = parse_http_exception_throw(arg, ctx, wrapped, has_user_call) {
-        res.extra_headers = extra_headers;
-        res.dyn_headers = dyn_headers;
+        merge_preceding_headers_into_http_exception(&mut res, extra_headers, dyn_headers);
         return Some(res);
     }
     if !allow_general_throw {

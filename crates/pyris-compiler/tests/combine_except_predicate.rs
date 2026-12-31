@@ -3969,11 +3969,12 @@ export default app;
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 
+const makeRes = () => new Response("custom", { status: 403, headers: { "X-Only": "1" } });
 const app = new Hono();
 app.get("/custom-res", (c) => {
   c.header("X-Pre", "yes");
   throw new HTTPException(403, {
-    res: new Response("custom", { status: 403, headers: { "X-Only": "1" } }),
+    res: makeRes(),
   });
 });
 export default app;
@@ -3988,6 +3989,71 @@ export default app;
     assert!(
         out_fb.code.contains("newResponse(data, arg, headers)"),
         "expected __PyrisContext.newResponse emitted for default __pyris_on_error:\n{}",
+        out_fb.code
+    );
+}
+
+#[test]
+fn http_exception_with_res_response_fuses_zero_context_and_prunes_import() {
+    let src_zc = r#"
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono();
+app.use("*", poweredBy());
+app.use("/g/*", async (c, next) => {
+  if (!c.req.header("x-key")) {
+    throw new HTTPException(403, {
+      res: Response.json({ error: "forbidden" }, { status: 400, headers: { "X-Err": "mw" } }),
+    });
+  }
+  await next();
+});
+app.get("/g/ok", (c) => c.json({ ok: true }));
+app.get("/raw", (c) => {
+  c.header("X-Pre", "1");
+  throw new HTTPException(401, {
+    res: new Response("denied", { status: 403, headers: { "X-Raw": "yes" } }),
+  });
+});
+export default app;
+"#;
+    let out_zc = compile_source(src_zc, "http_exc_res_zc.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out_zc.report.context_eliminated,
+        "expected Zero-Context for HTTPException({{ res }}):\n{}",
+        out_zc.code
+    );
+    assert!(
+        !out_zc.code.contains("hono/http-exception"),
+        "expected hono/http-exception import pruned:\n{}",
+        out_zc.code
+    );
+    assert!(
+        out_zc.code.contains("application/json;charset=utf-8"),
+        "expected Web Standards Response.json content-type:\n{}",
+        out_zc.code
+    );
+
+    // Soundness: opaque res expression falls back safely to __PyrisContext
+    let src_fb = r#"
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+declare function makeErrRes(): Response;
+const app = new Hono();
+app.get("/opaque", (c) => {
+  c.header("X-Pre", "1");
+  throw new HTTPException(403, { res: makeErrRes() });
+});
+export default app;
+"#;
+    let out_fb = compile_source(src_fb, "http_exc_res_fb.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        !out_fb.report.context_eliminated,
+        "expected safe fallback for opaque HTTPException res:\n{}",
         out_fb.code
     );
 }

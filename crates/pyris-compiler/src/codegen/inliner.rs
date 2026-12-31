@@ -1446,7 +1446,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                     make_ctx!(),
                     &wrapped,
                     extra_headers.clone(),
-                    Vec::new(),
+                    std::mem::take(&mut dyn_headers),
                     &mut has_user_call,
                     allow_general,
                 )?);
@@ -1636,7 +1636,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                                         make_ctx!(),
                                         &wrapped,
                                         extra_headers.clone(),
-                                        Vec::new(),
+                                        std::mem::take(&mut dyn_headers),
                                         &mut has_user_call,
                                         allow_general,
                                     )?);
@@ -1886,7 +1886,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                             make_ctx!(),
                             &wrapped,
                             extra_headers.clone(),
-                            Vec::new(),
+                            std::mem::take(&mut dyn_headers),
                             &mut has_user_call,
                             allow_general,
                         )?);
@@ -2039,7 +2039,7 @@ pub(super) fn try_inline_dynamic_parts_full(
                             make_ctx!(),
                             &wrapped,
                             extra_headers.clone(),
-                            Vec::new(),
+                            std::mem::take(&mut dyn_headers),
                             &mut has_user_call,
                             allow_general,
                         )?);

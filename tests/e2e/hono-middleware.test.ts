@@ -4189,4 +4189,141 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Cycle 79: HTTPException({ res: new Response(...) | Response.json(...) }) fuses Zero-Context with import pruning across routes, guards & except() (Pyris === Hono v5)", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./dist/http-exc-res-fusion", import.meta.url).pathname;
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.out.js`;
+    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { except } from "hono/combine";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono();
+
+app.use("*", poweredBy());
+
+app.use("/guarded/*", async (c, next) => {
+  c.header("X-Guard-Pre", "1");
+  c.header("X-Same", "from-guard");
+  if (!c.req.header("x-key")) {
+    throw new HTTPException(403, {
+      res: Response.json(
+        { error: "forbidden", path: c.req.path },
+        { status: 400, headers: { "X-Same": "from-res", "X-Err": "mw" } }
+      ),
+    });
+  }
+  await next();
+});
+
+app.use(
+  "/except/*",
+  except(
+    (c) => c.req.header("x-bypass") === "1",
+    async (c, next) => {
+      if (!c.req.header("x-token")) {
+        throw new HTTPException(401, {
+          res: Response.json(
+            { error: "unauthorized", path: c.req.path },
+            { status: 400, headers: { "X-Err": "except" } }
+          ),
+        });
+      }
+      await next();
+    }
+  )
+);
+
+app.get("/guarded/data", (c) => c.text("ok"));
+app.get("/except/data", (c) => c.text("ok", 200, { "content-type": "text/plain; charset=UTF-8" }));
+
+app.get("/json-res", (c) => {
+  c.header("X-Pre", "1");
+  c.header("X-Same", "from-ctx");
+  c.header("Content-Type", "text/plain");
+  c.header("Set-Cookie", "a=1", { append: true });
+  throw new HTTPException(401, {
+    res: Response.json(
+      { error: "unauth", who: c.req.query("who") ?? "anon" },
+      { status: 403, headers: { "X-Same": "from-res", "Set-Cookie": "b=2" } }
+    ),
+  });
+});
+
+app.get("/raw-res", (c) => {
+  c.header("X-Pre", "1");
+  c.header("Content-Type", "application/custom");
+  throw new HTTPException(403, {
+    res: new Response("raw:" + (c.req.query("m") ?? "x"), {
+      status: 400,
+      headers: { "X-Raw": "yes" },
+    }),
+  });
+});
+
+app.get("/empty-res", (c) => {
+  c.header("X-Pre", "1");
+  throw new HTTPException(405, { res: new Response() });
+});
+
+app.get("/dyn-override", (c) => {
+  c.header("X-Same", c.req.query("v") ?? "dyn");
+  c.header("X-Keep", c.req.query("k") ?? "keep");
+  throw new HTTPException(422, {
+    res: new Response("bad", { status: 400, headers: { "X-Same": "static-res" } }),
+  });
+});
+
+export default app;
+`
+      );
+
+      const res = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("hono/http-exception");
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const sortedHeaders = (r: Response) =>
+        [...r.headers.entries()].sort((a, b) =>
+          a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])
+        );
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(sortedHeaders(pRes), `${label} headers`).toEqual(sortedHeaders(hRes));
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check("guarded deny", new Request("http://localhost/guarded/data"));
+      await check("guarded deny HEAD", new Request("http://localhost/guarded/data", { method: "HEAD" }));
+      await check("guarded allow", new Request("http://localhost/guarded/data", { headers: { "x-key": "ok" } }));
+      await check("except deny", new Request("http://localhost/except/data"));
+      await check("except deny HEAD", new Request("http://localhost/except/data", { method: "HEAD" }));
+      await check("except bypass", new Request("http://localhost/except/data", { headers: { "x-bypass": "1" } }));
+      await check("except allow", new Request("http://localhost/except/data", { headers: { "x-token": "ok" } }));
+      await check("json-res", new Request("http://localhost/json-res?who=alice"));
+      await check("json-res HEAD", new Request("http://localhost/json-res?who=alice", { method: "HEAD" }));
+      await check("raw-res", new Request("http://localhost/raw-res?m=hi"));
+      await check("empty-res", new Request("http://localhost/empty-res"));
+      await check("dyn-override", new Request("http://localhost/dyn-override?v=old&k=stay"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
