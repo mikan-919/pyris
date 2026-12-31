@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.81] - 2026-12-31
+
+### Fixed
+- **Hono v5 `HeaderRecord` (`Record<string, string | string[]>`) array-valued header expansion in `c.text`, `c.json`, `c.html`, `c.body`, and `c.newResponse` (`codegen/inliner_resp.rs`, `codegen/dispatch_return.rs`)**:
+  - Fixed a live Hono v5 compatibility bug where 3rd-argument `HeaderRecord` entries with `string[]` values (e.g., `c.text("ok", 200, { "Set-Cookie": ["a=1", "b=" + dyn], "X-Multi": ["v1", "v2"] })`) were coerced via `Array.prototype.toString()` (`"a=1,b=9"` / `"v1,v2"`) by `headers.set(...)` instead of emitting multiple `Set-Cookie` headers and `", "`-joined multi-value headers.
+  - Added `parse_header_record_object_expr` in `codegen/inliner_resp.rs` matching Hono v5's exact 3rd-argument `HeaderRecord` semantics: all-static `Set-Cookie` arrays fold into compile-time `__HDR_N` pools with zero runtime overhead when no prior dynamic headers collide, all-static non-`Set-Cookie` arrays fold into `", "`-joined static headers, dynamic arrays unroll into `set` (clearing prior values, including prior `c.header("Set-Cookie", ...)`) followed by `append`, empty arrays `[]` delete any preceding header value, `undefined` entries are skipped without clearing prior values, and spread elements fall back safely.
+  - Added a runtime `Array.isArray(...)` guard in `wrap_return_with_dyn_headers` (`codegen/dispatch_return.rs`) for non-literal dynamic `HeaderRecord` variables (e.g., `const cookies = [...]; return c.newResponse("raw", 200, { "Set-Cookie": cookies })`) while keeping Web Standards 2nd-argument `ResponseOrInit` `{ headers }` unchanged.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 26 assertions across static/dynamic `Set-Cookie` & multi-value arrays, preceding static/dynamic `c.header()` overrides, empty-array deletion, variable-backed arrays, `c.text`/`c.json`/`c.html`/`c.body`/`c.newResponse`, and `HEAD`) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `header_record_array_values_emit_multi_headers_and_fold_static_zero_context` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.80] - 2026-12-31
 
 ### Added
