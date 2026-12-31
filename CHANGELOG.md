@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.87] - 2027-01-01
+
+### Added
+- **Zero-Context AOT resolution for top-level named `const`/`function` handlers, middlewares, pure official factory bindings, and `hono/combine` inner identifiers (`crates/pyris-compiler/src/analyzer.rs`)**:
+  - Extended `Analyzer` to register top-level `const` function literals (`ArrowFunctionExpression` / `FunctionExpression`), top-level hoisted `function` / `async function` declarations (guarded against reassignment via `has_reassignment` and anonymizing non-recursive function names on substitution so private declarations prune cleanly), and pure top-level `const` Hono middleware/`hono/combine` factory calls (`is_pure_mw_factory_call` / `is_pure_factory_expr` for `hono/*` and `@hono/zod-validator`).
+  - Added recursive identifier resolution inside `hono/combine` `every(...)`, `some(...)`, and `except(cond, ...)` (`resolve_combine_call_js` / `resolve_except_cond_js`), resolving named middleware bindings, `createMiddleware(...)` bindings, and named predicate functions (including mixed predicate arrays `[isPublic, "/open"]`) across `app.use`, route handler lists, `app.notFound`, `app.onError`, `defineHandler`, `composeHandlers`, and `factory.createHandlers`.
+  - Tracked substituted bindings in `used_mw_bindings` and `prunable_inlined_stmts` so private bindings that are fully inlined are pruned cleanly while exported bindings (`export const` / `export function`), unrelated helpers, reassigned functions, and impure factory calls remain intact and sound.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 60 assertions covering named `const`/`function`/hoisted handlers, `cors`/`poweredBy`/`bearerAuth` bindings, `every`/`some`/`except` composition, `app.notFound`, `app.onError`, `HEAD`, `export const` preservation, and 100% `__PyrisContext` + `hono/*` import elimination) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `named_const_function_and_combine_inner_bindings_zero_context_and_soundness` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.86] - 2027-01-01
 
 ### Testing
