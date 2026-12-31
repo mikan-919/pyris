@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.77] - 2026-12-31
+
+### Added
+- **Zero-Context AOT fusion for `new HTTPException(status, { res: new Response(...) | Response.json(...) })` with `hono/http-exception` import pruning (`codegen/inliner_resp.rs`, `codegen/inliner_types.rs`, `codegen/inliner.rs`)**:
+  - Extended `parse_http_exception_throw` with `parse_http_exception_res_expr` to AOT-lower `res: new Response(body?, init?)` and `res: Response.json(data, init?)` inside `throw new HTTPException(status, { res })` directly into Zero-Context `InlineKind::Body` responses (preserving `HTTPException`'s `status` override over `res.status`, `Response.json`'s default `content-type: application/json;charset=utf-8` unless explicitly overridden, and `hono/http-exception` import pruning with 0 B bloat on unused apps).
+  - Added `merge_preceding_headers_into_http_exception` across both route-handler throws (`parse_throw_stmt`, including all terminal `final_throw_res` sites with dynamic headers) and custom middleware / `hono/combine` `except()` early-return guards (`parse_mw_guard_response`), ensuring `res.headers` overrides colliding preceding `c.header(...)` keys (static and dynamic) while `Set-Cookie` appends identically to Hono v5's `c.newResponse(res.body, res)`.
+  - Preserves soundness by falling back to `__PyrisContext` when `res` is an opaque expression (e.g. a helper call or dynamic `Headers`) or when `message` carries non-pure side effects alongside `res`.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 39 assertions across `Response.json`, `new Response`, empty `new Response()`, dynamic header overrides, appended `Set-Cookie`, custom middleware guards, `hono/combine` `except()`, and `HEAD`) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `http_exception_with_res_response_fuses_zero_context_and_prunes_import` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.76] - 2026-12-31
 
 ### Fixed
