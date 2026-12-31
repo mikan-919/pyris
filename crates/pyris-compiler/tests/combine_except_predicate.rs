@@ -4205,3 +4205,69 @@ export default app;
         out_fb.code
     );
 }
+
+#[test]
+fn header_record_array_values_emit_multi_headers_and_fold_static_zero_context() {
+    let src = r#"
+import { Hono } from "hono";
+const app = new Hono();
+app.get("/static", (c) =>
+  c.text("ok", 200, {
+    "Set-Cookie": ["a=1", "b=2"],
+    "X-Multi": ["v1", "v2"],
+  })
+);
+app.get("/dyn", (c) =>
+  c.json({ ok: true }, 201, {
+    "Set-Cookie": ["a=1", "b=" + (c.req.query("b") ?? "2")],
+    "X-Multi": ["v1", c.req.query("m") ?? "v2"],
+  })
+);
+app.get("/var", (c) => {
+  const cookies = ["c=1", "c=2"];
+  return c.newResponse("raw", 200, { "Set-Cookie": cookies });
+});
+export default app;
+"#;
+    let out = compile_source(src, "header_record_arr.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context for HeaderRecord string[] array values:\n{}",
+        out.code
+    );
+    // All-static X-Multi folds into comma-space joined static header
+    assert!(
+        out.code.contains("v1, v2"),
+        "expected static X-Multi array to fold into \"v1, v2\":\n{}",
+        out.code
+    );
+    // Dynamic array emits set + append (not array literal passed to headers.set)
+    assert!(
+        out.code.contains(".append(\"set-cookie\""),
+        "expected dynamic Set-Cookie array to emit headers.append:\n{}",
+        out.code
+    );
+    // Dynamic variable emits Array.isArray guard
+    assert!(
+        out.code.contains("Array.isArray("),
+        "expected runtime Array.isArray guard for non-literal HeaderRecord variable:\n{}",
+        out.code
+    );
+
+    // Soundness: spread inside array falls back safely
+    let src_spread = r#"
+import { Hono } from "hono";
+declare const extra: string[];
+const app = new Hono();
+app.get("/spread", (c) => c.text("ok", 200, { "Set-Cookie": ["a=1", ...extra] }));
+export default app;
+"#;
+    let out_fb = compile_source(src_spread, "header_record_spread.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        !out_fb.report.context_eliminated,
+        "expected safe fallback for spread element in HeaderRecord array:\n{}",
+        out_fb.code
+    );
+}

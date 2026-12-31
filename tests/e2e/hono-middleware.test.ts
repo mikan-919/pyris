@@ -4578,4 +4578,116 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Cycle 83: HeaderRecord string[] array values in c.text/c.json/c.html/c.body/c.newResponse match Hono v5", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./dist/header-record-array", import.meta.url).pathname;
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.out.js`;
+    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+
+const app = new Hono();
+
+app.get("/static-arr", (c) => {
+  return c.text("ok", 200, {
+    "X-One": "1",
+    "Set-Cookie": ["a=1", "b=2"],
+    "X-Multi": ["v1", "v2"],
+  });
+});
+
+app.get("/dyn-arr", (c) => {
+  const b = c.req.query("b") ?? "2";
+  const m = c.req.query("m") ?? "v2";
+  return c.json({ ok: true }, 201, {
+    "Set-Cookie": ["a=1", "b=" + b],
+    "X-Multi": ["v1", m],
+  });
+});
+
+app.get("/override-pre", (c) => {
+  c.header("Set-Cookie", "pre=0", { append: true });
+  c.header("X-Multi", "old");
+  c.header("X-Empty", "keep");
+  return c.text("ok", 200, {
+    "Set-Cookie": ["a=1", "b=2"],
+    "X-Multi": ["v1", "v2"],
+    "X-Empty": [],
+  });
+});
+
+app.get("/override-dyn-pre", (c) => {
+  const pre = c.req.query("pre") ?? "0";
+  c.header("Set-Cookie", "pre=" + pre, { append: true });
+  return c.html("<p>hi</p>", 200, {
+    "Set-Cookie": ["h=1", "h=2"],
+  });
+});
+
+app.get("/var-arr", (c) => {
+  const b = c.req.query("b") ?? "2";
+  const cookies = ["c=1", "b=" + b];
+  return c.newResponse("raw", 200, {
+    "Set-Cookie": cookies,
+    "X-Mode": "var",
+  });
+});
+
+app.get("/body-arr", (c) => {
+  return c.body("bytes", 200, {
+    "Set-Cookie": ["k=1", "k=2"],
+    "X-Tags": ["t1", "t2", "t3"],
+  });
+});
+
+export default app;
+`
+      );
+
+      const res = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const sortedHeaders = (r: Response) =>
+        [...r.headers.entries()]
+          .map(([k, v]): [string, string] => [
+            k,
+            k === "content-type" && v === "application/json; charset=UTF-8" ? "application/json" : v,
+          ])
+          .sort((a, b) =>
+            a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])
+          );
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(sortedHeaders(pRes), `${label} headers`).toEqual(sortedHeaders(hRes));
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check("static-arr", new Request("http://localhost/static-arr"));
+      await check("static-arr HEAD", new Request("http://localhost/static-arr", { method: "HEAD" }));
+      await check("dyn-arr", new Request("http://localhost/dyn-arr?b=9&m=v9"));
+      await check("dyn-arr HEAD", new Request("http://localhost/dyn-arr?b=9&m=v9", { method: "HEAD" }));
+      await check("override-pre", new Request("http://localhost/override-pre"));
+      await check("override-dyn-pre", new Request("http://localhost/override-dyn-pre?pre=7"));
+      await check("var-arr", new Request("http://localhost/var-arr?b=5"));
+      await check("body-arr", new Request("http://localhost/body-arr"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -13,6 +13,133 @@ use super::inliner_ctx::{apply_span_replacements, collect_ctx_replacements, js_h
 use super::inliner_placeholder::simplify_header_coalesce;
 use super::json_aot::{try_compile_fast_json_template, try_pre_serialize_json_expr};
 
+/// Cycle 83: Parse Hono `HeaderRecord` (`Record<string, string | string[]>`) for the 3rd argument
+/// of `c.text` / `c.json` / `c.html` / `c.body` / `c.newResponse`.
+/// Unlike Web Standards `HeadersInit`, Hono's 3rd-arg `HeaderRecord`:
+/// - expands `string[]` values by deleting any prior value for the key and appending each element;
+/// - replaces any prior value (including `Set-Cookie`) on static/array/string entries;
+/// - skips `undefined` entries without clearing prior values;
+/// - folds all-static arrays into `static_hdrs` (zero runtime overhead) when no prior dynamic
+///   headers can collide with `Set-Cookie`.
+pub(super) fn parse_header_record_object_expr(
+    obj: &oxc_ast::ast::ObjectExpression<'_>,
+    ctx: InlineCtx<'_>,
+    wrapped: &str,
+    has_user_call: &mut bool,
+    has_prior_dyn_headers: bool,
+) -> Option<(Vec<(String, String)>, Vec<(String, String, bool)>, Vec<String>)> {
+    use oxc_ast::ast::{BinaryOperator, Expression, ObjectPropertyKind, PropertyKey, UnaryOperator};
+    let mut static_hdrs = Vec::new();
+    let mut dyn_hdrs = Vec::new();
+    let mut clear_static_keys = Vec::new();
+
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+            return None;
+        };
+        let key = match &p.key {
+            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                s.value.as_str()?
+            }
+            _ => return None,
+        };
+        let low = key.to_ascii_lowercase();
+
+        match &p.value {
+            Expression::Identifier(id) if id.name.as_str() == "undefined" => {
+                continue;
+            }
+            Expression::UnaryExpression(ue) if ue.operator == UnaryOperator::Void => {
+                continue;
+            }
+            Expression::StringLiteral(v) => {
+                let s = v.value.as_str()?.to_string();
+                clear_static_keys.push(low.clone());
+                if low == "set-cookie" && has_prior_dyn_headers {
+                    dyn_hdrs.push((low, format!("{s:?}"), false));
+                } else {
+                    static_hdrs.push((low, s));
+                }
+            }
+            Expression::ArrayExpression(arr) => {
+                clear_static_keys.push(low.clone());
+                if arr.elements.is_empty() {
+                    dyn_hdrs.push((low, "undefined".to_string(), false));
+                    continue;
+                }
+                let mut static_vals: Option<Vec<String>> = Some(Vec::with_capacity(arr.elements.len()));
+                let mut exprs = Vec::with_capacity(arr.elements.len());
+                for el in &arr.elements {
+                    let el_expr = el.as_expression()?;
+                    exprs.push(el_expr);
+                    if let (Some(svs), Expression::StringLiteral(s)) = (&mut static_vals, el_expr) {
+                        svs.push(s.value.as_str()?.to_string());
+                    } else {
+                        static_vals = None;
+                    }
+                }
+                if let Some(svs) = static_vals
+                    && (low != "set-cookie" || !has_prior_dyn_headers)
+                {
+                    if low == "set-cookie" {
+                        for sv in svs {
+                            static_hdrs.push((low.clone(), sv));
+                        }
+                    } else {
+                        static_hdrs.push((low, svs.join(", ")));
+                    }
+                } else {
+                    for (i, el_expr) in exprs.into_iter().enumerate() {
+                        let elem_js = if let Expression::StringLiteral(s) = el_expr {
+                            format!("{:?}", s.value.as_str()?)
+                        } else {
+                            let mut reps = Vec::new();
+                            if !collect_ctx_replacements(el_expr, ctx, &mut reps, has_user_call) {
+                                return None;
+                            }
+                            inline_fast_decode_calls(&apply_span_replacements(
+                                wrapped,
+                                el_expr.span(),
+                                reps,
+                            )?)
+                        };
+                        dyn_hdrs.push((low.clone(), elem_js, i > 0));
+                    }
+                }
+            }
+            _ => {
+                let mut reps = Vec::new();
+                if !collect_ctx_replacements(&p.value, ctx, &mut reps, has_user_call) {
+                    return None;
+                }
+                let val_js = inline_fast_decode_calls(&apply_span_replacements(
+                    wrapped,
+                    p.value.span(),
+                    reps,
+                )?);
+                let provably_string = matches!(&p.value, Expression::TemplateLiteral(_))
+                    || matches!(
+                        &p.value,
+                        Expression::BinaryExpression(b) if b.operator == BinaryOperator::Addition
+                    )
+                    || matches!(
+                        &p.value,
+                        Expression::LogicalExpression(l)
+                            if matches!(&l.right, Expression::StringLiteral(_) | Expression::TemplateLiteral(_))
+                    );
+                if provably_string {
+                    clear_static_keys.push(low.clone());
+                    dyn_hdrs.push((low, val_js, false));
+                } else {
+                    dyn_hdrs.push((low, format!("\x01{val_js}"), false));
+                }
+            }
+        }
+    }
+    Some((static_hdrs, dyn_hdrs, clear_static_keys))
+}
+
 pub(super) fn parse_headers_object_expr(
     obj: &oxc_ast::ast::ObjectExpression<'_>,
     ctx: InlineCtx<'_>,
@@ -1168,19 +1295,23 @@ pub(super) fn parse_inline_return_expr<'a>(
         status_expr = pre_status_expr;
         pre_status.unwrap_or(200)
     };
-    // Optimization 22 + Round 105: Support 3rd-argument static & dynamic headers object
+    // Optimization 22 + Round 105 + Cycle 83: Support 3rd-argument Hono HeaderRecord
+    // (static/dynamic strings and `string[]` array values, matching Hono v5 delete+append semantics)
     if !is_fused_render && call.arguments.len() == 3 {
         let Expression::ObjectExpression(hobj) = call.arguments[2].as_expression()? else {
             return None;
         };
-        let (arg_hdrs, arg_dhdrs) = parse_headers_object_expr(hobj, ctx, wrapped, has_user_call)?;
-        for (hk, hv) in arg_hdrs {
-            let low = hk.to_ascii_lowercase();
-            if low != "set-cookie" {
-                extra_headers.retain(|(ek, _)| !ek.eq_ignore_ascii_case(&low));
-            }
-            extra_headers.push((low, hv));
+        let (arg_hdrs, arg_dhdrs, clear_keys) = parse_header_record_object_expr(
+            hobj,
+            ctx,
+            wrapped,
+            has_user_call,
+            has_early_returns,
+        )?;
+        for ck in &clear_keys {
+            extra_headers.retain(|(ek, _)| !ek.eq_ignore_ascii_case(ck));
         }
+        extra_headers.extend(arg_hdrs);
         arg_dyn_headers.extend(arg_dhdrs);
     }
     let arg_expr = call.arguments[0].as_expression()?;

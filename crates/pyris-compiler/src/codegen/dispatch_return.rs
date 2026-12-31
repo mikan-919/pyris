@@ -122,8 +122,21 @@ pub(super) fn wrap_return_with_dyn_headers(
     }
     let mut ops = String::new();
     for (idx, (k, v_expr, append)) in dyn_headers.iter().enumerate() {
-        let trimmed = v_expr.trim();
         let dyn_key = k.strip_prefix('\0');
+        if let Some(arr_expr) = v_expr.strip_prefix('\x01') {
+            let arr_expr = arr_expr.trim();
+            if let Some(k_expr) = dyn_key {
+                ops.push_str(&format!(
+                    "const __hk{idx} = {k_expr}; const __hv{idx} = {arr_expr}; if (Array.isArray(__hv{idx})) {{ __r.headers.delete(__hk{idx}); for (let __hi{idx} = 0; __hi{idx} < __hv{idx}.length; __hi{idx}++) __r.headers.append(__hk{idx}, __hv{idx}[__hi{idx}]); }} else if (__hv{idx} !== undefined) __r.headers.set(__hk{idx}, __hv{idx}); "
+                ));
+            } else {
+                ops.push_str(&format!(
+                    "const __hv{idx} = {arr_expr}; if (Array.isArray(__hv{idx})) {{ __r.headers.delete({k:?}); for (let __hi{idx} = 0; __hi{idx} < __hv{idx}.length; __hi{idx}++) __r.headers.append({k:?}, __hv{idx}[__hi{idx}]); }} else if (__hv{idx} !== undefined) __r.headers.set({k:?}, __hv{idx}); "
+                ));
+            }
+            continue;
+        }
+        let trimmed = v_expr.trim();
         if trimmed == "undefined" || trimmed == "void 0" {
             if !*append {
                 if let Some(k_expr) = dyn_key {
