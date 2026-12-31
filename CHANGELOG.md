@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.80] - 2026-12-31
+
+### Added
+- **Zero-Context AOT fusion for Web Standards `HeadersInit` (tuple arrays `[[k, v], ...]` and `new Headers(init?)`) and dynamic `status`/`headers` across `new Response`, `Response.json`, `HTTPException({ res })`, and `c.text`/`c.json` init (`codegen/inliner_resp.rs`)**:
+  - Added `parse_headers_init_expr` in `codegen/inliner_resp.rs` supporting all three Web Standards `HeadersInit` forms: object literals (`{ k: v }`), tuple arrays (`[[k, v], ...]`), and `new Headers()` / `new Headers(init)`. Unique static entries (and all-static `Set-Cookie` entries) fold into compile-time `__HDR_N` pools with zero runtime overhead, while duplicate keys (preserving Web Standards comma-joining) and mixed static/dynamic entries emit into `dyn_headers` with `append = true` to guarantee exact insertion order.
+  - Upgraded `new Response(body?, init?)` and `Response.json(data, init?)` route-handler lowering from `parse_static_response_init` (removed as dead code) to `parse_response_init_expr`, unlocking dynamic `status`, dynamic `headers`, tuple-array headers, and `new Headers(...)` with 0 B bloat on unused apps while preserving safe fallback for opaque `new Headers(var)` expressions.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 36 assertions across custom middleware guards with `new Headers(...)` in `HTTPException({ res })`, dynamic-status/tuple-array `new Response` with duplicate headers and mixed static/dynamic `Set-Cookie`, `new Headers()` / `new Headers({...})`, `HTTPException` with tuple-array `Response.json` + preceding `c.header()`/`Set-Cookie`, `c.text` tuple-array init, and `HEAD`) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `headers_init_tuple_array_and_new_headers_fuse_zero_context` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.79] - 2026-12-31
 
 ### Added
