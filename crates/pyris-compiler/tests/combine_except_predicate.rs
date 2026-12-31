@@ -4421,3 +4421,90 @@ export default app;
         out.code
     );
 }
+
+#[test]
+fn pre_next_custom_mw_header_append_and_conditional_fuses_zero_context() {
+    let src = r#"
+import { Hono } from "hono";
+import { except } from "hono/combine";
+import { HTTPException } from "hono/http-exception";
+
+const app = new Hono();
+app.use("/a/*", async (c, next) => {
+  c.header("Vary", "Accept-Encoding", { append: true });
+  c.header("Vary", c.req.header("x-vary") ?? "Origin", { append: true });
+  await next();
+});
+app.use("/b/*", async (c, next) => {
+  c.header("X-Tag", "outer");
+  await next();
+});
+app.use("/b/*", async (c, next) => {
+  c.header("X-Tag", c.req.header("x-tag") ?? "inner", { append: true });
+  if (c.req.header("x-stop") === "1") {
+    throw new HTTPException(401, { message: "denied" });
+  }
+  await next();
+});
+app.use(
+  "/d/*",
+  except((c) => c.req.header("x-skip") === "1", async (c, next) => {
+    if (c.req.header("x-extra") === "1") {
+      c.header("Vary", "X-Extra", { append: true });
+    }
+    c.header("Vary", "Accept-Language", { append: true });
+    await next();
+  })
+);
+app.get("/a/plain", (c) => c.text("ok"));
+app.get("/a/override", (c) => {
+  c.header("Vary", "Only");
+  return c.text("over");
+});
+app.get("/b/ok", (c) => c.text("b-ok"));
+app.get("/d/item", (c) => c.text("d-ok"));
+export default app;
+"#;
+    let out = compile_source(src, "pre_next_header_append.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected 100% Zero-Context for pre-next c.header(..., {{ append: true }}):\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("hono/combine") && !out.code.contains("hono/http-exception"),
+        "fused official imports must be pruned:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains(".headers.append(\"vary\","),
+        "expected .headers.append(\"vary\", ...) emission:\n{}",
+        out.code
+    );
+}
+
+#[test]
+fn pre_next_custom_mw_header_append_vary_with_cors_falls_back_safely() {
+    let src = r#"
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+
+const app = new Hono();
+app.use("/c/*", cors({ origin: "https://app.example.com" }));
+app.use("/c/*", async (c, next) => {
+  c.header("Vary", "Accept-Encoding", { append: true });
+  await next();
+});
+app.get("/c/item", (c) => c.text("ok"));
+export default app;
+"#;
+    let out = compile_source(src, "pre_next_append_cors_vary.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        !out.report.context_eliminated,
+        "pre-next Vary append combined with cors() must fall back safely:\n{}",
+        out.code
+    );
+}
+

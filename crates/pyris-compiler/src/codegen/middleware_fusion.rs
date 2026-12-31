@@ -81,7 +81,7 @@ pub(super) fn extract_static_header_middleware(
     };
 
     let mut pre = Vec::new();
-    let mut pre_dyn: Vec<(String, String)> = Vec::new();
+    let mut pre_dyn: Vec<(String, String, bool)> = Vec::new();
     let mut post = Vec::new();
     let mut custom_steps = Vec::new();
     let mut custom_steps_has_user_call = false;
@@ -493,7 +493,7 @@ pub(super) fn extract_static_header_middleware(
                                     "await __pyris_sign_cookie({final_name:?}, {v_js}, {s_js}, {attrs_suffix:?})"
                                 ),
                             });
-                            pre_dyn.push(("set-cookie".to_string(), ident));
+                            pre_dyn.push(("set-cookie".to_string(), ident, true));
                             continue;
                         }
                     }
@@ -547,7 +547,7 @@ pub(super) fn extract_static_header_middleware(
                                     )
                                 }
                             };
-                            pre_dyn.push(("set-cookie".to_string(), val_js));
+                            pre_dyn.push(("set-cookie".to_string(), val_js, true));
                             continue;
                         }
                     }
@@ -557,11 +557,20 @@ pub(super) fn extract_static_header_middleware(
                     let Expression::Identifier(obj) = &mem.object else {
                         return None;
                     };
-                    if obj.name.as_str() != c_name || call.arguments.len() != 2 {
+                    if obj.name.as_str() != c_name
+                        || !(call.arguments.len() == 2
+                            || (call.arguments.len() == 3
+                                && mem.property.name.as_str() == "header"))
+                    {
                         return None;
                     }
                     match mem.property.name.as_str() {
                         "header" => {
+                            let append = if call.arguments.len() == 3 {
+                                parse_header_append_arg(&call.arguments[2])?
+                            } else {
+                                false
+                            };
                             let Some(Expression::StringLiteral(k)) =
                                 call.arguments[0].as_expression()
                             else {
@@ -574,10 +583,25 @@ pub(super) fn extract_static_header_middleware(
                             {
                                 let val_str = v.value.as_str()?.to_string();
                                 if seen_next {
+                                    if append {
+                                        return None;
+                                    }
                                     post.push((key_str, val_str));
+                                } else if append {
+                                    if low_key != "set-cookie" {
+                                        if let Some(pos) = pre
+                                            .iter()
+                                            .rposition(|(pk, _)| pk.eq_ignore_ascii_case(&low_key))
+                                        {
+                                            let prev_val = pre[pos].1.clone();
+                                            pre.retain(|(pk, _)| !pk.eq_ignore_ascii_case(&low_key));
+                                            pre_dyn.push((low_key.clone(), format!("{prev_val:?}"), false));
+                                        }
+                                    }
+                                    pre_dyn.push((low_key, format!("{val_str:?}"), true));
                                 } else {
                                     if low_key != "set-cookie" {
-                                        pre_dyn.retain(|(dk, _)| dk != &low_key);
+                                        pre_dyn.retain(|(dk, _, _)| dk != &low_key);
                                     }
                                     pre.push((key_str, val_str));
                                 }
@@ -599,11 +623,26 @@ pub(super) fn extract_static_header_middleware(
                                 }
                                 custom_steps_has_user_call |= used_call;
                                 custom_steps_is_async |= used_await;
-                                if low_key != "set-cookie" {
-                                    pre.retain(|(pk, _)| !pk.eq_ignore_ascii_case(&low_key));
-                                    pre_dyn.retain(|(dk, _)| dk != &low_key);
+                                if append {
+                                    if low_key != "set-cookie" {
+                                        if let Some(pos) = pre
+                                            .iter()
+                                            .rposition(|(pk, _)| pk.eq_ignore_ascii_case(&low_key))
+                                        {
+                                            let prev_val = pre[pos].1.clone();
+                                            pre.retain(|(pk, _)| !pk.eq_ignore_ascii_case(&low_key));
+                                            pre_dyn.push((low_key.clone(), format!("{prev_val:?}"), false));
+                                        }
+                                    }
+                                    pre_dyn.push((low_key, rewritten, true));
+                                } else {
+                                    if low_key != "set-cookie" {
+                                        pre.retain(|(pk, _)| !pk.eq_ignore_ascii_case(&low_key));
+                                        pre_dyn.retain(|(dk, _, _)| dk != &low_key);
+                                    }
+                                    let is_sc = low_key == "set-cookie";
+                                    pre_dyn.push((low_key, rewritten, is_sc));
                                 }
-                                pre_dyn.push((low_key, rewritten));
                             } else {
                                 return None;
                             }
@@ -692,6 +731,39 @@ pub(super) fn extract_static_header_middleware(
         custom_post_is_async,
         ..Default::default()
     })
+}
+
+/// Parse the optional 3rd argument of `c.header(key, value, opts)` (`{ append?: boolean }`).
+/// Accepts `{ append: true }`, `{ append: false }`, or `{}`. Rejects spreads, unknown keys,
+/// or non-boolean literal values so runtime semantics stay sound.
+pub(super) fn parse_header_append_arg(arg: &oxc_ast::ast::Argument<'_>) -> Option<bool> {
+    use oxc_ast::ast::{Expression, ObjectPropertyKind, PropertyKey};
+    let expr = arg.as_expression()?;
+    let Expression::ObjectExpression(obj) = expr else {
+        return None;
+    };
+    let mut append = false;
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+            return None;
+        };
+        if p.shorthand {
+            return None;
+        }
+        let key_name = match &p.key {
+            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+            PropertyKey::StringLiteral(s) => s.value.as_str()?,
+            _ => return None,
+        };
+        if key_name != "append" {
+            return None;
+        }
+        let Expression::BooleanLiteral(b) = &p.value else {
+            return None;
+        };
+        append = b.value;
+    }
+    Some(append)
 }
 
 pub(super) fn fuse_static_mws_headers(

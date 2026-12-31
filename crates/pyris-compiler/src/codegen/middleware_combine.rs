@@ -507,7 +507,8 @@ pub(super) fn extract_except_guard_mw(
 }
 
 fn lift_pre_headers_into_custom_steps(m: &mut StaticHeaderMw) {
-    let mut new_pre_dyn: Vec<(String, String)> = Vec::with_capacity(m.pre.len() + m.pre_dyn.len());
+    let mut new_pre_dyn: Vec<(String, String, bool)> =
+        Vec::with_capacity(m.pre.len() + m.pre_dyn.len());
     let mut lift_idx = 0usize;
     for (k, v) in m.pre.drain(..) {
         let var = format!("__pyris_chd___PYRIS_MW_exc_{lift_idx}");
@@ -516,11 +517,11 @@ fn lift_pre_headers_into_custom_steps(m: &mut StaticHeaderMw) {
             .push(super::middleware_types::CustomMwStep::Stmt(format!(
                 "let {var} = {v:?};"
             )));
-        new_pre_dyn.push((k.to_ascii_lowercase(), var));
+        new_pre_dyn.push((k.to_ascii_lowercase(), var, false));
     }
-    for (k, v_expr) in m.pre_dyn.drain(..) {
+    for (k, v_expr, append) in m.pre_dyn.drain(..) {
         if v_expr.starts_with("__pyris_chd") {
-            new_pre_dyn.push((k, v_expr));
+            new_pre_dyn.push((k, v_expr, append));
         } else {
             let var = format!("__pyris_chd___PYRIS_MW_exc_{lift_idx}");
             lift_idx += 1;
@@ -528,7 +529,7 @@ fn lift_pre_headers_into_custom_steps(m: &mut StaticHeaderMw) {
                 .push(super::middleware_types::CustomMwStep::Stmt(format!(
                     "let {var} = {v_expr};"
                 )));
-            new_pre_dyn.push((k, var));
+            new_pre_dyn.push((k, var, append));
         }
     }
     m.pre_dyn = new_pre_dyn;

@@ -103,7 +103,7 @@ pub(super) fn parse_mw_guard_response<'a>(
     c_name: &str,
     local_renames: &[(String, String)],
     pre_headers: Vec<(String, String)>,
-    pre_dyn_headers: Vec<(String, String)>,
+    pre_dyn_headers: Vec<(String, String, bool)>,
     official_mw: Option<&OfficialMwBindings>,
     wrapped: &str,
 ) -> Option<(InlineResponse, bool, bool)> {
@@ -148,13 +148,7 @@ pub(super) fn parse_mw_guard_response<'a>(
                 return None;
             }
             if !pre_dyn_headers.is_empty() {
-                let mut merged: Vec<(String, String, bool)> = pre_dyn_headers
-                    .into_iter()
-                    .map(|(k, v)| {
-                        let is_sc = k == "set-cookie";
-                        (k, v, is_sc)
-                    })
-                    .collect();
+                let mut merged = pre_dyn_headers;
                 merged.extend(res.dyn_headers);
                 res.dyn_headers = merged;
             }
@@ -166,14 +160,7 @@ pub(super) fn parse_mw_guard_response<'a>(
             if res.is_async {
                 return None;
             }
-            let pre_dyn: Vec<(String, String, bool)> = pre_dyn_headers
-                .into_iter()
-                .map(|(k, v)| {
-                    let is_sc = k == "set-cookie";
-                    (k, v, is_sc)
-                })
-                .collect();
-            merge_preceding_headers_into_http_exception(&mut res, pre_headers, pre_dyn);
+            merge_preceding_headers_into_http_exception(&mut res, pre_headers, pre_dyn_headers);
             Some((res, has_user_call, true))
         }
         _ => None,

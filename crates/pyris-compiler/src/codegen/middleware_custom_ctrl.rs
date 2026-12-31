@@ -11,7 +11,7 @@ use super::middleware_patterns::rewrite_custom_binding_pattern;
 /// inside pre-`next()` control-flow (`if`, `switch`, `try`, loops) of a custom middleware.
 pub(super) struct PreCondHeaders<'a> {
     pub(super) pre: &'a mut Vec<(String, String)>,
-    pub(super) pre_dyn: &'a mut Vec<(String, String)>,
+    pub(super) pre_dyn: &'a mut Vec<(String, String, bool)>,
     pub(super) decls: Vec<String>,
     pub(super) loop_depth: usize,
 }
@@ -19,7 +19,7 @@ pub(super) struct PreCondHeaders<'a> {
 impl<'a> PreCondHeaders<'a> {
     pub(super) fn new(
         pre: &'a mut Vec<(String, String)>,
-        pre_dyn: &'a mut Vec<(String, String)>,
+        pre_dyn: &'a mut Vec<(String, String, bool)>,
     ) -> Self {
         Self {
             pre,
@@ -45,21 +45,41 @@ impl<'a> PreCondHeaders<'a> {
         &mut self,
         low_key: String,
         val_js: String,
+        append: bool,
         local_counter: &mut usize,
     ) -> Option<String> {
-        if low_key == "set-cookie" {
+        if append || low_key == "set-cookie" {
             if self.loop_depth > 0 {
                 return None;
             }
+            if low_key != "set-cookie" {
+                if let Some(pos) = self
+                    .pre
+                    .iter()
+                    .rposition(|(pk, _)| pk.eq_ignore_ascii_case(&low_key))
+                {
+                    let prev_val = self.pre[pos].1.clone();
+                    self.pre.retain(|(pk, _)| !pk.eq_ignore_ascii_case(&low_key));
+                    self.pre_dyn
+                        .push((low_key.clone(), format!("{prev_val:?}"), false));
+                }
+            }
             let var = self.alloc_var(local_counter, None);
-            self.pre_dyn.push(("set-cookie".to_string(), var.clone()));
+            self.pre_dyn.push((low_key, var.clone(), true));
             return Some(format!("{var} = {val_js};"));
         }
-        if let Some((_, existing)) = self
+        if self
+            .pre_dyn
+            .iter()
+            .any(|(k, _, app)| *app && k == &low_key)
+        {
+            return None;
+        }
+        if let Some((_, existing, _)) = self
             .pre_dyn
             .iter()
             .rev()
-            .find(|(k, v)| k == &low_key && v.starts_with("__pyris_chd___PYRIS_MW_"))
+            .find(|(k, v, app)| !*app && k == &low_key && v.starts_with("__pyris_chd___PYRIS_MW_"))
         {
             return Some(format!("{existing} = {val_js};"));
         }
@@ -72,12 +92,12 @@ impl<'a> PreCondHeaders<'a> {
             init = Some(format!("{:?}", self.pre[pos].1));
             self.pre.retain(|(pk, _)| !pk.eq_ignore_ascii_case(&low_key));
         }
-        if let Some(pos) = self.pre_dyn.iter().rposition(|(dk, _)| dk == &low_key) {
+        if let Some(pos) = self.pre_dyn.iter().rposition(|(dk, _, _)| dk == &low_key) {
             init = Some(self.pre_dyn[pos].1.clone());
-            self.pre_dyn.retain(|(dk, _)| dk != &low_key);
+            self.pre_dyn.retain(|(dk, _, _)| dk != &low_key);
         }
         let var = self.alloc_var(local_counter, init);
-        self.pre_dyn.push((low_key, var.clone()));
+        self.pre_dyn.push((low_key, var.clone(), false));
         Some(format!("{var} = {val_js};"))
     }
 }
@@ -394,6 +414,7 @@ fn parse_custom_pre_slice_stmts<'a>(
                             let assign_stmt = pre_cond.push_header(
                                 "set-cookie".to_string(),
                                 val_js,
+                                true,
                                 local_counter,
                             )?;
                             steps.push(CustomMwStep::Stmt(assign_stmt));
@@ -441,14 +462,22 @@ fn parse_custom_pre_slice_stmts<'a>(
                                 )
                             }
                         };
-                        let assign_stmt =
-                            pre_cond.push_header("set-cookie".to_string(), val_js, local_counter)?;
+                        let assign_stmt = pre_cond.push_header(
+                            "set-cookie".to_string(),
+                            val_js,
+                            true,
+                            local_counter,
+                        )?;
                         steps.push(CustomMwStep::Stmt(assign_stmt));
                         continue;
                     }
                     if let Expression::StaticMemberExpression(mem) = &call.callee {
                         if let Expression::Identifier(obj) = &mem.object {
-                            if obj.name.as_str() == c_name && call.arguments.len() == 2 {
+                            if obj.name.as_str() == c_name
+                                && (call.arguments.len() == 2
+                                    || (call.arguments.len() == 3
+                                        && mem.property.name.as_str() == "header"))
+                            {
                                 match mem.property.name.as_str() {
                                     "set" => {
                                         let Some(Expression::StringLiteral(k)) =
@@ -479,6 +508,13 @@ fn parse_custom_pre_slice_stmts<'a>(
                                         continue;
                                     }
                                     "header" => {
+                                        let append = if call.arguments.len() == 3 {
+                                            super::middleware_fusion::parse_header_append_arg(
+                                                &call.arguments[2],
+                                            )?
+                                        } else {
+                                            false
+                                        };
                                         let Some(Expression::StringLiteral(k)) =
                                             call.arguments[0].as_expression()
                                         else {
@@ -511,6 +547,7 @@ fn parse_custom_pre_slice_stmts<'a>(
                                         let assign_stmt = pre_cond.push_header(
                                             low_key,
                                             rewritten,
+                                            append,
                                             local_counter,
                                         )?;
                                         steps.push(CustomMwStep::Stmt(assign_stmt));

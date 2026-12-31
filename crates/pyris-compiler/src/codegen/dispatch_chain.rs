@@ -367,7 +367,7 @@ pub(super) fn try_inline_chain(
                 cb.expr_js = resolve_mw_var_placeholders(&cb.expr_js, &promoted_vars, params);
             }
         }
-        for (_, expr) in &mut mw.pre_dyn {
+        for (_, expr, _) in &mut mw.pre_dyn {
             let resolved = resolve_mw_var_placeholders(expr, &promoted_vars, params);
             if super::inliner_placeholder::contains_unresolved_mw_route_placeholder(&resolved) {
                 return None;
@@ -696,17 +696,22 @@ pub(super) fn try_inline_chain(
         {
             return None;
         }
+        let has_cors_vary = static_mws
+            .iter()
+            .any(|m| m.cors.as_ref().is_some_and(|c| !matches!(c.origin, CorsOrigin::Any)));
         let mut combined_pre_dyn: Vec<(String, String, bool)> = Vec::new();
         for (mw_i, mw) in static_mws.iter().enumerate() {
-            for (k, v_expr) in &mw.pre_dyn {
+            for (k, v_expr, append) in &mw.pre_dyn {
+                if has_cors_vary && k == "vary" {
+                    return None;
+                }
                 // Skip if a later middleware sets a static `pre` or `post`/`post_delete` for the same non-Set-Cookie key
                 if k != "set-cookie" {
                     let overridden_by_later_mw = static_mws[mw_i + 1..].iter().any(|later| {
                         later.pre.iter().any(|(pk, _)| pk.eq_ignore_ascii_case(k))
-                            || later
-                                .pre_dyn
-                                .iter()
-                                .any(|(dk, dv)| dk == k && !dv.starts_with("__pyris_chd"))
+                            || later.pre_dyn.iter().any(|(dk, dv, d_app)| {
+                                !*d_app && dk == k && !dv.starts_with("__pyris_chd")
+                            })
                     }) || static_mws.iter().any(|any_mw| {
                         any_mw.post.iter().any(|(pk, _)| pk.eq_ignore_ascii_case(k))
                             || any_mw.post_delete.iter().any(|dk| dk.eq_ignore_ascii_case(k))
@@ -726,7 +731,7 @@ pub(super) fn try_inline_chain(
                         continue;
                     }
                 }
-                combined_pre_dyn.push((k.clone(), v_expr.clone(), k == "set-cookie"));
+                combined_pre_dyn.push((k.clone(), v_expr.clone(), *append));
             }
         }
         if !combined_pre_dyn.is_empty() {

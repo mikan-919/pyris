@@ -1434,7 +1434,7 @@ pub(super) struct CacheMw {
 #[derive(Default, Clone)]
 pub(super) struct StaticHeaderMw {
     pub(super) pre: Vec<(String, String)>,
-    pub(super) pre_dyn: Vec<(String, String)>,
+    pub(super) pre_dyn: Vec<(String, String, bool)>,
     pub(super) post: Vec<(String, String)>,
     pub(super) post_delete: Vec<String>,
     pub(super) cors: Option<CorsMw>,
@@ -1549,7 +1549,7 @@ impl StaticHeaderMw {
         }) {
             return true;
         }
-        if self.pre_dyn.iter().any(|(_, expr)| has_rp(expr)) {
+        if self.pre_dyn.iter().any(|(_, expr, _)| has_rp(expr)) {
             return true;
         }
         if self.custom_steps_skip_cond.as_deref().is_some_and(has_rp)
@@ -1703,7 +1703,11 @@ mod tests {
         assert!(!empty.custom_steps_use_var_placeholders());
 
         let with_pre_dyn = StaticHeaderMw {
-            pre_dyn: vec![("x-tenant".to_string(), "req.headers.get(\"x\")".to_string())],
+            pre_dyn: vec![(
+                "x-tenant".to_string(),
+                "req.headers.get(\"x\")".to_string(),
+                false,
+            )],
             ..Default::default()
         };
         assert!(with_pre_dyn.custom_steps_use_var_placeholders());

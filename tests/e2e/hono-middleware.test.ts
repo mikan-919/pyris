@@ -4822,4 +4822,131 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Cycle 87: pre-next custom middleware c.header(..., { append: true/false }) fuses Zero-Context with Hono v5 parity", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./dist/pre-header-append-c87", import.meta.url).pathname;
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.out.js`;
+    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { except } from "hono/combine";
+import { HTTPException } from "hono/http-exception";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono();
+app.use("*", poweredBy());
+
+// 1. Multiple static pre-next { append: true } + route append/override + 404 + HEAD
+app.use("/a/*", async (c, next) => {
+  c.header("Vary", "Accept-Encoding", { append: true });
+  c.header("Vary", "Origin", { append: true });
+  await next();
+});
+app.get("/a/plain", (c) => c.text("a-plain"));
+app.get("/a/more", (c) => {
+  c.header("Vary", "Cookie", { append: true });
+  return c.text("a-more");
+});
+app.get("/a/reset", (c) => {
+  c.header("Vary", "Only");
+  return c.text("a-reset");
+});
+
+// 2. Outer static + inner dynamic { append: true } + early HTTPException guard + Set-Cookie append
+app.use("/b/*", async (c, next) => {
+  c.header("X-Tag", "outer");
+  await next();
+});
+app.use("/b/*", async (c, next) => {
+  c.header("X-Tag", c.req.header("x-in") ?? "none", { append: true });
+  c.header("Set-Cookie", "s1=1; Path=/", { append: true });
+  c.header("Set-Cookie", "s2=2; Path=/", { append: true });
+  if (c.req.header("x-deny") === "1") {
+    throw new HTTPException(401, { message: "denied" });
+  }
+  await next();
+});
+app.get("/b/item", (c) => c.text("b-item"));
+
+// 3. Same-middleware static set -> { append: true } AND { append: false } reset
+app.use("/c/*", async (c, next) => {
+  c.header("X-Chain", "first");
+  c.header("X-Chain", "second", { append: true });
+  c.header("Vary", "A", { append: true });
+  c.header("Vary", "Reset", { append: false });
+  await next();
+});
+app.get("/c/item", (c) => c.text("c-item"));
+
+// 4. except() + conditional pre-next if() { append: true } + unconditional { append: true }
+app.use(
+  "/d/*",
+  except((c) => c.req.header("x-skip") === "1", async (c, next) => {
+    if (c.req.header("x-extra") === "1") {
+      c.header("Vary", "X-Extra", { append: true });
+    }
+    c.header("Vary", "Accept-Language", { append: true });
+    await next();
+  })
+);
+app.get("/d/item", (c) => c.text("d-item"));
+
+export default app;
+`
+      );
+
+      const res = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("hono/combine");
+      expect(code).not.toContain("hono/http-exception");
+      expect(code).not.toContain("hono/powered-by");
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const normHeaders = (r: Response) => {
+        const entries = [...r.headers.entries()]
+          .filter(([k]) => k !== "content-type")
+          .sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+        const ct = (r.headers.get("content-type") ?? "text/plain")
+          .toLowerCase()
+          .replace(/;\s*charset=utf-8/i, "");
+        return [...entries, ["content-type", ct]];
+      };
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(normHeaders(pRes), `${label} headers`).toEqual(normHeaders(hRes));
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check("a/plain", new Request("http://localhost/a/plain"));
+      await check("a/plain HEAD", new Request("http://localhost/a/plain", { method: "HEAD" }));
+      await check("a/more", new Request("http://localhost/a/more"));
+      await check("a/reset", new Request("http://localhost/a/reset"));
+      await check("a/404", new Request("http://localhost/a/missing"));
+      await check("b/item", new Request("http://localhost/b/item", { headers: { "x-in": "inner" } }));
+      await check("b/deny", new Request("http://localhost/b/item", { headers: { "x-in": "inner", "x-deny": "1" } }));
+      await check("b/404", new Request("http://localhost/b/missing", { headers: { "x-in": "nf" } }));
+      await check("c/item", new Request("http://localhost/c/item"));
+      await check("d/item", new Request("http://localhost/d/item"));
+      await check("d/extra", new Request("http://localhost/d/item", { headers: { "x-extra": "1" } }));
+      await check("d/skip", new Request("http://localhost/d/item", { headers: { "x-skip": "1", "x-extra": "1" } }));
+      await check("d/404", new Request("http://localhost/d/missing", { headers: { "x-extra": "1" } }));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
