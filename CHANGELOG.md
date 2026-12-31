@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.89] - 2027-01-01
+
+### Added
+- **Cross-file Zero-Context AOT resolution for relative-imported official Hono middleware factory & `hono/combine` bindings (`crates/pyris-compiler/src/handler_helpers.rs`, `crates/pyris-compiler/src/analyzer.rs`)**:
+  - Extended `extract_module_handler_exports` and `ExternalBindings` to resolve pure official `hono/*` middleware factory calls (e.g., `cors(...)`, `poweredBy(...)`, `bearerAuth(...)`, including aliased imports like `import { cors as myCors } from "hono/cors"` and `export default poweredBy(...)`) and recursive `hono/combine` compositions (`every(...)`, `some(...)`, `except(cond, ...)`) across relative imports and barrel re-exports (`export { ... } from "./..."`).
+  - Rewrote resolved official callees to collision-free synthetic aliases (`__pyris_ext_<imported>`) injected into `Analyzer.imports` via `ExternalBindings.synthetic_imports`, enabling `collect_official_mw_bindings` to fuse them directly into Zero-Context AOT and `is_prunable_official_mw_import` to prune all fused official and relative imports automatically while keeping any un-fused fallback sound with zero `ReferenceError`.
+  - Shared `pub(crate) fn is_known_pure_mw_pkg` from `analyzer.rs` (zero structural clones) and enforced `is_pure_official_arg_expr` + `private_idents` filtering so factory calls referencing private module constants or impure expressions safely fall back.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 29 assertions across `./mw.ts`, `./barrel.ts`, `./app.ts` covering aliased `cors`, `poweredBy`, `bearerAuth`, `every`, `except`, `export default`, OPTIONS preflight, 401/200/404 parity, 100% `__PyrisContext` elimination, and pruning of all 6 relative/official imports) in `tests/e2e/multi.test.ts` and unit test `extracts_official_mw_factories_and_rejects_private_const_refs` in `crates/pyris-compiler/src/handler_helpers.rs`.
+
 ## [1.1.88] - 2027-01-01
 
 ### Added
