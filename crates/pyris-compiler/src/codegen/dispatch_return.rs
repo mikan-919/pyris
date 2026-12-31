@@ -877,3 +877,94 @@ pub(super) fn emit_custom_guard_return(
         .collect();
     build_inlined_return_stmt(&rewritten_res, &eff_mws, head_aware, header_pool, None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redirect_dynamic_post_delete_location_suppresses_dyn_location_set() {
+        let res = InlineResponse {
+            kind: InlineKind::RedirectDynamic,
+            body_expr: "\"/target\"".to_string(),
+            status: 302,
+            status_expr: None,
+            extra_headers: Vec::new(),
+            dyn_headers: Vec::new(),
+            preamble: Vec::new(),
+            steps: Vec::new(),
+            has_user_call: false,
+            is_async: false,
+        };
+        let mw = StaticHeaderMw {
+            post_delete: vec!["Location".to_string()],
+            ..Default::default()
+        };
+        let mut pool = FusedHeaderPool::default();
+        let stmt = build_inlined_return_stmt(&res, &[mw], false, &mut pool, None)
+            .expect("should build return stmt");
+        assert!(
+            !stmt.contains(r#".headers.set("location""#),
+            "post_delete of Location must suppress re-setting location header: {stmt}"
+        );
+    }
+
+    #[test]
+    fn emit_custom_guard_return_does_not_self_override_same_mw_pre_dyn() {
+        let res = InlineResponse {
+            kind: InlineKind::Text,
+            body_expr: "\"denied\"".to_string(),
+            status: 403,
+            status_expr: None,
+            extra_headers: Vec::new(),
+            dyn_headers: Vec::new(),
+            preamble: Vec::new(),
+            steps: Vec::new(),
+            has_user_call: false,
+            is_async: false,
+        };
+        let outer = StaticHeaderMw {
+            pre: vec![("x-trace".to_string(), "init".to_string())],
+            pre_dyn: vec![(
+                "x-trace".to_string(),
+                r#"request.headers.get("x-id") ?? "none""#.to_string(),
+                false,
+            )],
+            ..Default::default()
+        };
+        let mut pool = FusedHeaderPool::default();
+        let stmt = emit_custom_guard_return(&res, false, &[&outer], "__mw0_", false, &mut pool)
+            .expect("should build guard return stmt");
+        assert!(
+            stmt.contains(r#".headers.set("x-trace""#),
+            "same outer mw pre must not override its own pre_dyn header: {stmt}"
+        );
+    }
+
+    #[test]
+    fn emit_custom_guard_return_skips_outer_pre_dyn_with_mw_local_value_placeholder() {
+        let res = InlineResponse {
+            kind: InlineKind::Text,
+            body_expr: "\"denied\"".to_string(),
+            status: 403,
+            status_expr: None,
+            extra_headers: Vec::new(),
+            dyn_headers: Vec::new(),
+            preamble: Vec::new(),
+            steps: Vec::new(),
+            has_user_call: false,
+            is_async: false,
+        };
+        let outer = StaticHeaderMw {
+            pre_dyn: vec![("x-tag".to_string(), "__PYRIS_MW_tag".to_string(), false)],
+            ..Default::default()
+        };
+        let mut pool = FusedHeaderPool::default();
+        let stmt = emit_custom_guard_return(&res, false, &[&outer], "__mw0_", false, &mut pool)
+            .expect("should build guard return stmt");
+        assert!(
+            !stmt.contains("__PYRIS_MW_"),
+            "outer pre_dyn referencing __PYRIS_MW_ value must be skipped: {stmt}"
+        );
+    }
+}
