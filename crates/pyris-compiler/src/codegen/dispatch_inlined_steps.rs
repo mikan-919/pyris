@@ -397,3 +397,49 @@ pub(super) fn emit_custom_post_steps_js(
     parts.join(" ")
 }
 
+#[cfg(test)]
+mod tests {
+    use super::custom_post_uses_set_res;
+    use crate::codegen::middleware_types::CustomPostStep;
+
+    #[test]
+    fn custom_post_uses_set_res_detects_try_catch_and_finally_independently() {
+        let noop = CustomPostStep::Stmt("console.log(1);".to_string());
+        let set_res = CustomPostStep::Stmt(
+            "__PYRIS_POST_RES__ = __pyris_set_res(__PYRIS_POST_RES__, new Response(\"x\"));"
+                .to_string(),
+        );
+
+        let catch_only = CustomPostStep::Try {
+            try_steps: vec![noop.clone()],
+            catch_clause: Some((Some("e".to_string()), vec![set_res.clone()])),
+            finally_steps: vec![],
+        };
+        assert!(
+            custom_post_uses_set_res(&[catch_only]),
+            "catch-only __pyris_set_res must be detected even when try/finally do not use it"
+        );
+
+        let finally_only = CustomPostStep::Try {
+            try_steps: vec![noop.clone()],
+            catch_clause: Some((Some("e".to_string()), vec![noop.clone()])),
+            finally_steps: vec![set_res],
+        };
+        assert!(
+            custom_post_uses_set_res(&[finally_only]),
+            "finally-only __pyris_set_res must be detected even when try/catch do not use it"
+        );
+
+        let none = CustomPostStep::Try {
+            try_steps: vec![noop.clone()],
+            catch_clause: Some((Some("e".to_string()), vec![noop.clone()])),
+            finally_steps: vec![noop],
+        };
+        assert!(
+            !custom_post_uses_set_res(&[none]),
+            "Try without __pyris_set_res in any branch must return false"
+        );
+    }
+}
+
+
