@@ -821,23 +821,44 @@ pub(super) fn emit_custom_guard_return(
     head_aware: bool,
     header_pool: &mut FusedHeaderPool,
 ) -> Option<String> {
+    let mut dyn_headers: Vec<(String, String, bool)> = Vec::new();
+    for (oi, outer) in outer_mws.iter().enumerate() {
+        for (k, v, append) in &outer.pre_dyn {
+            if k.contains("__PYRIS_MW_") || v.contains("__PYRIS_MW_") {
+                continue;
+            }
+            if !*append {
+                let overridden_by_later_outer = outer_mws[oi + 1..]
+                    .iter()
+                    .any(|m| m.pre.iter().any(|(pk, _)| pk.eq_ignore_ascii_case(k)))
+                    || outer_mws
+                        .iter()
+                        .any(|m| m.post.iter().any(|(pk, _)| pk.eq_ignore_ascii_case(k)));
+                let overridden_by_res = res
+                    .extra_headers
+                    .iter()
+                    .any(|(ek, _)| ek.eq_ignore_ascii_case(k));
+                if overridden_by_later_outer || overridden_by_res {
+                    continue;
+                }
+            }
+            dyn_headers.push((k.clone(), v.clone(), *append));
+        }
+    }
+    dyn_headers.extend(res.dyn_headers.iter().map(|(k, v, append)| {
+        (
+            k.replace("__PYRIS_MW_", mw_prefix),
+            v.replace("__PYRIS_MW_", mw_prefix),
+            *append,
+        )
+    }));
     let rewritten_res = InlineResponse {
         kind: res.kind.clone(),
         body_expr: res.body_expr.replace("__PYRIS_MW_", mw_prefix),
         status: res.status,
         status_expr: res.status_expr.as_ref().map(|s| s.replace("__PYRIS_MW_", mw_prefix)),
         extra_headers: res.extra_headers.clone(),
-        dyn_headers: res
-            .dyn_headers
-            .iter()
-            .map(|(k, v, append)| {
-                (
-                    k.replace("__PYRIS_MW_", mw_prefix),
-                    v.replace("__PYRIS_MW_", mw_prefix),
-                    *append,
-                )
-            })
-            .collect(),
+        dyn_headers,
         preamble: Vec::new(),
         steps: Vec::new(),
         has_user_call: res.has_user_call,

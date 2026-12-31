@@ -1088,7 +1088,9 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
     let mut local_mw: HashMap<String, String> = HashMap::new();
     let mut local_chains: HashMap<String, Vec<String>> = HashMap::new();
     let mut local_lists: HashMap<String, Vec<String>> = HashMap::new();
+    let mut local_plain_fns: HashMap<String, String> = HashMap::new();
     let mut private_idents: HashSet<String> = HashSet::new();
+    let mut has_top_level_side_effect = false;
 
     // Pass 1: collect imports and top-level non-inlined declarations into `private_idents`.
     for stmt in &parsed.program.body {
@@ -1135,7 +1137,13 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
             }
             Statement::FunctionDeclaration(fd) => {
                 if let Some(id) = &fd.id {
-                    private_idents.insert(id.name.to_string());
+                    let name = id.name.as_str();
+                    private_idents.insert(name.to_string());
+                    if !crate::analyzer::has_reassignment(js_source, name) {
+                        if let Some(fn_js) = extract_plain_function_js(fd, js_source) {
+                            local_plain_fns.insert(name.to_string(), fn_js);
+                        }
+                    }
                 }
             }
             Statement::ClassDeclaration(cd) => {
@@ -1166,12 +1174,28 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
                     }
                 }
             }
+            Statement::ExpressionStatement(_)
+            | Statement::IfStatement(_)
+            | Statement::ForStatement(_)
+            | Statement::ForInStatement(_)
+            | Statement::ForOfStatement(_)
+            | Statement::WhileStatement(_)
+            | Statement::DoWhileStatement(_)
+            | Statement::SwitchStatement(_)
+            | Statement::TryStatement(_)
+            | Statement::ThrowStatement(_)
+            | Statement::WithStatement(_)
+            | Statement::LabeledStatement(_)
+            | Statement::BlockStatement(_) => {
+                has_top_level_side_effect = true;
+            }
             _ => {}
         }
     }
 
     // Pass 2: walk variable declarations & exports in order.
     let mut pending_exports: Vec<(String, ExportedBinding)> = Vec::new();
+    let mut plain_pending_exports: Vec<(String, ExportedBinding)> = Vec::new();
     for stmt in &parsed.program.body {
         let (var_decl, is_exported) = match stmt {
             Statement::VariableDeclaration(vd) => (vd, false),
@@ -1179,7 +1203,15 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
                 Declaration::VariableDeclaration(vd) => (vd, true),
                 Declaration::FunctionDeclaration(fd) => {
                     if let Some(id) = &fd.id {
-                        private_idents.insert(id.name.to_string());
+                        let name = id.name.as_str();
+                        private_idents.insert(name.to_string());
+                        if !crate::analyzer::has_reassignment(js_source, name) {
+                            if let Some(fn_js) = extract_plain_function_js(fd, js_source) {
+                                local_plain_fns.insert(name.to_string(), fn_js.clone());
+                                plain_pending_exports
+                                    .push((name.to_string(), ExportedBinding::Mw(fn_js)));
+                            }
+                        }
                     }
                     continue;
                 }
@@ -1204,29 +1236,67 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
                         pending_exports.push((exported, ExportedBinding::HandlerList(ls.clone())));
                     } else if let Some(f) = local_factories.get(local) {
                         pending_exports.push((exported, ExportedBinding::Factory(f.clone())));
+                    } else if let Some(js) = local_plain_fns.get(local) {
+                        plain_pending_exports.push((exported, ExportedBinding::Mw(js.clone())));
                     }
                 }
                 continue;
             }
             Statement::ExportDefaultDeclaration(ed) => {
-                if let ExportDefaultDeclarationKind::Identifier(id) = &ed.declaration {
-                    let local = id.name.as_str();
-                    if let Some(js) = local_mw.get(local) {
-                        pending_exports.push(("default".to_string(), ExportedBinding::Mw(js.clone())));
-                    } else if let Some(ch) = local_chains.get(local) {
-                        pending_exports.push((
-                            "default".to_string(),
-                            ExportedBinding::HandlerChain(ch.clone()),
-                        ));
-                    } else if let Some(ls) = local_lists.get(local) {
-                        pending_exports.push((
-                            "default".to_string(),
-                            ExportedBinding::HandlerList(ls.clone()),
-                        ));
-                    } else if let Some(f) = local_factories.get(local) {
-                        pending_exports
-                            .push(("default".to_string(), ExportedBinding::Factory(f.clone())));
+                match &ed.declaration {
+                    ExportDefaultDeclarationKind::Identifier(id) => {
+                        let local = id.name.as_str();
+                        if let Some(js) = local_mw.get(local) {
+                            pending_exports
+                                .push(("default".to_string(), ExportedBinding::Mw(js.clone())));
+                        } else if let Some(ch) = local_chains.get(local) {
+                            pending_exports.push((
+                                "default".to_string(),
+                                ExportedBinding::HandlerChain(ch.clone()),
+                            ));
+                        } else if let Some(ls) = local_lists.get(local) {
+                            pending_exports.push((
+                                "default".to_string(),
+                                ExportedBinding::HandlerList(ls.clone()),
+                            ));
+                        } else if let Some(f) = local_factories.get(local) {
+                            pending_exports
+                                .push(("default".to_string(), ExportedBinding::Factory(f.clone())));
+                        } else if let Some(js) = local_plain_fns.get(local) {
+                            plain_pending_exports
+                                .push(("default".to_string(), ExportedBinding::Mw(js.clone())));
+                        }
                     }
+                    ExportDefaultDeclarationKind::ArrowFunctionExpression(arrow) => {
+                        let span = arrow.span;
+                        let js = js_source[span.start as usize..span.end as usize]
+                            .trim()
+                            .to_string();
+                        plain_pending_exports
+                            .push(("default".to_string(), ExportedBinding::Mw(js)));
+                    }
+                    ExportDefaultDeclarationKind::FunctionDeclaration(fd) => {
+                        let name_reassigned = fd
+                            .id
+                            .as_ref()
+                            .is_some_and(|id| {
+                                private_idents.insert(id.name.to_string());
+                                crate::analyzer::has_reassignment(js_source, id.name.as_str())
+                            });
+                        if !name_reassigned {
+                            if let Some(js) = extract_plain_function_js(fd, js_source) {
+                                plain_pending_exports
+                                    .push(("default".to_string(), ExportedBinding::Mw(js)));
+                            }
+                        }
+                    }
+                    ExportDefaultDeclarationKind::FunctionExpression(fe) => {
+                        if let Some(js) = extract_plain_function_js(fe, js_source) {
+                            plain_pending_exports
+                                .push(("default".to_string(), ExportedBinding::Mw(js)));
+                        }
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -1237,6 +1307,9 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
             for decl in &var_decl.declarations {
                 if let BindingPattern::BindingIdentifier(id) = &decl.id {
                     private_idents.insert(id.name.to_string());
+                }
+                if decl.init.as_ref().is_some_and(expr_may_have_side_effect) {
+                    has_top_level_side_effect = true;
                 }
             }
             continue;
@@ -1318,7 +1391,23 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
             continue;
         }
 
+        // 5. Plain `const fn = (c) => ...` / `const fn = function(c) { ... }`
+        // Always record `var_name` in `private_idents` so no other exported function
+        // calling this local helper is falsely treated as self-contained.
+        if let Some(fn_js) = extract_plain_const_fn_js(init, js_source) {
+            local_plain_fns.insert(var_name.clone(), fn_js.clone());
+            if is_exported {
+                plain_pending_exports.push((var_name.clone(), ExportedBinding::Mw(fn_js)));
+            }
+        } else if expr_may_have_side_effect(init) {
+            has_top_level_side_effect = true;
+        }
+
         private_idents.insert(var_name);
+    }
+
+    if !has_top_level_side_effect {
+        pending_exports.extend(plain_pending_exports);
     }
 
     // Filter out any exported binding that references a module-private identifier
@@ -1344,6 +1433,52 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
 
 fn references_any(code: &str, idents: &HashSet<String>) -> bool {
     idents.iter().any(|id| contains_ident(code, id))
+}
+
+fn extract_plain_function_js(func: &Function<'_>, source: &str) -> Option<String> {
+    if func.generator {
+        return None;
+    }
+    let raw = source[func.span.start as usize..func.span.end as usize].trim();
+    if let Some(id) = &func.id {
+        let name = id.name.as_str();
+        let after_id = &source[id.span.end as usize..func.span.end as usize];
+        if contains_ident(after_id, name) {
+            return None;
+        }
+        let prefix = if func.r#async { "async function" } else { "function" };
+        Some(format!("{prefix}{after_id}"))
+    } else {
+        Some(raw.to_string())
+    }
+}
+
+fn extract_plain_const_fn_js(init: &Expression<'_>, source: &str) -> Option<String> {
+    match strip_parens(init) {
+        Expression::ArrowFunctionExpression(arrow) => {
+            let span = arrow.span;
+            Some(
+                source[span.start as usize..span.end as usize]
+                    .trim()
+                    .to_string(),
+            )
+        }
+        Expression::FunctionExpression(fe) => extract_plain_function_js(fe, source),
+        _ => None,
+    }
+}
+
+fn expr_may_have_side_effect(expr: &Expression<'_>) -> bool {
+    matches!(
+        strip_parens(expr),
+        Expression::CallExpression(_)
+            | Expression::NewExpression(_)
+            | Expression::AwaitExpression(_)
+            | Expression::TaggedTemplateExpression(_)
+            | Expression::AssignmentExpression(_)
+            | Expression::UpdateExpression(_)
+            | Expression::SequenceExpression(_)
+    )
 }
 
 fn try_extract_factory_spec(
@@ -1729,4 +1864,48 @@ fn try_extract_create_handlers_list(
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_pure_plain_exports_and_rejects_unsound_bindings() {
+        let src = r#"
+const SECRET = "s";
+const helper = (x) => x.toUpperCase();
+export const pureArrow = (c) => c.text("ok");
+export const usesPrivateConst = (c) => c.text(SECRET);
+export const usesHelper = (c) => c.text(helper("hi"));
+export async function pureFn(c) { return c.json({ ok: true }); }
+export function recursiveFn(c) { return recursiveFn(c); }
+function hoistedFn(c) { return c.text("hoisted"); }
+export { hoistedFn };
+export default (c) => c.text("def");
+"#;
+        let out = extract_module_handler_exports(src);
+        assert!(out.exports.contains_key("pureArrow"));
+        assert!(out.exports.contains_key("pureFn"));
+        assert!(out.exports.contains_key("hoistedFn"));
+        assert!(out.exports.contains_key("default"));
+        assert!(!out.exports.contains_key("usesPrivateConst"));
+        assert!(!out.exports.contains_key("usesHelper"));
+        assert!(!out.exports.contains_key("recursiveFn"));
+    }
+
+    #[test]
+    fn suppresses_plain_exports_when_module_has_top_level_side_effect() {
+        let src_stmt = r#"
+console.log("init");
+export const pureArrow = (c) => c.text("ok");
+"#;
+        assert!(extract_module_handler_exports(src_stmt).exports.is_empty());
+
+        let src_call_init = r#"
+const booted = registerHooks();
+export const pureArrow = (c) => c.text("ok");
+"#;
+        assert!(extract_module_handler_exports(src_call_init).exports.is_empty());
+    }
 }

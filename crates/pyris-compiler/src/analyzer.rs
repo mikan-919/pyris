@@ -2422,7 +2422,7 @@ pub fn analyze_source_with_external(
 
 /// Conservative check whether identifier `name` appears as an assignment or update target
 /// anywhere in `source` (used to keep mutable top-level `function` declarations sound).
-fn has_reassignment(source: &str, name: &str) -> bool {
+pub(crate) fn has_reassignment(source: &str, name: &str) -> bool {
     let bytes = source.as_bytes();
     let nbytes = name.as_bytes();
     let nlen = nbytes.len();

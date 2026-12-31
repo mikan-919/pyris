@@ -146,4 +146,117 @@ describe("Pyris Phase 2: cross-file route() & extended Hono semantics", () => {
     const inlineRethrow = await assertMultiParity("/inline-err/rethrow");
     expect(inlineRethrow.status).toBe(500);
   });
+
+  test("fuses cross-file relative-imported plain export const/function/default handlers, middlewares & barrel re-exports into Zero-Context AOT", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./.tmp-cross-file-handlers", import.meta.url).pathname;
+    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(
+        `${dir}/mw.ts`,
+        `export const traceMw = async (c: any, next: any) => {
+  c.header("X-Trace", c.req.header("x-req-id") ?? "none");
+  await next();
+};
+export async function adminGuard(c: any, next: any) {
+  if (c.req.header("x-admin") !== "1") {
+    return c.json({ error: "forbidden" }, 403);
+  }
+  c.header("X-Admin", "yes");
+  await next();
+}
+export const isPublic = (c: any) => c.req.header("x-pub") === "1";
+async function postAudit(c: any, next: any) {
+  await next();
+  c.header("X-Audited", "cross");
+}
+export { postAudit };
+`,
+      );
+      writeFileSync(
+        `${dir}/handlers.ts`,
+        `export const getPing = (c: any) => c.text("pong-cross");
+export function getUser(c: any) {
+  return c.json({ id: c.req.param("id"), from: "cross-fn" });
+}
+export const customNotFound = (c: any) => c.json({ missing: c.req.path }, 404);
+export default (c: any) => c.text("default-cross-ok");
+`,
+      );
+      writeFileSync(
+        `${dir}/barrel.ts`,
+        `export { traceMw, adminGuard, postAudit } from "./mw";
+export * from "./handlers";
+`,
+      );
+      const entry = `${dir}/app.ts`;
+      const out = `${dir}/app.out.js`;
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { every, except } from "hono/combine";
+import { traceMw, adminGuard, postAudit, getPing, getUser, customNotFound } from "./barrel";
+import { isPublic } from "./mw";
+import defaultHandler from "./handlers";
+
+const app = new Hono();
+app.use("*", every(traceMw, postAudit));
+app.use("/admin/*", except([isPublic, "/admin/open"], adminGuard));
+app.get("/ping", getPing);
+app.get("/admin/users/:id", getUser);
+app.get("/admin/open", (c) => c.text("open-ok"));
+app.get("/def", defaultHandler);
+app.notFound(customNotFound);
+
+export default app;
+`,
+      );
+
+      const res = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("./barrel");
+      expect(code).not.toContain("./mw");
+      expect(code).not.toContain("./handlers");
+      expect(code).not.toContain("hono/combine");
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const normHeaders = (r: Response) => {
+        const entries = [...r.headers.entries()]
+          .filter(([k]) => k !== "content-type")
+          .sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+        const ct = (r.headers.get("content-type") ?? "text/plain")
+          .toLowerCase()
+          .replace(/;\s*charset=utf-8/i, "");
+        return [...entries, ["content-type", ct]];
+      };
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(normHeaders(pRes), `${label} headers`).toEqual(normHeaders(hRes));
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check("ping", new Request("http://localhost/ping", { headers: { "x-req-id": "r1" } }));
+      await check("ping HEAD", new Request("http://localhost/ping", { method: "HEAD", headers: { "x-req-id": "r2" } }));
+      await check("admin denied", new Request("http://localhost/admin/users/7"));
+      await check("admin ok", new Request("http://localhost/admin/users/7", { headers: { "x-admin": "1", "x-req-id": "r3" } }));
+      await check("admin bypass pred", new Request("http://localhost/admin/users/7", { headers: { "x-pub": "1" } }));
+      await check("admin bypass path", new Request("http://localhost/admin/open"));
+      await check("default export", new Request("http://localhost/def"));
+      await check("notFound", new Request("http://localhost/missing"));
+      await check("notFound HEAD", new Request("http://localhost/missing", { method: "HEAD" }));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
