@@ -52,6 +52,114 @@ pub(super) fn parse_headers_object_expr(
     Some((static_hdrs, dyn_hdrs))
 }
 
+/// Cycle 82: Parse Web Standards `HeadersInit` (`{ k: v }`, `[[k, v], ...]`, or `new Headers(init?)`).
+/// Unique static entries (and all-static `Set-Cookie` entries) fold into `static_hdrs` for zero-cost
+/// compile-time `__HDR_N` pooling; duplicate or dynamic tuple entries emit into `dyn_hdrs` with
+/// `append = true` to preserve exact Web Standards `Headers` ordering and comma-joining.
+pub(super) fn parse_headers_init_expr(
+    expr: &oxc_ast::ast::Expression<'_>,
+    ctx: InlineCtx<'_>,
+    wrapped: &str,
+    has_user_call: &mut bool,
+) -> Option<(Vec<(String, String)>, Vec<(String, String, bool)>)> {
+    use oxc_ast::ast::{ArrayExpressionElement, Expression};
+    match expr {
+        Expression::ObjectExpression(hobj) => {
+            parse_headers_object_expr(hobj, ctx, wrapped, has_user_call)
+        }
+        Expression::NewExpression(ne) => {
+            if !matches!(&ne.callee, Expression::Identifier(id) if id.name.as_str() == "Headers") {
+                return None;
+            }
+            match ne.arguments.len() {
+                0 => Some((Vec::new(), Vec::new())),
+                1 => parse_headers_init_expr(
+                    ne.arguments[0].as_expression()?,
+                    ctx,
+                    wrapped,
+                    has_user_call,
+                ),
+                _ => None,
+            }
+        }
+        Expression::ArrayExpression(arr) => {
+            let mut entries: Vec<(Option<String>, String, Option<String>, String)> =
+                Vec::with_capacity(arr.elements.len());
+            let mut key_counts: HashMap<String, usize> = HashMap::new();
+            let mut key_has_dyn_val: HashSet<String> = HashSet::new();
+            let mut has_dyn_key = false;
+
+            for el in &arr.elements {
+                let ArrayExpressionElement::ArrayExpression(pair) = el else {
+                    return None;
+                };
+                if pair.elements.len() != 2 {
+                    return None;
+                }
+                let k_expr = pair.elements[0].as_expression()?;
+                let v_expr = pair.elements[1].as_expression()?;
+
+                let (static_k, k_js) = if let Expression::StringLiteral(ks) = k_expr {
+                    let low = ks.value.as_str()?.to_ascii_lowercase();
+                    *key_counts.entry(low.clone()).or_insert(0) += 1;
+                    (Some(low), String::new())
+                } else {
+                    has_dyn_key = true;
+                    let mut kreps = Vec::new();
+                    if !collect_ctx_replacements(k_expr, ctx, &mut kreps, has_user_call) {
+                        return None;
+                    }
+                    let kj = inline_fast_decode_calls(&apply_span_replacements(
+                        wrapped,
+                        k_expr.span(),
+                        kreps,
+                    )?);
+                    (None, format!("\0{kj}"))
+                };
+
+                let (static_v, v_js) = if let Expression::StringLiteral(vs) = v_expr {
+                    let raw = vs.value.as_str()?.to_string();
+                    let quoted = format!("{raw:?}");
+                    (Some(raw), quoted)
+                } else {
+                    if let Some(ref low) = static_k {
+                        key_has_dyn_val.insert(low.clone());
+                    }
+                    let mut vreps = Vec::new();
+                    if !collect_ctx_replacements(v_expr, ctx, &mut vreps, has_user_call) {
+                        return None;
+                    }
+                    let vj = inline_fast_decode_calls(&apply_span_replacements(
+                        wrapped,
+                        v_expr.span(),
+                        vreps,
+                    )?);
+                    (None, vj)
+                };
+
+                entries.push((static_k, k_js, static_v, v_js));
+            }
+
+            let mut static_hdrs = Vec::new();
+            let mut dyn_hdrs = Vec::new();
+            for (static_k, k_js, static_v, v_js) in entries {
+                if !has_dyn_key
+                    && let (Some(low), Some(sv)) = (&static_k, &static_v)
+                    && !key_has_dyn_val.contains(low)
+                    && (key_counts.get(low).copied().unwrap_or(0) == 1 || low == "set-cookie")
+                {
+                    static_hdrs.push((low.clone(), sv.clone()));
+                } else {
+                    let dk = static_k.unwrap_or(k_js);
+                    dyn_hdrs.push((dk, v_js, true));
+                }
+            }
+            Some((static_hdrs, dyn_hdrs))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn parse_response_init_expr(
     obj: &oxc_ast::ast::ObjectExpression<'_>,
     ctx: InlineCtx<'_>,
@@ -97,10 +205,7 @@ pub(super) fn parse_response_init_expr(
                 }
             }
             "headers" => {
-                let Expression::ObjectExpression(hobj) = &p.value else {
-                    return None;
-                };
-                let (sh, dh) = parse_headers_object_expr(hobj, ctx, wrapped, has_user_call)?;
+                let (sh, dh) = parse_headers_init_expr(&p.value, ctx, wrapped, has_user_call)?;
                 static_hdrs.extend(sh);
                 dyn_hdrs.extend(dh);
             }
@@ -158,72 +263,6 @@ pub(super) fn parse_static_status_arg(arg: &oxc_ast::ast::Argument<'_>) -> Optio
         }
     }
     None
-}
-
-pub(super) fn parse_static_response_init(
-    arg: &oxc_ast::ast::Argument<'_>,
-) -> Option<(u16, Vec<(String, String)>)> {
-    use oxc_ast::ast::{Expression, ObjectPropertyKind, PropertyKey};
-    let Expression::ObjectExpression(obj) = arg.as_expression()? else {
-        return None;
-    };
-    let mut status = 200u16;
-    let mut headers = Vec::new();
-    for prop in &obj.properties {
-        let ObjectPropertyKind::ObjectProperty(p) = prop else {
-            return None;
-        };
-        if p.shorthand {
-            return None;
-        }
-        let key = match &p.key {
-            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
-            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-                s.value.as_str()?
-            }
-            _ => return None,
-        };
-        match key {
-            "status" => {
-                if let Expression::NumericLiteral(n) = &p.value {
-                    let v = n.value;
-                    if v.fract() == 0.0 && (100.0..=599.0).contains(&v) {
-                        status = v as u16;
-                    } else {
-                        return None;
-                    }
-                } else {
-                    return None;
-                }
-            }
-            "headers" => {
-                let Expression::ObjectExpression(hobj) = &p.value else {
-                    return None;
-                };
-                for hprop in &hobj.properties {
-                    let ObjectPropertyKind::ObjectProperty(hp) = hprop else {
-                        return None;
-                    };
-                    if hp.shorthand {
-                        return None;
-                    }
-                    let hkey = match &hp.key {
-                        PropertyKey::StaticIdentifier(id) => id.name.as_str(),
-                        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-                            s.value.as_str()?
-                        }
-                        _ => return None,
-                    };
-                    let Expression::StringLiteral(hv) = &hp.value else {
-                        return None;
-                    };
-                    headers.push((hkey.to_ascii_lowercase(), hv.value.as_str()?.to_string()));
-                }
-            }
-            _ => return None,
-        }
-    }
-    Some((status, headers))
 }
 
 #[derive(Debug, Clone)]
@@ -626,7 +665,7 @@ pub(super) fn parse_inline_return_expr<'a>(
     let c_name = ctx.c_name;
     let params = ctx.params;
 
-    // Optimization 48: Support `new Response(body, init?)` and `Response.json(data, init?)`
+    // Optimization 48 + Cycle 82: Support `new Response(body, init?)` (static/dynamic status & HeadersInit)
     if let Expression::NewExpression(ne) = ret_expr {
         if matches!(&ne.callee, Expression::Identifier(id) if id.name.as_str() == "Response")
             && ne.arguments.len() <= 2
@@ -634,10 +673,19 @@ pub(super) fn parse_inline_return_expr<'a>(
             && pre_status.is_none()
         {
             let mut status = 200;
+            let mut status_expr = None;
+            let mut dyn_headers = Vec::new();
             if ne.arguments.len() == 2 {
-                let (st, hdrs) = parse_static_response_init(&ne.arguments[1])?;
+                let Expression::ObjectExpression(init_obj) = ne.arguments[1].as_expression()?
+                else {
+                    return None;
+                };
+                let (st, st_expr, hdrs, dhdrs) =
+                    parse_response_init_expr(init_obj, ctx, wrapped, has_user_call)?;
                 status = st;
+                status_expr = st_expr;
                 extra_headers.extend(hdrs);
+                dyn_headers = dhdrs;
             }
             let body_expr = if ne.arguments.is_empty() {
                 "null".to_string()
@@ -663,9 +711,9 @@ pub(super) fn parse_inline_return_expr<'a>(
                 kind: InlineKind::Body,
                 body_expr,
                 status,
-                status_expr: None,
+                status_expr,
                 extra_headers,
-                dyn_headers: Vec::new(),
+                dyn_headers,
                 preamble,
                 steps: Vec::new(),
                 has_user_call: *has_user_call,
@@ -855,10 +903,18 @@ pub(super) fn parse_inline_return_expr<'a>(
         && pre_status.is_none()
     {
         let mut status = 200;
+        let mut status_expr = None;
+        let mut dyn_headers = Vec::new();
         if call.arguments.len() == 2 {
-            let (st, hdrs) = parse_static_response_init(&call.arguments[1])?;
+            let Expression::ObjectExpression(init_obj) = call.arguments[1].as_expression()? else {
+                return None;
+            };
+            let (st, st_expr, hdrs, dhdrs) =
+                parse_response_init_expr(init_obj, ctx, wrapped, has_user_call)?;
             status = st;
+            status_expr = st_expr;
             extra_headers.extend(hdrs);
+            dyn_headers = dhdrs;
         }
         let arg_expr = call.arguments[0].as_expression()?;
         let mut replacements = Vec::new();
@@ -895,9 +951,9 @@ pub(super) fn parse_inline_return_expr<'a>(
             kind: InlineKind::Json,
             body_expr: body,
             status,
-            status_expr: None,
+            status_expr,
             extra_headers,
-            dyn_headers: Vec::new(),
+            dyn_headers,
             preamble,
             steps: Vec::new(),
             has_user_call: *has_user_call,

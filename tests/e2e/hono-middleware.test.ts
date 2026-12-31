@@ -4448,4 +4448,134 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Cycle 82: Web Standards HeadersInit (tuple arrays, new Headers, dynamic status/headers) across Response, Response.json, HTTPException & c.text init", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./dist/headers-init-fusion", import.meta.url).pathname;
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.out.js`;
+    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { poweredBy } from "hono/powered-by";
+
+const app = new Hono();
+app.use("*", poweredBy());
+
+app.use("/guarded/*", async (c, next) => {
+  const tag = c.req.header("x-tag") ?? "anon";
+  if (c.req.header("x-deny") === "1") {
+    throw new HTTPException(403, {
+      res: new Response("denied:" + tag, {
+        headers: new Headers({ "X-Guard": tag, "X-Static": "1" }),
+      }),
+    });
+  }
+  await next();
+});
+
+app.get("/guarded/ok", (c) => c.text("ok", 200, { "content-type": "text/plain; charset=UTF-8" }));
+
+app.get("/tuple-res", (c) => {
+  const code = c.req.query("code") === "202" ? 202 : 201;
+  return new Response("ok", {
+    status: code,
+    headers: [
+      ["X-One", "1"],
+      ["X-Dyn", c.req.query("v") ?? "def"],
+      ["X-Dup", "a"],
+      ["X-Dup", "b"],
+      ["Set-Cookie", "a=1"],
+      ["Set-Cookie", "b=" + (c.req.query("b") ?? "2")],
+      ["Set-Cookie", "c=3"],
+    ],
+  });
+});
+
+app.get("/new-headers", (c) => {
+  return new Response("nh", {
+    headers: new Headers({ "X-A": "1", "X-B": c.req.query("b") ?? "2" }),
+  });
+});
+
+app.get("/empty-headers", () => {
+  return new Response("empty", { headers: new Headers() });
+});
+
+app.get("/tuple-exc", (c) => {
+  c.header("X-Pre", "1");
+  c.header("Set-Cookie", "pre=0", { append: true });
+  throw new HTTPException(429, {
+    res: Response.json(
+      { error: "rate" },
+      {
+        headers: [
+          ["Retry-After", c.req.query("r") ?? "60"],
+          ["Set-Cookie", "s=1"],
+          ["Set-Cookie", "s2=" + (c.req.query("s") ?? "2")],
+        ],
+      }
+    ),
+  });
+});
+
+app.get("/text-init-tuple", (c) => {
+  return c.text("init-tuple", {
+    status: 201,
+    headers: [
+      ["X-Init", "yes"],
+      ["X-Init", "two"],
+      ["content-type", "text/plain; charset=UTF-8"],
+    ],
+  });
+});
+
+export default app;
+`
+      );
+
+      const res = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("hono/http-exception");
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const sortedHeaders = (r: Response) =>
+        [...r.headers.entries()].sort((a, b) =>
+          a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])
+        );
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(sortedHeaders(pRes), `${label} headers`).toEqual(sortedHeaders(hRes));
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check("guarded deny", new Request("http://localhost/guarded/ok", { headers: { "x-deny": "1", "x-tag": "t1" } }));
+      await check("guarded deny HEAD", new Request("http://localhost/guarded/ok", { method: "HEAD", headers: { "x-deny": "1", "x-tag": "t1" } }));
+      await check("guarded ok", new Request("http://localhost/guarded/ok"));
+      await check("tuple-res 201", new Request("http://localhost/tuple-res?v=hi&b=9"));
+      await check("tuple-res 202", new Request("http://localhost/tuple-res?code=202&v=hi&b=9"));
+      await check("tuple-res HEAD", new Request("http://localhost/tuple-res?v=hi&b=9", { method: "HEAD" }));
+      await check("new-headers", new Request("http://localhost/new-headers?b=val"));
+      await check("empty-headers", new Request("http://localhost/empty-headers"));
+      await check("tuple-exc", new Request("http://localhost/tuple-exc?r=45&s=7"));
+      await check("tuple-exc HEAD", new Request("http://localhost/tuple-exc?r=45&s=7", { method: "HEAD" }));
+      await check("text-init-tuple", new Request("http://localhost/text-init-tuple"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

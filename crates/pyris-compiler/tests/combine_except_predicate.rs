@@ -4140,3 +4140,68 @@ export default app;
         out_fb.code
     );
 }
+
+#[test]
+fn headers_init_tuple_array_and_new_headers_fuse_zero_context() {
+    let src_zc = r#"
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+
+const app = new Hono();
+app.get("/tuple", (c) => {
+  const code = c.req.query("c") === "202" ? 202 : 201;
+  return new Response("ok", {
+    status: code,
+    headers: [
+      ["X-One", "1"],
+      ["X-Dup", "a"],
+      ["X-Dup", "b"],
+      ["Set-Cookie", "a=1"],
+      ["Set-Cookie", "b=" + (c.req.query("b") ?? "2")],
+    ],
+  });
+});
+app.get("/nh", (c) => {
+  return Response.json(
+    { ok: true },
+    { status: 201, headers: new Headers({ "X-A": "1", "X-B": c.req.query("b") ?? "2" }) }
+  );
+});
+app.get("/empty", () => new Response("e", { headers: new Headers() }));
+app.get("/exc", (c) => {
+  c.header("X-Pre", "1");
+  throw new HTTPException(429, {
+    res: Response.json({ err: 1 }, { headers: [["Retry-After", c.req.query("r") ?? "30"]] }),
+  });
+});
+export default app;
+"#;
+    let out_zc = compile_source(src_zc, "headers_init_zc.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out_zc.report.context_eliminated,
+        "expected Zero-Context for Web Standards HeadersInit (tuple array + new Headers):\n{}",
+        out_zc.code
+    );
+    assert!(
+        !out_zc.code.contains("hono/http-exception"),
+        "expected hono/http-exception import pruned:\n{}",
+        out_zc.code
+    );
+
+    // Soundness: opaque Headers variable falls back safely
+    let src_fb = r#"
+import { Hono } from "hono";
+declare const sharedHeaders: Headers;
+const app = new Hono();
+app.get("/opaque", () => new Response("ok", { headers: new Headers(sharedHeaders) }));
+export default app;
+"#;
+    let out_fb = compile_source(src_fb, "headers_init_fb.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        !out_fb.report.context_eliminated,
+        "expected safe fallback for opaque new Headers(var):\n{}",
+        out_fb.code
+    );
+}
