@@ -2,6 +2,18 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.90] - 2027-01-01
+
+### Changed
+- **Preventive responsibility split of `crates/pyris-compiler/src/analyzer.rs` (`2,495` -> `1,632` lines)**:
+  - Extracted `createFactory` / `new Factory` option parsing and static `initApp` replay into `crates/pyris-compiler/src/analyzer/factory.rs` (`408` lines).
+  - Extracted handler/middleware/`hono/combine` binding resolution, `defineHandler`/`composeHandlers`/`factory.createHandlers` chain extraction, `is_known_pure_mw_pkg`, and `has_reassignment` into `crates/pyris-compiler/src/analyzer/bindings.rs` (`499` lines), keeping all existing crate APIs unchanged and all compiler `.rs` modules well under `2,500` lines (`@karikomi`: `79` modules, `66,456` SLOC, `0` dead symbols, `0` structural clones).
+
+### Testing
+- **Periodic `@yusaburi` mutation & oracle audit across `analyzer/bindings.rs`, `handler_helpers.rs`, and `codegen/dispatch_return.rs`**:
+  - Audited `401/401` repository test oracles (`0` weak, `0` hollow) and raised surgical micro-mutation kill rate from `20/24 (83.3%)` to **`23/24 (95.8% raw / 100.0% effective, 1 line-grounded equivalent waiver)`** (seismic gate `verify --require-shake --min-score 80.0` PASS).
+  - Added unit tests in `crates/pyris-compiler/src/codegen/dispatch_return.rs` (`redirect_dynamic_post_delete_location_suppresses_dyn_location_set`, `emit_custom_guard_return_does_not_self_override_same_mw_pre_dyn`, `emit_custom_guard_return_skips_outer_pre_dyn_with_mw_local_value_placeholder`) and integration tests in `crates/pyris-compiler/tests/yusaburi_c92_analyzer_dispatch.rs`.
+
 ## [1.1.89] - 2027-01-01
 
 ### Added
