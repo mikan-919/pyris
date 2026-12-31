@@ -34,7 +34,8 @@ pub(super) fn emit_sync_404_guards(
         .custom_steps
         .iter()
         .any(|s| matches!(s, CustomMwStep::Guard { .. }));
-    if has_guard {
+    if has_guard || !mw_val.pre_dyn.is_empty() {
+        let mut custom_skip_decls: Vec<String> = Vec::new();
         let mut custom_skip_stmts: Vec<String> = Vec::new();
         let target: &mut Vec<String> = if mw_val.custom_steps_skip_cond.is_some() {
             &mut custom_skip_stmts
@@ -74,7 +75,24 @@ pub(super) fn emit_sync_404_guards(
                     target.push(format!("{kw} {pat} = {val};"));
                 }
                 CustomMwStep::Stmt(stmt) => {
-                    target.push(stmt.replace("__PYRIS_MW_", nf_prefix));
+                    let stmt_js = stmt.replace("__PYRIS_MW_", nf_prefix);
+                    if mw_val.custom_steps_skip_cond.is_some() {
+                        if let Some(rest) = stmt_js.strip_prefix("let ") {
+                            let local_id = rest
+                                .split(|c: char| c == ' ' || c == '=' || c == ';')
+                                .next()
+                                .unwrap_or("");
+                            if local_id.starts_with("__pyris_chd") {
+                                custom_skip_decls.push(format!("let {local_id};"));
+                                if let Some(eq_idx) = rest.find(" = ") {
+                                    let rhs = &rest[eq_idx + 3..];
+                                    target.push(format!("{local_id} = {rhs}"));
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    target.push(stmt_js);
                 }
                 CustomMwStep::Guard {
                     cond,
@@ -126,6 +144,7 @@ pub(super) fn emit_sync_404_guards(
             }
         }
         if let Some(skip_cond) = &mw_val.custom_steps_skip_cond {
+            guards.extend(custom_skip_decls);
             if !custom_skip_stmts.is_empty() {
                 let skip_js = skip_cond.replace("__PYRIS_MW_", nf_prefix);
                 guards.push(format!(
@@ -661,18 +680,30 @@ pub(super) fn emit_unified_404_middlewares(
     let mut sorted_mws: Vec<_> = app.middlewares.iter().collect();
     sorted_mws.sort_by_key(|m| m.order);
 
-    let mut parsed_entries: Vec<(&str, Option<(String, String, String)>, StaticHeaderMw)> =
-        Vec::new();
+    let mut parsed_entries: Vec<(
+        &str,
+        &[crate::path::ParsedPath],
+        Option<(String, String, String)>,
+        StaticHeaderMw,
+    )> = Vec::new();
     let mut scopes: Vec<&str> = Vec::new();
     for mw in &sorted_mws {
-        if !mw.except_paths.is_empty()
-            || mw.handlers.is_empty()
+        if mw.handlers.is_empty()
             || !is_simple_static_mw_path(&mw.path.raw)
+            || !mw
+                .except_paths
+                .iter()
+                .all(|ep| is_simple_static_mw_path(&ep.raw))
         {
             return false;
         }
         if mw.path.raw != "*" && mw.path.raw != "/*" {
             scopes.push(mw.path.raw.as_str());
+        }
+        for ep in &mw.except_paths {
+            if ep.raw != "*" && ep.raw != "/*" {
+                scopes.push(ep.raw.as_str());
+            }
         }
         for h in &mw.handlers {
             let Some(mc) = handler_code_map.get(&h.id) else {
@@ -697,6 +728,7 @@ pub(super) fn emit_unified_404_middlewares(
                 }
                 parsed_entries.push((
                     mw.path.raw.as_str(),
+                    mw.except_paths.as_slice(),
                     official_mw.handler_route_meta.get(&h.id).cloned(),
                     m,
                 ));
@@ -727,8 +759,10 @@ pub(super) fn emit_unified_404_middlewares(
     for sc in &scopes {
         let mut chain_mws: Vec<StaticHeaderMw> = Vec::new();
         let mut chain_metas: Vec<Option<(String, String, String)>> = Vec::new();
-        for (p, meta, m) in &parsed_entries {
-            if mw_path_covers(p, sc) {
+        for (p, except_paths, meta, m) in &parsed_entries {
+            if mw_path_covers(p, sc)
+                && !except_paths.iter().any(|ep| mw_path_covers(&ep.raw, sc))
+            {
                 chain_metas.push(meta.clone());
                 chain_mws.push(m.clone());
             }
@@ -769,8 +803,10 @@ pub(super) fn emit_unified_404_middlewares(
 
     let mut global_mws: Vec<StaticHeaderMw> = Vec::new();
     let mut global_metas: Vec<Option<(String, String, String)>> = Vec::new();
-    for (p, meta, m) in &parsed_entries {
-        if *p == "*" || *p == "/*" {
+    for (p, except_paths, meta, m) in &parsed_entries {
+        if (*p == "*" || *p == "/*")
+            && !except_paths.iter().any(|ep| mw_path_covers(&ep.raw, "*"))
+        {
             global_metas.push(meta.clone());
             global_mws.push(m.clone());
         }

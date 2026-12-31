@@ -295,10 +295,6 @@ impl CustomMwStep {
         self.has_guard(true)
     }
 
-    pub(super) fn has_any_guard(&self) -> bool {
-        self.has_guard(false)
-    }
-
     pub(super) fn push_all_exprs(&self, buf: &mut String) {
         match self {
             Self::LocalConst { expr, .. } | Self::SetVar { expr, .. } | Self::Stmt(expr) => {

@@ -675,13 +675,6 @@ pub(super) fn extract_static_header_middleware(
     if !seen_next {
         return None;
     }
-    if pre_dyn
-        .iter()
-        .any(|(k, v)| k == "set-cookie" || v.starts_with("__pyris_chd"))
-        && custom_steps.iter().any(CustomMwStep::has_any_guard)
-    {
-        return None;
-    }
     Some(StaticHeaderMw {
         pre,
         pre_dyn,

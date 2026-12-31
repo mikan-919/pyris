@@ -276,6 +276,14 @@ pub(super) fn emit_inlined_response_with_mws(
                             .split(|c: char| c == ' ' || c == '=' || c == ';')
                             .next()
                             .unwrap_or("");
+                        if has_custom_skip && local_id.starts_with("__pyris_chd") {
+                            custom_skip_decls.push(format!("let {local_id};"));
+                            if let Some(eq_idx) = rest.find(" = ") {
+                                let rhs = &rest[eq_idx + 3..];
+                                target_guards.push(format!("{local_id} = {rhs}"));
+                            }
+                            continue;
+                        }
                         let used_in_post = !local_id.is_empty()
                             && !mw.custom_post_steps.is_empty()
                             && crate::jsx_aot::contains_ident(&post_expr_renamed, local_id);

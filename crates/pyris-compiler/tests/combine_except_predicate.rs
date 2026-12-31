@@ -2801,9 +2801,18 @@ app.get("/a", (c) => c.text("ok"));
 export default app;
 "#,
         ),
-        (
-            "pre_mw_cookie_before_early_guard",
-            r#"
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+    }
+    // Cycle 86: setCookie() before early guard now fuses cleanly into Zero-Context AOT.
+    let out_guard_cookie = compile_source(
+        r#"
 import { Hono } from "hono";
 import { setCookie } from "hono/cookie";
 const app = new Hono();
@@ -2815,16 +2824,16 @@ app.use("*", async (c, next) => {
 app.get("/a", (c) => c.text("ok"));
 export default app;
 "#,
-        ),
-    ] {
-        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
-            .expect("compile_source should succeed");
-        assert!(
-            !out_bad.report.context_eliminated,
-            "expected safe fallback for {name}:\n{}",
-            out_bad.code
-        );
-    }
+        "pre_mw_cookie_before_early_guard.ts",
+        &CompileOptions::default(),
+    )
+    .expect("compile_source should succeed");
+    assert!(
+        out_guard_cookie.report.context_eliminated,
+        "pre_mw_cookie_before_early_guard should fuse Zero-Context:\n{}",
+        out_guard_cookie.code
+    );
+    assert!(out_guard_cookie.code.contains("set-cookie"));
 }
 
 #[test]
@@ -2907,22 +2916,6 @@ export default app;
     );
 
     for (name, src_bad) in [
-        (
-            "pre_cond_hdr_with_early_guard",
-            r#"
-import { Hono } from "hono";
-const app = new Hono();
-app.use("*", async (c, next) => {
-  if (c.req.header("x-a") === "1") {
-    c.header("x-out", "1");
-  }
-  if (c.req.header("x-stop") === "1") return c.text("stop", 403);
-  await next();
-});
-app.get("/a", (c) => c.text("ok"));
-export default app;
-"#,
-        ),
         (
             "pre_loop_set_cookie_fallback",
             r#"
@@ -3290,21 +3283,6 @@ const app = new Hono();
 app.use("*", async (c, next) => {
   const k = c.req.header("x-k") ?? "k";
   await setSignedCookie(c, k, "v", "sec");
-  await next();
-});
-app.get("/a", (c) => c.text("ok"));
-export default app;
-"#,
-        ),
-        (
-            "pre_mw_signed_cookie_with_early_guard",
-            r#"
-import { Hono } from "hono";
-import { setSignedCookie } from "hono/cookie";
-const app = new Hono();
-app.use("*", async (c, next) => {
-  await setSignedCookie(c, "pre", "1", "sec");
-  if (c.req.header("x-stop")) return c.text("stop", 401);
   await next();
 });
 app.get("/a", (c) => c.text("ok"));
@@ -4396,6 +4374,50 @@ export default app;
     assert!(
         out.code.contains("__r.headers.set(\"location\","),
         "fused RedirectDynamic must set location header dynamically:\n{}",
+        out.code
+    );
+}
+
+#[test]
+fn except_custom_mw_with_pre_headers_setcookie_and_early_guard_fuses_zero_context() {
+    let src = r#"
+import { Hono } from "hono";
+import { except } from "hono/combine";
+import { HTTPException } from "hono/http-exception";
+import { setCookie } from "hono/cookie";
+
+const app = new Hono();
+app.use(
+  "/b/*",
+  except((c) => c.req.header("x-skip") === "1", async (c, next) => {
+    const trace = c.req.header("x-id") ?? "none";
+    c.header("X-Trace", trace);
+    setCookie(c, "seen", "1");
+    if (!c.req.header("x-key")) {
+      throw new HTTPException(401, { message: "denied" });
+    }
+    await next();
+    c.header("X-Post", "after");
+  })
+);
+app.get("/b/item", (c) => c.text("ok"));
+export default app;
+"#;
+    let out = compile_source(src, "except_pre_hdr_guard.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected 100% Zero-Context for except(pred, customMw) with pre-next headers, setCookie, guard, and post-next:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("hono/combine") && !out.code.contains("hono/http-exception") && !out.code.contains("hono/cookie"),
+        "fused official imports must be pruned:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("__pyris_chd_"),
+        "pre-next headers under except(pred) must lift into hoisted __pyris_chd variables:\n{}",
         out.code
     );
 }

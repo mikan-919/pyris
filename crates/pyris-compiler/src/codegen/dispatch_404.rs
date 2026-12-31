@@ -295,6 +295,7 @@ pub(super) fn emit_404_and_fallback(
                 if has_custom_skip && mw_val.custom_steps_is_async {
                     entered_async_nf = true;
                 }
+                let mut custom_skip_decls: Vec<String> = Vec::new();
                 let mut custom_skip_stmts: Vec<String> = Vec::new();
                 let skip_all_setvars = vec![true; mw_val.custom_steps.len()];
                 let mut pending_inline_header: Option<(String, String)> = None;
@@ -344,7 +345,24 @@ pub(super) fn emit_404_and_fallback(
                             target.push(format!("{kw} {pat} = {val};"));
                         }
                         CustomMwStep::Stmt(stmt) => {
-                            target.push(stmt.replace("__PYRIS_MW_", &nf_prefix));
+                            let stmt_js = stmt.replace("__PYRIS_MW_", &nf_prefix);
+                            if has_custom_skip {
+                                if let Some(rest) = stmt_js.strip_prefix("let ") {
+                                    let local_id = rest
+                                        .split(|c: char| c == ' ' || c == '=' || c == ';')
+                                        .next()
+                                        .unwrap_or("");
+                                    if local_id.starts_with("__pyris_chd") {
+                                        custom_skip_decls.push(format!("let {local_id};"));
+                                        if let Some(eq_idx) = rest.find(" = ") {
+                                            let rhs = &rest[eq_idx + 3..];
+                                            target.push(format!("{local_id} = {rhs}"));
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            target.push(stmt_js);
                         }
                         CustomMwStep::Guard {
                             cond,
@@ -396,12 +414,13 @@ pub(super) fn emit_404_and_fallback(
                     }
                 }
                 if let Some(skip_cond) = &mw_val.custom_steps_skip_cond {
+                    let target = if entered_async_nf {
+                        &mut async_guards
+                    } else {
+                        &mut sync_guards
+                    };
+                    target.extend(custom_skip_decls);
                     if !custom_skip_stmts.is_empty() {
-                        let target = if entered_async_nf {
-                            &mut async_guards
-                        } else {
-                            &mut sync_guards
-                        };
                         let skip_js = skip_cond.replace("__PYRIS_MW_", &nf_prefix);
                         target.push(format!(
                             "if (!(({skip_js}) === true)) {{ {} }}",

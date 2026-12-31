@@ -2991,4 +2991,158 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Cycle 86: except(cond, customMw) with pre-next c.header, setCookie, early HTTPException/guard, and post-next fuses Zero-Context with Hono v5 parity", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./dist/combine-except-pre-hdr-guard", import.meta.url).pathname;
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.out.js`;
+    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { except } from "hono/combine";
+import { HTTPException } from "hono/http-exception";
+import { setCookie } from "hono/cookie";
+
+const app = new Hono();
+
+// 1. Predicate except() + local const + dynamic pre-next c.header + early c.json guard
+app.use(
+  "/b/*",
+  except((c) => c.req.header("x-skip") === "1", async (c, next) => {
+    const trace = c.req.header("x-id") ?? "none";
+    c.header("X-Trace", trace);
+    if (!c.req.header("x-key")) {
+      return c.json({ err: "denied" }, 403);
+    }
+    await next();
+  })
+);
+
+// 2. Static path except() + setCookie + early HTTPException + post-next c.header
+app.use(
+  "/c/*",
+  except("/c/open", async (c, next) => {
+    setCookie(c, "seen", "1");
+    if (!c.req.header("x-key")) {
+      throw new HTTPException(401, { message: "cookie+err" });
+    }
+    await next();
+    c.header("X-Post", "after");
+  })
+);
+
+// 3. Predicate except() + pure pre-next static c.header + setCookie (no guard), plus outer layer
+app.use("/d/*", async (c, next) => {
+  c.header("X-Layer", "outer");
+  await next();
+});
+app.use(
+  "/d/*",
+  except((c) => c.req.header("x-skip") === "1", async (c, next) => {
+    c.header("X-Layer", "inner");
+    c.header("X-Pre", "from-mw");
+    setCookie(c, "c1", "v1");
+    await next();
+  })
+);
+
+// 4. Nested except(pred1, except(pred2, customMw)) with pre-next header + early HTTPException
+app.use(
+  "/e/*",
+  except(
+    (c) => c.req.header("x-skip1") === "1",
+    except(
+      (c) => c.req.header("x-skip2") === "1",
+      async (c, next) => {
+        c.header("X-Nested", "active");
+        if (!c.req.header("x-key")) {
+          throw new HTTPException(401, { message: "nested-deny" });
+        }
+        await next();
+      }
+    )
+  )
+);
+
+app.get("/b/item", (c) => c.text("b-item"));
+app.get("/c/open", (c) => c.text("c-open"));
+app.get("/c/priv", (c) => c.text("c-priv"));
+app.get("/d/keep", (c) => c.text("d-keep"));
+app.get("/d/override", (c) => {
+  c.header("X-Pre", "from-handler");
+  setCookie(c, "c2", "v2");
+  return c.text("d-override");
+});
+app.get("/e/item", (c) => c.text("e-item"));
+
+export default app;
+`
+      );
+
+      const res = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("hono/combine");
+      expect(code).not.toContain("hono/http-exception");
+      expect(code).not.toContain("hono/cookie");
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const sortedHeaders = (r: Response) => {
+        const entries = [...r.headers.entries()]
+          .filter(([k]) => k !== "content-type")
+          .sort((a, b) =>
+            a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])
+          );
+        const ct = (r.headers.get("content-type") ?? "text/plain")
+          .toLowerCase()
+          .replace(/;\s*charset=utf-8/i, "");
+        return [...entries, ["content-type", ct]];
+      };
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(sortedHeaders(pRes), `${label} headers`).toEqual(sortedHeaders(hRes));
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      // Case 1: /b/*
+      await check("b deny", new Request("http://localhost/b/item", { headers: { "x-id": "t1" } }));
+      await check("b allow", new Request("http://localhost/b/item", { headers: { "x-id": "t2", "x-key": "ok" } }));
+      await check("b skip", new Request("http://localhost/b/item", { headers: { "x-id": "t3", "x-skip": "1" } }));
+      await check("b HEAD", new Request("http://localhost/b/item", { method: "HEAD", headers: { "x-key": "ok" } }));
+
+      // Case 2: /c/*
+      await check("c open", new Request("http://localhost/c/open"));
+      await check("c priv deny", new Request("http://localhost/c/priv"));
+      await check("c priv allow", new Request("http://localhost/c/priv", { headers: { "x-key": "ok" } }));
+
+      // Case 3: /d/*
+      await check("d keep active", new Request("http://localhost/d/keep"));
+      await check("d keep skip", new Request("http://localhost/d/keep", { headers: { "x-skip": "1" } }));
+      await check("d override active", new Request("http://localhost/d/override"));
+      await check("d override skip", new Request("http://localhost/d/override", { headers: { "x-skip": "1" } }));
+      await check("d 404 active", new Request("http://localhost/d/missing"));
+      await check("d 404 skip", new Request("http://localhost/d/missing", { headers: { "x-skip": "1" } }));
+
+      // Case 4: /e/*
+      await check("e deny", new Request("http://localhost/e/item"));
+      await check("e allow", new Request("http://localhost/e/item", { headers: { "x-key": "ok" } }));
+      await check("e skip1", new Request("http://localhost/e/item", { headers: { "x-skip1": "1" } }));
+      await check("e skip2", new Request("http://localhost/e/item", { headers: { "x-skip2": "1" } }));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -459,9 +459,7 @@ pub(super) fn extract_except_guard_mw(
                     wrap_post_steps_with_skip_cond(&mut m, &pred_js);
                     return Some(m);
                 }
-                let core_only_custom = m.pre.is_empty()
-                    && m.pre_dyn.is_empty()
-                    && m.cors.is_none()
+                let core_only_custom = m.cors.is_none()
                     && m.bearer_tokens.is_empty()
                     && m.basic_auths.is_empty()
                     && m.ip_restrictions.is_empty()
@@ -479,8 +477,13 @@ pub(super) fn extract_except_guard_mw(
                     && m.language_detectors.is_empty()
                     && m.request_ids.is_empty()
                     && post_count == 0
-                    && !m.custom_steps.is_empty();
+                    && (!m.custom_steps.is_empty()
+                        || !m.pre.is_empty()
+                        || !m.pre_dyn.is_empty());
                 if core_only_custom {
+                    if !m.pre.is_empty() || !m.pre_dyn.is_empty() {
+                        lift_pre_headers_into_custom_steps(&mut m);
+                    }
                     m.custom_steps_skip_cond = Some(match m.custom_steps_skip_cond.take() {
                         Some(prev) => format!("(({pred_js}) === true || ({prev}) === true)"),
                         None => pred_js.clone(),
@@ -501,6 +504,34 @@ pub(super) fn extract_except_guard_mw(
         some_guards: vec![build_except_some_branches(pred_js, guards)?],
         ..Default::default()
     })
+}
+
+fn lift_pre_headers_into_custom_steps(m: &mut StaticHeaderMw) {
+    let mut new_pre_dyn: Vec<(String, String)> = Vec::with_capacity(m.pre.len() + m.pre_dyn.len());
+    let mut lift_idx = 0usize;
+    for (k, v) in m.pre.drain(..) {
+        let var = format!("__pyris_chd___PYRIS_MW_exc_{lift_idx}");
+        lift_idx += 1;
+        m.custom_steps
+            .push(super::middleware_types::CustomMwStep::Stmt(format!(
+                "let {var} = {v:?};"
+            )));
+        new_pre_dyn.push((k.to_ascii_lowercase(), var));
+    }
+    for (k, v_expr) in m.pre_dyn.drain(..) {
+        if v_expr.starts_with("__pyris_chd") {
+            new_pre_dyn.push((k, v_expr));
+        } else {
+            let var = format!("__pyris_chd___PYRIS_MW_exc_{lift_idx}");
+            lift_idx += 1;
+            m.custom_steps
+                .push(super::middleware_types::CustomMwStep::Stmt(format!(
+                    "let {var} = {v_expr};"
+                )));
+            new_pre_dyn.push((k, var));
+        }
+    }
+    m.pre_dyn = new_pre_dyn;
 }
 
 fn wrap_post_steps_with_skip_cond(m: &mut StaticHeaderMw, pred_js: &str) {

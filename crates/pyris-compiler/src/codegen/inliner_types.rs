@@ -150,7 +150,10 @@ pub(super) fn parse_mw_guard_response<'a>(
             if !pre_dyn_headers.is_empty() {
                 let mut merged: Vec<(String, String, bool)> = pre_dyn_headers
                     .into_iter()
-                    .map(|(k, v)| (k, v, false))
+                    .map(|(k, v)| {
+                        let is_sc = k == "set-cookie";
+                        (k, v, is_sc)
+                    })
                     .collect();
                 merged.extend(res.dyn_headers);
                 res.dyn_headers = merged;
@@ -165,7 +168,10 @@ pub(super) fn parse_mw_guard_response<'a>(
             }
             let pre_dyn: Vec<(String, String, bool)> = pre_dyn_headers
                 .into_iter()
-                .map(|(k, v)| (k, v, false))
+                .map(|(k, v)| {
+                    let is_sc = k == "set-cookie";
+                    (k, v, is_sc)
+                })
                 .collect();
             merge_preceding_headers_into_http_exception(&mut res, pre_headers, pre_dyn);
             Some((res, has_user_call, true))
