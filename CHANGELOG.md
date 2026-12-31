@@ -2,6 +2,18 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.88] - 2027-01-01
+
+### Added
+- **Cross-file Zero-Context AOT resolution for relative-imported plain `export const`, `export function`, `export { ... }`, `export default`, and barrel re-exports (`crates/pyris-compiler/src/handler_helpers.rs`, `crates/pyris-compiler/src/analyzer.rs`)**:
+  - Extended `extract_module_handler_exports` to extract self-contained plain `export const` arrow/function expressions, `export function` / `export async function` declarations, local hoisted `function` + `export { ... }`, and `export default` arrow/function/identifier bindings alongside transitive named (`export { ... } from "./..."`) and wildcard (`export * from "./..."`) barrel re-exports, unlocking full Zero-Context AOT fusion and relative import pruning across files.
+  - Enforced strict soundness guards: private constants/helpers/imports and exported peer functions are always recorded in `private_idents` (filtered by `references_any` for zero `ReferenceError`), generator/recursive/reassigned functions (`pub(crate) fn has_reassignment`) are excluded, and modules containing top-level side-effect statements or impure initializers (`expr_may_have_side_effect`) suppress plain export inlining so module side effects are never pruned.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 33 assertions across `./mw.ts`, `./handlers.ts`, `./barrel.ts`, `./app.ts` with `every(...)`, `except([isPublic, "/admin/open"], adminGuard)`, `app.notFound(customNotFound)`, `export default`, 100% `__PyrisContext` elimination, and relative/combine import pruning) in `tests/e2e/multi.test.ts` and unit soundness tests in `crates/pyris-compiler/src/handler_helpers.rs`.
+
+### Fixed
+- **Outer middleware dynamic pre-`next()` headers preserved on inner guard short-circuit returns (`crates/pyris-compiler/src/codegen/dispatch_return.rs`)**:
+  - Updated `emit_custom_guard_return` to propagate self-contained outer `StaticHeaderMw.pre_dyn` headers (respecting override precedence from later outer `pre`, `post`, and short-circuit `extra_headers`) onto inner short-circuit guard responses, fixing missing dynamic headers (such as `X-Trace`) when an inner guard returns early.
+
 ## [1.1.87] - 2027-01-01
 
 ### Added
