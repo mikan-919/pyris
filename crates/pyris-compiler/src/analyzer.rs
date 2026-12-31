@@ -226,6 +226,13 @@ impl<'a> Analyzer<'a> {
                 },
             );
         }
+        for (pkg, imported) in &external.synthetic_imports {
+            self.imports.push(ImportRecord {
+                raw_stmt: format!(
+                    "import {{ {imported} as __pyris_ext_{imported} }} from {pkg:?};"
+                ),
+            });
+        }
     }
 
     fn has_external_binding(&self, local_name: &str) -> bool {
@@ -622,35 +629,7 @@ impl<'a> Analyzer<'a> {
         let Some((_, pkg, _)) = self.imported_idents.get(callee_id.name.as_str()) else {
             return false;
         };
-        let is_known_mw_pkg = matches!(
-            pkg.as_str(),
-            "hono/combine"
-                | "hono/cors"
-                | "hono/powered-by"
-                | "hono/secure-headers"
-                | "hono/etag"
-                | "hono/bearer-auth"
-                | "hono/basic-auth"
-                | "hono/csrf"
-                | "hono/body-limit"
-                | "hono/request-id"
-                | "hono/cache"
-                | "hono/compress"
-                | "hono/pretty-json"
-                | "hono/trailing-slash"
-                | "hono/method-override"
-                | "hono/language"
-                | "hono/timing"
-                | "hono/logger"
-                | "hono/jwt"
-                | "hono/ssg"
-                | "hono/validator"
-                | "hono/timeout"
-                | "hono/ip-restriction"
-                | "hono/context-storage"
-                | "@hono/zod-validator"
-        );
-        if !is_known_mw_pkg {
+        if !is_known_pure_mw_pkg(pkg.as_str()) {
             return false;
         }
         call.arguments
@@ -2418,6 +2397,37 @@ pub fn analyze_source_with_external(
     analyzer.seed_external_bindings(external);
     analyzer.analyze_program(&parsed.program.body);
     analyzer.finish(target_export)
+}
+
+pub(crate) fn is_known_pure_mw_pkg(pkg: &str) -> bool {
+    matches!(
+        pkg,
+        "hono/combine"
+            | "hono/cors"
+            | "hono/powered-by"
+            | "hono/secure-headers"
+            | "hono/etag"
+            | "hono/bearer-auth"
+            | "hono/basic-auth"
+            | "hono/csrf"
+            | "hono/body-limit"
+            | "hono/request-id"
+            | "hono/cache"
+            | "hono/compress"
+            | "hono/pretty-json"
+            | "hono/trailing-slash"
+            | "hono/method-override"
+            | "hono/language"
+            | "hono/timing"
+            | "hono/logger"
+            | "hono/jwt"
+            | "hono/ssg"
+            | "hono/validator"
+            | "hono/timeout"
+            | "hono/ip-restriction"
+            | "hono/context-storage"
+            | "@hono/zod-validator"
+    )
 }
 
 /// Conservative check whether identifier `name` appears as an assignment or update target

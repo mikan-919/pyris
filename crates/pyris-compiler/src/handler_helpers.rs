@@ -2,15 +2,16 @@
 //! relative-imported `createFactory` / `createMiddleware` / `defineMiddleware` /
 //! `defineHandler` / `createHandlers` resolution.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, ArrowFunctionBody, BindingPattern, Declaration, ExportDefaultDeclarationKind,
-    Expression, Function, ImportDeclarationSpecifier, ObjectMethodKind, ObjectPropertyKind,
-    PropertyKey, Statement, UnaryOperator, VariableDeclarationKind,
+    Argument, ArrowFunctionBody, BindingPattern, CallExpression, Declaration,
+    ExportDefaultDeclarationKind, Expression, Function, ImportDeclarationSpecifier,
+    ObjectMethodKind, ObjectPropertyKind, PropertyKey, Statement, UnaryOperator,
+    VariableDeclarationKind,
 };
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
@@ -40,6 +41,9 @@ pub struct ExternalBindings {
     pub handler_list_bindings: HashMap<String, Vec<String>>,
     /// local ident -> factory spec for `createFactory(...)` / `new Factory(...)`
     pub factories: HashMap<String, ImportedFactorySpec>,
+    /// Deduplicated `(pkg, imported_name)` pairs needed by inlined official middleware bindings
+    /// (injected as `import { <imported> as __pyris_ext_<imported> } from "<pkg>";` and pruned when fused).
+    pub synthetic_imports: Vec<(String, String)>,
 }
 
 impl ExternalBindings {
@@ -921,6 +925,7 @@ pub fn adapt_define_handler_form2_final(
 #[derive(Debug, Clone)]
 enum ExportedBinding {
     Mw(String),
+    OfficialMw(String, Vec<(String, String)>),
     HandlerChain(Vec<String>),
     HandlerList(Vec<String>),
     Factory(ImportedFactorySpec),
@@ -945,6 +950,7 @@ pub fn collect_imported_handler_bindings(
 ) -> (ExternalBindings, HashSet<PathBuf>) {
     let mut out = ExternalBindings::default();
     let mut deps = HashSet::new();
+    let mut synthetic_set: BTreeSet<(String, String)> = BTreeSet::new();
     let mut cache: HashMap<PathBuf, ModuleExports> = HashMap::new();
 
     let allocator = Allocator::default();
@@ -989,6 +995,12 @@ pub fn collect_imported_handler_bindings(
                     ExportedBinding::Mw(js) => {
                         out.mw_bindings.insert(local, js);
                     }
+                    ExportedBinding::OfficialMw(js, imps) => {
+                        out.mw_bindings.insert(local, js);
+                        for imp in imps {
+                            synthetic_set.insert(imp);
+                        }
+                    }
                     ExportedBinding::HandlerChain(chain) => {
                         out.handler_chain_bindings.insert(local, chain);
                     }
@@ -1003,6 +1015,7 @@ pub fn collect_imported_handler_bindings(
         }
     }
 
+    out.synthetic_imports = synthetic_set.into_iter().collect();
     (out, deps)
 }
 
@@ -1089,6 +1102,8 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
     let mut local_chains: HashMap<String, Vec<String>> = HashMap::new();
     let mut local_lists: HashMap<String, Vec<String>> = HashMap::new();
     let mut local_plain_fns: HashMap<String, String> = HashMap::new();
+    let mut official_mw_imports: HashMap<String, (String, String)> = HashMap::new();
+    let mut local_official_mw: HashMap<String, (String, Vec<(String, String)>)> = HashMap::new();
     let mut private_idents: HashSet<String> = HashSet::new();
     let mut has_top_level_side_effect = false;
 
@@ -1122,6 +1137,15 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
                                         }
                                     }
                                 } else {
+                                    if crate::analyzer::is_known_pure_mw_pkg(pkg)
+                                        && pkg != "hono/context-storage"
+                                        && pkg != "@hono/zod-validator"
+                                    {
+                                        official_mw_imports.insert(
+                                            local.clone(),
+                                            (pkg.to_string(), imported.to_string()),
+                                        );
+                                    }
                                     private_idents.insert(local);
                                 }
                             }
@@ -1236,6 +1260,11 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
                         pending_exports.push((exported, ExportedBinding::HandlerList(ls.clone())));
                     } else if let Some(f) = local_factories.get(local) {
                         pending_exports.push((exported, ExportedBinding::Factory(f.clone())));
+                    } else if let Some((js, imps)) = local_official_mw.get(local) {
+                        plain_pending_exports.push((
+                            exported,
+                            ExportedBinding::OfficialMw(js.clone(), imps.clone()),
+                        ));
                     } else if let Some(js) = local_plain_fns.get(local) {
                         plain_pending_exports.push((exported, ExportedBinding::Mw(js.clone())));
                     }
@@ -1262,9 +1291,27 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
                         } else if let Some(f) = local_factories.get(local) {
                             pending_exports
                                 .push(("default".to_string(), ExportedBinding::Factory(f.clone())));
+                        } else if let Some((js, imps)) = local_official_mw.get(local) {
+                            plain_pending_exports.push((
+                                "default".to_string(),
+                                ExportedBinding::OfficialMw(js.clone(), imps.clone()),
+                            ));
                         } else if let Some(js) = local_plain_fns.get(local) {
                             plain_pending_exports
                                 .push(("default".to_string(), ExportedBinding::Mw(js.clone())));
+                        }
+                    }
+                    ExportDefaultDeclarationKind::CallExpression(call) => {
+                        if let Some((js, imps)) = try_extract_official_mw_call_from_call(
+                            call,
+                            js_source,
+                            &official_mw_imports,
+                            &local_mw,
+                            &local_plain_fns,
+                            &local_official_mw,
+                        ) {
+                            plain_pending_exports
+                                .push(("default".to_string(), ExportedBinding::OfficialMw(js, imps)));
                         }
                     }
                     ExportDefaultDeclarationKind::ArrowFunctionExpression(arrow) => {
@@ -1391,6 +1438,27 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
             continue;
         }
 
+        // 4b. Pure official Hono middleware / hono/combine factory calls
+        // (rewritten to collision-free `__pyris_ext_<imported>` aliases).
+        if let Some((mw_js, imps)) = try_extract_official_mw_call(
+            init,
+            js_source,
+            &official_mw_imports,
+            &local_mw,
+            &local_plain_fns,
+            &local_official_mw,
+        ) {
+            local_official_mw.insert(var_name.clone(), (mw_js.clone(), imps.clone()));
+            if is_exported {
+                plain_pending_exports.push((
+                    var_name.clone(),
+                    ExportedBinding::OfficialMw(mw_js, imps),
+                ));
+            }
+            private_idents.insert(var_name);
+            continue;
+        }
+
         // 5. Plain `const fn = (c) => ...` / `const fn = function(c) { ... }`
         // Always record `var_name` in `private_idents` so no other exported function
         // calling this local helper is falsely treated as self-contained.
@@ -1414,7 +1482,9 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
     // (guarantees zero ReferenceError when inlined into another module).
     for (name, binding) in pending_exports {
         let is_clean = match &binding {
-            ExportedBinding::Mw(js) => !references_any(js, &private_idents),
+            ExportedBinding::Mw(js) | ExportedBinding::OfficialMw(js, _) => {
+                !references_any(js, &private_idents)
+            }
             ExportedBinding::HandlerChain(xs) | ExportedBinding::HandlerList(xs) => {
                 xs.iter().all(|js| !references_any(js, &private_idents))
             }
@@ -1479,6 +1549,192 @@ fn expr_may_have_side_effect(expr: &Expression<'_>) -> bool {
             | Expression::UpdateExpression(_)
             | Expression::SequenceExpression(_)
     )
+}
+
+fn try_extract_official_mw_call(
+    expr: &Expression<'_>,
+    source: &str,
+    official_mw_imports: &HashMap<String, (String, String)>,
+    local_mw: &HashMap<String, String>,
+    local_plain_fns: &HashMap<String, String>,
+    local_official_mw: &HashMap<String, (String, Vec<(String, String)>)>,
+) -> Option<(String, Vec<(String, String)>)> {
+    let Expression::CallExpression(call) = strip_parens(expr) else {
+        return None;
+    };
+    try_extract_official_mw_call_from_call(
+        call,
+        source,
+        official_mw_imports,
+        local_mw,
+        local_plain_fns,
+        local_official_mw,
+    )
+}
+
+fn try_extract_official_mw_call_from_call(
+    call: &CallExpression<'_>,
+    source: &str,
+    official_mw_imports: &HashMap<String, (String, String)>,
+    local_mw: &HashMap<String, String>,
+    local_plain_fns: &HashMap<String, String>,
+    local_official_mw: &HashMap<String, (String, Vec<(String, String)>)>,
+) -> Option<(String, Vec<(String, String)>)> {
+    let Expression::Identifier(callee_id) = strip_parens(&call.callee) else {
+        return None;
+    };
+    let (pkg, imported) = official_mw_imports.get(callee_id.name.as_str())?;
+    let mut required = vec![(pkg.clone(), imported.clone())];
+
+    if pkg == "hono/combine" {
+        let mut rendered_args = Vec::with_capacity(call.arguments.len());
+        for (idx, arg) in call.arguments.iter().enumerate() {
+            let expr = arg.as_expression()?;
+            if imported == "except" && idx == 0 {
+                let cond_js = resolve_combine_cond_arg(expr, source, local_mw, local_plain_fns)?;
+                rendered_args.push(cond_js);
+            } else {
+                let (mw_js, sub_imps) = resolve_combine_mw_arg(
+                    expr,
+                    source,
+                    official_mw_imports,
+                    local_mw,
+                    local_plain_fns,
+                    local_official_mw,
+                )?;
+                rendered_args.push(mw_js);
+                required.extend(sub_imps);
+            }
+        }
+        return Some((
+            format!("__pyris_ext_{imported}({})", rendered_args.join(", ")),
+            required,
+        ));
+    }
+
+    let mut rendered_args = Vec::with_capacity(call.arguments.len());
+    for arg in &call.arguments {
+        let expr = arg.as_expression()?;
+        if !is_pure_official_arg_expr(expr) {
+            return None;
+        }
+        let sp = expr.span();
+        rendered_args.push(source[sp.start as usize..sp.end as usize].trim().to_string());
+    }
+    Some((
+        format!("__pyris_ext_{imported}({})", rendered_args.join(", ")),
+        required,
+    ))
+}
+
+fn resolve_combine_mw_arg(
+    expr: &Expression<'_>,
+    source: &str,
+    official_mw_imports: &HashMap<String, (String, String)>,
+    local_mw: &HashMap<String, String>,
+    local_plain_fns: &HashMap<String, String>,
+    local_official_mw: &HashMap<String, (String, Vec<(String, String)>)>,
+) -> Option<(String, Vec<(String, String)>)> {
+    match strip_parens(expr) {
+        Expression::Identifier(id) => {
+            let name = id.name.as_str();
+            if let Some((js, imps)) = local_official_mw.get(name) {
+                return Some((js.clone(), imps.clone()));
+            }
+            if let Some(js) = local_mw.get(name).or_else(|| local_plain_fns.get(name)) {
+                return Some((js.clone(), Vec::new()));
+            }
+            None
+        }
+        Expression::CallExpression(call) => try_extract_official_mw_call_from_call(
+            call,
+            source,
+            official_mw_imports,
+            local_mw,
+            local_plain_fns,
+            local_official_mw,
+        ),
+        Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
+            let sp = expr.span();
+            Some((
+                source[sp.start as usize..sp.end as usize].trim().to_string(),
+                Vec::new(),
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn resolve_combine_cond_arg(
+    expr: &Expression<'_>,
+    source: &str,
+    local_mw: &HashMap<String, String>,
+    local_plain_fns: &HashMap<String, String>,
+) -> Option<String> {
+    match strip_parens(expr) {
+        Expression::Identifier(id) => local_plain_fns
+            .get(id.name.as_str())
+            .or_else(|| local_mw.get(id.name.as_str()))
+            .cloned(),
+        Expression::StringLiteral(_)
+        | Expression::ArrowFunctionExpression(_)
+        | Expression::FunctionExpression(_) => {
+            let sp = expr.span();
+            Some(source[sp.start as usize..sp.end as usize].trim().to_string())
+        }
+        Expression::ArrayExpression(arr) => {
+            let mut elems = Vec::with_capacity(arr.elements.len());
+            for el in &arr.elements {
+                let e = el.as_expression()?;
+                elems.push(resolve_combine_cond_arg(e, source, local_mw, local_plain_fns)?);
+            }
+            Some(format!("[{}]", elems.join(", ")))
+        }
+        _ => None,
+    }
+}
+
+fn is_pure_official_arg_expr(expr: &Expression<'_>) -> bool {
+    match strip_parens(expr) {
+        Expression::StringLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::RegExpLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::Identifier(_)
+        | Expression::ArrowFunctionExpression(_)
+        | Expression::FunctionExpression(_) => true,
+        Expression::TemplateLiteral(tpl) => {
+            tpl.expressions.iter().all(is_pure_official_arg_expr)
+        }
+        Expression::ArrayExpression(arr) => arr
+            .elements
+            .iter()
+            .all(|el| el.as_expression().is_some_and(is_pure_official_arg_expr)),
+        Expression::ObjectExpression(obj) => obj.properties.iter().all(|prop| {
+            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                return false;
+            };
+            p.key
+                .as_expression()
+                .is_none_or(is_pure_official_arg_expr)
+                && is_pure_official_arg_expr(&p.value)
+        }),
+        Expression::UnaryExpression(u) => {
+            matches!(
+                u.operator,
+                UnaryOperator::UnaryNegation
+                    | UnaryOperator::UnaryPlus
+                    | UnaryOperator::LogicalNot
+                    | UnaryOperator::Void
+            ) && is_pure_official_arg_expr(&u.argument)
+        }
+        Expression::BinaryExpression(b) => {
+            is_pure_official_arg_expr(&b.left) && is_pure_official_arg_expr(&b.right)
+        }
+        _ => false,
+    }
 }
 
 fn try_extract_factory_spec(
@@ -1907,5 +2163,40 @@ const booted = registerHooks();
 export const pureArrow = (c) => c.text("ok");
 "#;
         assert!(extract_module_handler_exports(src_call_init).exports.is_empty());
+    }
+
+    #[test]
+    fn extracts_official_mw_factories_and_rejects_private_const_refs() {
+        let src = r#"
+import { cors as myCors } from "hono/cors";
+import { poweredBy } from "hono/powered-by";
+import { bearerAuth } from "hono/bearer-auth";
+import { every, except } from "hono/combine";
+
+const SECRET = "private-token";
+export const apiCors = myCors({ origin: "https://app.example.com" });
+const isHealth = (c) => c.req.path === "/health";
+export const apiAuth = bearerAuth({ token: "literal-ok" });
+export const unsafeAuth = bearerAuth({ token: SECRET });
+export const pipeline = every(apiCors, except(isHealth, apiAuth));
+export default poweredBy({ serverName: "Pyris" });
+"#;
+        let out = extract_module_handler_exports(src);
+        assert!(out.exports.contains_key("apiCors"));
+        assert!(out.exports.contains_key("apiAuth"));
+        assert!(out.exports.contains_key("pipeline"));
+        assert!(out.exports.contains_key("default"));
+        assert!(!out.exports.contains_key("unsafeAuth"));
+        match out.exports.get("pipeline") {
+            Some(ExportedBinding::OfficialMw(js, imps)) => {
+                assert!(js.contains("__pyris_ext_every("));
+                assert!(js.contains("__pyris_ext_cors("));
+                assert!(js.contains("__pyris_ext_except("));
+                assert!(js.contains("__pyris_ext_bearerAuth("));
+                assert!(imps.iter().any(|(p, n)| p == "hono/cors" && n == "cors"));
+                assert!(imps.iter().any(|(p, n)| p == "hono/combine" && n == "every"));
+            }
+            other => panic!("expected OfficialMw for pipeline, got {other:?}"),
+        }
     }
 }

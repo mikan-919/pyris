@@ -259,4 +259,120 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("fuses cross-file relative-imported official middleware factory & hono/combine bindings into Zero-Context AOT", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./.tmp-cross-official-mw", import.meta.url).pathname;
+    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(
+        `${dir}/mw.ts`,
+        `import { cors as myCors } from "hono/cors";
+import { poweredBy } from "hono/powered-by";
+import { bearerAuth } from "hono/bearer-auth";
+import { every, except } from "hono/combine";
+
+export const apiCors = myCors({ origin: "https://app.example.com" });
+const apiPowered = poweredBy({ serverName: "PyrisCross" });
+export const apiAuth = bearerAuth({ token: "secret-123" });
+const isHealth = (c: any) => c.req.path === "/api/health";
+export const apiPipeline = every(apiCors, except(isHealth, apiAuth), apiPowered);
+export default poweredBy({ serverName: "PyrisDefault" });
+`,
+      );
+      writeFileSync(
+        `${dir}/barrel.ts`,
+        `export { apiPipeline } from "./mw";
+`,
+      );
+      const entry = `${dir}/app.ts`;
+      const out = `${dir}/app.out.js`;
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { apiPipeline } from "./barrel";
+import defaultPowered from "./mw";
+
+const app = new Hono();
+app.use("/api/*", apiPipeline);
+app.use("/pub/*", defaultPowered);
+app.get("/api/health", (c) => c.text("healthy"));
+app.get("/api/secret", (c) => c.json({ ok: true }));
+app.get("/pub/hello", (c) => c.text("hello-pub"));
+
+export default app;
+`,
+      );
+
+      const res = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("./barrel");
+      expect(code).not.toContain("./mw");
+      expect(code).not.toContain("hono/cors");
+      expect(code).not.toContain("hono/powered-by");
+      expect(code).not.toContain("hono/bearer-auth");
+      expect(code).not.toContain("hono/combine");
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const normHeaders = (r: Response) => {
+        const entries = [...r.headers.entries()]
+          .filter(([k]) => k !== "content-type")
+          .sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+        const ct = (r.headers.get("content-type") ?? "text/plain")
+          .toLowerCase()
+          .replace(/;\s*charset=utf-8/i, "");
+        return [...entries, ["content-type", ct]];
+      };
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(normHeaders(pRes), `${label} headers`).toEqual(normHeaders(hRes));
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check(
+        "cors preflight",
+        new Request("http://localhost/api/secret", {
+          method: "OPTIONS",
+          headers: { Origin: "https://app.example.com", "Access-Control-Request-Method": "GET" },
+        }),
+      );
+      await check(
+        "health exempt",
+        new Request("http://localhost/api/health", {
+          headers: { Origin: "https://app.example.com" },
+        }),
+      );
+      await check("secret 401", new Request("http://localhost/api/secret"));
+      await check(
+        "secret 200",
+        new Request("http://localhost/api/secret", {
+          headers: {
+            Authorization: "Bearer secret-123",
+            Origin: "https://app.example.com",
+          },
+        }),
+      );
+      await check("pub default export", new Request("http://localhost/pub/hello"));
+      await check("api 404 unauthorized", new Request("http://localhost/api/missing"));
+      await check(
+        "api 404 authorized",
+        new Request("http://localhost/api/missing", {
+          headers: { Authorization: "Bearer secret-123" },
+        }),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
