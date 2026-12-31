@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.92] - 2027-01-01
+
+### Added
+- **Local & cross-file `const` configuration folding inside relative middleware modules for Zero-Context AOT (`crates/pyris-compiler/src/handler_helpers.rs`)**:
+  - Added `collect_module_relative_consts` in `resolve_export_recursive` (with per-specifier `visiting.clone()` cycle isolation so sibling specifiers from the same config module resolve cleanly) and seeded `extract_module_handler_exports_with_consts` with resolved relative-imported `ExportedBinding::Const` values alongside local module-private `const` bindings.
+  - Added `format_const_value_js` and `render_official_arg_expr` so `try_extract_official_mw_call_from_call` folds local and relative-imported `const` strings, non-negative integers (including constant arithmetic such as `2 * KB`), and string arrays directly into JS literals inside object, array, and top-level arguments (preserving shorthand property expansion `{ token }` -> `{ token: "..." }` while still rejecting mutable `let` or non-const private identifiers via `private_idents`).
+  - Extended `resolve_combine_cond_arg` to resolve `ExternalConstValue::Str` identifiers (and arrays containing them) inside `hono/combine` `except(HEALTH_PATH, ...)` conditions within relative middleware modules.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, `./config.ts` -> `./mw.ts` -> `./app.ts` covering `cors`, `bodyLimit`, `bearerAuth`, `poweredBy`, `every`, `except`, OPTIONS preflight, `/api/health` exempt, `401` local realm, `413` `bodyLimit`, `200` POST, 100% `__PyrisContext` elimination, and pruning of all 7 relative/official imports) in `tests/e2e/multi.test.ts`, and expanded unit test `extracts_official_mw_factories_and_rejects_private_const_refs` to verify both pure `const` folding and mutable `let` rejection.
+
 ## [1.1.91] - 2027-01-01
 
 ### Added
