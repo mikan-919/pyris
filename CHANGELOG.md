@@ -2,6 +2,13 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.78] - 2026-12-31
+
+### Testing
+- **Periodic `@yusaburi` mutation & `< 2,500`-line audit across `codegen/dispatch_404.rs`, `codegen/dispatch_inlined_steps.rs`, and `codegen/inliner_resp.rs`**:
+  - Audited `381/381` Rust test oracles (`0` weak, `0` hollow) and verified all `codegen/*.rs` modules remain strictly under `2,500` lines (largest: `inliner.rs` at `2,199` lines; `@karikomi` `0` dead symbols, `0` structural clones).
+  - Raised surgical micro-mutation kill rate from `19/24 (79.2%)` to **`23/24 (95.8% raw / 100.0% effective)`** (1 line-grounded equivalent mutant `mut-018` backed by reflexivity of `is_nested_mw_path` at `analysis_404.rs:502`, seismic gate `verify --require-shake --min-score 80.0` PASS) by adding boundary unit test `custom_post_uses_set_res_detects_try_catch_and_finally_independently` in `codegen/dispatch_inlined_steps.rs` and 3 compiler integration boundary tests in `crates/pyris-compiler/tests/yusaburi_c80_dispatch_404.rs` (dynamic fallback scoped-middleware exclusion, strictly nested unfused 404 `if`-chain emission, and scoped `logger()` 404 prefix gating).
+
 ## [1.1.77] - 2026-12-31
 
 ### Added
