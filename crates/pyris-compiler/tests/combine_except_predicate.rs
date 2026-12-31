@@ -3644,3 +3644,152 @@ export default app;
         );
     }
 }
+
+#[test]
+fn hono_route_helpers_in_middlewares_and_soundness_fallbacks() {
+    let src_ok = r#"
+import { Hono } from "hono";
+import { except } from "hono/combine";
+import { routePath, baseRoutePath, basePath } from "hono/route";
+
+const app = new Hono();
+
+app.use("/api/*", async (c, next) => {
+  if (c.req.header("x-deny") === "1") {
+    return c.json({ denied: routePath(c), base: basePath(c), brp: baseRoutePath(c) }, 403);
+  }
+  c.header("x-mw-rp", routePath(c));
+  c.header("x-mw-rp-idx", routePath(c, c.req.routeIndex));
+  c.header("x-mw-brp", baseRoutePath(c));
+  c.header("x-mw-bp", basePath(c));
+  await next();
+  c.header("x-post-rp", routePath(c));
+});
+
+app.get("/api/users/:id", (c) =>
+  c.json({ id: c.req.param("id"), rp: routePath(c), bp: basePath(c) })
+);
+
+const sub = new Hono().basePath("/v1");
+sub.use("*", async (c, next) => {
+  c.header("x-sub-rp", routePath(c));
+  c.header("x-sub-brp", baseRoutePath(c));
+  c.header("x-sub-bp", basePath(c));
+  await next();
+});
+sub.get("/items/:slug", (c) =>
+  c.json({ slug: c.req.param("slug"), rp: routePath(c), bp: basePath(c) })
+);
+app.route("/shop", sub);
+
+app.use(
+  "/comb/*",
+  except(
+    (c) => routePath(c) === "/comb/*" && c.req.header("x-skip") === "1",
+    async (c, next) => {
+      if (c.req.header("x-block") === "1") {
+        return c.text("blocked:" + routePath(c), 403);
+      }
+      await next();
+      c.header("x-comb-rp", routePath(c));
+    }
+  )
+);
+app.get("/comb/ok", (c) => c.text("comb-ok"));
+
+export default app;
+"#;
+
+    let out = compile_source(
+        src_ok,
+        "hono_route_mw_ok.ts",
+        &CompileOptions::default(),
+    )
+    .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "expected Zero-Context for hono/route helpers inside middlewares and except() predicates:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("hono/route"),
+        "expected hono/route import to be pruned:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("hono/combine"),
+        "expected hono/combine import to be pruned:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("__PYRIS_MW_ROUTE_PATH__")
+            && !out.code.contains("__PYRIS_MW_BASE_ROUTE_PATH__")
+            && !out.code.contains("__PYRIS_MW_BASE_PATH__"),
+        "expected all hono/route placeholders to be resolved:\n{}",
+        out.code
+    );
+
+    // Soundness fallbacks:
+    // 1. Dynamic basePath (`/:org`) calling `basePath(c)` in middleware -> runtime prefix slice required
+    // 2. Non-self 2nd argument `routePath(c, -1)` in middleware -> depends on downstream route / 404
+    // 3. `matchedRoutes(c)` in middleware -> full chain array varies per matched route / 404
+    for (name, src_bad) in [
+        (
+            "dynamic_base_path_in_mw",
+            r#"
+import { Hono } from "hono";
+import { basePath } from "hono/route";
+const app = new Hono().basePath("/:org");
+app.use("*", async (c, next) => {
+  c.header("x-bp", basePath(c));
+  await next();
+});
+app.get("/info", (c) => c.text("ok"));
+export default app;
+"#,
+        ),
+        (
+            "route_path_neg_index_in_mw",
+            r#"
+import { Hono } from "hono";
+import { routePath } from "hono/route";
+const app = new Hono();
+app.use("/api/*", async (c, next) => {
+  c.header("x-last-rp", routePath(c, -1));
+  await next();
+});
+app.get("/api/a", (c) => c.text("a"));
+export default app;
+"#,
+        ),
+        (
+            "matched_routes_in_mw",
+            r#"
+import { Hono } from "hono";
+import { matchedRoutes } from "hono/route";
+const app = new Hono();
+app.use("/api/*", async (c, next) => {
+  c.header("x-mr-len", String(matchedRoutes(c).length));
+  await next();
+});
+app.get("/api/a", (c) => c.text("a"));
+export default app;
+"#,
+        ),
+    ] {
+        let out_bad = compile_source(src_bad, &format!("{name}.ts"), &CompileOptions::default())
+            .expect("compile_source should succeed");
+        assert!(
+            !out_bad.report.context_eliminated,
+            "expected safe fallback for {name}:\n{}",
+            out_bad.code
+        );
+        assert!(
+            !out_bad.code.contains("__PYRIS_MW_BASE_PATH__")
+                && !out_bad.code.contains("__PYRIS_MW_ROUTE_PATH__")
+                && !out_bad.code.contains("__PYRIS_MW_BASE_ROUTE_PATH__"),
+            "expected no leaked placeholder in fallback output for {name}:\n{}",
+            out_bad.code
+        );
+    }
+}

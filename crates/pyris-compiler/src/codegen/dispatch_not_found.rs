@@ -326,6 +326,7 @@ pub(super) fn emit_nested_404_level(
 
 fn prepare_mws_for_404(
     static_mws: &mut [StaticHeaderMw],
+    mw_route_metas: &[Option<(String, String, String)>],
     base_nf_res: &InlineResponse,
 ) -> Option<InlineResponse> {
     if static_mws.iter().filter(|m| m.cors.is_some()).count() > 1 {
@@ -339,6 +340,10 @@ fn prepare_mws_for_404(
             super::inliner_placeholder::MW_ROUTE_INDEX_SENTINEL.to_string(),
             mw_idx.to_string(),
         ));
+        super::inliner_placeholder::push_mw_route_meta_sentinels(
+            &mut promoted_vars,
+            mw_route_metas.get(mw_idx).and_then(|m| m.as_ref()),
+        );
         for rid in &mw.request_ids {
             request_id_count += 1;
             promoted_vars.push(("requestId".to_string(), rid.var_name().to_string()));
@@ -398,8 +403,14 @@ fn prepare_mws_for_404(
             }
         }
         for (_, expr) in &mut mw.pre_dyn {
-            *expr = resolve_mw_var_placeholders(expr, &promoted_vars, &[])
-                .replace("__PYRIS_MW_", &mw_prefix);
+            let resolved = resolve_mw_var_placeholders(expr, &promoted_vars, &[]);
+            if super::inliner_placeholder::contains_unresolved_mw_route_placeholder(&resolved) {
+                return None;
+            }
+            *expr = resolved.replace("__PYRIS_MW_", &mw_prefix);
+        }
+        if let Some(cond) = &mut mw.custom_steps_skip_cond {
+            *cond = resolve_mw_var_placeholders(cond, &promoted_vars, &[]);
         }
         for step in &mut mw.custom_steps {
             match step {
@@ -476,7 +487,10 @@ fn prepare_mws_for_404(
         for cps in &mut mw.custom_post_steps {
             cps.resolve_placeholders(&promoted_vars, &[]);
         }
-        promoted_vars.retain(|(k, _)| k != super::inliner_placeholder::MW_ROUTE_INDEX_SENTINEL);
+        if mw.has_unresolved_route_placeholders() {
+            return None;
+        }
+        super::inliner_placeholder::pop_mw_route_sentinels(&mut promoted_vars);
     }
     if request_id_count > 1
         || static_mws.iter().map(|m| m.loggers.len()).sum::<usize>() > 1
@@ -647,7 +661,8 @@ pub(super) fn emit_unified_404_middlewares(
     let mut sorted_mws: Vec<_> = app.middlewares.iter().collect();
     sorted_mws.sort_by_key(|m| m.order);
 
-    let mut parsed_entries: Vec<(&str, StaticHeaderMw)> = Vec::new();
+    let mut parsed_entries: Vec<(&str, Option<(String, String, String)>, StaticHeaderMw)> =
+        Vec::new();
     let mut scopes: Vec<&str> = Vec::new();
     for mw in &sorted_mws {
         if !mw.except_paths.is_empty()
@@ -680,7 +695,11 @@ pub(super) fn emit_unified_404_middlewares(
                 {
                     return false;
                 }
-                parsed_entries.push((mw.path.raw.as_str(), m));
+                parsed_entries.push((
+                    mw.path.raw.as_str(),
+                    official_mw.handler_route_meta.get(&h.id).cloned(),
+                    m,
+                ));
             } else if jsx_aot::extract_jsx_renderer_middleware(mc, jsx_ctx).is_some() {
                 // Renderer-only middleware is a no-op on 404
             } else {
@@ -706,12 +725,15 @@ pub(super) fn emit_unified_404_middlewares(
     };
 
     for sc in &scopes {
-        let mut chain_mws: Vec<StaticHeaderMw> = parsed_entries
-            .iter()
-            .filter(|(p, _)| mw_path_covers(p, sc))
-            .map(|(_, m)| m.clone())
-            .collect();
-        let Some(nf_res) = prepare_mws_for_404(&mut chain_mws, &base_nf_res) else {
+        let mut chain_mws: Vec<StaticHeaderMw> = Vec::new();
+        let mut chain_metas: Vec<Option<(String, String, String)>> = Vec::new();
+        for (p, meta, m) in &parsed_entries {
+            if mw_path_covers(p, sc) {
+                chain_metas.push(meta.clone());
+                chain_mws.push(m.clone());
+            }
+        }
+        let Some(nf_res) = prepare_mws_for_404(&mut chain_mws, &chain_metas, &base_nf_res) else {
             return false;
         };
         let mut branch_buf = String::new();
@@ -745,12 +767,16 @@ pub(super) fn emit_unified_404_middlewares(
         }
     }
 
-    let mut global_mws: Vec<StaticHeaderMw> = parsed_entries
-        .iter()
-        .filter(|(p, _)| *p == "*" || *p == "/*")
-        .map(|(_, m)| m.clone())
-        .collect();
-    let Some(global_nf_res) = prepare_mws_for_404(&mut global_mws, &base_nf_res) else {
+    let mut global_mws: Vec<StaticHeaderMw> = Vec::new();
+    let mut global_metas: Vec<Option<(String, String, String)>> = Vec::new();
+    for (p, meta, m) in &parsed_entries {
+        if *p == "*" || *p == "/*" {
+            global_metas.push(meta.clone());
+            global_mws.push(m.clone());
+        }
+    }
+    let Some(global_nf_res) = prepare_mws_for_404(&mut global_mws, &global_metas, &base_nf_res)
+    else {
         return false;
     };
     if !emit_inlined_response_with_mws(

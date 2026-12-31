@@ -3744,4 +3744,118 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("fuses hono/route helpers (routePath, baseRoutePath, basePath) Zero-Context in middlewares and except() predicates with live Hono parity", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./dist/hono-route-mw-parity", import.meta.url).pathname;
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.out.js`;
+    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { except } from "hono/combine";
+import { routePath, baseRoutePath, basePath } from "hono/route";
+
+const app = new Hono();
+
+app.use("/api/*", async (c, next) => {
+  if (c.req.header("x-deny") === "1") {
+    return c.json({ denied: routePath(c), base: basePath(c), brp: baseRoutePath(c) }, 403);
+  }
+  c.header("x-mw-rp", routePath(c));
+  c.header("x-mw-rp-idx", routePath(c, c.req.routeIndex));
+  c.header("x-mw-brp", baseRoutePath(c));
+  c.header("x-mw-bp", basePath(c));
+  await next();
+  c.header("x-post-rp", routePath(c));
+});
+
+app.get("/api/users/:id", (c) =>
+  c.json({ id: c.req.param("id"), rp: routePath(c), bp: basePath(c), brp: baseRoutePath(c) })
+);
+
+const sub = new Hono().basePath("/v1");
+sub.use("*", async (c, next) => {
+  c.header("x-sub-rp", routePath(c));
+  c.header("x-sub-brp", baseRoutePath(c));
+  c.header("x-sub-bp", basePath(c));
+  await next();
+});
+sub.get("/items/:slug", (c) =>
+  c.json({ slug: c.req.param("slug"), rp: routePath(c), bp: basePath(c), brp: baseRoutePath(c) })
+);
+app.route("/shop", sub);
+
+app.use(
+  "/comb/*",
+  except(
+    (c) => routePath(c) === "/comb/*" && c.req.header("x-skip") === "1",
+    async (c, next) => {
+      if (c.req.header("x-block") === "1") {
+        return c.text("blocked:" + routePath(c), 403);
+      }
+      await next();
+      c.header("x-comb-rp", routePath(c));
+    }
+  )
+);
+app.get("/comb/ok", (c) => c.text("comb-ok"));
+
+export default app;
+`,
+      );
+
+      const res = Bun.spawnSync(
+        [bin, "build", entry, "-o", out, "--fail-on-fallback"],
+      );
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("hono/route");
+      expect(code).not.toContain("hono/combine");
+
+      const pyrisMod = await import(`${out}?t=${Date.now()}`);
+      const pyrisApp = pyrisMod.default;
+      const honoMod = await import(`${entry}?t=${Date.now()}`);
+      const honoApp = honoMod.default;
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        for (const h of [
+          "x-mw-rp",
+          "x-mw-rp-idx",
+          "x-mw-brp",
+          "x-mw-bp",
+          "x-post-rp",
+          "x-sub-rp",
+          "x-sub-brp",
+          "x-sub-bp",
+          "x-comb-rp",
+        ]) {
+          expect(pRes.headers.get(h), `${label} ${h}`).toBe(hRes.headers.get(h));
+        }
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check("api ok", new Request("http://localhost/api/users/42"));
+      await check("api HEAD", new Request("http://localhost/api/users/42", { method: "HEAD" }));
+      await check("api deny", new Request("http://localhost/api/users/42", { headers: { "x-deny": "1" } }));
+      await check("api 404", new Request("http://localhost/api/missing"));
+      await check("shop sub-app", new Request("http://localhost/shop/v1/items/widget"));
+      await check("shop 404", new Request("http://localhost/shop/v1/missing"));
+      await check("comb apply", new Request("http://localhost/comb/ok"));
+      await check("comb block", new Request("http://localhost/comb/ok", { headers: { "x-block": "1" } }));
+      await check("comb skip", new Request("http://localhost/comb/ok", { headers: { "x-skip": "1", "x-block": "1" } }));
+      await check("comb 404 apply", new Request("http://localhost/comb/missing"));
+      await check("comb 404 skip", new Request("http://localhost/comb/missing", { headers: { "x-skip": "1" } }));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

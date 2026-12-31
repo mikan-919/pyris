@@ -109,6 +109,9 @@ pub(super) fn try_inline_chain(
     let mut mw_route_indices: Vec<Option<usize>> = Vec::with_capacity(
         chain.len().saturating_sub(1) + form2_spec.map_or(0, |f| f.mws.len() + 1),
     );
+    let mut mw_route_metas: Vec<Option<(String, String, String)>> = Vec::with_capacity(
+        chain.len().saturating_sub(1) + form2_spec.map_or(0, |f| f.mws.len() + 1),
+    );
     let mut cors_count = 0usize;
     for (chain_pos, mw_id) in chain[..chain.len().saturating_sub(1)].iter().enumerate() {
         let mw_code = handler_code_map.get(mw_id)?;
@@ -140,6 +143,7 @@ pub(super) fn try_inline_chain(
             }
             static_mws.push(parsed_mw);
             mw_route_indices.push(exact_route_index.then_some(chain_pos));
+            mw_route_metas.push(official_mw.handler_route_meta.get(mw_id).cloned());
         } else if let Some(r) = jsx_aot::extract_jsx_renderer_middleware(mw_code, jsx_ctx) {
             if active_renderer.is_some() {
                 return None;
@@ -207,6 +211,10 @@ pub(super) fn try_inline_chain(
                 ridx.to_string(),
             ));
         }
+        super::inliner_placeholder::push_mw_route_meta_sentinels(
+            &mut promoted_vars,
+            mw_route_metas.get(mw_idx).and_then(|m| m.as_ref()),
+        );
         for zv in &mut mw.z_validators {
             if valid_targets.iter().any(|t| t == &zv.target) {
                 return None;
@@ -328,8 +336,11 @@ pub(super) fn try_inline_chain(
             }
         }
         for (_, expr) in &mut mw.pre_dyn {
-            *expr = resolve_mw_var_placeholders(expr, &promoted_vars, params)
-                .replace("__PYRIS_MW_", &mw_prefix);
+            let resolved = resolve_mw_var_placeholders(expr, &promoted_vars, params);
+            if super::inliner_placeholder::contains_unresolved_mw_route_placeholder(&resolved) {
+                return None;
+            }
+            *expr = resolved.replace("__PYRIS_MW_", &mw_prefix);
         }
         if let Some(cond) = &mut mw.custom_steps_skip_cond {
             *cond = resolve_mw_var_placeholders(cond, &promoted_vars, params);
@@ -434,7 +445,10 @@ pub(super) fn try_inline_chain(
         for cps in &mut mw.custom_post_steps {
             cps.resolve_placeholders(&promoted_vars, params);
         }
-        promoted_vars.retain(|(k, _)| k != super::inliner_placeholder::MW_ROUTE_INDEX_SENTINEL);
+        if mw.has_unresolved_route_placeholders() {
+            return None;
+        }
+        super::inliner_placeholder::pop_mw_route_sentinels(&mut promoted_vars);
     }
     if request_id_count > 1 {
         return None;

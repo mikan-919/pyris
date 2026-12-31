@@ -847,8 +847,44 @@ pub(super) fn collect_ctx_replacements(
                             call.arguments.first().and_then(|a| a.as_expression()),
                             Some(Expression::Identifier(id)) if id.name.as_str() == c_name
                         );
-                        if !first_is_c || ctx.matched_routes.is_empty() {
+                        if !first_is_c {
                             return false;
+                        }
+                        if ctx.matched_routes.is_empty() {
+                            if !ctx.allow_mw_var_placeholders || is_mr || call.arguments.len() > 2 {
+                                return false;
+                            }
+                            if call.arguments.len() == 2 {
+                                let is_self_route_idx = matches!(
+                                    call.arguments[1].as_expression(),
+                                    Some(Expression::StaticMemberExpression(mem))
+                                        if mem.property.name.as_str() == "routeIndex"
+                                            && matches!(
+                                                &mem.object,
+                                                Expression::StaticMemberExpression(inner)
+                                                    if inner.property.name.as_str() == "req"
+                                                        && matches!(&inner.object, Expression::Identifier(id) if id.name.as_str() == c_name)
+                                            )
+                                );
+                                if !is_self_route_idx
+                                    || !matches!(
+                                        ctx.route_index,
+                                        super::inliner_types::RouteIndexMode::Placeholder
+                                    )
+                                {
+                                    return false;
+                                }
+                            }
+                            let ph = if is_rp {
+                                super::inliner_placeholder::MW_ROUTE_PATH_PLACEHOLDER
+                            } else if is_brp {
+                                super::inliner_placeholder::MW_BASE_ROUTE_PATH_PLACEHOLDER
+                            } else {
+                                super::inliner_placeholder::MW_BASE_PATH_PLACEHOLDER
+                            };
+                            let sp = call.span();
+                            out.push((sp.start as usize, sp.end as usize, ph.to_string()));
+                            return true;
                         }
                         if is_mr {
                             if call.arguments.len() != 1 {

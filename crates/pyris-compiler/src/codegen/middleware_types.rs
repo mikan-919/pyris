@@ -437,7 +437,9 @@ impl CustomMwStep {
 
     pub(super) fn has_var_placeholders(&self, check_setvar_get: bool) -> bool {
         let has_param_ph = |s: &str| {
-            s.contains("__PYRIS_MW_PARAM_") || s.contains("__PYRIS_MW_ALL_PARAMS__")
+            s.contains("__PYRIS_MW_PARAM_")
+                || s.contains("__PYRIS_MW_ALL_PARAMS__")
+                || super::inliner_placeholder::contains_unresolved_mw_route_placeholder(s)
         };
         let has_any_ph = |s: &str| s.contains("__PYRIS_MW_GET_") || has_param_ph(s);
         match self {
@@ -460,6 +462,7 @@ impl CustomMwStep {
                         res,
                         "__PYRIS_MW_ALL_PARAMS__",
                     )
+                    || super::inliner_placeholder::inline_response_has_unresolved_mw_route_placeholder(res)
             }
             Self::If {
                 cond,
@@ -505,6 +508,71 @@ impl CustomMwStep {
                 has_any_ph(header_prefix)
                     || has_any_ph(footer_suffix)
                     || body_steps.iter().any(|s| s.has_var_placeholders(true))
+            }
+        }
+    }
+
+    pub(super) fn has_unresolved_route_placeholders(&self) -> bool {
+        use super::inliner_placeholder::{
+            contains_unresolved_mw_route_placeholder as has_rp,
+            inline_response_has_unresolved_mw_route_placeholder as res_has_rp,
+        };
+        match self {
+            Self::LocalConst { expr, .. } | Self::Stmt(expr) | Self::SetVar { expr, .. } => {
+                has_rp(expr)
+            }
+            Self::DestructDecl {
+                pattern_js, expr, ..
+            } => has_rp(pattern_js) || has_rp(expr),
+            Self::Guard { cond, res, .. } => has_rp(cond) || res_has_rp(res),
+            Self::If {
+                cond,
+                then_steps,
+                else_steps,
+                ..
+            } => {
+                has_rp(cond)
+                    || then_steps
+                        .iter()
+                        .chain(else_steps.iter())
+                        .any(Self::has_unresolved_route_placeholders)
+            }
+            Self::Try {
+                try_steps,
+                catch_clause,
+                finally_steps,
+                ..
+            } => {
+                try_steps.iter().any(Self::has_unresolved_route_placeholders)
+                    || catch_clause.as_ref().is_some_and(|(_, cs)| {
+                        cs.iter().any(Self::has_unresolved_route_placeholders)
+                    })
+                    || finally_steps
+                        .iter()
+                        .any(Self::has_unresolved_route_placeholders)
+            }
+            Self::Switch {
+                discriminant,
+                cases,
+                ..
+            } => {
+                has_rp(discriminant)
+                    || cases.iter().any(|(test_opt, csteps, _)| {
+                        test_opt.as_deref().is_some_and(has_rp)
+                            || csteps.iter().any(Self::has_unresolved_route_placeholders)
+                    })
+            }
+            Self::Loop {
+                header_prefix,
+                body_steps,
+                footer_suffix,
+                ..
+            } => {
+                has_rp(header_prefix)
+                    || has_rp(footer_suffix)
+                    || body_steps
+                        .iter()
+                        .any(Self::has_unresolved_route_placeholders)
             }
         }
     }
@@ -862,6 +930,61 @@ impl CustomPostStep {
         }
     }
 
+    pub(super) fn has_unresolved_route_placeholders(&self) -> bool {
+        use super::inliner_placeholder::contains_unresolved_mw_route_placeholder as has_rp;
+        match self {
+            Self::LocalConst { expr, .. } | Self::Stmt(expr) => has_rp(expr),
+            Self::SetHeader {
+                key_expr, val_expr, ..
+            } => has_rp(key_expr) || has_rp(val_expr),
+            Self::If {
+                cond,
+                then_steps,
+                else_steps,
+            } => {
+                has_rp(cond)
+                    || then_steps
+                        .iter()
+                        .chain(else_steps.iter())
+                        .any(Self::has_unresolved_route_placeholders)
+            }
+            Self::Try {
+                try_steps,
+                catch_clause,
+                finally_steps,
+            } => {
+                try_steps.iter().any(Self::has_unresolved_route_placeholders)
+                    || catch_clause.as_ref().is_some_and(|(_, cs)| {
+                        cs.iter().any(Self::has_unresolved_route_placeholders)
+                    })
+                    || finally_steps
+                        .iter()
+                        .any(Self::has_unresolved_route_placeholders)
+            }
+            Self::Switch {
+                discriminant,
+                cases,
+            } => {
+                has_rp(discriminant)
+                    || cases.iter().any(|(test_opt, csteps, _)| {
+                        test_opt.as_deref().is_some_and(has_rp)
+                            || csteps.iter().any(Self::has_unresolved_route_placeholders)
+                    })
+            }
+            Self::Loop {
+                header_prefix,
+                body_steps,
+                footer_suffix,
+            } => {
+                has_rp(header_prefix)
+                    || has_rp(footer_suffix)
+                    || body_steps
+                        .iter()
+                        .any(Self::has_unresolved_route_placeholders)
+            }
+        }
+    }
+
     pub(super) fn resolve_placeholders(
         &mut self,
         promoted_vars: &[(String, String)],
@@ -1165,6 +1288,7 @@ impl SomeBranch {
             s.contains("__PYRIS_MW_GET_")
                 || s.contains("__PYRIS_MW_PARAM_")
                 || s.contains("__PYRIS_MW_ALL_PARAMS__")
+                || super::inliner_placeholder::contains_unresolved_mw_route_placeholder(s)
         };
         match self {
             Self::Pred(expr_js) => has_any_ph(expr_js),
@@ -1179,6 +1303,27 @@ impl SomeBranch {
                 steps.iter().any(|s| s.has_var_placeholders(true))
             }
             Self::Any(list) | Self::All(list) => list.iter().any(Self::has_var_placeholders),
+            _ => false,
+        }
+    }
+
+    pub(super) fn has_unresolved_route_placeholders(&self) -> bool {
+        use super::inliner_placeholder::contains_unresolved_mw_route_placeholder as has_rp;
+        match self {
+            Self::Pred(expr_js) => has_rp(expr_js),
+            Self::Csrf(cg) => {
+                cg.origin_cb.as_ref().is_some_and(|c| has_rp(&c.expr_js))
+                    || cg
+                        .sec_fetch_site_cb
+                        .as_ref()
+                        .is_some_and(|c| has_rp(&c.expr_js))
+            }
+            Self::CustomSteps { steps, .. } => {
+                steps.iter().any(CustomMwStep::has_unresolved_route_placeholders)
+            }
+            Self::Any(list) | Self::All(list) => {
+                list.iter().any(Self::has_unresolved_route_placeholders)
+            }
             _ => false,
         }
     }
@@ -1354,6 +1499,7 @@ impl StaticHeaderMw {
             s.contains("__PYRIS_MW_GET_")
                 || s.contains("__PYRIS_MW_PARAM_")
                 || s.contains("__PYRIS_MW_ALL_PARAMS__")
+                || super::inliner_placeholder::contains_unresolved_mw_route_placeholder(s)
         };
         if let Some(CorsOrigin::Dynamic { expr_js, .. }) = self.cors.as_ref().map(|c| &c.origin) {
             if has_any_ph(expr_js) {
@@ -1386,6 +1532,61 @@ impl StaticHeaderMw {
         self.custom_steps
             .iter()
             .any(|s| s.has_var_placeholders(false))
+    }
+
+    pub(super) fn has_unresolved_route_placeholders(&self) -> bool {
+        use super::inliner_placeholder::{
+            contains_unresolved_mw_route_placeholder as has_rp,
+            inline_response_has_unresolved_mw_route_placeholder as res_has_rp,
+        };
+        if let Some(CorsOrigin::Dynamic { expr_js, .. }) = self.cors.as_ref().map(|c| &c.origin) {
+            if has_rp(expr_js) {
+                return true;
+            }
+        }
+        if self.csrf_guards.iter().any(|cg| {
+            cg.origin_cb.as_ref().is_some_and(|c| has_rp(&c.expr_js))
+                || cg
+                    .sec_fetch_site_cb
+                    .as_ref()
+                    .is_some_and(|c| has_rp(&c.expr_js))
+        }) {
+            return true;
+        }
+        if self.pre_dyn.iter().any(|(_, expr)| has_rp(expr)) {
+            return true;
+        }
+        if self.custom_steps_skip_cond.as_deref().is_some_and(has_rp) {
+            return true;
+        }
+        if self.some_guards.iter().any(|branches| {
+            branches
+                .iter()
+                .any(SomeBranch::has_unresolved_route_placeholders)
+        }) {
+            return true;
+        }
+        if self
+            .custom_steps
+            .iter()
+            .any(CustomMwStep::has_unresolved_route_placeholders)
+            || self
+                .custom_post_steps
+                .iter()
+                .any(CustomPostStep::has_unresolved_route_placeholders)
+        {
+            return true;
+        }
+        self.z_validators.iter().any(|zv| {
+            zv.hook.as_ref().is_some_and(|h| {
+                h.steps
+                    .iter()
+                    .any(CustomMwStep::has_unresolved_route_placeholders)
+                    || h.tail_return
+                        .as_ref()
+                        .is_some_and(|(r, _)| res_has_rp(r))
+            })
+        })
     }
 }
 

@@ -16,7 +16,47 @@ const MW_PARAM_PLACEHOLDER_PREFIX: &str = "__PYRIS_MW_PARAM_";
 pub(super) const MW_ALL_PARAMS_PLACEHOLDER: &str = "__PYRIS_MW_ALL_PARAMS__";
 pub(super) const MW_ROUTE_INDEX_PLACEHOLDER: &str = "__PYRIS_MW_ROUTE_IDX__";
 pub(super) const MW_ROUTE_INDEX_SENTINEL: &str = "\0__pyris_route_idx";
+pub(super) const MW_ROUTE_PATH_PLACEHOLDER: &str = "__PYRIS_MW_ROUTE_PATH__";
+pub(super) const MW_ROUTE_PATH_SENTINEL: &str = "\0__pyris_route_path";
+pub(super) const MW_BASE_ROUTE_PATH_PLACEHOLDER: &str = "__PYRIS_MW_BASE_ROUTE_PATH__";
+pub(super) const MW_BASE_ROUTE_PATH_SENTINEL: &str = "\0__pyris_base_route_path";
+pub(super) const MW_BASE_PATH_PLACEHOLDER: &str = "__PYRIS_MW_BASE_PATH__";
+pub(super) const MW_BASE_PATH_SENTINEL: &str = "\0__pyris_base_path";
 const MW_VAR_PLACEHOLDER_SUFFIX: &str = "__";
+
+pub(super) fn contains_unresolved_mw_route_placeholder(s: &str) -> bool {
+    s.contains(MW_ROUTE_PATH_PLACEHOLDER)
+        || s.contains(MW_BASE_ROUTE_PATH_PLACEHOLDER)
+        || s.contains(MW_BASE_PATH_PLACEHOLDER)
+}
+
+pub(super) fn inline_response_has_unresolved_mw_route_placeholder(res: &InlineResponse) -> bool {
+    inline_response_contains_token(res, MW_ROUTE_PATH_PLACEHOLDER)
+        || inline_response_contains_token(res, MW_BASE_ROUTE_PATH_PLACEHOLDER)
+        || inline_response_contains_token(res, MW_BASE_PATH_PLACEHOLDER)
+}
+
+pub(super) fn push_mw_route_meta_sentinels(
+    promoted_vars: &mut Vec<(String, String)>,
+    meta: Option<&(String, String, String)>,
+) {
+    if let Some((path, _, bp)) = meta {
+        promoted_vars.push((MW_ROUTE_PATH_SENTINEL.to_string(), format!("{path:?}")));
+        promoted_vars.push((MW_BASE_ROUTE_PATH_SENTINEL.to_string(), format!("{bp:?}")));
+        if !bp.contains(':') && !bp.contains('*') {
+            promoted_vars.push((MW_BASE_PATH_SENTINEL.to_string(), format!("{bp:?}")));
+        }
+    }
+}
+
+pub(super) fn pop_mw_route_sentinels(promoted_vars: &mut Vec<(String, String)>) {
+    promoted_vars.retain(|(k, _)| {
+        k != MW_ROUTE_INDEX_SENTINEL
+            && k != MW_ROUTE_PATH_SENTINEL
+            && k != MW_BASE_ROUTE_PATH_SENTINEL
+            && k != MW_BASE_PATH_SENTINEL
+    });
+}
 
 fn encode_hex_placeholder(prefix: &str, key: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -104,13 +144,16 @@ pub(super) fn resolve_mw_var_placeholders(
         stage = stage.replace(MW_ALL_PARAMS_PLACEHOLDER, &all_obj);
     }
 
-    if stage.contains(MW_ROUTE_INDEX_PLACEHOLDER) {
-        if let Some((_, idx_str)) = promoted_vars
-            .iter()
-            .rev()
-            .find(|(k, _)| k == MW_ROUTE_INDEX_SENTINEL)
-        {
-            stage = stage.replace(MW_ROUTE_INDEX_PLACEHOLDER, idx_str);
+    for (ph, sentinel) in [
+        (MW_ROUTE_INDEX_PLACEHOLDER, MW_ROUTE_INDEX_SENTINEL),
+        (MW_ROUTE_PATH_PLACEHOLDER, MW_ROUTE_PATH_SENTINEL),
+        (MW_BASE_ROUTE_PATH_PLACEHOLDER, MW_BASE_ROUTE_PATH_SENTINEL),
+        (MW_BASE_PATH_PLACEHOLDER, MW_BASE_PATH_SENTINEL),
+    ] {
+        if stage.contains(ph) {
+            if let Some((_, val_str)) = promoted_vars.iter().rev().find(|(k, _)| k == sentinel) {
+                stage = stage.replace(ph, val_str);
+            }
         }
     }
 
