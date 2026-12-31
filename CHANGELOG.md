@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.83] - 2026-12-31
+
+### Added
+- **Zero-Context AOT fusion for dynamic `c.redirect(location, status?)` with preceding headers, cookies, middlewares, control flow, and guards (`codegen/inliner_resp.rs`, `codegen/dispatch_return.rs`, `codegen/dispatch_chain.rs`, `codegen/inliner.rs`, `codegen/inliner_lift_cf.rs`, `codegen/inliner_types.rs`, `codegen/analysis_prune.rs`)**:
+  - Unlocked full Zero-Context AOT fusion for dynamic `c.redirect(dynUrl, status?)` and `c.redirect(staticUrl, dynStatus)` combined with preceding `c.header(...)`, `setCookie(...)` / multiple `Set-Cookie` headers, `new URL(...)` objects, `HEAD`, control-flow branches (`if`/`else`, `switch`, loops, `try`/`catch`), `zValidator` hooks, custom middleware early-return guards, `app.onError`, and fused middlewares (`poweredBy()`, `secureHeaders()`, `cors()`, `requestId()`, custom pre/post-`next()` middlewares).
+  - Stripped preceding static `"location"` headers in `inliner_resp.rs` and appended the redirect `location` setter after preceding dynamic headers in `build_inlined_return_stmt` (`dispatch_return.rs`) unless a post-`next()` middleware explicitly sets or deletes `location`, matching live `hono@5.0.0` override precedence while preserving a `null` HTTP body and zero overhead on simple middleware-free redirects.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 45 assertions across `poweredBy`/`secureHeaders`/`cors`/`requestId`/custom guard/`c.header`/`setCookie`/dynamic `Location` override/dynamic status/`new URL(...)`/branching/`HEAD`) in `tests/e2e/hono-middleware.test.ts` and compiler integration test `redirect_dynamic_fuses_with_middlewares_headers_and_post_location_override` in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.82] - 2026-12-31
 
 ### Testing
