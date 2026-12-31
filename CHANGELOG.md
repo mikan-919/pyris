@@ -2,6 +2,13 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.86] - 2027-01-01
+
+### Testing
+- **Periodic `@yusaburi` mutation & `< 2,500`-line audit across `codegen/middleware_fusion.rs`, `codegen/middleware_combine.rs`, and `codegen/dispatch_not_found.rs`**:
+  - Audited `392/392` repository test oracles (`0` weak, `0` hollow) and verified all `codegen/*.rs` modules remain strictly under `2,500` lines (largest: `inliner.rs` at `2,184` lines; `@karikomi` on `crates/`: `76` modules, `65,391` SLOC, `0` dead symbols, `0` structural clones).
+  - Raised surgical micro-mutation kill rate from `15/23 (65.2%)` to **`23/23 (100.0% raw / 100.0% effective, 0 equivalent waivers)`** (seismic gate `verify --require-shake --min-score 80.0` PASS) by adding `extract_static_header_mw_function_expression_arity_and_post_receiver_guard` in `codegen/middleware_fusion.rs` (`mut-018`, `mut-021`, `mut-024`), `emit_sync_404_guards_hoists_pre_cond_header_decl_outside_skip_cond` in `codegen/dispatch_not_found.rs` (`mut-010`), and `yusaburi_c88_combine_except_nested_multi_guard_array_pred_and_404_hoist_jwt` in `crates/pyris-compiler/tests/combine_except_predicate.rs` (`mut-002`, `mut-014`, `mut-016`, `mut-017`).
+
 ## [1.1.85] - 2027-01-01
 
 ### Added
