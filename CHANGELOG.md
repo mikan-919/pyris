@@ -2,6 +2,13 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.82] - 2026-12-31
+
+### Testing
+- **Periodic `@yusaburi` mutation & `< 2,500`-line audit across `codegen/inliner_resp.rs` and `codegen/dispatch_return.rs`**:
+  - Audited `385/385` repository test oracles (`0` weak, `0` hollow) and verified all `codegen/*.rs` modules remain strictly under `2,500` lines (largest: `inliner.rs` at `2,199` lines; `@karikomi` `0` dead symbols, `0` structural clones).
+  - Raised surgical micro-mutation kill rate from `20/24 (83.3%)` to **`24/24 (100.0% raw / 100.0% effective, 0 equivalent waivers)`** (seismic gate `verify --require-shake --min-score 80.0` PASS) by tightening `header_record_array_values_emit_multi_headers_and_fold_static_zero_context` to verify index-0 `headers.set("set-cookie", ...)` clearing semantics (`mut-004` at `inliner_resp.rs:107`) and adding `inline_throw_on_error_tdz_err_identifier_boundary_detection` covering non-zero-index `err` ternary rethrow TDZ IIFE wrapping and `_err`/`$err` identifier boundary checks (`mut-003`, `mut-007`, `mut-019` at `dispatch_return.rs:278,281`) in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.81] - 2026-12-31
 
 ### Fixed
