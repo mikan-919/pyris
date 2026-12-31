@@ -970,15 +970,20 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 .collect();
                             r
                         }
-                        Statement::ThrowStatement(ts) => parse_throw_stmt(
-                            &ts.argument,
-                            make_ctx!(),
-                            &wrapped,
-                            &mut has_user_call,
-                            er_extra_headers.is_empty()
+                        Statement::ThrowStatement(ts) => {
+                            let allow_general = er_extra_headers.is_empty()
                                 && er_dyn_headers.is_empty()
-                                && er_status.is_none(),
-                        )?,
+                                && er_status.is_none();
+                            parse_throw_stmt(
+                                &ts.argument,
+                                make_ctx!(),
+                                &wrapped,
+                                er_extra_headers,
+                                er_dyn_headers,
+                                &mut has_user_call,
+                                allow_general,
+                            )?
+                        }
                         _ => return None,
                     };
                     for ident in super::json_aot::extract_guarded_typeof_string(&cond_js) {
@@ -1279,15 +1284,20 @@ pub(super) fn try_inline_dynamic_parts_full(
                                     .collect();
                                 r
                             }
-                            Statement::ThrowStatement(ts_err) => parse_throw_stmt(
-                                &ts_err.argument,
-                                c_ctx,
-                                &wrapped,
-                                &mut has_user_call,
-                                c_extra_headers.is_empty()
+                            Statement::ThrowStatement(ts_err) => {
+                                let allow_general = c_extra_headers.is_empty()
                                     && c_dyn_headers.is_empty()
-                                    && c_status.is_none(),
-                            )?,
+                                    && c_status.is_none();
+                                parse_throw_stmt(
+                                    &ts_err.argument,
+                                    c_ctx,
+                                    &wrapped,
+                                    c_extra_headers,
+                                    c_dyn_headers,
+                                    &mut has_user_call,
+                                    allow_general,
+                                )?
+                            }
                             _ => return None,
                         };
                         if steps.is_empty() && !preamble_items.is_empty() {
@@ -1429,12 +1439,16 @@ pub(super) fn try_inline_dynamic_parts_full(
             Statement::ExpressionStatement(es) if body.statements.len() == 1 => Some(&es.expression),
             Statement::ReturnStatement(rs) => Some(rs.argument.as_ref()?),
             Statement::ThrowStatement(ts) => {
+                let allow_general =
+                    extra_headers.is_empty() && dyn_headers.is_empty() && pre_status.is_none();
                 final_throw_res = Some(parse_throw_stmt(
                     &ts.argument,
                     make_ctx!(),
                     &wrapped,
+                    extra_headers.clone(),
+                    Vec::new(),
                     &mut has_user_call,
-                    extra_headers.is_empty() && dyn_headers.is_empty() && pre_status.is_none(),
+                    allow_general,
                 )?);
                 None
             }
@@ -1533,15 +1547,20 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 .collect();
                             r
                         }
-                        Statement::ThrowStatement(ts) => parse_throw_stmt(
-                            &ts.argument,
-                            br_ctx,
-                            &wrapped,
-                            &mut has_user_call,
-                            br_extra_headers.is_empty()
+                        Statement::ThrowStatement(ts) => {
+                            let allow_general = br_extra_headers.is_empty()
                                 && br_dyn_headers.is_empty()
-                                && br_status.is_none(),
-                        )?,
+                                && br_status.is_none();
+                            parse_throw_stmt(
+                                &ts.argument,
+                                br_ctx,
+                                &wrapped,
+                                br_extra_headers,
+                                br_dyn_headers,
+                                &mut has_user_call,
+                                allow_general,
+                            )?
+                        }
                         _ => return None,
                     };
                     if steps.is_empty() && !preamble_items.is_empty() {
@@ -1609,14 +1628,17 @@ pub(super) fn try_inline_dynamic_parts_full(
                             break match alt_stmt {
                                 Statement::ReturnStatement(rs) => Some(rs.argument.as_ref()?),
                                 Statement::ThrowStatement(ts) => {
+                                    let allow_general = extra_headers.is_empty()
+                                        && dyn_headers.is_empty()
+                                        && pre_status.is_none();
                                     final_throw_res = Some(parse_throw_stmt(
                                         &ts.argument,
                                         make_ctx!(),
                                         &wrapped,
+                                        extra_headers.clone(),
+                                        Vec::new(),
                                         &mut has_user_call,
-                                        extra_headers.is_empty()
-                                            && dyn_headers.is_empty()
-                                            && pre_status.is_none(),
+                                        allow_general,
                                     )?);
                                     None
                                 }
@@ -1777,15 +1799,20 @@ pub(super) fn try_inline_dynamic_parts_full(
                                 .collect();
                             r
                         }
-                        Statement::ThrowStatement(ts) => parse_throw_stmt(
-                            &ts.argument,
-                            br_ctx,
-                            &wrapped,
-                            &mut has_user_call,
-                            br_extra_headers.is_empty()
+                        Statement::ThrowStatement(ts) => {
+                            let allow_general = br_extra_headers.is_empty()
                                 && br_dyn_headers.is_empty()
-                                && br_status.is_none(),
-                        )?,
+                                && br_status.is_none();
+                            parse_throw_stmt(
+                                &ts.argument,
+                                br_ctx,
+                                &wrapped,
+                                br_extra_headers,
+                                br_dyn_headers,
+                                &mut has_user_call,
+                                allow_general,
+                            )?
+                        }
                         _ => return None,
                     };
                     if steps.is_empty() && !preamble_items.is_empty() {
@@ -1851,12 +1878,17 @@ pub(super) fn try_inline_dynamic_parts_full(
                 match def {
                     Statement::ReturnStatement(rs) => Some(rs.argument.as_ref()?),
                     Statement::ThrowStatement(ts) => {
+                        let allow_general = extra_headers.is_empty()
+                            && dyn_headers.is_empty()
+                            && pre_status.is_none();
                         final_throw_res = Some(parse_throw_stmt(
                             &ts.argument,
                             make_ctx!(),
                             &wrapped,
+                            extra_headers.clone(),
+                            Vec::new(),
                             &mut has_user_call,
-                            extra_headers.is_empty() && dyn_headers.is_empty() && pre_status.is_none(),
+                            allow_general,
                         )?);
                         None
                     }
@@ -1999,12 +2031,17 @@ pub(super) fn try_inline_dynamic_parts_full(
                 match &handler.body.body[0] {
                     Statement::ReturnStatement(rs) => Some(rs.argument.as_ref()?),
                     Statement::ThrowStatement(ts_err) => {
+                        let allow_general = extra_headers.is_empty()
+                            && dyn_headers.is_empty()
+                            && pre_status.is_none();
                         final_throw_res = Some(parse_throw_stmt(
                             &ts_err.argument,
                             make_ctx!(),
                             &wrapped,
+                            extra_headers.clone(),
+                            Vec::new(),
                             &mut has_user_call,
-                            extra_headers.is_empty() && dyn_headers.is_empty() && pre_status.is_none(),
+                            allow_general,
                         )?);
                         None
                     }

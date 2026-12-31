@@ -504,7 +504,7 @@ pub fn generate_esm_with_report(app: &AppIR) -> (String, crate::OptimizationRepo
                 ));
             } else {
                 out.push_str(
-                    "const __pyris_on_error = (err, c) => (err && typeof err.getResponse === \"function\") ? err.getResponse() : c.text(\"Internal Server Error\", 500);\n",
+                    "const __pyris_on_error = (err, c) => { if (err && typeof err.getResponse === \"function\") { const __r = err.getResponse(); return c.newResponse(__r.body, __r); } return c.text(\"Internal Server Error\", 500); };\n",
                 );
             }
         }

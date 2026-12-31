@@ -1009,7 +1009,8 @@ pub(super) fn analyze_runtime_features(
     let ctx_json = src.contains(".json(");
     let ctx_body = imp_f.ctx_body || src.contains(".body(");
     let ctx_redirect = src.contains(".redirect(");
-    let ctx_new_response = imp_f.ctx_new_response || src.contains(".newResponse(");
+    let ctx_new_response =
+        imp_f.ctx_new_response || src.contains(".newResponse(") || app.on_error.is_none();
     let ctx_not_found = src.contains(".notFound(");
     let ctx_render = imp_f.ctx_render
         || src.contains(".render(")

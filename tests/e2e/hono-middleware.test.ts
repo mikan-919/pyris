@@ -3991,4 +3991,202 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Cycle 78: HTTPException preserves preceding c.header/Set-Cookie and omits spurious Content-Type across Zero-Context & fallback (Pyris === Hono v5)", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./dist/http-exc-headers-parity", import.meta.url).pathname;
+    const zcEntry = `${dir}/zc.ts`;
+    const zcOut = `${dir}/zc.out.js`;
+    const fbEntry = `${dir}/fb.ts`;
+    const fbOut = `${dir}/fb.out.js`;
+    const PYRIS_BIN = new URL("../../target/release/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(
+        zcEntry,
+        `import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+
+const app = new Hono();
+
+app.use("*", async (c, next) => {
+  c.header("X-MW", "outer");
+  await next();
+});
+
+app.use("/guarded/*", async (c, next) => {
+  c.header("X-Guard-Static", "yes");
+  c.header("X-Guard-Dyn", c.req.header("x-tag") ?? "none");
+  if (c.req.header("x-deny") === "1") {
+    throw new HTTPException(403, { message: "guard-denied" });
+  }
+  await next();
+});
+
+app.get("/guarded/ok", (c) => c.text("ok"));
+
+app.get("/static-hdr", (c) => {
+  c.header("X-Pre", "yes");
+  throw new HTTPException(403, { message: "denied" });
+});
+
+app.get("/dyn-hdr", (c) => {
+  c.header("X-Pre-Dyn", c.req.query("v") ?? "none");
+  throw new HTTPException(403, { message: "denied-dyn" });
+});
+
+app.get("/explicit-ct", (c) => {
+  c.header("Content-Type", "application/json");
+  throw new HTTPException(422, { message: '{"err":1}' });
+});
+
+app.get("/early-cookies", (c) => {
+  c.header("X-Pre", "early");
+  c.header("Set-Cookie", "a=1", { append: true });
+  c.header("Set-Cookie", "b=2", { append: true });
+  if (c.req.query("fail") === "1") {
+    throw new HTTPException(401, { message: "unauth" });
+  }
+  return c.text("ok");
+});
+
+app.get("/branch-switch", (c) => {
+  const mode = c.req.query("mode") ?? "ok";
+  c.header("X-Base", mode);
+  switch (mode) {
+    case "a":
+      c.header("X-Case", "A");
+      throw new HTTPException(403, { message: "case-a" });
+    case "b":
+      c.header("X-Case", "B");
+      return c.text("ok-b");
+    default:
+      c.header("X-Case", "DEF");
+      throw new HTTPException(400, { message: "bad-mode" });
+  }
+});
+
+app.get("/if-else-throw", (c) => {
+  c.header("X-Top", "1");
+  if (c.req.query("flag") === "1") {
+    c.header("X-Branch", "then");
+    throw new HTTPException(409, { message: "conflict" });
+  } else {
+    c.header("X-Branch", "else");
+    throw new HTTPException(418, { message: "teapot" });
+  }
+});
+
+app.get("/loop-throw", (c) => {
+  c.header("X-Loop", "yes");
+  const limit = Number(c.req.query("n") ?? "3");
+  for (let i = 0; i < limit; i++) {
+    if (i === 1) {
+      c.header("X-Hit", String(i));
+      throw new HTTPException(429, { message: "rate-limit" });
+    }
+  }
+  return c.text("done");
+});
+
+export default app;
+`
+      );
+
+      writeFileSync(
+        fbEntry,
+        `import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+
+const app = new Hono();
+
+app.get("/custom-res", (c) => {
+  c.header("X-Pre", "yes");
+  c.header("X-Same", "from-ctx");
+  c.header("Content-Type", "application/custom");
+  throw new HTTPException(403, {
+    res: new Response("custom-body", {
+      status: 403,
+      headers: { "X-Same": "from-exc", "X-Only-Exc": "1" },
+    }),
+  });
+});
+
+app.get("/rethrow", (c) => {
+  c.header("X-Pre", "yes");
+  try {
+    if (c.req.query("fail") === "1") {
+      throw new HTTPException(403, { message: "rethrown" });
+    }
+    return c.text("ok");
+  } catch (e) {
+    if (e instanceof HTTPException) throw e;
+    return c.text("other", 500);
+  }
+});
+
+export default app;
+`
+      );
+
+      const zcBuild = Bun.spawnSync(
+        [PYRIS_BIN, "build", zcEntry, "-o", zcOut, "--fail-on-fallback"],
+        { stdout: "pipe", stderr: "pipe" }
+      );
+      expect(zcBuild.exitCode, zcBuild.stderr.toString()).toBe(0);
+      const zcCode = readFileSync(zcOut, "utf8");
+      expect(zcCode).not.toContain("__PyrisContext");
+
+      const fbBuild = Bun.spawnSync([PYRIS_BIN, "build", fbEntry, "-o", fbOut], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(fbBuild.exitCode, fbBuild.stderr.toString()).toBe(0);
+
+      const { default: zcPyris } = await import(`${zcOut}?t=${Date.now()}`);
+      const { default: zcHono } = await import(`${zcEntry}?t=${Date.now()}`);
+      const { default: fbPyris } = await import(`${fbOut}?t=${Date.now()}`);
+      const { default: fbHono } = await import(`${fbEntry}?t=${Date.now()}`);
+
+      const sortedHeaders = (res: Response) =>
+        [...res.headers.entries()].sort((a, b) =>
+          a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])
+        );
+
+      const check = async (
+        pyrisApp: { fetch: (r: Request) => Promise<Response> | Response },
+        honoApp: { fetch: (r: Request) => Promise<Response> | Response },
+        label: string,
+        req: Request
+      ) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(sortedHeaders(pRes), `${label} headers`).toEqual(sortedHeaders(hRes));
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check(zcPyris, zcHono, "static-hdr", new Request("http://localhost/static-hdr"));
+      await check(zcPyris, zcHono, "static-hdr HEAD", new Request("http://localhost/static-hdr", { method: "HEAD" }));
+      await check(zcPyris, zcHono, "dyn-hdr", new Request("http://localhost/dyn-hdr?v=42"));
+      await check(zcPyris, zcHono, "explicit-ct", new Request("http://localhost/explicit-ct"));
+      await check(zcPyris, zcHono, "early-cookies fail", new Request("http://localhost/early-cookies?fail=1"));
+      await check(zcPyris, zcHono, "early-cookies ok", new Request("http://localhost/early-cookies"));
+      await check(zcPyris, zcHono, "guarded deny", new Request("http://localhost/guarded/ok", { headers: { "x-deny": "1", "x-tag": "t1" } }));
+      await check(zcPyris, zcHono, "guarded ok", new Request("http://localhost/guarded/ok", { headers: { "x-tag": "t2" } }));
+      await check(zcPyris, zcHono, "switch case a", new Request("http://localhost/branch-switch?mode=a"));
+      await check(zcPyris, zcHono, "switch case b", new Request("http://localhost/branch-switch?mode=b"));
+      await check(zcPyris, zcHono, "switch default", new Request("http://localhost/branch-switch?mode=z"));
+      await check(zcPyris, zcHono, "if-else then", new Request("http://localhost/if-else-throw?flag=1"));
+      await check(zcPyris, zcHono, "if-else else", new Request("http://localhost/if-else-throw?flag=0"));
+      await check(zcPyris, zcHono, "loop throw", new Request("http://localhost/loop-throw?n=3"));
+      await check(zcPyris, zcHono, "loop done", new Request("http://localhost/loop-throw?n=1"));
+
+      await check(fbPyris, fbHono, "fb custom-res", new Request("http://localhost/custom-res"));
+      await check(fbPyris, fbHono, "fb rethrow fail", new Request("http://localhost/rethrow?fail=1"));
+      await check(fbPyris, fbHono, "fb rethrow ok", new Request("http://localhost/rethrow"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

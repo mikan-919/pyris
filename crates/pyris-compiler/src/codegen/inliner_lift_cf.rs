@@ -218,13 +218,19 @@ fn parse_loop_branch_terminal(
                 .collect();
             Some(r)
         }
-        Statement::ThrowStatement(ts) => parse_throw_stmt(
-            &ts.argument,
-            ctx,
-            wrapped,
-            has_user_call,
-            er_extra_headers.is_empty() && er_dyn_headers.is_empty() && er_status.is_none(),
-        ),
+        Statement::ThrowStatement(ts) => {
+            let allow_general =
+                er_extra_headers.is_empty() && er_dyn_headers.is_empty() && er_status.is_none();
+            parse_throw_stmt(
+                &ts.argument,
+                ctx,
+                wrapped,
+                er_extra_headers,
+                er_dyn_headers,
+                has_user_call,
+                allow_general,
+            )
+        }
         _ => None,
     }
 }

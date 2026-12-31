@@ -3521,11 +3521,11 @@ export default app;
             "expected pairwise-disjoint unfused 404 fast path without __nfMws / __pyris_compose_head:\n{}",
             out.code
         );
-        // 2. Outer pre header (x-outer-pre) is preserved on both HTTPException (403, sharing __HDR_1.headers)
+        // 2. Outer pre header (x-outer-pre) is preserved on both HTTPException (403, without spurious content-type)
         //    and bearerAuth (401) to match Hono v5 parity.
         assert!(
             out.code.contains("const __HDR_1 = { status: 200, headers: new Headers({ \"content-type\": \"text/plain; charset=UTF-8\", \"x-outer-post\": \"2\", \"x-outer-pre\": \"1\" }) };")
-                && out.code.contains("const __HDR_2 = { status: 403, headers: __HDR_1.headers };"),
+                && out.code.contains("const __HDR_2 = { status: 403, headers: new Headers({ \"x-outer-post\": \"2\", \"x-outer-pre\": \"1\" }) };"),
             "expected x-outer-pre preserved on 403 HTTPException:\n{}",
             out.code
         );

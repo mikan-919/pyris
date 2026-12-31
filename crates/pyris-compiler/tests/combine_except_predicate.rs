@@ -3927,3 +3927,67 @@ export default app;
         );
     }
 }
+
+#[test]
+fn http_exception_preserves_headers_and_omits_spurious_content_type() {
+    let src_zc = r#"
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+
+const app = new Hono();
+app.use("*", async (c, next) => {
+  c.header("X-MW", "outer");
+  await next();
+});
+app.get("/static-hdr", (c) => {
+  c.header("X-Pre", "yes");
+  throw new HTTPException(403, { message: "denied" });
+});
+app.get("/dyn-hdr", (c) => {
+  c.header("X-Pre-Dyn", c.req.query("v") ?? "none");
+  throw new HTTPException(403, { message: "denied-dyn" });
+});
+export default app;
+"#;
+    let out_zc = compile_source(src_zc, "http_exc_zc.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out_zc.report.context_eliminated,
+        "expected Zero-Context for HTTPException with preceding headers:\n{}",
+        out_zc.code
+    );
+    assert!(
+        out_zc.code.contains(r#"{ status: 403, headers: new Headers({ "x-mw": "outer" }) }"#)
+            && out_zc.code.contains(
+                r#"{ status: 403, headers: new Headers({ "x-mw": "outer", "x-pre": "yes" }) }"#
+            ),
+        "expected 403 HTTPException headers to preserve x-mw/x-pre without spurious content-type:\n{}",
+        out_zc.code
+    );
+
+    let src_fb = r#"
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+
+const app = new Hono();
+app.get("/custom-res", (c) => {
+  c.header("X-Pre", "yes");
+  throw new HTTPException(403, {
+    res: new Response("custom", { status: 403, headers: { "X-Only": "1" } }),
+  });
+});
+export default app;
+"#;
+    let out_fb = compile_source(src_fb, "http_exc_fb.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out_fb.code.contains("c.newResponse(__r.body, __r)"),
+        "expected fallback __pyris_on_error to merge headers via c.newResponse:\n{}",
+        out_fb.code
+    );
+    assert!(
+        out_fb.code.contains("newResponse(data, arg, headers)"),
+        "expected __PyrisContext.newResponse emitted for default __pyris_on_error:\n{}",
+        out_fb.code
+    );
+}

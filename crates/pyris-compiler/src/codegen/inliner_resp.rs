@@ -333,7 +333,7 @@ pub(super) fn parse_http_exception_throw<'a>(
         }
     }
     Some(InlineResponse {
-        kind: InlineKind::Text,
+        kind: InlineKind::Body,
         body_expr,
         status,
         status_expr: None,
@@ -348,16 +348,23 @@ pub(super) fn parse_http_exception_throw<'a>(
 
 /// Round 52: Lower general `throw <expr>;` statements inside Zero-Context route handlers
 /// when no header/status mutations precede the throw. Tries fast-path `HTTPException`
-/// lowering first, then falls back to `InlineKind::Throw` with `has_user_call = true`
-/// so the outer/async `try { ... } catch (err)` always routes the error to `onError`.
+/// lowering first (preserving preceding `c.header()`/`Set-Cookie` mutations via `InlineKind::Body`
+/// to match Hono's `c.newResponse(res.body, res)` error handler), then falls back to
+/// `InlineKind::Throw` with `has_user_call = true` so the outer/async `try { ... } catch (err)`
+/// always routes the error to `onError`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn parse_throw_stmt<'a>(
     arg: &'a oxc_ast::ast::Expression<'a>,
     ctx: InlineCtx<'_>,
     wrapped: &str,
+    extra_headers: Vec<(String, String)>,
+    dyn_headers: Vec<(String, String, bool)>,
     has_user_call: &mut bool,
     allow_general_throw: bool,
 ) -> Option<InlineResponse> {
-    if let Some(res) = parse_http_exception_throw(arg, ctx, wrapped, has_user_call) {
+    if let Some(mut res) = parse_http_exception_throw(arg, ctx, wrapped, has_user_call) {
+        res.extra_headers = extra_headers;
+        res.dyn_headers = dyn_headers;
         return Some(res);
     }
     if !allow_general_throw {
