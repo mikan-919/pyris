@@ -36,6 +36,7 @@ mod inliner_types;
 mod json_aot;
 mod middleware_auth;
 mod middleware_bindings;
+pub(crate) use middleware_bindings::source_mutates_const_array;
 mod middleware_combine;
 mod middleware_custom;
 mod middleware_custom_ctrl;
@@ -180,6 +181,19 @@ pub fn generate_esm_with_report(app: &AppIR) -> (String, crate::OptimizationRepo
             &jsx_ctx,
             &prune.kept_imports,
         );
+    }
+    // Safety net: never prune a relative external-const import if any of its bindings
+    // ended up referenced inside the generated `fetch_buf` (e.g. inside an inlined handler).
+    if !app.external_consts.is_empty() && !prune.skipped_import_indices.is_empty() {
+        prune.skipped_import_indices.retain(|&idx| {
+            let imp = &app.passthrough_imports[idx];
+            !analysis_prune::is_prunable_imported_const_import(imp, &app.external_consts, "")
+                || analysis_prune::is_prunable_imported_const_import(
+                    imp,
+                    &app.external_consts,
+                    &fetch_buf,
+                )
+        });
     }
 
     // 1. Passthrough imports (pruning unused hono/jsx, hono/jsx-renderer, hono/html, and inlined cross-file JSX imports)

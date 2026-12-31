@@ -164,7 +164,7 @@ fn is_ident_char(b: u8) -> bool {
 
 /// Conservative syntactic check for in-place JS array mutation on `name`
 /// (e.g. `ARR.push(...)`, `ARR.splice(...)`, `ARR[0] = ...`, `ARR.length = ...`).
-fn source_mutates_const_array(src: &str, name: &str) -> bool {
+pub(crate) fn source_mutates_const_array(src: &str, name: &str) -> bool {
     const MUT_METHODS: &[&str] = &[
         "push",
         "pop",
@@ -632,7 +632,23 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
             );
         }
     }
-    let mut ambiguous_consts: HashSet<String> = HashSet::new();
+    let mut ambiguous_consts: HashSet<String> = app.ambiguous_external_consts.clone();
+    for (name, val) in &app.external_consts {
+        if ambiguous_consts.contains(name) {
+            continue;
+        }
+        match val {
+            crate::ir::ExternalConstValue::Str(s) => {
+                out.const_strings.insert(name.clone(), s.clone());
+            }
+            crate::ir::ExternalConstValue::U64(n) => {
+                out.const_nums.insert(name.clone(), *n);
+            }
+            crate::ir::ExternalConstValue::StrArray(arr) => {
+                out.const_str_arrays.insert(name.clone(), arr.clone());
+            }
+        }
+    }
     for stmt_src in app
         .passthrough_stmts
         .iter()

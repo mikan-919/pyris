@@ -170,6 +170,23 @@ impl ProjectResolver {
                 app.module_scopes.extend(sub_app.module_scopes.drain(..));
                 app.imported_jsx_modules
                     .extend(sub_app.imported_jsx_modules.drain(..));
+                for k in sub_app.ambiguous_external_consts.drain() {
+                    app.external_consts.remove(&k);
+                    app.ambiguous_external_consts.insert(k);
+                }
+                for (k, v) in sub_app.external_consts.drain() {
+                    if app.ambiguous_external_consts.contains(&k) {
+                        continue;
+                    }
+                    if let Some(prev) = app.external_consts.get(&k) {
+                        if prev != &v {
+                            app.external_consts.remove(&k);
+                            app.ambiguous_external_consts.insert(k);
+                        }
+                    } else {
+                        app.external_consts.insert(k, v);
+                    }
+                }
 
                 // If the sub-app has local top-level statements (helpers/constants), wrap ONLY
                 // the handlers/middlewares that actually reference a local binding from those

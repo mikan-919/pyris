@@ -45,8 +45,8 @@ pub(super) fn extract_official_middleware_call(
                                 }
                             };
                             if key == "serverName" {
-                                if let Expression::StringLiteral(s) = &p.value {
-                                    server_name = s.value.as_str().map(|v| v.to_string());
+                                if let Some(v) = official.resolve_const_str(&p.value) {
+                                    server_name = Some(v.to_string());
                                 } else {
                                     valid = false;
                                     break;

@@ -243,6 +243,27 @@ pub(super) fn compute_jsx_prune_plan(
     let skip_hono_html_import =
         (!jsx_ctx.html_tag_ids.is_empty() || !jsx_ctx.raw_fn_ids.is_empty()) && !hono_html_used;
 
+    let const_active_code = if app.external_consts.is_empty() {
+        String::new()
+    } else {
+        let mut buf = active_code.clone();
+        for route in &app.routes {
+            for h in &route.handlers {
+                if inlined_only.contains(&h.id) {
+                    buf.push_str(&h.js_code);
+                    buf.push('\n');
+                }
+            }
+        }
+        if let Some(nf) = &app.not_found {
+            if inlined_only.contains(&nf.id) {
+                buf.push_str(&nf.js_code);
+                buf.push('\n');
+            }
+        }
+        buf
+    };
+
     let mut skipped_import_indices: HashSet<usize> = HashSet::new();
     for (idx, imp) in app.passthrough_imports.iter().enumerate() {
         if jsx_aot::is_prunable_imported_jsx_import(
@@ -250,6 +271,8 @@ pub(super) fn compute_jsx_prune_plan(
             &jsx_ctx.imported_component_locals,
             &active_code,
         ) || is_prunable_official_mw_import(imp, &active_code)
+            || (!app.external_consts.is_empty()
+                && is_prunable_imported_const_import(imp, &app.external_consts, &const_active_code))
         {
             skipped_import_indices.insert(idx);
         }
@@ -276,6 +299,46 @@ pub(super) fn compute_jsx_prune_plan(
         skip_hono_html_import,
         kept_imports,
     }
+}
+
+pub(super) fn is_prunable_imported_const_import(
+    imp: &str,
+    external_consts: &std::collections::HashMap<String, crate::ir::ExternalConstValue>,
+    active_code: &str,
+) -> bool {
+    let Some(src) = extract_import_source(imp) else {
+        return false;
+    };
+    if !src.starts_with("./") && !src.starts_with("../") {
+        return false;
+    }
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, imp, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() || parsed.program.body.len() != 1 {
+        return false;
+    }
+    let oxc_ast::ast::Statement::ImportDeclaration(decl) = &parsed.program.body[0] else {
+        return false;
+    };
+    let Some(specs) = &decl.specifiers else {
+        return false;
+    };
+    if specs.is_empty() {
+        return false;
+    }
+    for spec in specs {
+        let local = match spec {
+            oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(s) => s.local.name.as_str(),
+            oxc_ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
+                d.local.name.as_str()
+            }
+            oxc_ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => return false,
+        };
+        if !external_consts.contains_key(local) || jsx_aot::contains_ident(active_code, local) {
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) fn hono_validator_needs_cookie_obj(hv: &HonoValidatorGuard) -> bool {

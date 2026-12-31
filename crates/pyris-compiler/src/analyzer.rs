@@ -24,8 +24,8 @@ use oxc_transformer::{TransformOptions, Transformer};
 use crate::diagnostics::Diagnostic;
 use crate::handler_helpers::ExternalBindings;
 use crate::ir::{
-    AppIR, DefineHandlerForm2, ExportKind, HandlerExpr, HttpMethod, ImportedName, MiddlewareEntry,
-    PendingRouteImport, RouteEntry,
+    AppIR, DefineHandlerForm2, ExportKind, ExternalConstValue, HandlerExpr, HttpMethod,
+    ImportedName, MiddlewareEntry, PendingRouteImport, RouteEntry,
 };
 use crate::path::{join_paths, parse_path};
 
@@ -148,6 +148,8 @@ struct Analyzer<'a> {
     form2_bindings: HashMap<String, (String, DefineHandlerForm2)>,
     /// Tracked `const handlers = f.createHandlers(h1, h2, ...)`.
     handler_list_bindings: HashMap<String, Vec<String>>,
+    /// Cross-file relative-imported immutable config constants (local ident -> value).
+    external_consts: HashMap<String, ExternalConstValue>,
     /// Candidate relative imports whose specifiers were all resolved into `ExternalBindings`:
     /// `import_idx -> local_names` (pruned in `finish()` if no local name remains referenced).
     prunable_external_imports: Vec<(usize, Vec<String>)>,
@@ -191,6 +193,7 @@ impl<'a> Analyzer<'a> {
             handler_chain_bindings: HashMap::new(),
             form2_bindings: HashMap::new(),
             handler_list_bindings: HashMap::new(),
+            external_consts: HashMap::new(),
             prunable_external_imports: Vec::new(),
             prunable_var_stmts: Vec::new(),
             prunable_inlined_stmts: Vec::new(),
@@ -227,6 +230,9 @@ impl<'a> Analyzer<'a> {
                     init_fn: spec.init_app_js.clone().map(FactoryInitFn::ExternalJs),
                 },
             );
+        }
+        for (k, v) in &external.const_bindings {
+            self.external_consts.insert(k.clone(), v.clone());
         }
         for (pkg, imported) in &external.synthetic_imports {
             self.imports.push(ImportRecord {
@@ -1454,6 +1460,7 @@ impl<'a> Analyzer<'a> {
         app.sub_on_errors = state.sub_on_errors;
         app.passthrough_imports = passthrough_imports;
         app.passthrough_stmts = passthrough_stmts;
+        app.external_consts = self.external_consts;
         app.dynamic_stmts = self.dynamic_stmts;
         app.export_kind = export_kind;
 

@@ -159,6 +159,15 @@ pub struct ImportedJsxModule {
     pub is_direct_import: bool,
 }
 
+/// Evaluated compile-time constant exported by a side-effect-free relative module
+/// (used to fold cross-file middleware config constants into Zero-Context AOT).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalConstValue {
+    Str(String),
+    U64(u64),
+    StrArray(Vec<String>),
+}
+
 #[derive(Debug, Clone)]
 pub struct AppIR {
     pub app_name: String,
@@ -178,6 +187,10 @@ pub struct AppIR {
     pub pending_route_imports: Vec<PendingRouteImport>,
     /// Cross-file JSX component modules loaded for AOT component inlining.
     pub imported_jsx_modules: Vec<ImportedJsxModule>,
+    /// Cross-file relative-imported immutable config constants (local ident -> value).
+    pub external_consts: std::collections::HashMap<String, ExternalConstValue>,
+    /// Local names whose cross-file external const values conflicted across merged sub-apps.
+    pub ambiguous_external_consts: std::collections::HashSet<String>,
     /// Runtime statements that dynamically mutate the Hono app (hybrid fallback tier).
     pub dynamic_stmts: Vec<String>,
     pub export_kind: ExportKind,
@@ -198,6 +211,8 @@ impl AppIR {
             module_scopes: Vec::new(),
             pending_route_imports: Vec::new(),
             imported_jsx_modules: Vec::new(),
+            external_consts: std::collections::HashMap::new(),
+            ambiguous_external_consts: std::collections::HashSet::new(),
             dynamic_stmts: Vec::new(),
             export_kind: ExportKind::None,
         }

@@ -375,4 +375,146 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("cross-file export const config constants fold into Zero-Context official middlewares and prune unused imports", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./.tmp-cross-const", import.meta.url).pathname;
+    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(
+        `${dir}/config.ts`,
+        `const KB = 1024;
+export const MAX_BODY = 2 * KB;
+export const API_TOKEN = "secret-c93";
+export const ALLOWED_ORIGINS = ["https://app.example.com", "https://admin.example.com"];
+export const SERVER_NAME = "Pyris-Config";
+export default "Pyris-Realm";
+`,
+      );
+      writeFileSync(
+        `${dir}/barrel.ts`,
+        `export { API_TOKEN, ALLOWED_ORIGINS } from "./config";
+export * from "./config";
+`,
+      );
+      writeFileSync(
+        `${dir}/runtime-const.ts`,
+        `export const RUNTIME_TAG = "v93-live";
+`,
+      );
+      writeFileSync(
+        `${dir}/sub.ts`,
+        `import { Hono } from "hono";
+import { bearerAuth } from "hono/bearer-auth";
+import { API_TOKEN } from "./config";
+
+const sub = new Hono();
+sub.use("/*", bearerAuth({ token: API_TOKEN }));
+sub.get("/item", (c) => c.json({ sub: true }));
+export default sub;
+`,
+      );
+      const entry = `${dir}/app.ts`;
+      const out = `${dir}/app.out.js`;
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { cors } from "hono/cors";
+import { bearerAuth } from "hono/bearer-auth";
+import { poweredBy } from "hono/powered-by";
+import { bodyLimit } from "hono/body-limit";
+import DEFAULT_REALM from "./config";
+import { API_TOKEN, ALLOWED_ORIGINS, MAX_BODY, SERVER_NAME } from "./barrel";
+import { RUNTIME_TAG } from "./runtime-const";
+import sub from "./sub";
+
+const app = new Hono();
+app.use("/api/*", poweredBy({ serverName: SERVER_NAME }));
+app.use("/api/*", cors({ origin: ALLOWED_ORIGINS }));
+app.use("/api/*", bodyLimit({ maxSize: MAX_BODY }));
+app.use("/api/*", bearerAuth({ token: API_TOKEN, realm: DEFAULT_REALM }));
+app.get("/api/info", (c) => c.json({ ok: true, tag: RUNTIME_TAG }));
+app.post("/api/upload", async (c) => c.text(await c.req.text()));
+app.route("/sub", sub);
+
+export default app;
+`,
+      );
+
+      const res = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("./barrel");
+      expect(code).not.toContain("./config");
+      expect(code).toContain("./runtime-const");
+      expect(code).not.toContain("hono/cors");
+      expect(code).not.toContain("hono/powered-by");
+      expect(code).not.toContain("hono/bearer-auth");
+      expect(code).not.toContain("hono/body-limit");
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const normHeaders = (r: Response) => {
+        const entries = [...r.headers.entries()]
+          .filter(([k]) => k !== "content-type")
+          .sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+        const ct = (r.headers.get("content-type") ?? "text/plain")
+          .toLowerCase()
+          .replace(/;\s*charset=utf-8/i, "");
+        return [...entries, ["content-type", ct]];
+      };
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(normHeaders(pRes), `${label} headers`).toEqual(normHeaders(hRes));
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check(
+        "cors preflight allowed",
+        new Request("http://localhost/api/info", {
+          method: "OPTIONS",
+          headers: { Origin: "https://admin.example.com", "Access-Control-Request-Method": "GET" },
+        }),
+      );
+      await check("api 401 default realm", new Request("http://localhost/api/info"));
+      await check(
+        "api 200 with runtime tag",
+        new Request("http://localhost/api/info", {
+          headers: {
+            Authorization: "Bearer secret-c93",
+            Origin: "https://app.example.com",
+          },
+        }),
+      );
+      await check(
+        "api 413 bodyLimit exceeded",
+        new Request("http://localhost/api/upload", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer secret-c93",
+            "Content-Type": "text/plain",
+          },
+          body: "x".repeat(2049),
+        }),
+      );
+      await check("sub 401", new Request("http://localhost/sub/item"));
+      await check(
+        "sub 200",
+        new Request("http://localhost/sub/item", {
+          headers: { Authorization: "Bearer secret-c93" },
+        }),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

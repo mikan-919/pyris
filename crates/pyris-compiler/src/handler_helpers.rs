@@ -17,12 +17,12 @@ use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 
 use crate::analyzer::transpile_to_js;
-use crate::ir::ImportedName;
+use crate::ir::{ExternalConstValue, ImportedName};
 use crate::jsx_aot::contains_ident;
 use crate::project::{module_export_name_str, resolve_module_path};
 
 /// Factory specification extracted from a relative-imported module.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportedFactorySpec {
     pub default_strict: Option<bool>,
     /// Standalone JS function expression for `initApp`, if self-contained.
@@ -41,6 +41,8 @@ pub struct ExternalBindings {
     pub handler_list_bindings: HashMap<String, Vec<String>>,
     /// local ident -> factory spec for `createFactory(...)` / `new Factory(...)`
     pub factories: HashMap<String, ImportedFactorySpec>,
+    /// local ident -> evaluated compile-time config constant (`export const` string/int/string[])
+    pub const_bindings: HashMap<String, ExternalConstValue>,
     /// Deduplicated `(pkg, imported_name)` pairs needed by inlined official middleware bindings
     /// (injected as `import { <imported> as __pyris_ext_<imported> } from "<pkg>";` and pruned when fused).
     pub synthetic_imports: Vec<(String, String)>,
@@ -922,13 +924,14 @@ pub fn adapt_define_handler_form2_final(
 // Cross-file relative-imported factory / middleware / handler resolution
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ExportedBinding {
     Mw(String),
     OfficialMw(String, Vec<(String, String)>),
     HandlerChain(Vec<String>),
     HandlerList(Vec<String>),
     Factory(ImportedFactorySpec),
+    Const(ExternalConstValue),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1009,6 +1012,9 @@ pub fn collect_imported_handler_bindings(
                     }
                     ExportedBinding::Factory(spec) => {
                         out.factories.insert(local, spec);
+                    }
+                    ExportedBinding::Const(val) => {
+                        out.const_bindings.insert(local, val);
                     }
                 }
             }
@@ -1104,6 +1110,7 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
     let mut local_plain_fns: HashMap<String, String> = HashMap::new();
     let mut official_mw_imports: HashMap<String, (String, String)> = HashMap::new();
     let mut local_official_mw: HashMap<String, (String, Vec<(String, String)>)> = HashMap::new();
+    let mut local_const_values: HashMap<String, ExternalConstValue> = HashMap::new();
     let mut private_idents: HashSet<String> = HashSet::new();
     let mut has_top_level_side_effect = false;
 
@@ -1267,6 +1274,8 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
                         ));
                     } else if let Some(js) = local_plain_fns.get(local) {
                         plain_pending_exports.push((exported, ExportedBinding::Mw(js.clone())));
+                    } else if let Some(cv) = local_const_values.get(local) {
+                        plain_pending_exports.push((exported, ExportedBinding::Const(cv.clone())));
                     }
                 }
                 continue;
@@ -1299,6 +1308,9 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
                         } else if let Some(js) = local_plain_fns.get(local) {
                             plain_pending_exports
                                 .push(("default".to_string(), ExportedBinding::Mw(js.clone())));
+                        } else if let Some(cv) = local_const_values.get(local) {
+                            plain_pending_exports
+                                .push(("default".to_string(), ExportedBinding::Const(cv.clone())));
                         }
                     }
                     ExportDefaultDeclarationKind::CallExpression(call) => {
@@ -1343,7 +1355,14 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
                                 .push(("default".to_string(), ExportedBinding::Mw(js)));
                         }
                     }
-                    _ => {}
+                    other => {
+                        if let Some(expr) = other.as_expression() {
+                            if let Some(cv) = try_extract_const_value(expr, &local_const_values) {
+                                plain_pending_exports
+                                    .push(("default".to_string(), ExportedBinding::Const(cv)));
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -1467,6 +1486,15 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
             if is_exported {
                 plain_pending_exports.push((var_name.clone(), ExportedBinding::Mw(fn_js)));
             }
+        } else if let Some(cv) = try_extract_const_value(init, &local_const_values) {
+            let mutated_arr = matches!(cv, ExternalConstValue::StrArray(_))
+                && crate::codegen::source_mutates_const_array(js_source, &var_name);
+            if !mutated_arr {
+                local_const_values.insert(var_name.clone(), cv.clone());
+                if is_exported {
+                    plain_pending_exports.push((var_name.clone(), ExportedBinding::Const(cv)));
+                }
+            }
         } else if expr_may_have_side_effect(init) {
             has_top_level_side_effect = true;
         }
@@ -1492,6 +1520,7 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
                 Some(js) => !references_any(js, &private_idents),
                 None => true,
             },
+            ExportedBinding::Const(_) => true,
         };
         if is_clean {
             result.exports.insert(name, binding);
@@ -1503,6 +1532,63 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
 
 fn references_any(code: &str, idents: &HashSet<String>) -> bool {
     idents.iter().any(|id| contains_ident(code, id))
+}
+
+fn try_extract_const_value(
+    expr: &Expression<'_>,
+    locals: &HashMap<String, ExternalConstValue>,
+) -> Option<ExternalConstValue> {
+    use oxc_ast::ast::BinaryOperator;
+    match expr {
+        Expression::StringLiteral(s) => {
+            Some(ExternalConstValue::Str(s.value.as_str()?.to_string()))
+        }
+        Expression::TemplateLiteral(t) if t.expressions.is_empty() && t.quasis.len() == 1 => {
+            Some(ExternalConstValue::Str(
+                t.quasis[0].value.cooked.as_ref()?.as_str()?.to_string(),
+            ))
+        }
+        Expression::NumericLiteral(n) => {
+            if n.value >= 0.0 && n.value.fract() == 0.0 && n.value <= (u64::MAX as f64) {
+                Some(ExternalConstValue::U64(n.value as u64))
+            } else {
+                None
+            }
+        }
+        Expression::BinaryExpression(b) => {
+            let ExternalConstValue::U64(l) = try_extract_const_value(&b.left, locals)? else {
+                return None;
+            };
+            let ExternalConstValue::U64(r) = try_extract_const_value(&b.right, locals)? else {
+                return None;
+            };
+            let val = match b.operator {
+                BinaryOperator::Multiplication => l.checked_mul(r)?,
+                BinaryOperator::Addition => l.checked_add(r)?,
+                BinaryOperator::Subtraction => l.checked_sub(r)?,
+                BinaryOperator::Division if r != 0 && l % r == 0 => l / r,
+                _ => return None,
+            };
+            Some(ExternalConstValue::U64(val))
+        }
+        Expression::ArrayExpression(arr) => {
+            let mut items = Vec::with_capacity(arr.elements.len());
+            for el in &arr.elements {
+                let ExternalConstValue::Str(s) =
+                    try_extract_const_value(el.as_expression()?, locals)?
+                else {
+                    return None;
+                };
+                items.push(s);
+            }
+            Some(ExternalConstValue::StrArray(items))
+        }
+        Expression::Identifier(id) => locals.get(id.name.as_str()).cloned(),
+        Expression::ParenthesizedExpression(p) => try_extract_const_value(&p.expression, locals),
+        Expression::TSAsExpression(t) => try_extract_const_value(&t.expression, locals),
+        Expression::TSSatisfiesExpression(t) => try_extract_const_value(&t.expression, locals),
+        _ => None,
+    }
 }
 
 fn extract_plain_function_js(func: &Function<'_>, source: &str) -> Option<String> {
@@ -2198,5 +2284,56 @@ export default poweredBy({ serverName: "Pyris" });
             }
             other => panic!("expected OfficialMw for pipeline, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn extracts_cross_file_const_values_and_rejects_mutated_or_side_effectful() {
+        let src = r#"
+const KB = 1024;
+export const MAX_BODY = 2 * KB;
+export const API_TOKEN = "secret-c93";
+const LOCAL_ORIGINS = ["https://app.example.com", "https://admin.example.com"];
+export { LOCAL_ORIGINS as ALLOWED_ORIGINS };
+export let MUTABLE = "nope";
+export const MUTATED_ARR = ["a"];
+export default "Pyris-Realm";
+"#;
+        let out = extract_module_handler_exports(src);
+        assert_eq!(
+            out.exports.get("MAX_BODY"),
+            Some(&ExportedBinding::Const(ExternalConstValue::U64(2048)))
+        );
+        assert_eq!(
+            out.exports.get("API_TOKEN"),
+            Some(&ExportedBinding::Const(ExternalConstValue::Str(
+                "secret-c93".to_string()
+            )))
+        );
+        assert_eq!(
+            out.exports.get("ALLOWED_ORIGINS"),
+            Some(&ExportedBinding::Const(ExternalConstValue::StrArray(vec![
+                "https://app.example.com".to_string(),
+                "https://admin.example.com".to_string(),
+            ])))
+        );
+        assert_eq!(
+            out.exports.get("default"),
+            Some(&ExportedBinding::Const(ExternalConstValue::Str(
+                "Pyris-Realm".to_string()
+            )))
+        );
+        assert!(!out.exports.contains_key("MUTABLE"));
+
+        let mutated_src = r#"
+export const MUTATED = ["a"];
+const _ = MUTATED.push("b");
+"#;
+        assert!(extract_module_handler_exports(mutated_src).exports.is_empty());
+
+        let side_effect_src = r#"
+console.log("boot");
+export const TOKEN = "secret";
+"#;
+        assert!(extract_module_handler_exports(side_effect_src).exports.is_empty());
     }
 }

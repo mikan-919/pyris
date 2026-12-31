@@ -104,6 +104,13 @@ pub(super) fn emit_plain_text_status_hdr(
     h.entry("content-type".to_string())
         .or_insert_with(|| "text/plain; charset=UTF-8".to_string());
     for outer in outer_mws.iter().rev() {
+        if let Some(cm) = &outer.cors {
+            if cm.skip_cond.is_none()
+                && !matches!(cm.origin, super::middleware_fusion::CorsOrigin::Any)
+            {
+                super::dispatch::append_vary_header(&mut h, "Origin");
+            }
+        }
         for (k, v) in &outer.post {
             h.insert(k.to_ascii_lowercase(), v.clone());
         }
