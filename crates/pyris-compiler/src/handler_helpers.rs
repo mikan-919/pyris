@@ -1045,7 +1045,13 @@ fn resolve_export_recursive(
         let Ok(js_src) = transpile_to_js(&raw_src, &filename) else {
             return None;
         };
-        let parsed_exports = extract_module_handler_exports(&js_src);
+        let dir = file_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let seeded_consts =
+            collect_module_relative_consts(dir, &js_src, cache, deps, visiting);
+        let parsed_exports = extract_module_handler_exports_with_consts(&js_src, &seeded_consts);
         cache.insert(canonical.clone(), parsed_exports);
     }
 
@@ -1089,7 +1095,66 @@ fn resolve_export_recursive(
     None
 }
 
+fn collect_module_relative_consts(
+    base_dir: &Path,
+    js_source: &str,
+    cache: &mut HashMap<PathBuf, ModuleExports>,
+    deps: &mut HashSet<PathBuf>,
+    visiting: &mut HashSet<PathBuf>,
+) -> HashMap<String, ExternalConstValue> {
+    let mut out = HashMap::new();
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, js_source, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return out;
+    }
+    for stmt in &parsed.program.body {
+        let Statement::ImportDeclaration(decl) = stmt else {
+            continue;
+        };
+        let Some(src) = decl.source.value.as_str() else {
+            continue;
+        };
+        if !src.starts_with("./") && !src.starts_with("../") {
+            continue;
+        }
+        let Some(specs) = &decl.specifiers else {
+            continue;
+        };
+        let Some(resolved) = resolve_module_path(base_dir, src) else {
+            continue;
+        };
+        for spec in specs {
+            let (local, imported) = match spec {
+                ImportDeclarationSpecifier::ImportSpecifier(s) => (
+                    s.local.name.to_string(),
+                    ImportedName::Named(module_export_name_str(&s.imported).to_string()),
+                ),
+                ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
+                    (d.local.name.to_string(), ImportedName::Default)
+                }
+                ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => continue,
+            };
+            let mut sub_visiting = visiting.clone();
+            if let Some(ExportedBinding::Const(cv)) =
+                resolve_export_recursive(&resolved, &imported, cache, deps, &mut sub_visiting)
+            {
+                out.insert(local, cv);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
+    extract_module_handler_exports_with_consts(js_source, &HashMap::new())
+}
+
+fn extract_module_handler_exports_with_consts(
+    js_source: &str,
+    seeded_consts: &HashMap<String, ExternalConstValue>,
+) -> ModuleExports {
     let mut result = ModuleExports::default();
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, js_source, SourceType::mjs()).parse();
@@ -1110,7 +1175,7 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
     let mut local_plain_fns: HashMap<String, String> = HashMap::new();
     let mut official_mw_imports: HashMap<String, (String, String)> = HashMap::new();
     let mut local_official_mw: HashMap<String, (String, Vec<(String, String)>)> = HashMap::new();
-    let mut local_const_values: HashMap<String, ExternalConstValue> = HashMap::new();
+    let mut local_const_values: HashMap<String, ExternalConstValue> = seeded_consts.clone();
     let mut private_idents: HashSet<String> = HashSet::new();
     let mut has_top_level_side_effect = false;
 
@@ -1321,6 +1386,7 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
                             &local_mw,
                             &local_plain_fns,
                             &local_official_mw,
+                            &local_const_values,
                         ) {
                             plain_pending_exports
                                 .push(("default".to_string(), ExportedBinding::OfficialMw(js, imps)));
@@ -1466,6 +1532,7 @@ fn extract_module_handler_exports(js_source: &str) -> ModuleExports {
             &local_mw,
             &local_plain_fns,
             &local_official_mw,
+            &local_const_values,
         ) {
             local_official_mw.insert(var_name.clone(), (mw_js.clone(), imps.clone()));
             if is_exported {
@@ -1644,6 +1711,7 @@ fn try_extract_official_mw_call(
     local_mw: &HashMap<String, String>,
     local_plain_fns: &HashMap<String, String>,
     local_official_mw: &HashMap<String, (String, Vec<(String, String)>)>,
+    local_consts: &HashMap<String, ExternalConstValue>,
 ) -> Option<(String, Vec<(String, String)>)> {
     let Expression::CallExpression(call) = strip_parens(expr) else {
         return None;
@@ -1655,6 +1723,7 @@ fn try_extract_official_mw_call(
         local_mw,
         local_plain_fns,
         local_official_mw,
+        local_consts,
     )
 }
 
@@ -1665,6 +1734,7 @@ fn try_extract_official_mw_call_from_call(
     local_mw: &HashMap<String, String>,
     local_plain_fns: &HashMap<String, String>,
     local_official_mw: &HashMap<String, (String, Vec<(String, String)>)>,
+    local_consts: &HashMap<String, ExternalConstValue>,
 ) -> Option<(String, Vec<(String, String)>)> {
     let Expression::Identifier(callee_id) = strip_parens(&call.callee) else {
         return None;
@@ -1677,7 +1747,8 @@ fn try_extract_official_mw_call_from_call(
         for (idx, arg) in call.arguments.iter().enumerate() {
             let expr = arg.as_expression()?;
             if imported == "except" && idx == 0 {
-                let cond_js = resolve_combine_cond_arg(expr, source, local_mw, local_plain_fns)?;
+                let cond_js =
+                    resolve_combine_cond_arg(expr, source, local_mw, local_plain_fns, local_consts)?;
                 rendered_args.push(cond_js);
             } else {
                 let (mw_js, sub_imps) = resolve_combine_mw_arg(
@@ -1687,6 +1758,7 @@ fn try_extract_official_mw_call_from_call(
                     local_mw,
                     local_plain_fns,
                     local_official_mw,
+                    local_consts,
                 )?;
                 rendered_args.push(mw_js);
                 required.extend(sub_imps);
@@ -1701,16 +1773,66 @@ fn try_extract_official_mw_call_from_call(
     let mut rendered_args = Vec::with_capacity(call.arguments.len());
     for arg in &call.arguments {
         let expr = arg.as_expression()?;
-        if !is_pure_official_arg_expr(expr) {
-            return None;
-        }
-        let sp = expr.span();
-        rendered_args.push(source[sp.start as usize..sp.end as usize].trim().to_string());
+        rendered_args.push(render_official_arg_expr(expr, source, local_consts)?);
     }
     Some((
         format!("__pyris_ext_{imported}({})", rendered_args.join(", ")),
         required,
     ))
+}
+
+fn format_const_value_js(val: &ExternalConstValue) -> String {
+    match val {
+        ExternalConstValue::Str(s) => format!("{s:?}"),
+        ExternalConstValue::U64(n) => n.to_string(),
+        ExternalConstValue::StrArray(xs) => {
+            let elems: Vec<String> = xs.iter().map(|s| format!("{s:?}")).collect();
+            format!("[{}]", elems.join(", "))
+        }
+    }
+}
+
+fn render_official_arg_expr(
+    expr: &Expression<'_>,
+    source: &str,
+    local_consts: &HashMap<String, ExternalConstValue>,
+) -> Option<String> {
+    if let Some(cv) = try_extract_const_value(expr, local_consts) {
+        return Some(format_const_value_js(&cv));
+    }
+    match strip_parens(expr) {
+        Expression::ObjectExpression(obj) => {
+            let mut props = Vec::with_capacity(obj.properties.len());
+            for prop in &obj.properties {
+                let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                    return None;
+                };
+                let key_js = if let Some(ke) = p.key.as_expression() {
+                    format!("[{}]", render_official_arg_expr(ke, source, local_consts)?)
+                } else {
+                    let ksp = p.key.span();
+                    source[ksp.start as usize..ksp.end as usize].trim().to_string()
+                };
+                let val_js = render_official_arg_expr(&p.value, source, local_consts)?;
+                props.push(format!("{key_js}: {val_js}"));
+            }
+            Some(format!("{{ {} }}", props.join(", ")))
+        }
+        Expression::ArrayExpression(arr) => {
+            let mut elems = Vec::with_capacity(arr.elements.len());
+            for el in &arr.elements {
+                elems.push(render_official_arg_expr(el.as_expression()?, source, local_consts)?);
+            }
+            Some(format!("[{}]", elems.join(", ")))
+        }
+        _ => {
+            if !is_pure_official_arg_expr(expr) {
+                return None;
+            }
+            let sp = expr.span();
+            Some(source[sp.start as usize..sp.end as usize].trim().to_string())
+        }
+    }
 }
 
 fn resolve_combine_mw_arg(
@@ -1720,6 +1842,7 @@ fn resolve_combine_mw_arg(
     local_mw: &HashMap<String, String>,
     local_plain_fns: &HashMap<String, String>,
     local_official_mw: &HashMap<String, (String, Vec<(String, String)>)>,
+    local_consts: &HashMap<String, ExternalConstValue>,
 ) -> Option<(String, Vec<(String, String)>)> {
     match strip_parens(expr) {
         Expression::Identifier(id) => {
@@ -1739,6 +1862,7 @@ fn resolve_combine_mw_arg(
             local_mw,
             local_plain_fns,
             local_official_mw,
+            local_consts,
         ),
         Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
             let sp = expr.span();
@@ -1756,12 +1880,18 @@ fn resolve_combine_cond_arg(
     source: &str,
     local_mw: &HashMap<String, String>,
     local_plain_fns: &HashMap<String, String>,
+    local_consts: &HashMap<String, ExternalConstValue>,
 ) -> Option<String> {
     match strip_parens(expr) {
-        Expression::Identifier(id) => local_plain_fns
-            .get(id.name.as_str())
-            .or_else(|| local_mw.get(id.name.as_str()))
-            .cloned(),
+        Expression::Identifier(id) => {
+            if let Some(ExternalConstValue::Str(s)) = local_consts.get(id.name.as_str()) {
+                return Some(format!("{s:?}"));
+            }
+            local_plain_fns
+                .get(id.name.as_str())
+                .or_else(|| local_mw.get(id.name.as_str()))
+                .cloned()
+        }
         Expression::StringLiteral(_)
         | Expression::ArrowFunctionExpression(_)
         | Expression::FunctionExpression(_) => {
@@ -1772,7 +1902,13 @@ fn resolve_combine_cond_arg(
             let mut elems = Vec::with_capacity(arr.elements.len());
             for el in &arr.elements {
                 let e = el.as_expression()?;
-                elems.push(resolve_combine_cond_arg(e, source, local_mw, local_plain_fns)?);
+                elems.push(resolve_combine_cond_arg(
+                    e,
+                    source,
+                    local_mw,
+                    local_plain_fns,
+                    local_consts,
+                )?);
             }
             Some(format!("[{}]", elems.join(", ")))
         }
@@ -2260,19 +2396,29 @@ import { bearerAuth } from "hono/bearer-auth";
 import { every, except } from "hono/combine";
 
 const SECRET = "private-token";
+let DYNAMIC_SECRET = "mutable";
 export const apiCors = myCors({ origin: "https://app.example.com" });
 const isHealth = (c) => c.req.path === "/health";
 export const apiAuth = bearerAuth({ token: "literal-ok" });
-export const unsafeAuth = bearerAuth({ token: SECRET });
+export const foldedAuth = bearerAuth({ token: SECRET });
+export const unsafeAuth = bearerAuth({ token: DYNAMIC_SECRET });
 export const pipeline = every(apiCors, except(isHealth, apiAuth));
 export default poweredBy({ serverName: "Pyris" });
 "#;
         let out = extract_module_handler_exports(src);
         assert!(out.exports.contains_key("apiCors"));
         assert!(out.exports.contains_key("apiAuth"));
+        assert!(out.exports.contains_key("foldedAuth"));
         assert!(out.exports.contains_key("pipeline"));
         assert!(out.exports.contains_key("default"));
         assert!(!out.exports.contains_key("unsafeAuth"));
+        match out.exports.get("foldedAuth") {
+            Some(ExportedBinding::OfficialMw(js, _)) => {
+                assert!(js.contains("\"private-token\""));
+                assert!(!js.contains("SECRET"));
+            }
+            other => panic!("expected OfficialMw for foldedAuth, got {other:?}"),
+        }
         match out.exports.get("pipeline") {
             Some(ExportedBinding::OfficialMw(js, imps)) => {
                 assert!(js.contains("__pyris_ext_every("));
