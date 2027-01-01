@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.97] - 2027-01-01
+
+### Added
+- **Zero-Context AOT fusion for `cors({ allowMethods: (origin, c) => string[] | Promise<string[]> })` callbacks (`crates/pyris-compiler/src/codegen/middleware_types.rs`, `middleware_official.rs`, `dispatch_cors.rs`, `dispatch_chain.rs`, `dispatch_not_found.rs`, `analysis.rs`)**:
+  - Extended `CorsMw` with `allow_methods_cb: Option<MwCallbackExpr>` and extracted sync/async `allowMethods` function callbacks via `rewrite_mw_callback_fn`, pruning `hono/cors` and `hono/combine` imports completely.
+  - Emitted `OPTIONS` preflight evaluation in `emit_cors_preflight_return_ex` with zero overhead on non-`OPTIONS` routes (`GET`/`POST` stay synchronous even when `allowMethods` is `async`), matching `hono@5.0.0` semantics for empty arrays (`[]` omits `Access-Control-Allow-Methods`), missing `Origin` header (`""`), combined dynamic `origin` + dynamic `allowMethods`, outer `pre_dyn` `Vary` append ordering, and `hono/combine` `except()`.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 55 assertions across 17 `GET` / `OPTIONS` / `404` scenarios) in `tests/e2e/hono-middleware.test.ts`.
+
 ## [1.1.96] - 2027-01-01
 
 ### Added
