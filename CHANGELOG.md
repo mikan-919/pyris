@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.101] - 2027-01-01
+
+### Added
+- **Zero-Context AOT fusion for `bodyLimit({ onError: (c) => ... })` custom error callbacks (`crates/pyris-compiler/src/codegen/inliner_types.rs`, `middleware_types.rs`, `middleware_official.rs`, `dispatch_guards.rs`, `dispatch_inlined.rs`, `dispatch_404.rs`, `dispatch_chain.rs`, `analysis.rs`)**:
+  - Added `parse_mw_error_response_fn` and `BodyLimitOnError` to fuse expression-body arrows, block-body returns, `throw new HTTPException(...)`, `function(c)`, and 0-arg `onError` callbacks across both the synchronous `Content-Length` fast path and the async `ReadableStream` fallback path, eliminating `__PyrisContext` and pruning `hono/body-limit` and `hono/combine` imports.
+  - Preserved exact `hono@5.0.0` semantics via shared `emit_body_limit_error_return`: non-throwing `onError` returns retain outer `cors()` / `requestId()` / `pre` / `post` headers (`&outer_refs`) and short-circuit `hono/combine` `some()`/`except()` branches, while thrown `HTTPException`s follow throw-outer header semantics (`&throw_outer_refs`), with full outer `c.set()` and route `c.req.param()` placeholder resolution.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 40 assertions across 12 `Content-Length`, chunked `ReadableStream`, 404, outer `cors()`+`requestId()`+`c.set()`+`param`, custom `HTTPException`, and `hono/combine` `except()` scenarios) in `tests/e2e/hono-middleware.test.ts` plus unit tests in `middleware_types.rs`.
+
 ## [1.1.100] - 2027-01-01
 
 ### Added
