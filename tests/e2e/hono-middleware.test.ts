@@ -6222,4 +6222,274 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("bearerAuth & basicAuth dynamic error message callbacks Zero-Context AOT parity with Hono v5", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const dir = join(
+      process.cwd(),
+      "tests/e2e/dist/cycle107-auth-msg-callbacks",
+    );
+    mkdirSync(dir, { recursive: true });
+    const entry = join(dir, "app.ts");
+    const out = join(dir, "app.compiled.js");
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { bearerAuth } from "hono/bearer-auth";
+import { basicAuth } from "hono/basic-auth";
+import { cors } from "hono/cors";
+import { requestId } from "hono/request-id";
+import { except } from "hono/combine";
+
+const app = new Hono<{ Variables: { role: string } }>();
+
+app.use("/b1/*", cors({ origin: "https://app.test" }));
+app.use("/b1/*", requestId());
+app.use("/b1/*", async (c, next) => {
+  c.set("role", c.req.header("x-role") || "guest");
+  await next();
+});
+app.use(
+  "/b1/*",
+  bearerAuth({
+    token: "secret-123",
+    noAuthenticationHeader: {
+      message: (c) => ({ error: "missing", path: c.req.path }),
+      wwwAuthenticateHeader: (c) => ({ realm: c.req.header("x-realm") || "api" }),
+    },
+    invalidAuthenticationHeader: {
+      message: (c) => \`malformed:\${c.req.header("x-req") || "none"}\`,
+    },
+    invalidToken: {
+      message: async (c) =>
+        new Response(
+          JSON.stringify({ code: "bad_tok", role: c.get("role") }),
+          { status: 403, headers: { "x-auth-err": "1", "content-type": "application/json" } },
+        ),
+    },
+  }),
+);
+app.get("/b1/data", (c) => c.json({ ok: true, role: c.get("role") }));
+
+app.use(
+  "/b2/*",
+  except(
+    (c) => c.req.header("x-bypass") === "1",
+    basicAuth({
+      username: "alice",
+      password: "pw",
+      realm: "Admin",
+      invalidUserMessage: (c) => ({ error: "denied", path: c.req.path }),
+    }),
+  ),
+);
+app.get("/b2/panel", (c) => c.text("panel"));
+
+app.use(
+  "/b3/*",
+  basicAuth({
+    verifyUser: async (u, p) => u === "bob" && p === "ok",
+    invalidUserMessage: async (c) => \`nope:\${c.req.header("x-who") || "anon"}\`,
+  }),
+);
+app.get("/b3/secret", (c) => c.text("secret"));
+
+export default app;
+`,
+      );
+
+      const proc = Bun.spawnSync(
+        [
+          join(process.cwd(), "target/debug/pyris"),
+          "build",
+          entry,
+          "-o",
+          out,
+          "--explain",
+          "--fail-on-fallback",
+        ],
+        { stderr: "pipe", stdout: "pipe" },
+      );
+      if (proc.exitCode !== 0) {
+        throw new Error(
+          `pyris build failed (exit ${proc.exitCode}):\n${proc.stdout.toString()}\n${proc.stderr.toString()}`,
+        );
+      }
+
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+
+      const normHeaders = (r: Response) => {
+        const entries = [...r.headers.entries()]
+          .filter(([k]) => k !== "content-type" && k !== "x-request-id")
+          .sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+        const ct = (r.headers.get("content-type") ?? "text/plain")
+          .toLowerCase()
+          .replace(/;\s*charset=utf-8/i, "");
+        return [...entries, ["content-type", ct], ["has-rid", String(r.headers.has("x-request-id"))]];
+      };
+
+      const cases: Array<[string, () => Request]> = [
+        [
+          "b1 missing auth (JSON + dynamic WWW-Auth + CORS + requestId)",
+          () =>
+            new Request("http://localhost/b1/data", {
+              headers: { origin: "https://app.test", "x-realm": "v2" },
+            }),
+        ],
+        [
+          "b1 missing auth HEAD",
+          () =>
+            new Request("http://localhost/b1/data", {
+              method: "HEAD",
+              headers: { origin: "https://app.test" },
+            }),
+        ],
+        [
+          "b1 malformed auth (string cb)",
+          () =>
+            new Request("http://localhost/b1/data", {
+              headers: { authorization: "Basic abc", "x-req": "r7", origin: "https://app.test" },
+            }),
+        ],
+        [
+          "b1 invalid token (async Response cb + c.get)",
+          () =>
+            new Request("http://localhost/b1/data", {
+              headers: { authorization: "Bearer wrong", "x-role": "ops", origin: "https://app.test" },
+            }),
+        ],
+        [
+          "b1 valid token",
+          () =>
+            new Request("http://localhost/b1/data", {
+              headers: { authorization: "Bearer secret-123", "x-role": "ops", origin: "https://app.test" },
+            }),
+        ],
+        [
+          "b2 basic missing (static creds + JSON cb)",
+          () => new Request("http://localhost/b2/panel"),
+        ],
+        [
+          "b2 basic wrong creds",
+          () =>
+            new Request("http://localhost/b2/panel", {
+              headers: { authorization: `Basic ${btoa("alice:bad")}` },
+            }),
+        ],
+        [
+          "b2 basic valid creds",
+          () =>
+            new Request("http://localhost/b2/panel", {
+              headers: { authorization: `Basic ${btoa("alice:pw")}` },
+            }),
+        ],
+        [
+          "b2 bypassed via except",
+          () => new Request("http://localhost/b2/panel", { headers: { "x-bypass": "1" } }),
+        ],
+        [
+          "b3 async verifyUser + async string cb missing",
+          () => new Request("http://localhost/b3/secret", { headers: { "x-who": "u1" } }),
+        ],
+        [
+          "b3 async verifyUser + async string cb wrong",
+          () =>
+            new Request("http://localhost/b3/secret", {
+              headers: { authorization: `Basic ${btoa("bob:no")}`, "x-who": "u2" },
+            }),
+        ],
+        [
+          "b3 async verifyUser valid",
+          () =>
+            new Request("http://localhost/b3/secret", {
+              headers: { authorization: `Basic ${btoa("bob:ok")}` },
+            }),
+        ],
+      ];
+
+      for (const [label, mkReq] of cases) {
+        const hRes = await honoApp.fetch(mkReq());
+        const pRes = await pyrisApp.fetch(mkReq());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+        expect(normHeaders(pRes), `${label} headers`).toEqual(normHeaders(hRes));
+      }
+
+      // Single-scope app must eliminate __PyrisContext and prune hono/bearer-auth & hono/combine
+      const singleEntry = join(dir, "single.ts");
+      const singleOut = join(dir, "single.compiled.js");
+      writeFileSync(
+        singleEntry,
+        `import { Hono } from "hono";
+import { bearerAuth } from "hono/bearer-auth";
+import { except } from "hono/combine";
+
+const app = new Hono();
+app.use(
+  "*",
+  except(
+    (c) => c.req.header("x-pub") === "1",
+    bearerAuth({
+      token: "tok",
+      noAuthenticationHeader: { message: (c) => ({ err: "no_hdr", p: c.req.path }) },
+      invalidToken: { message: { err: "bad_tok" } },
+    }),
+  ),
+);
+app.get("/ok", (c) => c.text("ok"));
+export default app;
+`,
+      );
+      const singleProc = Bun.spawnSync(
+        [
+          join(process.cwd(), "target/debug/pyris"),
+          "build",
+          singleEntry,
+          "-o",
+          singleOut,
+          "--fail-on-fallback",
+        ],
+        { stderr: "pipe", stdout: "pipe" },
+      );
+      if (singleProc.exitCode !== 0) {
+        throw new Error(
+          `single pyris build failed:\n${singleProc.stdout.toString()}\n${singleProc.stderr.toString()}`,
+        );
+      }
+      const singleCode = readFileSync(singleOut, "utf-8");
+      expect(singleCode).not.toContain("__PyrisContext");
+      expect(singleCode).not.toContain("hono/bearer-auth");
+      expect(singleCode).not.toContain("hono/combine");
+
+      const { default: singleHono } = await import(`${singleEntry}?t=${Date.now()}`);
+      const { default: singlePyris } = await import(`${singleOut}?t=${Date.now()}`);
+      for (const [label, mkReq] of [
+        ["single missing", () => new Request("http://localhost/ok")],
+        [
+          "single bad tok (static obj)",
+          () => new Request("http://localhost/ok", { headers: { authorization: "Bearer nope" } }),
+        ],
+        [
+          "single ok",
+          () => new Request("http://localhost/ok", { headers: { authorization: "Bearer tok" } }),
+        ],
+        ["single 404 missing", () => new Request("http://localhost/miss")],
+        [
+          "single 404 bypassed",
+          () => new Request("http://localhost/miss", { headers: { "x-pub": "1" } }),
+        ],
+      ] as Array<[string, () => Request]>) {
+        const hRes = await singleHono.fetch(mkReq());
+        const pRes = await singlePyris.fetch(mkReq());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+        expect(normHeaders(pRes), `${label} headers`).toEqual(normHeaders(hRes));
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

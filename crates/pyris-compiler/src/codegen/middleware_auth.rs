@@ -186,12 +186,163 @@ fn try_extract_auth_verify_steps(
     Some((steps, is_async, has_user_call))
 }
 
-fn extract_nested_message_opt(expr: &oxc_ast::ast::Expression<'_>) -> Option<Option<String>> {
+enum AuthMsgSpec {
+    StaticStr(String),
+    StaticObj(String),
+    Callback(super::inliner::MwCallbackExpr),
+}
+
+enum AuthWwwSpec {
+    Static(String),
+    Callback(super::inliner::MwCallbackExpr),
+}
+
+fn parse_auth_msg_opt(
+    expr: &oxc_ast::ast::Expression<'_>,
+    official: &OfficialMwBindings,
+    wrapped: &str,
+) -> Option<AuthMsgSpec> {
+    use oxc_ast::ast::Expression;
+    let expr = expr.without_parentheses();
+    if let Some(s) = official.resolve_const_str(expr) {
+        return Some(AuthMsgSpec::StaticStr(s.to_string()));
+    }
+    if matches!(
+        expr,
+        Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+    ) {
+        let cb = super::inliner::rewrite_mw_callback_fn(expr, &[], Some(official), wrapped)?;
+        return Some(AuthMsgSpec::Callback(cb));
+    }
+    if matches!(expr, Expression::ObjectExpression(_)) {
+        let (js, used_call, used_await) =
+            super::inliner::rewrite_safe_ctx_expr(expr, "", &[], false, Some(official), wrapped)?;
+        if used_call || used_await {
+            return None;
+        }
+        return Some(AuthMsgSpec::StaticObj(js));
+    }
+    None
+}
+
+fn parse_auth_www_opt(
+    expr: &oxc_ast::ast::Expression<'_>,
+    www_prefix: &str,
+    official: &OfficialMwBindings,
+    wrapped: &str,
+) -> Option<AuthWwwSpec> {
     use oxc_ast::ast::{Expression, ObjectPropertyKind, PropertyKey};
-    let Expression::ObjectExpression(obj) = expr else {
+    let expr = expr.without_parentheses();
+    if let Some(s) = official.resolve_const_str(expr) {
+        return Some(AuthWwwSpec::Static(s.to_string()));
+    }
+    if matches!(
+        expr,
+        Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+    ) {
+        let cb = super::inliner::rewrite_mw_callback_fn(expr, &[], Some(official), wrapped)?;
+        return Some(AuthWwwSpec::Callback(cb));
+    }
+    if let Expression::ObjectExpression(obj) = expr {
+        let mut parts = Vec::with_capacity(obj.properties.len());
+        for prop in &obj.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                return None;
+            };
+            let k = match &p.key {
+                PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                    s.value.as_str()?
+                }
+                _ => return None,
+            };
+            let v = official.resolve_const_str(&p.value)?;
+            parts.push(format!("{k}=\"{v}\""));
+        }
+        return Some(AuthWwwSpec::Static(format!(
+            "{www_prefix}{}",
+            parts.join(",")
+        )));
+    }
+    None
+}
+
+fn make_auth_error_res_spec(
+    status: u16,
+    msg: &AuthMsgSpec,
+    www: &AuthWwwSpec,
+    www_prefix: &str,
+    allow_res: bool,
+) -> (super::inliner::InlineResponse, bool, bool) {
+    match (msg, www) {
+        (AuthMsgSpec::StaticStr(m), AuthWwwSpec::Static(w)) => {
+            (make_auth_error_res(status, m, w.clone()), false, false)
+        }
+        (AuthMsgSpec::StaticObj(o), AuthWwwSpec::Static(w)) => (
+            super::inliner::InlineResponse {
+                kind: super::inliner::InlineKind::Body,
+                body_expr: format!("JSON.stringify({o})"),
+                status,
+                status_expr: None,
+                extra_headers: vec![
+                    ("WWW-Authenticate".to_string(), w.clone()),
+                    ("content-type".to_string(), "application/json".to_string()),
+                ],
+                dyn_headers: Vec::new(),
+                preamble: Vec::new(),
+                steps: Vec::new(),
+                has_user_call: false,
+                is_async: false,
+            },
+            false,
+            false,
+        ),
+        _ => {
+            let (www_js, www_async, www_call) = match www {
+                AuthWwwSpec::Static(w) => (format!("{w:?}"), false, false),
+                AuthWwwSpec::Callback(cb) => (cb.expr_js.clone(), cb.is_async, cb.has_user_call),
+            };
+            let (msg_js, msg_async, msg_call) = match msg {
+                AuthMsgSpec::StaticStr(m) => (format!("{m:?}"), false, false),
+                AuthMsgSpec::StaticObj(o) => (o.clone(), false, false),
+                AuthMsgSpec::Callback(cb) => (cb.expr_js.clone(), cb.is_async, cb.has_user_call),
+            };
+            let is_async = www_async || msg_async;
+            let has_user_call = www_call || msg_call;
+            (
+                super::inliner::InlineResponse {
+                    kind: super::inliner::InlineKind::RawResponse,
+                    body_expr: format!(
+                        "__pyris_auth_err({status}, {www_js}, {msg_js}, {www_prefix:?}, {allow_res})"
+                    ),
+                    status,
+                    status_expr: None,
+                    extra_headers: Vec::new(),
+                    dyn_headers: Vec::new(),
+                    preamble: Vec::new(),
+                    steps: Vec::new(),
+                    has_user_call,
+                    is_async,
+                },
+                is_async,
+                has_user_call,
+            )
+        }
+    }
+}
+
+fn extract_nested_auth_error_opt(
+    expr: &oxc_ast::ast::Expression<'_>,
+    www_prefix: &str,
+    official: &OfficialMwBindings,
+    wrapped: &str,
+) -> Option<(Option<AuthMsgSpec>, Option<AuthWwwSpec>)> {
+    use oxc_ast::ast::{Expression, ObjectPropertyKind, PropertyKey};
+    let Expression::ObjectExpression(obj) = expr.without_parentheses() else {
         return None;
     };
     let mut msg = None;
+    let mut www = None;
     for prop in &obj.properties {
         let ObjectPropertyKind::ObjectProperty(p) = prop else {
             return None;
@@ -203,16 +354,23 @@ fn extract_nested_message_opt(expr: &oxc_ast::ast::Expression<'_>) -> Option<Opt
             }
             _ => return None,
         };
-        if key == "message" {
-            let Expression::StringLiteral(s) = &p.value else {
-                return None;
-            };
-            msg = Some(s.value.as_str()?.to_string());
-        } else {
-            return None;
+        match key {
+            "message" => {
+                let parsed = parse_auth_msg_opt(&p.value, official, wrapped)?;
+                if !matches!(&parsed, AuthMsgSpec::StaticStr(s) if s.is_empty()) {
+                    msg = Some(parsed);
+                }
+            }
+            "wwwAuthenticateHeader" => {
+                let parsed = parse_auth_www_opt(&p.value, www_prefix, official, wrapped)?;
+                if !matches!(&parsed, AuthWwwSpec::Static(s) if s.is_empty()) {
+                    www = Some(parsed);
+                }
+            }
+            _ => return None,
         }
     }
-    Some(msg)
+    Some((msg, www))
 }
 
 pub(super) fn extract_bearer_auth_extended<'a>(
@@ -226,9 +384,12 @@ pub(super) fn extract_bearer_auth_extended<'a>(
     let mut realm = String::new();
     let mut prefix = "Bearer".to_string();
     let mut header_name = "Authorization".to_string();
-    let mut no_auth_msg = "Unauthorized".to_string();
-    let mut bad_hdr_msg = "Bad Request".to_string();
-    let mut bad_tok_msg = "Unauthorized".to_string();
+    let mut no_auth_msg = AuthMsgSpec::StaticStr("Unauthorized".to_string());
+    let mut bad_hdr_msg = AuthMsgSpec::StaticStr("Bad Request".to_string());
+    let mut bad_tok_msg = AuthMsgSpec::StaticStr("Unauthorized".to_string());
+    let mut no_auth_nested: Option<&'a Expression<'a>> = None;
+    let mut bad_hdr_nested: Option<&'a Expression<'a>> = None;
+    let mut bad_tok_nested: Option<&'a Expression<'a>> = None;
 
     for prop in &obj.properties {
         let ObjectPropertyKind::ObjectProperty(p) = prop else {
@@ -267,28 +428,22 @@ pub(super) fn extract_bearer_auth_extended<'a>(
                 }
             }
             "noAuthenticationHeaderMessage" => {
-                no_auth_msg = official.resolve_const_str(&p.value)?.to_string();
+                no_auth_msg = parse_auth_msg_opt(&p.value, official, wrapped)?;
             }
             "invalidAuthenticationHeaderMessage" => {
-                bad_hdr_msg = official.resolve_const_str(&p.value)?.to_string();
+                bad_hdr_msg = parse_auth_msg_opt(&p.value, official, wrapped)?;
             }
             "invalidTokenMessage" => {
-                bad_tok_msg = official.resolve_const_str(&p.value)?.to_string();
+                bad_tok_msg = parse_auth_msg_opt(&p.value, official, wrapped)?;
             }
             "noAuthenticationHeader" => {
-                if let Some(m) = extract_nested_message_opt(&p.value)? {
-                    no_auth_msg = m;
-                }
+                no_auth_nested = Some(&p.value);
             }
             "invalidAuthenticationHeader" => {
-                if let Some(m) = extract_nested_message_opt(&p.value)? {
-                    bad_hdr_msg = m;
-                }
+                bad_hdr_nested = Some(&p.value);
             }
             "invalidToken" => {
-                if let Some(m) = extract_nested_message_opt(&p.value)? {
-                    bad_tok_msg = m;
-                }
+                bad_tok_nested = Some(&p.value);
             }
             _ => return None,
         }
@@ -305,18 +460,57 @@ pub(super) fn extract_bearer_auth_extended<'a>(
         format!("{prefix} ")
     };
 
+    let mut no_auth_www = AuthWwwSpec::Static(format!("{www_prefix}realm=\"{escaped_realm}\""));
+    let mut bad_hdr_www = AuthWwwSpec::Static(format!("{www_prefix}error=\"invalid_request\""));
+    let mut bad_tok_www = AuthWwwSpec::Static(format!("{www_prefix}error=\"invalid_token\""));
+
+    if let Some(e) = no_auth_nested {
+        let (m, w) = extract_nested_auth_error_opt(e, &www_prefix, official, wrapped)?;
+        if let Some(m) = m {
+            no_auth_msg = m;
+        }
+        if let Some(w) = w {
+            no_auth_www = w;
+        }
+    }
+    if let Some(e) = bad_hdr_nested {
+        let (m, w) = extract_nested_auth_error_opt(e, &www_prefix, official, wrapped)?;
+        if let Some(m) = m {
+            bad_hdr_msg = m;
+        }
+        if let Some(w) = w {
+            bad_hdr_www = w;
+        }
+    }
+    if let Some(e) = bad_tok_nested {
+        let (m, w) = extract_nested_auth_error_opt(e, &www_prefix, official, wrapped)?;
+        if let Some(m) = m {
+            bad_tok_msg = m;
+        }
+        if let Some(w) = w {
+            bad_tok_www = w;
+        }
+    }
+
+    let mut is_async = false;
+    let mut has_user_call = false;
+    let mut first_async_idx: Option<usize> = None;
+
     let mut custom_steps = Vec::new();
     custom_steps.push(CustomMwStep::LocalConst {
         ident: "__PYRIS_MW_bh".to_string(),
         expr: format!("request.headers.get({hname_low:?})"),
     });
+    let (no_auth_res, na_async, na_call) =
+        make_auth_error_res_spec(401, &no_auth_msg, &no_auth_www, &www_prefix, true);
+    if na_async && first_async_idx.is_none() {
+        first_async_idx = Some(custom_steps.len());
+    }
+    is_async |= na_async;
+    has_user_call |= na_call;
     custom_steps.push(CustomMwStep::Guard {
         cond: "!__PYRIS_MW_bh".to_string(),
-        res: make_auth_error_res(
-            401,
-            &no_auth_msg,
-            format!("{www_prefix}realm=\"{escaped_realm}\""),
-        ),
+        res: no_auth_res,
         is_throw: true,
     });
     let tok_extract = if prefix.is_empty() {
@@ -332,31 +526,31 @@ pub(super) fn extract_bearer_auth_extended<'a>(
         ident: "__PYRIS_MW_bt".to_string(),
         expr: tok_extract,
     });
+    let (bad_hdr_res, bh_async, bh_call) =
+        make_auth_error_res_spec(400, &bad_hdr_msg, &bad_hdr_www, &www_prefix, true);
+    if bh_async && first_async_idx.is_none() {
+        first_async_idx = Some(custom_steps.len());
+    }
+    is_async |= bh_async;
+    has_user_call |= bh_call;
     custom_steps.push(CustomMwStep::Guard {
         cond: "!__PYRIS_MW_bt || !/^[A-Za-z0-9._~+/-]+=*$/.test(__PYRIS_MW_bt)".to_string(),
-        res: make_auth_error_res(
-            400,
-            &bad_hdr_msg,
-            format!("{www_prefix}error=\"invalid_request\""),
-        ),
+        res: bad_hdr_res,
         is_throw: true,
     });
 
-    let fail_401 = make_auth_error_res(
-        401,
-        &bad_tok_msg,
-        format!("{www_prefix}error=\"invalid_token\""),
-    );
-    let mut is_async = false;
-    let mut has_user_call = false;
-    let first_async_idx = custom_steps.len();
+    let (fail_401, bt_async, bt_call) =
+        make_auth_error_res_spec(401, &bad_tok_msg, &bad_tok_www, &www_prefix, true);
 
     if let Some(vt_expr) = verify_fn {
         if let Some((extra_steps, st_async, st_call)) =
             try_extract_auth_verify_steps(vt_expr, &["__PYRIS_MW_bt"], &fail_401, official, wrapped)
         {
-            is_async = st_async;
-            has_user_call = st_call;
+            if (st_async || bt_async) && first_async_idx.is_none() {
+                first_async_idx = Some(custom_steps.len());
+            }
+            is_async |= st_async || bt_async;
+            has_user_call |= st_call || bt_call;
             custom_steps.extend(extra_steps);
         } else {
             let cb = super::inliner::rewrite_mw_callback_fn(
@@ -365,8 +559,11 @@ pub(super) fn extract_bearer_auth_extended<'a>(
                 Some(official),
                 wrapped,
             )?;
-            is_async = cb.is_async;
-            has_user_call = cb.has_user_call;
+            if (cb.is_async || bt_async) && first_async_idx.is_none() {
+                first_async_idx = Some(custom_steps.len());
+            }
+            is_async |= cb.is_async || bt_async;
+            has_user_call |= cb.has_user_call || bt_call;
             custom_steps.push(CustomMwStep::Guard {
                 cond: format!("!{}", cb.expr_js),
                 res: fail_401,
@@ -374,6 +571,11 @@ pub(super) fn extract_bearer_auth_extended<'a>(
             });
         }
     } else if let Some(tok_list) = tokens {
+        if bt_async && first_async_idx.is_none() {
+            first_async_idx = Some(custom_steps.len());
+        }
+        is_async |= bt_async;
+        has_user_call |= bt_call;
         let cond = if tok_list.is_empty() {
             "true".to_string()
         } else {
@@ -394,7 +596,7 @@ pub(super) fn extract_bearer_auth_extended<'a>(
         custom_steps,
         custom_steps_has_user_call: has_user_call,
         custom_steps_is_async: is_async,
-        custom_steps_first_async_idx: is_async.then_some(first_async_idx),
+        custom_steps_first_async_idx: if is_async { first_async_idx } else { None },
         ..Default::default()
     })
 }
@@ -405,10 +607,12 @@ pub(super) fn extract_basic_auth_extended<'a>(
     wrapped: &str,
 ) -> Option<StaticHeaderMw> {
     use oxc_ast::ast::{ArrowFunctionBody, BindingPattern, Expression, ObjectPropertyKind, PropertyKey, Statement};
+    let mut username: Option<String> = None;
+    let mut password: Option<String> = None;
     let mut verify_fn: Option<&'a Expression<'a>> = None;
     let mut on_success_fn: Option<&'a Expression<'a>> = None;
     let mut realm = "Secure Area".to_string();
-    let mut invalid_msg = "Unauthorized".to_string();
+    let mut invalid_msg = AuthMsgSpec::StaticStr("Unauthorized".to_string());
 
     for prop in &obj.properties {
         let ObjectPropertyKind::ObjectProperty(p) = prop else {
@@ -422,6 +626,8 @@ pub(super) fn extract_basic_auth_extended<'a>(
             _ => return None,
         };
         match key {
+            "username" => username = Some(official.resolve_const_str(&p.value)?.to_string()),
+            "password" => password = Some(official.resolve_const_str(&p.value)?.to_string()),
             "verifyUser" => verify_fn = Some(&p.value),
             "onAuthSuccess" => on_success_fn = Some(&p.value),
             "realm" => {
@@ -431,69 +637,81 @@ pub(super) fn extract_basic_auth_extended<'a>(
                 }
             }
             "invalidUserMessage" => {
-                let v = official.resolve_const_str(&p.value)?;
-                if !v.is_empty() {
-                    invalid_msg = v.to_string();
+                let parsed = parse_auth_msg_opt(&p.value, official, wrapped)?;
+                if !matches!(&parsed, AuthMsgSpec::StaticStr(s) if s.is_empty()) {
+                    invalid_msg = parsed;
                 }
             }
             _ => return None,
         }
     }
-    let vu_expr = verify_fn?;
+    if verify_fn.is_none() && !(username.is_some() && password.is_some()) {
+        return None;
+    }
     let escaped_realm = realm.replace('\\', "\\\\").replace('"', "\\\"");
-    let fail_401 = make_auth_error_res(
-        401,
-        &invalid_msg,
-        format!("Basic realm=\"{escaped_realm}\""),
-    );
+    let www_spec = AuthWwwSpec::Static(format!("Basic realm=\"{escaped_realm}\""));
+    let (fail_401, msg_async, msg_call) =
+        make_auth_error_res_spec(401, &invalid_msg, &www_spec, "", false);
+
+    let mut is_async = false;
+    let mut has_user_call = false;
+    let mut first_async_idx: Option<usize> = None;
 
     let mut custom_steps = Vec::new();
     custom_steps.push(CustomMwStep::LocalConst {
         ident: "__PYRIS_MW_bc".to_string(),
         expr: "__pyris_basic_creds(request)".to_string(),
     });
+    if msg_async && first_async_idx.is_none() {
+        first_async_idx = Some(custom_steps.len());
+    }
+    is_async |= msg_async;
+    has_user_call |= msg_call;
     custom_steps.push(CustomMwStep::Guard {
         cond: "!__PYRIS_MW_bc".to_string(),
         res: fail_401.clone(),
         is_throw: true,
     });
 
-    let mut is_async = false;
-    let mut has_user_call = false;
-    let mut first_async_idx: Option<usize> = None;
-
-    if let Some((extra_steps, st_async, st_call)) = try_extract_auth_verify_steps(
-        vu_expr,
-        &["__PYRIS_MW_bc[0]", "__PYRIS_MW_bc[1]"],
-        &fail_401,
-        official,
-        wrapped,
-    ) {
-        if st_async {
-            first_async_idx = Some(custom_steps.len());
-        }
-        is_async |= st_async;
-        has_user_call |= st_call;
-        custom_steps.extend(extra_steps);
-    } else {
-        let cb = super::inliner::rewrite_mw_callback_fn(
+    if let Some(vu_expr) = verify_fn {
+        if let Some((extra_steps, st_async, st_call)) = try_extract_auth_verify_steps(
             vu_expr,
             &["__PYRIS_MW_bc[0]", "__PYRIS_MW_bc[1]"],
-            Some(official),
+            &fail_401,
+            official,
             wrapped,
-        )?;
-        if cb.is_async {
-            first_async_idx = Some(custom_steps.len());
+        ) {
+            if st_async && first_async_idx.is_none() {
+                first_async_idx = Some(custom_steps.len());
+            }
+            is_async |= st_async;
+            has_user_call |= st_call;
+            custom_steps.extend(extra_steps);
+        } else {
+            let cb = super::inliner::rewrite_mw_callback_fn(
+                vu_expr,
+                &["__PYRIS_MW_bc[0]", "__PYRIS_MW_bc[1]"],
+                Some(official),
+                wrapped,
+            )?;
+            if cb.is_async && first_async_idx.is_none() {
+                first_async_idx = Some(custom_steps.len());
+            }
+            is_async |= cb.is_async;
+            has_user_call |= cb.has_user_call;
+            custom_steps.push(CustomMwStep::Guard {
+                cond: format!("!{}", cb.expr_js),
+                res: fail_401,
+                is_throw: true,
+            });
         }
-        is_async |= cb.is_async;
-        has_user_call |= cb.has_user_call;
+    } else if let (Some(u), Some(p)) = (username, password) {
         custom_steps.push(CustomMwStep::Guard {
-            cond: format!("!{}", cb.expr_js),
+            cond: format!("__PYRIS_MW_bc[0] !== {u:?} || __PYRIS_MW_bc[1] !== {p:?}"),
             res: fail_401,
             is_throw: true,
         });
     }
-
     if let Some(os_expr) = on_success_fn {
         let os_unwrapped = os_expr.without_parentheses();
         let Expression::ArrowFunctionExpression(arrow) = os_unwrapped else {

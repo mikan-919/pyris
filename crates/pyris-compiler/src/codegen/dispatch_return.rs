@@ -875,6 +875,40 @@ pub(super) fn emit_custom_guard_return(
             ..Default::default()
         })
         .collect();
+    if matches!(rewritten_res.kind, InlineKind::RawResponse)
+        && rewritten_res.body_expr.starts_with("__pyris_auth_err(")
+    {
+        let body = &rewritten_res.body_expr;
+        let ret_expr = if head_aware {
+            "__isHead ? new Response(null, { status: __ar.status, headers: __ar.headers }) : __ar"
+        } else {
+            "__ar"
+        };
+        if !mws_have_headers(&eff_mws) && rewritten_res.dyn_headers.is_empty() {
+            return Some(if head_aware {
+                format!("{{ const __ar = {body}; return {ret_expr}; }}")
+            } else {
+                format!("return {body};")
+            });
+        }
+        let outer_probe = InlineResponse {
+            kind: InlineKind::Body,
+            body_expr: "null".to_string(),
+            status: rewritten_res.status,
+            status_expr: None,
+            extra_headers: Vec::new(),
+            dyn_headers: rewritten_res.dyn_headers,
+            preamble: Vec::new(),
+            steps: Vec::new(),
+            has_user_call: false,
+            is_async: false,
+        };
+        let outer_stmt =
+            build_inlined_return_stmt(&outer_probe, &eff_mws, false, header_pool, None)?;
+        return Some(format!(
+            "{{ const __ar = {body}; const __or = (() => {{ {outer_stmt} }})(); __or.headers.forEach((__v, __k) => {{ if (__k === \"set-cookie\") __ar.headers.append(__k, __v); else if (!__ar.headers.has(__k)) __ar.headers.set(__k, __v); }}); return {ret_expr}; }}"
+        ));
+    }
     build_inlined_return_stmt(&rewritten_res, &eff_mws, head_aware, header_pool, None)
 }
 

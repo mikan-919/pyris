@@ -160,6 +160,22 @@ function __pyris_hchild(v) {
             "\nfunction __pyris_no_ectx() { throw new Error(\"This context has no ExecutionContext\"); }\n",
         );
     }
+    if f.needs_auth_err_helper {
+        out.push_str(r#"
+function __pyris_auth_err(status, www, msg, wwwPrefix, allowRes) {
+  const wv = typeof www === "string" ? www : wwwPrefix + Object.entries(www).map(([k, v]) => `${k}="${v}"`).join(",");
+  if (allowRes && msg instanceof Response) {
+    const h = new Headers(msg.headers);
+    if (!h.has("WWW-Authenticate")) h.set("WWW-Authenticate", wv);
+    return new Response(msg.body, { status: msg.status, headers: h });
+  }
+  if (typeof msg === "string") {
+    return new Response(msg, { status, headers: { "WWW-Authenticate": wv } });
+  }
+  return new Response(JSON.stringify(msg), { status, headers: { "WWW-Authenticate": wv, "content-type": "application/json" } });
+}
+"#);
+    }
     if f.needs_basic_creds_helper {
         out.push_str(r#"
 const __PYRIS_BASIC_CREDS_RE = /^ *(?:[Bb][Aa][Ss][Ii][Cc]) +([A-Za-z0-9._~+/-]+=*) *$/;
