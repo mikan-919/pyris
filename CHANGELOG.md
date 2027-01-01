@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.98] - 2027-01-01
+
+### Changed
+- **Periodic `@yusaburi` mutation-resistance audit & `@karikomi`/`@mitori` module hygiene inspection (`crates/pyris-compiler/src/codegen/dispatch_cors.rs`)**:
+  - Audited all `406/406` test oracles (`0` weak, `0` hollow) and ran surgical micro-mutations across Cycle 97–99 codegen modules (`dispatch_cors.rs`, `dispatch_chain.rs`, `dispatch_not_found.rs`, `middleware_official.rs`), lifting mutation kill rate from `19/23 (82.6%)` to **`23/23 (100.0% raw / 100.0% effective, 0 waivers)`** (`yusaburi verify --require-shake --fail-on-weak --min-score 80.0` PASS).
+  - Added focused unit tests in `crates/pyris-compiler/src/codegen/dispatch_cors.rs` covering outer middleware self-`pre_dyn` retention on `OPTIONS` preflight, later `pre_dyn` override suppression of non-`set-cookie` headers while preserving `set-cookie` entries, and `emit_conditional_cors_headers_js` `Vary: Origin` guards for wildcard `CorsOrigin::Any` and `omit_vary = true`.
+  - Confirmed `@karikomi` (`crates/`): `83` modules, `67,366` SLOC, `0` dead symbols, `0` clone groups, and all compiler `.rs` modules well under the `2,500`-line cap (max `inliner.rs` `2,184` lines).
+
 ## [1.1.97] - 2027-01-01
 
 ### Added
