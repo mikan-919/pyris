@@ -759,9 +759,24 @@ pub(super) fn emit_timing_setup_and_finish(
         };
         return (setup, None);
     }
-    let tao_js = match &tm.cross_origin {
-        Some(s) => format!("{s:?}"),
-        None => "null".to_string(),
+    let tao_js = if let Some(cb) = &tm.cross_origin_cb {
+        format!(
+            "((__tao) => typeof __tao === \"string\" ? __tao : __tao ? \"*\" : null)({})",
+            cb.expr_js
+        )
+    } else if let Some(s) = &tm.cross_origin {
+        format!("{s:?}")
+    } else {
+        "null".to_string()
+    };
+    let wrap_finish = |base_finish: String| match (&tm.skip_cond, &tm.enabled_cb) {
+        (Some(cond), Some(en)) => format!(
+            "((({cond}) === true || !({})) ? {res_var} : {base_finish})",
+            en.expr_js
+        ),
+        (Some(cond), None) => format!("(({cond}) === true ? {res_var} : {base_finish})"),
+        (None, Some(en)) => format!("(({}) ? {base_finish} : {res_var})", en.expr_js),
+        (None, None) => base_finish,
     };
     if uses_metrics {
         let setup = if tm.total {
@@ -783,12 +798,7 @@ pub(super) fn emit_timing_setup_and_finish(
             "__pyris_timing_finish({res_var}, __tm, {}, {}, {tao_js})",
             tm.total, tm.auto_end
         );
-        let finish = if let Some(cond) = &tm.skip_cond {
-            format!("(({cond}) === true ? {res_var} : {base_finish})")
-        } else {
-            base_finish
-        };
-        (Some(setup), Some(finish))
+        (Some(setup), Some(wrap_finish(base_finish)))
     } else {
         let esc_desc = tm
             .total_description
@@ -805,12 +815,7 @@ pub(super) fn emit_timing_setup_and_finish(
         };
         let t0_arg = if tm.total { "__tt" } else { "null" };
         let base_finish = format!("__pyris_timing_end({res_var}, {t0_arg}, {esc_desc:?}, {tao_js})");
-        let finish = if let Some(cond) = &tm.skip_cond {
-            format!("(({cond}) === true ? {res_var} : {base_finish})")
-        } else {
-            base_finish
-        };
-        (setup, Some(finish))
+        (setup, Some(wrap_finish(base_finish)))
     }
 }
 

@@ -223,8 +223,64 @@ pub(super) struct TimingMw {
     pub(super) total_description: String,
     pub(super) auto_end: bool,
     pub(super) enabled: bool,
+    pub(super) enabled_cb: Option<super::inliner::MwCallbackExpr>,
     pub(super) cross_origin: Option<String>,
+    pub(super) cross_origin_cb: Option<super::inliner::MwCallbackExpr>,
     pub(super) skip_cond: Option<String>,
+}
+
+fn mw_cb_uses_placeholders(cb: &super::inliner::MwCallbackExpr) -> bool {
+    super::inliner_placeholder::contains_unresolved_mw_route_placeholder(&cb.expr_js)
+        || cb.expr_js.contains("__PYRIS_MW_GET_")
+        || cb.expr_js.contains("__PYRIS_MW_PARAM_")
+        || cb.expr_js.contains("__PYRIS_MW_ALL_PARAMS__")
+        || cb.expr_js.contains("__PYRIS_MW_VALID_")
+}
+
+impl TimingMw {
+    pub(super) fn has_user_call(&self) -> bool {
+        self.enabled_cb.as_ref().is_some_and(|cb| cb.has_user_call)
+            || self
+                .cross_origin_cb
+                .as_ref()
+                .is_some_and(|cb| cb.has_user_call)
+    }
+
+    pub(super) fn callbacks_use_placeholders(&self) -> bool {
+        self.enabled_cb.as_ref().is_some_and(mw_cb_uses_placeholders)
+            || self
+                .cross_origin_cb
+                .as_ref()
+                .is_some_and(mw_cb_uses_placeholders)
+    }
+
+    pub(super) fn has_unresolved_route_placeholders(&self) -> bool {
+        use super::inliner_placeholder::contains_unresolved_mw_route_placeholder as has_rp;
+        self.skip_cond.as_deref().is_some_and(has_rp)
+            || self
+                .enabled_cb
+                .as_ref()
+                .is_some_and(|cb| has_rp(&cb.expr_js))
+            || self
+                .cross_origin_cb
+                .as_ref()
+                .is_some_and(|cb| has_rp(&cb.expr_js))
+    }
+
+    pub(super) fn push_all_exprs(&self, buf: &mut String) {
+        if let Some(cond) = &self.skip_cond {
+            buf.push(' ');
+            buf.push_str(cond);
+        }
+        if let Some(cb) = &self.enabled_cb {
+            buf.push(' ');
+            buf.push_str(&cb.expr_js);
+        }
+        if let Some(cb) = &self.cross_origin_cb {
+            buf.push(' ');
+            buf.push_str(&cb.expr_js);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1592,15 +1648,13 @@ impl CacheMw {
     }
 
     pub(super) fn callbacks_use_placeholders(&self) -> bool {
-        let uses_ph = |cb: &super::inliner::MwCallbackExpr| {
-            super::inliner_placeholder::contains_unresolved_mw_route_placeholder(&cb.expr_js)
-                || cb.expr_js.contains("__PYRIS_MW_GET_")
-                || cb.expr_js.contains("__PYRIS_MW_PARAM_")
-                || cb.expr_js.contains("__PYRIS_MW_ALL_PARAMS__")
-                || cb.expr_js.contains("__PYRIS_MW_VALID_")
-        };
-        self.cache_name_cb.as_ref().is_some_and(uses_ph)
-            || self.key_generator_cb.as_ref().is_some_and(uses_ph)
+        self.cache_name_cb
+            .as_ref()
+            .is_some_and(mw_cb_uses_placeholders)
+            || self
+                .key_generator_cb
+                .as_ref()
+                .is_some_and(mw_cb_uses_placeholders)
     }
 }
 
@@ -1722,6 +1776,10 @@ impl StaticHeaderMw {
                 .timeouts
                 .iter()
                 .any(TimeoutMw::exception_uses_placeholders)
+            || self
+                .timings
+                .iter()
+                .any(TimingMw::callbacks_use_placeholders)
         {
             return true;
         }
@@ -1800,7 +1858,7 @@ impl StaticHeaderMw {
             || self
                 .timings
                 .iter()
-                .any(|x| x.skip_cond.as_deref().is_some_and(has_rp))
+                .any(TimingMw::has_unresolved_route_placeholders)
             || self
                 .pretty_jsons
                 .iter()
@@ -2147,6 +2205,40 @@ mod tests {
         assert!(buf.contains("__PYRIS_MW_GET_tenant__"));
         let mw = StaticHeaderMw {
             timeouts: vec![to],
+            ..Default::default()
+        };
+        assert!(mw.custom_steps_use_var_placeholders());
+    }
+
+    #[test]
+    fn timing_callbacks_placeholder_and_user_call_tracking() {
+        let tm = TimingMw {
+            total: true,
+            total_description: "Total Response Time".to_string(),
+            auto_end: true,
+            enabled: true,
+            enabled_cb: Some(MwCallbackExpr {
+                expr_js: "(__PYRIS_MW_GET_role__ === \"admin\")".to_string(),
+                is_async: false,
+                has_user_call: false,
+            }),
+            cross_origin: None,
+            cross_origin_cb: Some(MwCallbackExpr {
+                expr_js: "getOrigin(__PYRIS_MW_PARAM_id__)".to_string(),
+                is_async: false,
+                has_user_call: true,
+            }),
+            skip_cond: None,
+        };
+        assert!(tm.has_user_call());
+        assert!(tm.callbacks_use_placeholders());
+        assert!(!tm.has_unresolved_route_placeholders());
+        let mut buf = String::new();
+        tm.push_all_exprs(&mut buf);
+        assert!(buf.contains("__PYRIS_MW_GET_role__"));
+        assert!(buf.contains("getOrigin(__PYRIS_MW_PARAM_id__)"));
+        let mw = StaticHeaderMw {
+            timings: vec![tm],
             ..Default::default()
         };
         assert!(mw.custom_steps_use_var_placeholders());

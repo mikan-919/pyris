@@ -319,6 +319,14 @@ pub(super) fn try_inline_chain(
                 cb.expr_js = resolve_mw_var_placeholders(&cb.expr_js, &promoted_vars, params);
             }
         }
+        for tm in &mut mw.timings {
+            if let Some(cb) = &mut tm.enabled_cb {
+                cb.expr_js = resolve_mw_var_placeholders(&cb.expr_js, &promoted_vars, params);
+            }
+            if let Some(cb) = &mut tm.cross_origin_cb {
+                cb.expr_js = resolve_mw_var_placeholders(&cb.expr_js, &promoted_vars, params);
+            }
+        }
         for ld in &mw.language_detectors {
             promoted_vars.push(("language".to_string(), ld.var_name().to_string()));
             if ld.skip_cond.is_none() {

@@ -261,7 +261,10 @@ pub(super) fn can_fuse_404_middlewares(
                 }
                 if !m.timings.is_empty() {
                     total_timings += m.timings.len();
-                    if total_timings > 1 || !super::dispatch::is_simple_static_mw_path(&mw.path.raw) {
+                    if total_timings > 1
+                        || !super::dispatch::is_simple_static_mw_path(&mw.path.raw)
+                        || m.timings.iter().any(|tm| tm.callbacks_use_placeholders())
+                    {
                         return false;
                     }
                     if is_global {
@@ -632,7 +635,11 @@ pub(super) fn find_disjoint_fusable_404_mws(
                 has_logger = true;
             }
             if !m.timings.is_empty() {
-                if overlaps_other || has_timing || m.timings.len() > 1 {
+                if overlaps_other
+                    || has_timing
+                    || m.timings.len() > 1
+                    || m.timings.iter().any(|tm| tm.callbacks_use_placeholders())
+                {
                     return false;
                 }
                 has_timing = true;

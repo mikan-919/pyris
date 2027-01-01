@@ -325,6 +325,7 @@ pub(super) fn analyze_runtime_features(
                         || m.caches.iter().any(|ca| ca.has_user_call())
                         || m.body_limits.iter().any(|bl| bl.has_user_call())
                         || m.timeouts.iter().any(|to| to.has_user_call())
+                        || m.timings.iter().any(|tm| tm.has_user_call())
                     {
                         has_user_call = true;
                     }
@@ -394,10 +395,7 @@ pub(super) fn analyze_runtime_features(
                         }
                     }
                     for tm in &m.timings {
-                        if let Some(cond) = &tm.skip_cond {
-                            mw_404_expr.push(' ');
-                            mw_404_expr.push_str(cond);
-                        }
+                        tm.push_all_exprs(&mut mw_404_expr);
                     }
                     for pj in &m.pretty_jsons {
                         if let Some(cond) = &pj.skip_cond {
@@ -555,7 +553,8 @@ pub(super) fn analyze_runtime_features(
                         || mw.request_ids.iter().any(|rid| rid.has_user_call())
                         || mw.caches.iter().any(|ca| ca.has_user_call())
                         || mw.body_limits.iter().any(|bl| bl.has_user_call())
-                        || mw.timeouts.iter().any(|to| to.has_user_call()))
+                        || mw.timeouts.iter().any(|to| to.has_user_call())
+                        || mw.timings.iter().any(|tm| tm.has_user_call()))
                         && !inlined.is_async
                     {
                         has_user_call = true;
@@ -643,6 +642,9 @@ pub(super) fn analyze_runtime_features(
                                 }
                             }
                         }
+                    }
+                    for tm in &mw.timings {
+                        tm.push_all_exprs(&mut all_expr);
                     }
                     for cps in &mw.custom_post_steps {
                         cps.push_all_exprs(&mut all_expr);

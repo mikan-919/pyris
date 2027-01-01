@@ -6000,4 +6000,226 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("timing({ enabled, crossOrigin }) callbacks Zero-Context AOT parity with Hono v5", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const dir = join(import.meta.dir, `.tmp-timing-cb-${Date.now()}`);
+    mkdirSync(dir, { recursive: true });
+    try {
+      const entry = join(dir, "app.ts");
+      const out = join(dir, "out.js");
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { timing, setMetric } from "hono/timing";
+import { except } from "hono/combine";
+
+const app = new Hono<{ Variables: { role: string } }>();
+
+app.use(
+  "/t1/*",
+  timing({
+    enabled: (c) => c.req.header("x-debug") === "1",
+    crossOrigin: (c) => c.req.header("x-tao") || false,
+  }),
+);
+app.get("/t1/ok", (c) => c.text("t1-ok"));
+
+app.use("/t2/*", async (c, next) => {
+  c.set("role", c.req.header("x-role") || "guest");
+  await next();
+});
+app.use(
+  "/t2/items/:id",
+  timing({
+    enabled: (c) => c.get("role") === "admin",
+    crossOrigin: (c) => c.req.param("id") === "42",
+  }),
+);
+app.get("/t2/items/:id", async (c) => {
+  setMetric(c, "db", 12.5, "DB Query");
+  return c.json({ id: c.req.param("id"), role: c.get("role") });
+});
+
+app.use(
+  "/t3/*",
+  except(
+    (c) => c.req.header("x-skip") === "1",
+    timing({
+      enabled: (c) => {
+        return c.req.query("t") === "1";
+      },
+      crossOrigin: function (c) {
+        return "https://fn.test";
+      },
+    }),
+  ),
+);
+app.get("/t3/ping", (c) => c.text("pong"));
+
+export default app;
+`,
+      );
+      const proc = Bun.spawnSync(
+        [
+          join(process.cwd(), "target/debug/pyris"),
+          "build",
+          entry,
+          "-o",
+          out,
+          "--explain",
+          "--fail-on-fallback",
+        ],
+        { stderr: "pipe", stdout: "pipe" },
+      );
+      if (proc.exitCode !== 0) {
+        throw new Error(
+          `pyris build failed (exit ${proc.exitCode}):\n${proc.stdout.toString()}\n${proc.stderr.toString()}`,
+        );
+      }
+      const code = readFileSync(out, "utf-8");
+      expect(code).toContain("__pyris_timing_end");
+      expect(code).toContain("__pyris_timing_finish");
+
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+
+      const cases: Array<[string, () => Request]> = [
+        ["t1 disabled", () => new Request("http://localhost/t1/ok")],
+        [
+          "t1 enabled no tao",
+          () => new Request("http://localhost/t1/ok", { headers: { "x-debug": "1" } }),
+        ],
+        [
+          "t1 enabled with tao",
+          () =>
+            new Request("http://localhost/t1/ok", {
+              headers: { "x-debug": "1", "x-tao": "https://metrics.test" },
+            }),
+        ],
+        ["t1 404 disabled", () => new Request("http://localhost/t1/missing")],
+        [
+          "t1 404 enabled",
+          () =>
+            new Request("http://localhost/t1/missing", {
+              headers: { "x-debug": "1", "x-tao": "https://404.test" },
+            }),
+        ],
+        [
+          "t2 admin param 42 (tao *)",
+          () => new Request("http://localhost/t2/items/42", { headers: { "x-role": "admin" } }),
+        ],
+        [
+          "t2 admin param 99 (no tao)",
+          () => new Request("http://localhost/t2/items/99", { headers: { "x-role": "admin" } }),
+        ],
+        [
+          "t2 guest (disabled)",
+          () => new Request("http://localhost/t2/items/42", { headers: { "x-role": "guest" } }),
+        ],
+        ["t3 enabled", () => new Request("http://localhost/t3/ping?t=1")],
+        ["t3 disabled by query", () => new Request("http://localhost/t3/ping?t=0")],
+        [
+          "t3 skipped by except",
+          () => new Request("http://localhost/t3/ping?t=1", { headers: { "x-skip": "1" } }),
+        ],
+      ];
+
+      const normHeaders = (r: Response) => {
+        const entries = [...r.headers.entries()]
+          .filter(([k]) => k !== "content-type")
+          .map(([k, v]): [string, string] => [
+            k,
+            k === "server-timing" ? v.replace(/dur=[0-9.]+/g, "dur=<N>") : v,
+          ])
+          .sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+        const ct = (r.headers.get("content-type") ?? "text/plain")
+          .toLowerCase()
+          .replace(/;\s*charset=utf-8/i, "");
+        return [...entries, ["content-type", ct]];
+      };
+      for (const [label, mkReq] of cases) {
+        const hRes = await honoApp.fetch(mkReq());
+        const pRes = await pyrisApp.fetch(mkReq());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+        expect(normHeaders(pRes), `${label} headers`).toEqual(normHeaders(hRes));
+      }
+
+      // Single-scope app must also eliminate __PyrisContext completely (including 404 fusion)
+      const singleEntry = join(dir, "single.ts");
+      const singleOut = join(dir, "single.compiled.js");
+      writeFileSync(
+        singleEntry,
+        `import { Hono } from "hono";
+import { timing } from "hono/timing";
+import { except } from "hono/combine";
+
+const app = new Hono();
+app.use(
+  "*",
+  except(
+    (c) => c.req.header("x-skip") === "1",
+    timing({
+      enabled: (c) => c.req.header("x-debug") === "1",
+      crossOrigin: (c) => c.req.header("x-tao") || false,
+    }),
+  ),
+);
+app.get("/ok", (c) => c.text("ok"));
+export default app;
+`,
+      );
+      const singleProc = Bun.spawnSync(
+        [
+          join(process.cwd(), "target/debug/pyris"),
+          "build",
+          singleEntry,
+          "-o",
+          singleOut,
+          "--fail-on-fallback",
+        ],
+        { stderr: "pipe", stdout: "pipe" },
+      );
+      if (singleProc.exitCode !== 0) {
+        throw new Error(
+          `single pyris build failed:\n${singleProc.stdout.toString()}\n${singleProc.stderr.toString()}`,
+        );
+      }
+      const singleCode = readFileSync(singleOut, "utf-8");
+      expect(singleCode).not.toContain("__PyrisContext");
+      expect(singleCode).not.toContain("hono/timing");
+      expect(singleCode).not.toContain("hono/combine");
+
+      const { default: singleHono } = await import(`${singleEntry}?t=${Date.now()}`);
+      const { default: singlePyris } = await import(`${singleOut}?t=${Date.now()}`);
+      for (const [label, mkReq] of [
+        [
+          "single ok enabled",
+          () =>
+            new Request("http://localhost/ok", {
+              headers: { "x-debug": "1", "x-tao": "https://s.test" },
+            }),
+        ],
+        ["single ok disabled", () => new Request("http://localhost/ok")],
+        [
+          "single 404 enabled",
+          () => new Request("http://localhost/miss", { headers: { "x-debug": "1" } }),
+        ],
+        [
+          "single 404 skipped",
+          () => new Request("http://localhost/miss", { headers: { "x-debug": "1", "x-skip": "1" } }),
+        ],
+      ] as Array<[string, () => Request]>) {
+        const hRes = await singleHono.fetch(mkReq());
+        const pRes = await singlePyris.fetch(mkReq());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+        expect(normHeaders(pRes), `${label} headers`).toEqual(normHeaders(hRes));
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

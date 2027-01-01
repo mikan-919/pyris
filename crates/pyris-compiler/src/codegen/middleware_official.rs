@@ -775,7 +775,9 @@ pub(super) fn extract_official_middleware_call(
                 let mut total_description = "Total Response Time".to_string();
                 let mut auto_end = true;
                 let mut enabled = true;
+                let mut enabled_cb = None;
                 let mut cross_origin: Option<String> = None;
+                let mut cross_origin_cb = None;
                 if let Some(arg) = call.arguments.first() {
                     let Expression::ObjectExpression(obj) = arg.as_expression()? else {
                         return None;
@@ -797,10 +799,8 @@ pub(super) fn extract_official_middleware_call(
                                 total = b.value;
                             }
                             "totalDescription" => {
-                                let Expression::StringLiteral(s) = &p.value else {
-                                    return None;
-                                };
-                                total_description = s.value.as_str()?.to_string();
+                                total_description =
+                                    official.resolve_const_str(&p.value)?.to_string();
                             }
                             "autoEnd" => {
                                 let Expression::BooleanLiteral(b) = &p.value else {
@@ -808,21 +808,43 @@ pub(super) fn extract_official_middleware_call(
                                 };
                                 auto_end = b.value;
                             }
-                            "enabled" => {
-                                let Expression::BooleanLiteral(b) = &p.value else {
-                                    return None;
-                                };
-                                enabled = b.value;
-                            }
+                            "enabled" => match &p.value {
+                                Expression::BooleanLiteral(b) => {
+                                    enabled = b.value;
+                                    enabled_cb = None;
+                                }
+                                other => {
+                                    let cb = super::inliner_mw::rewrite_sync_mw_callback_fn(
+                                        other,
+                                        &[],
+                                        Some(official),
+                                        wrapped,
+                                    )?;
+                                    enabled = true;
+                                    enabled_cb = Some(cb);
+                                }
+                            },
                             "crossOrigin" => match &p.value {
                                 Expression::BooleanLiteral(b) => {
                                     cross_origin = if b.value { Some("*".to_string()) } else { None };
+                                    cross_origin_cb = None;
                                 }
-                                Expression::StringLiteral(s) => {
-                                    let sv = s.value.as_str()?;
-                                    cross_origin = if sv.is_empty() { None } else { Some(sv.to_string()) };
+                                other => {
+                                    if let Some(sv) = official.resolve_const_str(other) {
+                                        cross_origin =
+                                            if sv.is_empty() { None } else { Some(sv.to_string()) };
+                                        cross_origin_cb = None;
+                                    } else {
+                                        let cb = super::inliner_mw::rewrite_sync_mw_callback_fn(
+                                            other,
+                                            &[],
+                                            Some(official),
+                                            wrapped,
+                                        )?;
+                                        cross_origin = None;
+                                        cross_origin_cb = Some(cb);
+                                    }
                                 }
-                                _ => return None,
                             },
                             _ => return None,
                         }
@@ -834,7 +856,9 @@ pub(super) fn extract_official_middleware_call(
                         total_description,
                         auto_end,
                         enabled,
+                        enabled_cb,
                         cross_origin,
+                        cross_origin_cb,
                         skip_cond: None,
                     }],
                     ..Default::default()
