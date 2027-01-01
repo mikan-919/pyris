@@ -337,6 +337,22 @@ fn prepare_mws_for_404(
             request_id_count += 1;
             promoted_vars.push(("requestId".to_string(), rid.var_name().to_string()));
         }
+        for ca in &mut mw.caches {
+            if let Some(cb) = &mut ca.cache_name_cb {
+                cb.expr_js = resolve_mw_var_placeholders(&cb.expr_js, &promoted_vars, &[]);
+            }
+            if let Some(cb) = &mut ca.key_generator_cb {
+                cb.expr_js = resolve_mw_var_placeholders(&cb.expr_js, &promoted_vars, &[]);
+            }
+        }
+        for tm in &mut mw.timings {
+            if let Some(cb) = &mut tm.enabled_cb {
+                cb.expr_js = resolve_mw_var_placeholders(&cb.expr_js, &promoted_vars, &[]);
+            }
+            if let Some(cb) = &mut tm.cross_origin_cb {
+                cb.expr_js = resolve_mw_var_placeholders(&cb.expr_js, &promoted_vars, &[]);
+            }
+        }
         for ld in &mw.language_detectors {
             promoted_vars.push(("language".to_string(), ld.var_name().to_string()));
         }

@@ -2242,5 +2242,40 @@ mod tests {
             ..Default::default()
         };
         assert!(mw.custom_steps_use_var_placeholders());
+        let cross_origin_only = TimingMw {
+            total: true,
+            total_description: "Total Response Time".to_string(),
+            auto_end: true,
+            enabled: true,
+            enabled_cb: None,
+            cross_origin: None,
+            cross_origin_cb: Some(MwCallbackExpr {
+                expr_js: "__PYRIS_MW_GET_orig__".to_string(),
+                is_async: false,
+                has_user_call: false,
+            }),
+            skip_cond: None,
+        };
+        assert!(cross_origin_only.callbacks_use_placeholders());
+        let to_unresolved = TimeoutMw {
+            duration_ms: 50,
+            skip_cond: None,
+            custom_exception: Some(TimeoutCustomException {
+                res: crate::codegen::inliner::InlineResponse {
+                    kind: crate::codegen::inliner_types::InlineKind::Text,
+                    body_expr: crate::codegen::inliner_placeholder::MW_ROUTE_PATH_PLACEHOLDER.to_string(),
+                    status: 504,
+                    status_expr: None,
+                    extra_headers: Vec::new(),
+                    dyn_headers: Vec::new(),
+                    preamble: Vec::new(),
+                    steps: Vec::new(),
+                    has_user_call: false,
+                    is_async: false,
+                },
+                has_user_call: false,
+            }),
+        };
+        assert!(to_unresolved.has_unresolved_route_placeholders());
     }
 }
