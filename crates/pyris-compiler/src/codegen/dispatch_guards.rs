@@ -13,6 +13,27 @@ use super::middleware_fusion::{
     SomeBranch, StaticHeaderMw, TrailingSlashKind, TrailingSlashMw,
 };
 
+pub(super) fn emit_mw_on_error_return(
+    oe: &super::middleware_fusion::BodyLimitOnError,
+    outer_refs: &[&StaticHeaderMw],
+    throw_outer_refs: &[&StaticHeaderMw],
+    head_aware: bool,
+    header_pool: &mut FusedHeaderPool,
+) -> Option<String> {
+    let mws = if oe.is_throw {
+        throw_outer_refs
+    } else {
+        outer_refs
+    };
+    let ret_stmt =
+        emit_custom_guard_return(&oe.res, oe.is_throw, mws, "", head_aware, header_pool)?;
+    if oe.res.preamble.is_empty() {
+        Some(ret_stmt)
+    } else {
+        Some(format!("{{ {} {ret_stmt} }}", oe.res.preamble.join(" ")))
+    }
+}
+
 pub(super) fn emit_body_limit_error_return(
     bl: &BodyLimitGuard,
     outer_refs: &[&StaticHeaderMw],
@@ -21,18 +42,7 @@ pub(super) fn emit_body_limit_error_return(
     header_pool: &mut FusedHeaderPool,
 ) -> Option<String> {
     if let Some(oe) = &bl.on_error {
-        let mws = if oe.is_throw {
-            throw_outer_refs
-        } else {
-            outer_refs
-        };
-        let ret_stmt =
-            emit_custom_guard_return(&oe.res, oe.is_throw, mws, "", head_aware, header_pool)?;
-        if oe.res.preamble.is_empty() {
-            Some(ret_stmt)
-        } else {
-            Some(format!("{{ {} {ret_stmt} }}", oe.res.preamble.join(" ")))
-        }
+        emit_mw_on_error_return(oe, outer_refs, throw_outer_refs, head_aware, header_pool)
     } else {
         Some(emit_official_guard_return(
             413,
@@ -476,33 +486,96 @@ fn format_ip4_rule_list(rules: &[Ip4Rule], ip4_var: &str) -> String {
         .join(" || ")
 }
 
+fn build_ip_blocked_stmt(
+    ir: &IpRestrictionGuard,
+    raw_var: &str,
+    addr_var: &str,
+    remote_var: &str,
+    outer_refs: &[&StaticHeaderMw],
+    throw_outer_refs: &[&StaticHeaderMw],
+    head_aware: bool,
+    header_pool: &mut FusedHeaderPool,
+) -> Option<String> {
+    let oe = ir.on_error.as_ref()?;
+    let raw_custom =
+        emit_mw_on_error_return(oe, outer_refs, throw_outer_refs, head_aware, header_pool)?;
+    let custom_stmt = raw_custom.replace("__PYRIS_IP_REMOTE__", remote_var);
+    if custom_stmt.contains(remote_var) {
+        Some(format!(
+            "{{ const {remote_var} = {{ addr: {addr_var}, type: (typeof {raw_var} !== \"string\" && {raw_var}?.remote?.addressType) || ({addr_var}.indexOf(\":\") !== -1 ? \"IPv6\" : \"IPv4\") }}; {custom_stmt} }}"
+        ))
+    } else {
+        Some(custom_stmt)
+    }
+}
+
 pub(super) fn emit_ip_restriction_guard_js(
     ir: &IpRestrictionGuard,
-    ret_403: &str,
+    outer_refs: &[&StaticHeaderMw],
+    throw_outer_refs: &[&StaticHeaderMw],
+    head_aware: bool,
+    header_pool: &mut FusedHeaderPool,
     uid: usize,
-) -> String {
+) -> Option<String> {
+    let ret_403 = emit_official_guard_return(
+        403,
+        "Forbidden",
+        true,
+        Vec::new(),
+        throw_outer_refs,
+        header_pool,
+    );
     let raw_var = format!("__pyris_ipr_{uid}");
     let ip4_var = format!("__pyris_ip4_{uid}");
-    let mut parts = vec![
-        format!("const {raw_var} = {};", ir.get_ip_expr),
-        format!(
-            "const {ip4_var} = __pyris_ip4(typeof {raw_var} === \"string\" ? {raw_var} : {raw_var}?.remote?.address);"
-        ),
-        format!("if ({ip4_var} === -1) {ret_403}"),
-    ];
+    let (mut parts, blocked_stmt) = if ir.on_error.is_some() {
+        let addr_var = format!("__pyris_ipa_{uid}");
+        let remote_var = format!("__pyris_iprem_{uid}");
+        let blocked = build_ip_blocked_stmt(
+            ir,
+            &raw_var,
+            &addr_var,
+            &remote_var,
+            outer_refs,
+            throw_outer_refs,
+            head_aware,
+            header_pool,
+        )?;
+        (
+            vec![
+                format!("const {raw_var} = {};", ir.get_ip_expr),
+                format!(
+                    "const {addr_var} = typeof {raw_var} === \"string\" ? {raw_var} : {raw_var}?.remote?.address;"
+                ),
+                format!("const {ip4_var} = __pyris_ip4({addr_var});"),
+                format!("if ({ip4_var} === -1) {ret_403}"),
+            ],
+            blocked,
+        )
+    } else {
+        (
+            vec![
+                format!("const {raw_var} = {};", ir.get_ip_expr),
+                format!(
+                    "const {ip4_var} = __pyris_ip4(typeof {raw_var} === \"string\" ? {raw_var} : {raw_var}?.remote?.address);"
+                ),
+                format!("if ({ip4_var} === -1) {ret_403}"),
+            ],
+            ret_403,
+        )
+    };
     if !ir.deny_rules.is_empty() {
         if ir.deny_rules.iter().any(|r| matches!(r, Ip4Rule::Wildcard)) {
-            parts.push(ret_403.to_string());
-            return parts.join(" ");
+            parts.push(blocked_stmt);
+            return Some(parts.join(" "));
         }
         let cond = format_ip4_rule_list(&ir.deny_rules, &ip4_var);
-        parts.push(format!("if ({ip4_var} >= 0 && ({cond})) {ret_403}"));
+        parts.push(format!("if ({ip4_var} >= 0 && ({cond})) {blocked_stmt}"));
     }
     if ir.has_allow_list && !ir.allow_rules.iter().any(|r| matches!(r, Ip4Rule::Wildcard)) {
         let cond = format_ip4_rule_list(&ir.allow_rules, &ip4_var);
-        parts.push(format!("if ({ip4_var} < 0 || !({cond})) {ret_403}"));
+        parts.push(format!("if ({ip4_var} < 0 || !({cond})) {blocked_stmt}"));
     }
-    parts.join(" ")
+    Some(parts.join(" "))
 }
 
 /// Shared emitter for structured pre-`next()` control-flow steps (`CustomMwStep::If` and
@@ -944,47 +1017,80 @@ pub(super) fn emit_some_guard_js_with_jwt(
                 }
             }
             SomeBranch::Ip(ir) => {
-                let raw_var = format!("__pyris_sipr_{uid}_{bi}");
-                let ip4_var = format!("__pyris_sip4_{uid}_{bi}");
-                let mut fail_parts = vec![format!("{ip4_var} === -1")];
-                let mut always_fail = false;
-                if !ir.deny_rules.is_empty() {
-                    if ir.deny_rules.iter().any(|r| matches!(r, Ip4Rule::Wildcard)) {
-                        always_fail = true;
-                    } else {
-                        let cond = format_ip4_rule_list(&ir.deny_rules, &ip4_var);
-                        fail_parts.push(format!("({ip4_var} >= 0 && ({cond}))"));
-                    }
-                }
-                if !always_fail
-                    && ir.has_allow_list
-                    && !ir.allow_rules.iter().any(|r| matches!(r, Ip4Rule::Wildcard))
-                {
-                    let cond = format_ip4_rule_list(&ir.allow_rules, &ip4_var);
-                    fail_parts.push(format!("({ip4_var} < 0 || !({cond}))"));
-                }
-                let setup = format!(
-                    "const {raw_var} = {}; const {ip4_var} = __pyris_ip4(typeof {raw_var} === \"string\" ? {raw_var} : {raw_var}?.remote?.address);",
-                    ir.get_ip_expr
-                );
                 if is_last {
-                    let ret_403 = emit_official_guard_return(
-                        403,
-                        "Forbidden",
-                        true,
-                        Vec::new(),
+                    if let Some(js) = emit_ip_restriction_guard_js(
+                        ir,
                         outer_refs,
+                        outer_refs,
+                        true,
                         header_pool,
-                    );
-                    if always_fail {
-                        body.push(format!("{setup} {ret_403}"));
-                    } else {
-                        let fail_cond = fail_parts.join(" || ");
-                        body.push(format!("{setup} if ({fail_cond}) {ret_403}"));
+                        uid * 32 + bi,
+                    ) {
+                        body.push(js);
                     }
-                } else if !always_fail {
-                    let fail_cond = fail_parts.join(" || ");
-                    body.push(format!("{setup} if (!({fail_cond})) break {lbl};"));
+                } else {
+                    let raw_var = format!("__pyris_sipr_{uid}_{bi}");
+                    let ip4_var = format!("__pyris_sip4_{uid}_{bi}");
+                    let non_throw_custom = ir.on_error.as_ref().is_some_and(|oe| !oe.is_throw);
+                    let mut rule_fail_parts = Vec::new();
+                    let mut always_fail = false;
+                    if !ir.deny_rules.is_empty() {
+                        if ir.deny_rules.iter().any(|r| matches!(r, Ip4Rule::Wildcard)) {
+                            always_fail = true;
+                        } else {
+                            let cond = format_ip4_rule_list(&ir.deny_rules, &ip4_var);
+                            rule_fail_parts.push(format!("({ip4_var} >= 0 && ({cond}))"));
+                        }
+                    }
+                    if !always_fail
+                        && ir.has_allow_list
+                        && !ir.allow_rules.iter().any(|r| matches!(r, Ip4Rule::Wildcard))
+                    {
+                        let cond = format_ip4_rule_list(&ir.allow_rules, &ip4_var);
+                        rule_fail_parts.push(format!("({ip4_var} < 0 || !({cond}))"));
+                    }
+                    if non_throw_custom {
+                        let addr_var = format!("__pyris_sipa_{uid}_{bi}");
+                        let remote_var = format!("__pyris_siprem_{uid}_{bi}");
+                        if let Some(blocked_stmt) = build_ip_blocked_stmt(
+                            ir,
+                            &raw_var,
+                            &addr_var,
+                            &remote_var,
+                            outer_refs,
+                            outer_refs,
+                            true,
+                            header_pool,
+                        ) {
+                            let setup = format!(
+                                "const {raw_var} = {}; const {addr_var} = typeof {raw_var} === \"string\" ? {raw_var} : {raw_var}?.remote?.address; const {ip4_var} = __pyris_ip4({addr_var});",
+                                ir.get_ip_expr
+                            );
+                            if always_fail {
+                                body.push(format!(
+                                    "{setup} if ({ip4_var} !== -1) {blocked_stmt}"
+                                ));
+                            } else if rule_fail_parts.is_empty() {
+                                body.push(format!(
+                                    "{setup} if ({ip4_var} !== -1) break {lbl};"
+                                ));
+                            } else {
+                                let rule_fail = rule_fail_parts.join(" || ");
+                                body.push(format!(
+                                    "{setup} if ({ip4_var} !== -1) {{ if ({rule_fail}) {blocked_stmt} break {lbl}; }}"
+                                ));
+                            }
+                        }
+                    } else if !always_fail {
+                        let mut fail_parts = vec![format!("{ip4_var} === -1")];
+                        fail_parts.extend(rule_fail_parts);
+                        let fail_cond = fail_parts.join(" || ");
+                        let setup = format!(
+                            "const {raw_var} = {}; const {ip4_var} = __pyris_ip4(typeof {raw_var} === \"string\" ? {raw_var} : {raw_var}?.remote?.address);",
+                            ir.get_ip_expr
+                        );
+                        body.push(format!("{setup} if (!({fail_cond})) break {lbl};"));
+                    }
                 }
             }
             SomeBranch::Csrf(cg) => {

@@ -395,6 +395,11 @@ pub(super) fn try_inline_chain(
                 resolve_mw_var_placeholders_in_response(&mut oe.res, &promoted_vars, params);
             }
         }
+        for ir in &mut mw.ip_restrictions {
+            if let Some(oe) = &mut ir.on_error {
+                resolve_mw_var_placeholders_in_response(&mut oe.res, &promoted_vars, params);
+            }
+        }
         for to in &mut mw.timeouts {
             if let Some(ex) = &mut to.custom_exception {
                 resolve_mw_var_placeholders_in_response(&mut ex.res, &promoted_vars, params);
@@ -567,6 +572,7 @@ pub(super) fn try_inline_chain(
             || m.custom_steps_is_async
             || m.cors.as_ref().is_some_and(|c| c.origin.is_async())
             || m.csrf_guards.iter().any(|cg| cg.is_async())
+            || m.ip_restrictions.iter().any(|ir| ir.is_async())
             || !m.body_limits.is_empty()
             || !m.jwt_auths.is_empty()
             || m.has_async_some_guard()
@@ -750,6 +756,7 @@ pub(super) fn try_inline_chain(
             || m.custom_post_is_async
             || m.cors.as_ref().is_some_and(|c| c.origin.is_async())
             || m.csrf_guards.iter().any(|cg| cg.is_async())
+            || m.ip_restrictions.iter().any(|ir| ir.is_async())
             || m.hono_validators
                 .iter()
                 .any(|hv| hv.target == "json" || hv.is_async)

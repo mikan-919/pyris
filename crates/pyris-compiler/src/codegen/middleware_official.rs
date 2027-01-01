@@ -1607,7 +1607,7 @@ pub(super) fn extract_official_middleware_call(
                 });
             }
             if official.ip_restriction.contains(name) {
-                if call.arguments.len() != 2 {
+                if call.arguments.len() < 2 || call.arguments.len() > 3 {
                     return None;
                 }
                 let get_ip_arg = call.arguments[0].as_expression()?;
@@ -1697,12 +1697,37 @@ pub(super) fn extract_official_middleware_call(
                         _ => return None,
                     }
                 }
+                let on_error = if call.arguments.len() == 3 {
+                    let arg2 = call.arguments[2].as_expression()?;
+                    let inner = arg2.get_inner_expression();
+                    if matches!(inner, Expression::Identifier(id) if id.name.as_str() == "undefined")
+                    {
+                        None
+                    } else {
+                        let (res, has_user_call, is_throw) =
+                            super::inliner_types::parse_mw_error_response_fn_with_first_arg(
+                                arg2,
+                                Some("__PYRIS_IP_REMOTE__"),
+                                true,
+                                Some(official),
+                                wrapped,
+                            )?;
+                        Some(BodyLimitOnError {
+                            res,
+                            has_user_call,
+                            is_throw,
+                        })
+                    }
+                } else {
+                    None
+                };
                 return Some(StaticHeaderMw {
                     ip_restrictions: vec![IpRestrictionGuard {
                         get_ip_expr,
                         deny_rules,
                         allow_rules,
                         has_allow_list,
+                        on_error,
                     }],
                     ..Default::default()
                 });

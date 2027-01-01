@@ -538,22 +538,31 @@ pub(super) fn emit_404_and_fallback(
                     i * 16 + ci,
                 ));
             }
+            for (ii, ir) in mw_val.ip_restrictions.iter().enumerate() {
+                if ir.is_async() {
+                    entered_async_nf = true;
+                }
+                let ir_target = if entered_async_nf {
+                    &mut async_guards
+                } else {
+                    &mut sync_guards
+                };
+                if let Some(ir_js) = emit_ip_restriction_guard_js(
+                    ir,
+                    &outer_covering_refs,
+                    &outer_covering_refs,
+                    true,
+                    header_pool,
+                    i * 16 + ii,
+                ) {
+                    ir_target.push(ir_js);
+                }
+            }
             let guards = if entered_async_nf {
                 &mut async_guards
             } else {
                 &mut sync_guards
             };
-            for (ii, ir) in mw_val.ip_restrictions.iter().enumerate() {
-                let ret_403 = emit_official_guard_return(
-                    403,
-                    "Forbidden",
-                    true,
-                    Vec::new(),
-                    &outer_covering_refs,
-                    header_pool,
-                );
-                guards.push(emit_ip_restriction_guard_js(ir, &ret_403, i * 16 + ii));
-            }
             for (si, branches) in mw_val.some_guards.iter().enumerate() {
                 if branches.iter().any(SomeBranch::has_async) {
                     let sg_js = emit_some_guard_js_with_jwt(
@@ -645,6 +654,7 @@ pub(super) fn emit_404_and_fallback(
             }
             if mw_val.custom_steps_is_async
                 || mw_val.csrf_guards.iter().any(|cg| cg.is_async())
+                || mw_val.ip_restrictions.iter().any(|ir| ir.is_async())
             {
                 let sync_block = sync_guards.join(" ");
                 let async_block = async_guards.join(" ");

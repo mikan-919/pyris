@@ -471,22 +471,27 @@ pub(super) fn emit_inlined_response_with_mws(
                 ));
             }
         }
-        let target_guards = if entered_async {
-            &mut async_guards
-        } else {
-            &mut auth_guards
-        };
         for (ii, ir) in mw.ip_restrictions.iter().enumerate() {
-            let ret_403 = emit_official_guard_return(
-                403,
-                "Forbidden",
-                true,
-                Vec::new(),
-                &throw_outer_refs,
-                header_pool,
-            );
+            if ir.is_async() {
+                entered_async = true;
+            }
+            let target_guards = if entered_async {
+                &mut async_guards
+            } else {
+                &mut auth_guards
+            };
             let uid = mw_idx * 16 + ii;
-            target_guards.push(emit_ip_restriction_guard_js(ir, &ret_403, uid));
+            let Some(ir_js) = emit_ip_restriction_guard_js(
+                ir,
+                &outer_refs,
+                &throw_outer_refs,
+                head_aware,
+                header_pool,
+                uid,
+            ) else {
+                return false;
+            };
+            target_guards.push(ir_js);
         }
         for (si, branches) in mw.some_guards.iter().enumerate() {
             let uid = mw_idx * 16 + si;

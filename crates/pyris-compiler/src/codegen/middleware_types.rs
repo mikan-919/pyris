@@ -1346,6 +1346,35 @@ pub(super) struct IpRestrictionGuard {
     pub(super) deny_rules: Vec<Ip4Rule>,
     pub(super) allow_rules: Vec<Ip4Rule>,
     pub(super) has_allow_list: bool,
+    pub(super) on_error: Option<BodyLimitOnError>,
+}
+
+impl IpRestrictionGuard {
+    pub(super) fn has_user_call(&self) -> bool {
+        self.on_error.as_ref().is_some_and(|oe| oe.has_user_call)
+    }
+
+    pub(super) fn is_async(&self) -> bool {
+        self.on_error.as_ref().is_some_and(|oe| oe.res.is_async)
+    }
+
+    pub(super) fn on_error_uses_placeholders(&self) -> bool {
+        self.on_error
+            .as_ref()
+            .is_some_and(|oe| inline_response_uses_placeholders(&oe.res))
+    }
+
+    pub(super) fn has_unresolved_route_placeholders(&self) -> bool {
+        self.on_error.as_ref().is_some_and(|oe| {
+            super::inliner_placeholder::inline_response_has_unresolved_mw_route_placeholder(&oe.res)
+        })
+    }
+
+    pub(super) fn push_all_exprs(&self, buf: &mut String) {
+        if let Some(oe) = &self.on_error {
+            push_inline_response_exprs(&oe.res, buf);
+        }
+    }
 }
 
 fn parse_strict_ipv4(s: &str) -> Option<u32> {
@@ -1432,6 +1461,7 @@ impl SomeBranch {
         match self {
             Self::Jwt(_) | Self::BodyLimit(_) => true,
             Self::Csrf(cg) => cg.is_async(),
+            Self::Ip(ir) => ir.is_async(),
             Self::CustomSteps { is_async, .. } => *is_async,
             Self::Any(list) | Self::All(list) => list.iter().any(Self::has_async),
             _ => false,
@@ -1449,6 +1479,7 @@ impl SomeBranch {
     pub(super) fn has_user_call(&self) -> bool {
         match self {
             Self::Csrf(cg) => cg.has_user_call(),
+            Self::Ip(ir) => ir.has_user_call(),
             Self::BodyLimit(bl) => bl.has_user_call(),
             Self::CustomSteps { has_user_call, .. } => *has_user_call,
             Self::Any(list) | Self::All(list) => list.iter().any(Self::has_user_call),
@@ -1489,6 +1520,7 @@ impl SomeBranch {
                         .is_some_and(|c| has_any_ph(&c.expr_js))
             }
             Self::BodyLimit(bl) => bl.on_error_uses_placeholders(),
+            Self::Ip(ir) => ir.on_error_uses_placeholders(),
             Self::CustomSteps { steps, .. } => {
                 steps.iter().any(|s| s.has_var_placeholders(true))
             }
@@ -1509,6 +1541,7 @@ impl SomeBranch {
                         .is_some_and(|c| has_rp(&c.expr_js))
             }
             Self::BodyLimit(bl) => bl.has_unresolved_route_placeholders(),
+            Self::Ip(ir) => ir.has_unresolved_route_placeholders(),
             Self::CustomSteps { steps, .. } => {
                 steps.iter().any(CustomMwStep::has_unresolved_route_placeholders)
             }
@@ -1539,6 +1572,15 @@ impl SomeBranch {
             }
             Self::BodyLimit(bl) => {
                 if let Some(oe) = &mut bl.on_error {
+                    super::inliner::resolve_mw_var_placeholders_in_response(
+                        &mut oe.res,
+                        promoted_vars,
+                        params,
+                    );
+                }
+            }
+            Self::Ip(ir) => {
+                if let Some(oe) = &mut ir.on_error {
                     super::inliner::resolve_mw_var_placeholders_in_response(
                         &mut oe.res,
                         promoted_vars,
@@ -1773,6 +1815,10 @@ impl StaticHeaderMw {
             .iter()
             .any(BodyLimitGuard::on_error_uses_placeholders)
             || self
+                .ip_restrictions
+                .iter()
+                .any(IpRestrictionGuard::on_error_uses_placeholders)
+            || self
                 .timeouts
                 .iter()
                 .any(TimeoutMw::exception_uses_placeholders)
@@ -1893,6 +1939,10 @@ impl StaticHeaderMw {
                 .body_limits
                 .iter()
                 .any(BodyLimitGuard::has_unresolved_route_placeholders)
+            || self
+                .ip_restrictions
+                .iter()
+                .any(IpRestrictionGuard::has_unresolved_route_placeholders)
         {
             return true;
         }
@@ -2130,6 +2180,51 @@ mod tests {
             }),
         };
         assert!(with_cb.has_user_call());
+        assert!(with_cb.on_error_uses_placeholders());
+        let mut buf = String::new();
+        with_cb.push_all_exprs(&mut buf);
+        assert!(buf.contains("__PYRIS_MW_GET_tenant__"));
+    }
+
+    #[test]
+    fn ip_restriction_guard_on_error_tracks_async_user_call_and_placeholders() {
+        let plain = IpRestrictionGuard {
+            get_ip_expr: "request.headers.get(\"x-ip\")".to_string(),
+            deny_rules: vec![Ip4Rule::Static(0x0102_0304)],
+            allow_rules: Vec::new(),
+            has_allow_list: false,
+            on_error: None,
+        };
+        assert!(!plain.has_user_call());
+        assert!(!plain.is_async());
+        assert!(!plain.on_error_uses_placeholders());
+        assert!(!plain.has_unresolved_route_placeholders());
+
+        let with_cb = IpRestrictionGuard {
+            get_ip_expr: "request.headers.get(\"x-ip\")".to_string(),
+            deny_rules: vec![Ip4Rule::Static(0x0102_0304)],
+            allow_rules: Vec::new(),
+            has_allow_list: false,
+            on_error: Some(BodyLimitOnError {
+                res: crate::codegen::inliner::InlineResponse {
+                    kind: crate::codegen::inliner::InlineKind::Text,
+                    body_expr: "\"blocked:\" + __PYRIS_MW_GET_tenant__ + \":\" + __PYRIS_MW_PARAM_id__"
+                        .to_string(),
+                    status: 403,
+                    status_expr: None,
+                    extra_headers: Vec::new(),
+                    dyn_headers: Vec::new(),
+                    preamble: Vec::new(),
+                    steps: Vec::new(),
+                    has_user_call: true,
+                    is_async: true,
+                },
+                has_user_call: true,
+                is_throw: false,
+            }),
+        };
+        assert!(with_cb.has_user_call());
+        assert!(with_cb.is_async());
         assert!(with_cb.on_error_uses_placeholders());
         let mut buf = String::new();
         with_cb.push_all_exprs(&mut buf);

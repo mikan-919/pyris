@@ -171,6 +171,7 @@ pub(super) fn can_fuse_404_middlewares(
                         || !m.custom_steps.is_empty()
                         || !m.custom_post_steps.is_empty()
                         || m.csrf_guards.iter().any(|cg| cg.is_async())
+                        || m.ip_restrictions.iter().any(|ir| ir.is_async())
                     {
                         return false;
                     }
@@ -227,6 +228,7 @@ pub(super) fn can_fuse_404_middlewares(
                 }
                 if m.custom_steps_is_async
                     || m.csrf_guards.iter().any(|cg| cg.is_async())
+                    || m.ip_restrictions.iter().any(|ir| ir.is_async())
                     || !m.body_limits.is_empty()
                     || !m.jwt_auths.is_empty()
                     || m.has_async_some_guard()
@@ -241,6 +243,7 @@ pub(super) fn can_fuse_404_middlewares(
                     has_async_404 = true;
                     if m.custom_steps_is_async
                         || m.csrf_guards.iter().any(|cg| cg.is_async())
+                        || m.ip_restrictions.iter().any(|ir| ir.is_async())
                         || !m.jwt_auths.is_empty()
                         || m.has_async_some_guard()
                         || !m.mounts.is_empty()

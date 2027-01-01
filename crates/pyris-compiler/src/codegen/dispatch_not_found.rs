@@ -206,15 +206,16 @@ pub(super) fn emit_sync_404_guards(
         guards.push(emit_csrf_guard_js(cg, &ret_403, false));
     }
     for (ii, ir) in mw_val.ip_restrictions.iter().enumerate() {
-        let ret_403 = emit_official_guard_return(
-            403,
-            "Forbidden",
-            true,
-            Vec::new(),
+        if let Some(ir_js) = emit_ip_restriction_guard_js(
+            ir,
             &throw_outer_refs,
+            &throw_outer_refs,
+            true,
             header_pool,
-        );
-        guards.push(emit_ip_restriction_guard_js(ir, &ret_403, ii));
+            ii,
+        ) {
+            guards.push(ir_js);
+        }
     }
     for (si, branches) in mw_val.some_guards.iter().enumerate() {
         guards.push(emit_some_guard_js_with_jwt(
@@ -516,6 +517,7 @@ fn prepare_mws_for_404(
         m.custom_steps_is_async
             || m.cors.as_ref().is_some_and(|c| c.origin.is_async())
             || m.csrf_guards.iter().any(|cg| cg.is_async())
+            || m.ip_restrictions.iter().any(|ir| ir.is_async())
             || !m.body_limits.is_empty()
             || !m.jwt_auths.is_empty()
             || m.has_async_some_guard()
@@ -569,6 +571,7 @@ fn prepare_mws_for_404(
             || m.custom_post_is_async
             || m.cors.as_ref().is_some_and(|c| c.origin.is_async())
             || m.csrf_guards.iter().any(|cg| cg.is_async())
+            || m.ip_restrictions.iter().any(|ir| ir.is_async())
     }) {
         nf_res.is_async = true;
     }

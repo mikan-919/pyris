@@ -6492,4 +6492,163 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("ipRestriction(getConnInfo, rules, onError) 3rd-arg callback Zero-Context AOT parity with Hono v5", async () => {
+    const dir = mkdtempSync(new URL("./dist/ip-restriction-onerror-", import.meta.url).pathname);
+    try {
+      const entry = `${dir}/app.ts`;
+      const out = `${dir}/app.pyris.js`;
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { ipRestriction } from "hono/ip-restriction";
+import { cors } from "hono/cors";
+import { requestId } from "hono/request-id";
+import { except } from "hono/combine";
+import { HTTPException } from "hono/http-exception";
+
+type Env = { Variables: { tenant: string } };
+const app = new Hono<Env>();
+
+async function formatBlockedIp(addr: string): Promise<string> {
+  return "ip=" + addr;
+}
+
+// 1. Expression-body onError(remote, c) with denyList (static + CIDR), missing/invalid IP, HEAD, 404
+app.use(
+  "/i1/*",
+  ipRestriction(
+    (c) => c.req.header("x-ip") || "",
+    { denyList: ["1.2.3.4", "10.0.0.0/8"] },
+    (remote, c) => c.json({ blocked: remote.addr, type: remote.type, path: c.req.path }, 403),
+  ),
+);
+app.get("/i1/ping", (c) => c.text("pong"));
+
+// 2. Destructured ({ addr, type }, c) block-body onError with allowList, outer cors() + requestId() + c.set() + :id
+app.use("/i2/*", cors({ origin: "*" }));
+app.use("/i2/*", requestId({ generator: () => "rid-ip-1" }));
+app.use("/i2/*", async (c, next) => {
+  c.set("tenant", c.req.header("x-tenant") ?? "anon");
+  await next();
+});
+app.use(
+  "/i2/*",
+  ipRestriction(
+    (c) => ({ remote: { address: c.req.header("x-ip") || "", addressType: "IPv4" as const } }),
+    { allowList: ["192.168.0.0/16"] },
+    ({ addr, type }, c) => {
+      return c.text(
+        "denied:" + addr + ":" + type + ":" + (c.req.param("id") ?? "none") + ":" + c.get("tenant"),
+        403,
+      );
+    },
+  ),
+);
+app.get("/i2/items/:id", (c) => c.json({ id: c.req.param("id"), tenant: c.get("tenant") }));
+
+// 3. Throwing HTTPException from onError
+app.use(
+  "/i3/*",
+  ipRestriction(
+    (c) => c.req.header("x-ip") || "",
+    { denyList: ["1.2.3.4"] },
+    (remote) => {
+      throw new HTTPException(451, { message: "legal:" + remote.addr });
+    },
+  ),
+);
+app.get("/i3/doc", (c) => c.text("doc-ok"));
+
+// 4. Async onError with user helper call
+app.use(
+  "/i4/*",
+  ipRestriction(
+    (c) => c.req.header("x-ip") || "",
+    { denyList: ["1.2.3.4"] },
+    async (remote, c) => c.json({ asyncBlocked: await formatBlockedIp(remote.addr), type: remote.type }, 403),
+  ),
+);
+app.get("/i4/check", (c) => c.text("check-ok"));
+
+// 5. hono/combine except() + ipRestriction(..., onError)
+app.use(
+  "/i5/*",
+  except(
+    (c) => c.req.header("x-bypass") === "1",
+    ipRestriction(
+      (c) => c.req.header("x-ip") || "",
+      { denyList: ["1.2.3.4"] },
+      (remote, c) => c.json({ via: "except", addr: remote.addr }, 403),
+    ),
+  ),
+);
+app.get("/i5/secret", (c) => c.text("secret-ok"));
+
+// 6. Explicit undefined 3rd arg falls back to default 403 Forbidden
+app.use(
+  "/i6/*",
+  ipRestriction((c) => c.req.header("x-ip") || "", { denyList: ["1.2.3.4"] }, undefined),
+);
+app.get("/i6/open", (c) => c.text("open-ok"));
+
+export default app;
+`,
+      );
+      const bin = `${import.meta.dir}/../../target/debug/pyris`;
+      const res = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain('"hono/ip-restriction"');
+      expect(code).not.toContain('"hono/combine"');
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const cases: Array<[string, () => Request]> = [
+        ["i1 allowed", () => new Request("http://localhost/i1/ping", { headers: { "x-ip": "192.168.1.5" } })],
+        ["i1 denied static", () => new Request("http://localhost/i1/ping", { headers: { "x-ip": "1.2.3.4" } })],
+        ["i1 denied cidr", () => new Request("http://localhost/i1/ping", { headers: { "x-ip": "10.1.2.3" } })],
+        ["i1 missing ip", () => new Request("http://localhost/i1/ping")],
+        ["i1 invalid ip", () => new Request("http://localhost/i1/ping", { headers: { "x-ip": "not-an-ip" } })],
+        ["i1 HEAD denied", () => new Request("http://localhost/i1/ping", { method: "HEAD", headers: { "x-ip": "1.2.3.4" } })],
+        ["i1 404 denied", () => new Request("http://localhost/i1/missing", { headers: { "x-ip": "1.2.3.4" } })],
+        ["i1 404 HEAD denied", () => new Request("http://localhost/i1/missing", { method: "HEAD", headers: { "x-ip": "1.2.3.4" } })],
+        ["i2 allowed", () => new Request("http://localhost/i2/items/42", { headers: { "x-ip": "192.168.10.20", "x-tenant": "acme" } })],
+        ["i2 blocked", () => new Request("http://localhost/i2/items/42", { headers: { "x-ip": "203.0.113.5", "x-tenant": "acme" } })],
+        ["i2 missing ip", () => new Request("http://localhost/i2/items/42", { headers: { "x-tenant": "acme" } })],
+        ["i3 allowed", () => new Request("http://localhost/i3/doc", { headers: { "x-ip": "8.8.8.8" } })],
+        ["i3 thrown 451", () => new Request("http://localhost/i3/doc", { headers: { "x-ip": "1.2.3.4" } })],
+        ["i4 allowed", () => new Request("http://localhost/i4/check", { headers: { "x-ip": "8.8.8.8" } })],
+        ["i4 async denied", () => new Request("http://localhost/i4/check", { headers: { "x-ip": "1.2.3.4" } })],
+        ["i5 denied", () => new Request("http://localhost/i5/secret", { headers: { "x-ip": "1.2.3.4" } })],
+        ["i5 bypassed", () => new Request("http://localhost/i5/secret", { headers: { "x-ip": "1.2.3.4", "x-bypass": "1" } })],
+        ["i5 missing ip", () => new Request("http://localhost/i5/secret")],
+        ["i6 undefined onError", () => new Request("http://localhost/i6/open", { headers: { "x-ip": "1.2.3.4" } })],
+      ];
+
+      const normHeaders = (r: Response) => {
+        const entries = [...r.headers.entries()]
+          .filter(([k]) => k !== "content-type")
+          .sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+        const ct = (r.headers.get("content-type") ?? "text/plain")
+          .toLowerCase()
+          .replace(/;\s*charset=utf-8/i, "");
+        return [...entries, ["content-type", ct]];
+      };
+      for (const [label, mkReq] of cases) {
+        const hRes = await honoApp.fetch(mkReq());
+        const pRes = await pyrisApp.fetch(mkReq());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+        expect(normHeaders(pRes), `${label} headers`).toEqual(normHeaders(hRes));
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -107,11 +107,34 @@ pub(super) fn parse_mw_guard_response<'a>(
     official_mw: Option<&OfficialMwBindings>,
     wrapped: &str,
 ) -> Option<(InlineResponse, bool, bool)> {
+    parse_mw_guard_response_inner(
+        stmt,
+        c_name,
+        local_renames,
+        pre_headers,
+        pre_dyn_headers,
+        official_mw,
+        wrapped,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_mw_guard_response_inner<'a>(
+    stmt: &'a oxc_ast::ast::Statement<'a>,
+    c_name: &str,
+    local_renames: &[(String, String)],
+    pre_headers: Vec<(String, String)>,
+    pre_dyn_headers: Vec<(String, String, bool)>,
+    official_mw: Option<&OfficialMwBindings>,
+    wrapped: &str,
+    allow_await: bool,
+) -> Option<(InlineResponse, bool, bool)> {
     use oxc_ast::ast::Statement;
     let ctx = InlineCtx {
         c_name,
         params: &[],
-        allow_await: false,
+        allow_await,
         valid_targets: &[],
         promoted_vars: &[],
         known_string_vars: &[],
@@ -144,7 +167,7 @@ pub(super) fn parse_mw_guard_response<'a>(
                 None,
                 false,
             )?;
-            if res.is_async {
+            if res.is_async && !allow_await {
                 return None;
             }
             if !pre_dyn_headers.is_empty() {
@@ -157,7 +180,7 @@ pub(super) fn parse_mw_guard_response<'a>(
         Statement::ThrowStatement(ts) => {
             let mut res =
                 parse_http_exception_throw(&ts.argument, ctx, wrapped, &mut has_user_call)?;
-            if res.is_async {
+            if res.is_async && !allow_await {
                 return None;
             }
             merge_preceding_headers_into_http_exception(&mut res, pre_headers, pre_dyn_headers);
@@ -176,106 +199,172 @@ pub(super) fn parse_mw_error_response_fn<'a>(
     official_mw: Option<&OfficialMwBindings>,
     wrapped: &str,
 ) -> Option<(InlineResponse, bool, bool)> {
-    use oxc_ast::ast::{ArrowFunctionBody, BindingPattern, Expression};
+    parse_mw_error_response_fn_with_first_arg(fn_expr, None, false, official_mw, wrapped)
+}
+
+/// Parse an official middleware error callback, optionally binding a leading first parameter
+/// (e.g. `ipRestriction` 3rd-arg `onError(remote, c)` or `({ addr, type }, c)`) to a sentinel
+/// placeholder and optionally permitting `async`/`await`.
+pub(super) fn parse_mw_error_response_fn_with_first_arg<'a>(
+    fn_expr: &'a oxc_ast::ast::Expression<'a>,
+    first_arg_placeholder: Option<&str>,
+    allow_async: bool,
+    official_mw: Option<&OfficialMwBindings>,
+    wrapped: &str,
+) -> Option<(InlineResponse, bool, bool)> {
+    use oxc_ast::ast::{ArrowFunctionBody, BindingPattern, Expression, PropertyKey};
     let inner = fn_expr.get_inner_expression();
-    match inner {
+    enum FnBodyKind<'b> {
+        Stmt(&'b oxc_ast::ast::Statement<'b>),
+        Expr(&'b oxc_ast::ast::Expression<'b>),
+    }
+    let (is_async_fn, params, body_kind) = match inner {
         Expression::ArrowFunctionExpression(af) => {
-            if af.r#async || af.params.rest.is_some() || af.params.items.len() > 1 {
+            if (!allow_async && af.r#async) || af.params.rest.is_some() {
                 return None;
             }
-            let c_name = if let Some(p0) = af.params.items.first() {
-                match &p0.pattern {
-                    BindingPattern::BindingIdentifier(id) => id.name.as_str(),
-                    _ => return None,
-                }
-            } else {
-                "__pyris_unused_c"
-            };
-            match &af.body {
+            let bk = match &af.body {
                 ArrowFunctionBody::FunctionBody(fb) => {
                     if fb.statements.len() != 1 {
                         return None;
                     }
-                    parse_mw_guard_response(
-                        &fb.statements[0],
-                        c_name,
-                        &[],
-                        Vec::new(),
-                        Vec::new(),
-                        official_mw,
-                        wrapped,
-                    )
+                    FnBodyKind::Stmt(&fb.statements[0])
                 }
-                other => {
-                    let expr = other.as_expression()?;
-                    let ctx = InlineCtx {
-                        c_name,
-                        params: &[],
-                        allow_await: false,
-                        valid_targets: &[],
-                        promoted_vars: &[],
-                        known_string_vars: &[],
-                        local_renames: &[],
-                        official_mw,
-                        route_path: None,
-                        route_index: RouteIndexMode::Placeholder,
-                        matched_routes: &[],
-                        allow_mw_var_placeholders: true,
-                        inlined_not_found: official_mw.and_then(|m| m.inlined_not_found.as_ref()),
-                        post_res_var: None,
-                        finalized: Some(false),
-                        error_expr: Some("undefined"),
-                    };
-                    let empty_jsx = JsxContext::default();
-                    let mut has_user_call = false;
-                    let res = parse_inline_return_expr(
-                        expr,
-                        ctx,
-                        wrapped,
-                        None,
-                        None,
-                        Vec::new(),
-                        Vec::new(),
-                        &mut has_user_call,
-                        &empty_jsx,
-                        None,
-                        false,
-                    )?;
-                    if res.is_async {
-                        return None;
-                    }
-                    Some((res, has_user_call, false))
-                }
-            }
+                other => FnBodyKind::Expr(other.as_expression()?),
+            };
+            (af.r#async, &af.params.items, bk)
         }
         Expression::FunctionExpression(fe) => {
-            if fe.r#async || fe.generator || fe.params.rest.is_some() || fe.params.items.len() > 1 {
+            if (!allow_async && fe.r#async) || fe.generator || fe.params.rest.is_some() {
                 return None;
             }
-            let c_name = if let Some(p0) = fe.params.items.first() {
-                match &p0.pattern {
-                    BindingPattern::BindingIdentifier(id) => id.name.as_str(),
-                    _ => return None,
-                }
-            } else {
-                "__pyris_unused_c"
-            };
             let body = fe.body.as_ref()?;
             if body.statements.len() != 1 {
                 return None;
             }
-            parse_mw_guard_response(
-                &body.statements[0],
-                c_name,
-                &[],
-                Vec::new(),
-                Vec::new(),
-                official_mw,
-                wrapped,
-            )
+            (fe.r#async, &fe.params.items, FnBodyKind::Stmt(&body.statements[0]))
         }
-        _ => None,
+        _ => return None,
+    };
+
+    let mut local_renames: Vec<(String, String)> = Vec::new();
+    let c_name = if let Some(ph) = first_arg_placeholder {
+        if params.len() > 2 {
+            return None;
+        }
+        if let Some(p0) = params.first() {
+            match &p0.pattern {
+                BindingPattern::BindingIdentifier(id) => {
+                    local_renames.push((id.name.to_string(), ph.to_string()));
+                }
+                BindingPattern::ObjectPattern(obj) => {
+                    if obj.rest.is_some() {
+                        return None;
+                    }
+                    for prop in &obj.properties {
+                        let key = match &prop.key {
+                            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                            PropertyKey::StringLiteral(s) => s.value.as_str()?,
+                            _ => return None,
+                        };
+                        let BindingPattern::BindingIdentifier(val_id) = &prop.value else {
+                            return None;
+                        };
+                        local_renames.push((val_id.name.to_string(), format!("{ph}.{key}")));
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if let Some(p1) = params.get(1) {
+            match &p1.pattern {
+                BindingPattern::BindingIdentifier(id) => id.name.as_str(),
+                _ => return None,
+            }
+        } else {
+            "__pyris_unused_c"
+        }
+    } else {
+        if params.len() > 1 {
+            return None;
+        }
+        if let Some(p0) = params.first() {
+            match &p0.pattern {
+                BindingPattern::BindingIdentifier(id) => id.name.as_str(),
+                _ => return None,
+            }
+        } else {
+            "__pyris_unused_c"
+        }
+    };
+
+    let allow_await = allow_async && is_async_fn;
+    let (mut res, has_user_call, is_throw) = match body_kind {
+        FnBodyKind::Stmt(stmt) => parse_mw_guard_response_inner(
+            stmt,
+            c_name,
+            &local_renames,
+            Vec::new(),
+            Vec::new(),
+            official_mw,
+            wrapped,
+            allow_await,
+        )?,
+        FnBodyKind::Expr(expr) => {
+            let ctx = InlineCtx {
+                c_name,
+                params: &[],
+                allow_await,
+                valid_targets: &[],
+                promoted_vars: &[],
+                known_string_vars: &[],
+                local_renames: &local_renames,
+                official_mw,
+                route_path: None,
+                route_index: RouteIndexMode::Placeholder,
+                matched_routes: &[],
+                allow_mw_var_placeholders: true,
+                inlined_not_found: official_mw.and_then(|m| m.inlined_not_found.as_ref()),
+                post_res_var: None,
+                finalized: Some(false),
+                error_expr: Some("undefined"),
+            };
+            let empty_jsx = JsxContext::default();
+            let mut has_user_call = false;
+            let res = parse_inline_return_expr(
+                expr,
+                ctx,
+                wrapped,
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+                &mut has_user_call,
+                &empty_jsx,
+                None,
+                false,
+            )?;
+            if res.is_async && !allow_await {
+                return None;
+            }
+            (res, has_user_call, false)
+        }
+    };
+    if allow_await
+        && (res.body_expr.contains("await ")
+            || res
+                .status_expr
+                .as_deref()
+                .is_some_and(|s| s.contains("await "))
+            || res
+                .dyn_headers
+                .iter()
+                .any(|(k, v, _)| k.contains("await ") || v.contains("await "))
+            || res.preamble.iter().any(|p| p.contains("await ")))
+    {
+        res.is_async = true;
     }
+    Some((res, has_user_call, is_throw))
 }
 
 /// Parse the optional 2nd `exception` argument of `timeout(duration, exception)`:
