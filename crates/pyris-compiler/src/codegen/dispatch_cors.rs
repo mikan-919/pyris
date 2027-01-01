@@ -28,6 +28,28 @@ pub(super) fn emit_cors_preflight_return_ex(
     async_catch: Option<&str>,
     precomputed_dyn_co: bool,
 ) -> String {
+    let mut outer_pre_dyn: Vec<(String, String, bool)> = Vec::new();
+    for (mw_i, outer) in outer_mws.iter().enumerate() {
+        for (k, v_expr, append) in &outer.pre_dyn {
+            if k != "set-cookie" {
+                let overridden = outer_mws[mw_i + 1..].iter().any(|later| {
+                    later.pre.iter().any(|(pk, _)| pk.eq_ignore_ascii_case(k))
+                        || later.pre_dyn.iter().any(|(dk, dv, d_app)| {
+                            !*d_app && dk == k && !dv.starts_with("__pyris_chd")
+                        })
+                }) || outer_mws.iter().any(|any_mw| {
+                    any_mw.post.iter().any(|(pk, _)| pk.eq_ignore_ascii_case(k))
+                        || any_mw.post_delete.iter().any(|dk| dk.eq_ignore_ascii_case(k))
+                });
+                if overridden {
+                    continue;
+                }
+            }
+            outer_pre_dyn.push((k.clone(), v_expr.clone(), *append));
+        }
+    }
+    let defer_vary = outer_pre_dyn.iter().any(|(k, _, _)| k == "vary");
+
     let mut base = BTreeMap::new();
     for outer in outer_mws {
         for (k, v) in &outer.pre {
@@ -40,7 +62,7 @@ pub(super) fn emit_cors_preflight_return_ex(
     if let Some(exp) = &cm.expose_headers {
         base.insert("access-control-expose-headers".to_string(), exp.clone());
     }
-    if !matches!(cm.origin, CorsOrigin::Any) {
+    if !defer_vary && !matches!(cm.origin, CorsOrigin::Any) {
         append_vary_header(&mut base, "Origin");
     }
     if let Some(ma) = cm.max_age {
@@ -54,7 +76,9 @@ pub(super) fn emit_cors_preflight_return_ex(
     }
     if let Some(ah) = &cm.allow_headers {
         base.insert("access-control-allow-headers".to_string(), ah.clone());
-        append_vary_header(&mut base, "Access-Control-Request-Headers");
+        if !defer_vary {
+            append_vary_header(&mut base, "Access-Control-Request-Headers");
+        }
     }
     for outer in outer_mws.iter().rev() {
         for (k, v) in &outer.post {
@@ -66,6 +90,22 @@ pub(super) fn emit_cors_preflight_return_ex(
     }
     base.remove("content-length");
     base.remove("content-type");
+    let mut pre_dyn_js = String::new();
+    for (k, v_expr, append) in &outer_pre_dyn {
+        if *append {
+            pre_dyn_js.push_str(&format!("__r.headers.append({k:?}, {v_expr}); "));
+        } else {
+            pre_dyn_js.push_str(&format!("__r.headers.set({k:?}, {v_expr}); "));
+        }
+    }
+    if defer_vary {
+        if !matches!(cm.origin, CorsOrigin::Any) {
+            pre_dyn_js.push_str("__r.headers.append(\"vary\", \"Origin\"); ");
+        }
+        if cm.allow_headers.is_some() {
+            pre_dyn_js.push_str("__r.headers.append(\"vary\", \"Access-Control-Request-Headers\"); ");
+        }
+    }
     let rid_set_js = outer_mws
         .iter()
         .flat_map(|o| &o.request_ids)
@@ -102,15 +142,22 @@ pub(super) fn emit_cors_preflight_return_ex(
         };
         let core_body = if cm.allow_headers.is_some() {
             format!(
-                "{co_setup}const __r = new Response(null, {hdr_no}); {rid_set_js}if ({ao_var}) __r.headers.set(\"access-control-allow-origin\", {ao_var}); return __r;"
+                "{co_setup}const __r = new Response(null, {hdr_no}); {rid_set_js}{pre_dyn_js}if ({ao_var}) __r.headers.set(\"access-control-allow-origin\", {ao_var}); return __r;"
             )
         } else {
-            let mut with_rh = base;
-            append_vary_header(&mut with_rh, "Access-Control-Request-Headers");
-            let hdr_rh = header_pool.intern(204, with_rh);
+            let (hdr_rh, rh_vary_js) = if defer_vary {
+                (
+                    hdr_no.clone(),
+                    "__r.headers.append(\"vary\", \"Access-Control-Request-Headers\"); ",
+                )
+            } else {
+                let mut with_rh = base;
+                append_vary_header(&mut with_rh, "Access-Control-Request-Headers");
+                (header_pool.intern(204, with_rh), "")
+            };
             let rh_val_expr = "__rh.split(\",\").map((h) => h.trim()).join(\",\")";
             format!(
-                "{co_setup}const __rh = request.headers.get(\"access-control-request-headers\"); if (!__rh) {{ const __r = new Response(null, {hdr_no}); {rid_set_js}if ({ao_var}) __r.headers.set(\"access-control-allow-origin\", {ao_var}); return __r; }} const __r = new Response(null, {hdr_rh}); {rid_set_js}if ({ao_var}) __r.headers.set(\"access-control-allow-origin\", {ao_var}); __r.headers.set(\"access-control-allow-headers\", {rh_val_expr}); return __r;"
+                "{co_setup}const __rh = request.headers.get(\"access-control-request-headers\"); if (!__rh) {{ const __r = new Response(null, {hdr_no}); {rid_set_js}{pre_dyn_js}if ({ao_var}) __r.headers.set(\"access-control-allow-origin\", {ao_var}); return __r; }} const __r = new Response(null, {hdr_rh}); {rid_set_js}{pre_dyn_js}{rh_vary_js}if ({ao_var}) __r.headers.set(\"access-control-allow-origin\", {ao_var}); __r.headers.set(\"access-control-allow-headers\", {rh_val_expr}); return __r;"
             )
         };
         if *is_async && !precomputed_dyn_co {
@@ -120,6 +167,49 @@ pub(super) fn emit_cors_preflight_return_ex(
             );
         }
         return format!("{{ {core_body} }}");
+    }
+
+    if !outer_pre_dyn.is_empty() {
+        let hdr_no = header_pool.intern(204, base.clone());
+        let ao_js = match &cm.origin {
+            CorsOrigin::Any => {
+                "__r.headers.set(\"access-control-allow-origin\", \"*\"); ".to_string()
+            }
+            CorsOrigin::Single(s) => format!(
+                "if (request.headers.get(\"origin\") === {s:?}) __r.headers.set(\"access-control-allow-origin\", {s:?}); "
+            ),
+            CorsOrigin::List(list) if !list.is_empty() => {
+                let cond = list
+                    .iter()
+                    .map(|s| format!("__co === {s:?}"))
+                    .collect::<Vec<_>>()
+                    .join(" || ");
+                format!(
+                    "const __co = request.headers.get(\"origin\"); if ({cond}) __r.headers.set(\"access-control-allow-origin\", __co); "
+                )
+            }
+            CorsOrigin::List(_) => String::new(),
+            CorsOrigin::Dynamic { .. } => unreachable!(),
+        };
+        if cm.allow_headers.is_some() {
+            return format!(
+                "{{ const __r = new Response(null, {hdr_no}); {rid_set_js}{pre_dyn_js}{ao_js}return __r; }}"
+            );
+        }
+        let rh_val_expr = "__rh.split(\",\").map((h) => h.trim()).join(\",\")";
+        let (hdr_rh, rh_vary_js) = if defer_vary {
+            (
+                hdr_no.clone(),
+                "__r.headers.append(\"vary\", \"Access-Control-Request-Headers\"); ",
+            )
+        } else {
+            let mut with_rh = base;
+            append_vary_header(&mut with_rh, "Access-Control-Request-Headers");
+            (header_pool.intern(204, with_rh), "")
+        };
+        return format!(
+            "{{ const __rh = request.headers.get(\"access-control-request-headers\"); const __r = new Response(null, __rh ? {hdr_rh} : {hdr_no}); {rid_set_js}{pre_dyn_js}{ao_js}if (__rh) {{ {rh_vary_js}__r.headers.set(\"access-control-allow-headers\", {rh_val_expr}); }} return __r; }}"
+        );
     }
 
     let build_no_req_hdrs_expr = |pool: &mut FusedHeaderPool| -> String {
@@ -350,10 +440,15 @@ fn is_pure_static_header_mw(m: &StaticHeaderMw) -> bool {
         && m.method_overrides.is_empty()
         && m.custom_steps.is_empty()
         && m.custom_post_steps.is_empty()
+        && !m
+            .pre_dyn
+            .iter()
+            .any(|(_, v, _)| v.contains("__PYRIS_MW_") || v.starts_with("__pyris_chd"))
 }
 
 fn is_options_noop_mw(m: &StaticHeaderMw) -> bool {
     m.pre.is_empty()
+        && m.pre_dyn.is_empty()
         && m.post.is_empty()
         && m.post_delete.is_empty()
         && m.cors.is_none()

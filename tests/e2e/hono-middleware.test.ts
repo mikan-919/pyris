@@ -5275,4 +5275,115 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("cors() with pre-next Vary append (static/dynamic, outer/inner, GET/OPTIONS/404) fuses to Zero-Context and matches Hono v5", async () => {
+    const dir = mkdtempSync(new URL("./dist/cors-pre-dyn-vary-", import.meta.url).pathname);
+    try {
+      const entry = `${dir}/app.ts`;
+      const out = `${dir}/app.out.js`;
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { cors } from "hono/cors";
+
+const app = new Hono();
+
+// 1. Outer static Vary append + inner single-origin cors()
+app.use("/a/*", async (c, next) => {
+  c.header("Vary", "Accept-Language", { append: true });
+  await next();
+});
+app.use("/a/*", cors({ origin: "https://app.example.com" }));
+app.get("/a/data", (c) => c.json({ ok: "a" }));
+
+// 2. Outer single-origin cors() + inner static Vary append
+app.use("/b/*", cors({ origin: "https://app.example.com" }));
+app.use("/b/*", async (c, next) => {
+  c.header("Vary", "Accept-Language", { append: true });
+  await next();
+});
+app.get("/b/data", (c) => c.json({ ok: "b" }));
+
+// 3. Outer dynamic Vary append + inner list-origin cors()
+app.use("/c/*", async (c, next) => {
+  c.header("Vary", c.req.header("x-vary") || "Accept-Encoding", { append: true });
+  await next();
+});
+app.use("/c/*", cors({ origin: ["https://a.test", "https://b.test"] }));
+app.get("/c/data", (c) => c.json({ ok: "c" }));
+
+// 4. Outer Vary: Origin append + inner single-origin cors() (Headers.append preserves duplicate Origin)
+app.use("/d/*", async (c, next) => {
+  c.header("Vary", "Origin", { append: true });
+  await next();
+});
+app.use("/d/*", cors({ origin: "https://app.example.com" }));
+app.get("/d/data", (c) => c.json({ ok: "d" }));
+
+// 5. Outer Vary append + inner dynamic-origin cors() with explicit allowHeaders
+app.use("/e/*", async (c, next) => {
+  c.header("Vary", "Accept-Language", { append: true });
+  await next();
+});
+app.use("/e/*", cors({ origin: (o) => (o.endsWith(".example.com") ? o : ""), allowHeaders: ["X-Api-Key"] }));
+app.get("/e/data", (c) => c.json({ ok: "e" }));
+
+export default app;
+`,
+      );
+      const bin = `${import.meta.dir}/../../target/debug/pyris`;
+      const res = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const cases: Array<[string, Request]> = [
+        ["a GET allowed", new Request("http://localhost/a/data", { headers: { Origin: "https://app.example.com" } })],
+        ["a GET denied", new Request("http://localhost/a/data", { headers: { Origin: "https://evil.example.com" } })],
+        ["a OPTIONS", new Request("http://localhost/a/data", { method: "OPTIONS", headers: { Origin: "https://app.example.com" } })],
+        ["a OPTIONS rh", new Request("http://localhost/a/data", { method: "OPTIONS", headers: { Origin: "https://app.example.com", "Access-Control-Request-Headers": "X-Custom" } })],
+        ["a 404", new Request("http://localhost/a/missing", { headers: { Origin: "https://app.example.com" } })],
+        ["b GET", new Request("http://localhost/b/data", { headers: { Origin: "https://app.example.com" } })],
+        ["b OPTIONS", new Request("http://localhost/b/data", { method: "OPTIONS", headers: { Origin: "https://app.example.com" } })],
+        ["b OPTIONS rh", new Request("http://localhost/b/data", { method: "OPTIONS", headers: { Origin: "https://app.example.com", "Access-Control-Request-Headers": "X-Custom" } })],
+        ["b 404", new Request("http://localhost/b/missing", { headers: { Origin: "https://app.example.com" } })],
+        ["c GET hdr", new Request("http://localhost/c/data", { headers: { Origin: "https://a.test", "x-vary": "X-Tenant" } })],
+        ["c GET default", new Request("http://localhost/c/data", { headers: { Origin: "https://b.test" } })],
+        ["c OPTIONS", new Request("http://localhost/c/data", { method: "OPTIONS", headers: { Origin: "https://a.test", "x-vary": "X-Tenant" } })],
+        ["c OPTIONS rh", new Request("http://localhost/c/data", { method: "OPTIONS", headers: { Origin: "https://a.test", "x-vary": "X-Tenant", "Access-Control-Request-Headers": "X-Trace" } })],
+        ["c 404", new Request("http://localhost/c/missing", { headers: { Origin: "https://a.test", "x-vary": "X-Tenant" } })],
+        ["d GET", new Request("http://localhost/d/data", { headers: { Origin: "https://app.example.com" } })],
+        ["d OPTIONS", new Request("http://localhost/d/data", { method: "OPTIONS", headers: { Origin: "https://app.example.com" } })],
+        ["d OPTIONS rh", new Request("http://localhost/d/data", { method: "OPTIONS", headers: { Origin: "https://app.example.com", "Access-Control-Request-Headers": "X-Foo" } })],
+        ["e GET allowed", new Request("http://localhost/e/data", { headers: { Origin: "https://sub.example.com" } })],
+        ["e GET denied", new Request("http://localhost/e/data", { headers: { Origin: "https://evil.org" } })],
+        ["e OPTIONS allowed", new Request("http://localhost/e/data", { method: "OPTIONS", headers: { Origin: "https://sub.example.com" } })],
+        ["e OPTIONS denied", new Request("http://localhost/e/data", { method: "OPTIONS", headers: { Origin: "https://evil.org" } })],
+        ["e 404", new Request("http://localhost/e/missing", { headers: { Origin: "https://sub.example.com" } })],
+      ];
+
+      const normHeaders = (h: Headers) => {
+        const obj = Object.fromEntries(h.entries());
+        if (obj["content-type"] === "application/json; charset=UTF-8") {
+          obj["content-type"] = "application/json";
+        }
+        return obj;
+      };
+      for (const [label, req] of cases) {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+        expect(normHeaders(pRes.headers), `${label} headers`).toEqual(normHeaders(hRes.headers));
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

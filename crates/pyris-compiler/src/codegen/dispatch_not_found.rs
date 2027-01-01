@@ -529,48 +529,13 @@ fn prepare_mws_for_404(
     }
 
     let mut nf_res = base_nf_res.clone();
-    if static_mws.iter().any(|m| !m.pre_dyn.is_empty()) {
-        let has_cors_vary = static_mws
-            .iter()
-            .any(|m| m.cors.as_ref().is_some_and(|c| !matches!(c.origin, CorsOrigin::Any)));
-        let mut combined_pre_dyn: Vec<(String, String, bool)> = Vec::new();
-        for (mw_i, mw) in static_mws.iter().enumerate() {
-            for (k, v_expr, append) in &mw.pre_dyn {
-                if has_cors_vary && k == "vary" {
-                    return None;
-                }
-                if k != "set-cookie" {
-                    let overridden = static_mws[mw_i + 1..].iter().any(|later| {
-                        later.pre.iter().any(|(pk, _)| pk.eq_ignore_ascii_case(k))
-                            || later.pre_dyn.iter().any(|(dk, dv, d_app)| {
-                                !*d_app && dk == k && !dv.starts_with("__pyris_chd")
-                            })
-                    }) || static_mws.iter().any(|any_mw| {
-                        any_mw.post.iter().any(|(pk, _)| pk.eq_ignore_ascii_case(k))
-                            || any_mw.post_delete.iter().any(|dk| dk.eq_ignore_ascii_case(k))
-                    });
-                    if overridden {
-                        continue;
-                    }
-                }
-                combined_pre_dyn.push((k.clone(), v_expr.clone(), *append));
-            }
-        }
-        if !combined_pre_dyn.is_empty() {
-            if combined_pre_dyn.iter().any(|(k, _, _)| k == "set-cookie") {
-                let mut remaining_extra = Vec::with_capacity(nf_res.extra_headers.len());
-                for (ek, ev) in nf_res.extra_headers.drain(..) {
-                    if ek.eq_ignore_ascii_case("set-cookie") {
-                        combined_pre_dyn.push(("set-cookie".to_string(), format!("{ev:?}"), true));
-                    } else {
-                        remaining_extra.push((ek, ev));
-                    }
-                }
-                nf_res.extra_headers = remaining_extra;
-            }
-            combined_pre_dyn.append(&mut nf_res.dyn_headers);
-            nf_res.dyn_headers = combined_pre_dyn;
-        }
+    if !super::dispatch_chain::merge_pre_dyn_headers_with_cors_vary(
+        static_mws,
+        &mut nf_res.extra_headers,
+        &mut nf_res.dyn_headers,
+        false,
+    ) {
+        return None;
     }
     if static_mws.iter().any(|m| {
         !m.jwt_auths.is_empty()

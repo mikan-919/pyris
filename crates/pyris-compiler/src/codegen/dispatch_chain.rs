@@ -697,60 +697,13 @@ pub(super) fn try_inline_chain(
         {
             return None;
         }
-        let has_cors_vary = static_mws
-            .iter()
-            .any(|m| m.cors.as_ref().is_some_and(|c| !matches!(c.origin, CorsOrigin::Any)));
-        let mut combined_pre_dyn: Vec<(String, String, bool)> = Vec::new();
-        for (mw_i, mw) in static_mws.iter().enumerate() {
-            for (k, v_expr, append) in &mw.pre_dyn {
-                if has_cors_vary && k == "vary" {
-                    return None;
-                }
-                // Skip if a later middleware sets a static `pre` or `post`/`post_delete` for the same non-Set-Cookie key
-                if k != "set-cookie" {
-                    let overridden_by_later_mw = static_mws[mw_i + 1..].iter().any(|later| {
-                        later.pre.iter().any(|(pk, _)| pk.eq_ignore_ascii_case(k))
-                            || later.pre_dyn.iter().any(|(dk, dv, d_app)| {
-                                !*d_app && dk == k && !dv.starts_with("__pyris_chd")
-                            })
-                    }) || static_mws.iter().any(|any_mw| {
-                        any_mw.post.iter().any(|(pk, _)| pk.eq_ignore_ascii_case(k))
-                            || any_mw.post_delete.iter().any(|dk| dk.eq_ignore_ascii_case(k))
-                    });
-                    if overridden_by_later_mw {
-                        continue;
-                    }
-                    let overridden_by_handler = inlined
-                        .extra_headers
-                        .iter()
-                        .any(|(ek, _)| ek.eq_ignore_ascii_case(k))
-                        || inlined
-                            .dyn_headers
-                            .iter()
-                            .any(|(dk, dv, app)| !*app && dk == k && !dv.starts_with("__pyris_chd"));
-                    if overridden_by_handler {
-                        continue;
-                    }
-                }
-                combined_pre_dyn.push((k.clone(), v_expr.clone(), *append));
-            }
-        }
-        if !combined_pre_dyn.is_empty() {
-            // Preserve Hono v5 Set-Cookie ordering: pre-next middleware Set-Cookie headers must
-            // appear before static Set-Cookie headers emitted by the route handler (`extra_headers`).
-            if combined_pre_dyn.iter().any(|(k, _, _)| k == "set-cookie") {
-                let mut remaining_extra = Vec::with_capacity(inlined.extra_headers.len());
-                for (ek, ev) in inlined.extra_headers.drain(..) {
-                    if ek.eq_ignore_ascii_case("set-cookie") {
-                        combined_pre_dyn.push(("set-cookie".to_string(), format!("{ev:?}"), true));
-                    } else {
-                        remaining_extra.push((ek, ev));
-                    }
-                }
-                inlined.extra_headers = remaining_extra;
-            }
-            combined_pre_dyn.append(&mut inlined.dyn_headers);
-            inlined.dyn_headers = combined_pre_dyn;
+        if !merge_pre_dyn_headers_with_cors_vary(
+            &mut static_mws,
+            &mut inlined.extra_headers,
+            &mut inlined.dyn_headers,
+            true,
+        ) {
+            return None;
         }
     }
     if static_mws.iter().any(|m| {
@@ -772,6 +725,97 @@ pub(super) fn try_inline_chain(
         inlined.is_async = true;
     }
     Some((inlined, static_mws))
+}
+
+pub(super) fn merge_pre_dyn_headers_with_cors_vary(
+    static_mws: &mut [StaticHeaderMw],
+    target_extra: &mut Vec<(String, String)>,
+    target_dyn: &mut Vec<(String, String, bool)>,
+    check_handler_override: bool,
+) -> bool {
+    if !static_mws.iter().any(|m| !m.pre_dyn.is_empty()) {
+        return true;
+    }
+    let has_pre_dyn_vary = static_mws
+        .iter()
+        .any(|m| m.pre_dyn.iter().any(|(k, _, _)| k == "vary"));
+    let has_cors_vary = static_mws
+        .iter()
+        .any(|m| m.cors.as_ref().is_some_and(|c| !matches!(c.origin, CorsOrigin::Any)));
+    let mut deferred_cors_vary_count = 0usize;
+    if has_cors_vary && has_pre_dyn_vary {
+        let unsafe_vary = static_mws.iter().any(|m| {
+            m.cors
+                .as_ref()
+                .is_some_and(|c| !matches!(c.origin, CorsOrigin::Any) && c.skip_cond.is_some())
+                || m.post.iter().any(|(pk, _)| pk.eq_ignore_ascii_case("vary"))
+                || m.post_delete.iter().any(|dk| dk.eq_ignore_ascii_case("vary"))
+        });
+        if unsafe_vary {
+            return false;
+        }
+        for m in static_mws.iter_mut() {
+            if let Some(c) = m.cors.as_mut() {
+                if !matches!(c.origin, CorsOrigin::Any) && !c.omit_vary {
+                    c.omit_vary = true;
+                    deferred_cors_vary_count += 1;
+                }
+            }
+        }
+    }
+
+    let mut combined_pre_dyn: Vec<(String, String, bool)> = Vec::new();
+    for (mw_i, mw) in static_mws.iter().enumerate() {
+        for (k, v_expr, append) in &mw.pre_dyn {
+            if k != "set-cookie" {
+                let overridden_by_later_mw = static_mws[mw_i + 1..].iter().any(|later| {
+                    later.pre.iter().any(|(pk, _)| pk.eq_ignore_ascii_case(k))
+                        || later.pre_dyn.iter().any(|(dk, dv, d_app)| {
+                            !*d_app && dk == k && !dv.starts_with("__pyris_chd")
+                        })
+                }) || static_mws.iter().any(|any_mw| {
+                    any_mw.post.iter().any(|(pk, _)| pk.eq_ignore_ascii_case(k))
+                        || any_mw.post_delete.iter().any(|dk| dk.eq_ignore_ascii_case(k))
+                });
+                if overridden_by_later_mw {
+                    continue;
+                }
+                if check_handler_override {
+                    let overridden_by_handler = target_extra
+                        .iter()
+                        .any(|(ek, _)| ek.eq_ignore_ascii_case(k))
+                        || target_dyn.iter().any(|(dk, dv, app)| {
+                            !*app && dk == k && !dv.starts_with("__pyris_chd")
+                        });
+                    if overridden_by_handler {
+                        continue;
+                    }
+                }
+            }
+            combined_pre_dyn.push((k.clone(), v_expr.clone(), *append));
+        }
+    }
+    if !combined_pre_dyn.is_empty() {
+        // Preserve Hono v5 Set-Cookie ordering: pre-next middleware Set-Cookie headers must
+        // appear before static Set-Cookie headers emitted by the route handler (`extra_headers`).
+        if combined_pre_dyn.iter().any(|(k, _, _)| k == "set-cookie") {
+            let mut remaining_extra = Vec::with_capacity(target_extra.len());
+            for (ek, ev) in target_extra.drain(..) {
+                if ek.eq_ignore_ascii_case("set-cookie") {
+                    combined_pre_dyn.push(("set-cookie".to_string(), format!("{ev:?}"), true));
+                } else {
+                    remaining_extra.push((ek, ev));
+                }
+            }
+            *target_extra = remaining_extra;
+        }
+        combined_pre_dyn.append(target_dyn);
+        *target_dyn = combined_pre_dyn;
+    }
+    for _ in 0..deferred_cors_vary_count {
+        target_dyn.push(("vary".to_string(), "\"Origin\"".to_string(), true));
+    }
+    true
 }
 
 #[cfg(test)]

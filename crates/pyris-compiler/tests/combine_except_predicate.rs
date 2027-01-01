@@ -4485,7 +4485,7 @@ export default app;
 }
 
 #[test]
-fn pre_next_custom_mw_header_append_vary_with_cors_falls_back_safely() {
+fn pre_next_custom_mw_header_append_vary_with_cors_fuses_zero_context() {
     let src = r#"
 import { Hono } from "hono";
 import { cors } from "hono/cors";
@@ -4502,9 +4502,49 @@ export default app;
     let out = compile_source(src, "pre_next_append_cors_vary.ts", &CompileOptions::default())
         .expect("compile_source should succeed");
     assert!(
-        !out.report.context_eliminated,
-        "pre-next Vary append combined with cors() must fall back safely:\n{}",
+        out.report.context_eliminated,
+        "pre-next Vary append combined with unconditional cors() must fuse to Zero-Context:\n{}",
         out.code
+    );
+    let idx_ae = out
+        .code
+        .find(".headers.append(\"vary\", \"Accept-Encoding\")")
+        .expect("expected Accept-Encoding append");
+    let idx_origin = out
+        .code
+        .find(".headers.append(\"vary\", \"Origin\")")
+        .expect("expected trailing Origin append");
+    assert!(
+        idx_ae < idx_origin,
+        "expected Accept-Encoding before Origin:\n{}",
+        out.code
+    );
+
+    // Conditional cors() via except() + pre-next Vary append still falls back safely.
+    let cond_src = r#"
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+import { except } from "hono/combine";
+
+const app = new Hono();
+app.use("/c/*", except((c) => c.req.header("x-no-cors") === "1", cors({ origin: "https://app.example.com" })));
+app.use("/c/*", async (c, next) => {
+  c.header("Vary", "Accept-Encoding", { append: true });
+  await next();
+});
+app.get("/c/item", (c) => c.text("ok"));
+export default app;
+"#;
+    let cond_out = compile_source(
+        cond_src,
+        "pre_next_append_cond_cors_vary.ts",
+        &CompileOptions::default(),
+    )
+    .expect("compile_source should succeed");
+    assert!(
+        !cond_out.report.context_eliminated,
+        "conditional cors() combined with pre-next Vary append must fall back safely:\n{}",
+        cond_out.code
     );
 }
 
