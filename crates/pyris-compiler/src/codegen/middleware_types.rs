@@ -2026,4 +2026,44 @@ mod tests {
         with_cb.push_all_exprs(&mut buf);
         assert!(buf.contains("__PYRIS_MW_GET_tenant__"));
     }
+
+    #[test]
+    fn request_id_generator_var_placeholder_sets_mw_and_guard_flags() {
+        let with_get_only = RequestIdMw {
+            header_name: Some("X-Request-Id".to_string()),
+            limit_length: 255,
+            generator_cb: Some(MwCallbackExpr {
+                expr_js: "(__PYRIS_MW_GET_org__ + \"-1\")".to_string(),
+                is_async: false,
+                has_user_call: false,
+            }),
+            skip_cond: None,
+        };
+        assert!(with_get_only.generator_uses_placeholders());
+        let mw = StaticHeaderMw {
+            request_ids: vec![with_get_only],
+            ..Default::default()
+        };
+        assert!(mw.custom_steps_use_var_placeholders());
+    }
+
+    #[test]
+    fn cache_callbacks_var_placeholder_sets_flag() {
+        let with_get_only = CacheMw {
+            cache_name: None,
+            cache_name_cb: Some(MwCallbackExpr {
+                expr_js: "(__PYRIS_MW_GET_tenant__ + \"-v1\")".to_string(),
+                is_async: false,
+                has_user_call: false,
+            }),
+            wait: false,
+            cache_control: Vec::new(),
+            vary: Vec::new(),
+            key_generator_cb: None,
+            cacheable_status_codes: Vec::new(),
+            log_not_available: false,
+            skip_cond: None,
+        };
+        assert!(with_get_only.callbacks_use_placeholders());
+    }
 }
