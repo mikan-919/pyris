@@ -2,6 +2,19 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.94] - 2027-01-01
+
+### Changed
+- **Preventive responsibility split of oversized compiler modules (`crates/pyris-compiler/src/handler_helpers.rs`, `client_gen.rs`)**:
+  - Split `handler_helpers.rs` (`2,485` -> `916` lines) by extracting cross-file handler/middleware/const resolution into `handler_helpers/external.rs` (`1,596` lines).
+  - Split `client_gen.rs` (`2,405` -> `731` lines) by extracting Zod/Standard Schema type emission into `client_gen/schema.rs` (`1,091` lines) and expression type inference into `client_gen/type_infer.rs` (`619` lines), keeping all compiler modules well below the `2,500`-line architectural ceiling with zero dead symbols or structural clones (`@karikomi`: `83` modules, `67,047` SLOC, `dead=0`, `clones=0`).
+- **Mutation-tested oracle hardening (`crates/pyris-compiler/src/handler_helpers/external.rs`, `codegen/analysis_prune.rs`, `tests/yusaburi_c96_guards_and_prune.rs`)**:
+  - Added targeted unit and integration tests for template-literal cross-file `const` folding, selective relative-import pruning (`is_prunable_imported_const_import`), and outer non-append vs. `Set-Cookie` append header semantics in `emit_jwt_guard_parts`, lifting `@yusaburi` surgical micro-mutation score from `70.8%` (`17/24`) to `95.8%` raw / `100.0%` effective (`23/24` killed + `1` grounded equivalent `Vec::with_capacity` hint, `404/404` strong tests, `0` hollow, `0` weak).
+
+### Fixed
+- **Omit `Vary: Origin` when an inner guard inside `hono/combine` `every(cors(...), ...)` throws `HTTPException` (`crates/pyris-compiler/src/codegen/middleware_types.rs`, `middleware_official.rs`, `dispatch_chain.rs`, `dispatch_return.rs`, `dispatch_cors.rs`, `dispatch_guards.rs`, `dispatch_inlined.rs`, `dispatch_404.rs`, `dispatch_not_found.rs`)**:
+  - Tracked shared `hono/combine` `every(...)` group membership (`combine_group`) on `StaticHeaderMw` and added `guard_outer_mws_for_throw` + `CorsMw::omit_vary` so official guards (`bearerAuth`, `basicAuth`, `csrf`, `ipRestriction`, `bodyLimit`, `some(...)`, `jwt`) inside the same `every(...)` chain preserve pre-`next()` `Access-Control-Allow-Origin` while omitting post-`next()` `Vary: Origin` on `HTTPException` throws, matching `hono@5.0.0` `compose()` semantics identically.
+
 ## [1.1.93] - 2027-01-01
 
 ### Fixed
