@@ -104,29 +104,50 @@ pub(super) struct BodyLimitGuard {
     pub(super) on_error: Option<BodyLimitOnError>,
 }
 
+fn inline_response_uses_placeholders(res: &super::inliner::InlineResponse) -> bool {
+    let has_any_ph = |s: &str| {
+        s.contains("__PYRIS_MW_GET_")
+            || s.contains("__PYRIS_MW_PARAM_")
+            || s.contains("__PYRIS_MW_ALL_PARAMS__")
+            || super::inliner_placeholder::contains_unresolved_mw_route_placeholder(s)
+    };
+    has_any_ph(&res.body_expr)
+        || res.status_expr.as_deref().is_some_and(has_any_ph)
+        || res
+            .dyn_headers
+            .iter()
+            .any(|(k, v, _)| has_any_ph(k) || has_any_ph(v))
+        || res.preamble.iter().any(|p| has_any_ph(p))
+}
+
+fn push_inline_response_exprs(res: &super::inliner::InlineResponse, buf: &mut String) {
+    buf.push(' ');
+    buf.push_str(&res.body_expr);
+    if let Some(se) = &res.status_expr {
+        buf.push(' ');
+        buf.push_str(se);
+    }
+    for (k, v, _) in &res.dyn_headers {
+        buf.push(' ');
+        buf.push_str(k);
+        buf.push(' ');
+        buf.push_str(v);
+    }
+    for p in &res.preamble {
+        buf.push(' ');
+        buf.push_str(p);
+    }
+}
+
 impl BodyLimitGuard {
     pub(super) fn has_user_call(&self) -> bool {
         self.on_error.as_ref().is_some_and(|oe| oe.has_user_call)
     }
 
     pub(super) fn on_error_uses_placeholders(&self) -> bool {
-        let Some(oe) = &self.on_error else {
-            return false;
-        };
-        let has_any_ph = |s: &str| {
-            s.contains("__PYRIS_MW_GET_")
-                || s.contains("__PYRIS_MW_PARAM_")
-                || s.contains("__PYRIS_MW_ALL_PARAMS__")
-                || super::inliner_placeholder::contains_unresolved_mw_route_placeholder(s)
-        };
-        has_any_ph(&oe.res.body_expr)
-            || oe.res.status_expr.as_deref().is_some_and(has_any_ph)
-            || oe
-                .res
-                .dyn_headers
-                .iter()
-                .any(|(k, v, _)| has_any_ph(k) || has_any_ph(v))
-            || oe.res.preamble.iter().any(|p| has_any_ph(p))
+        self.on_error
+            .as_ref()
+            .is_some_and(|oe| inline_response_uses_placeholders(&oe.res))
     }
 
     pub(super) fn has_unresolved_route_placeholders(&self) -> bool {
@@ -136,24 +157,8 @@ impl BodyLimitGuard {
     }
 
     pub(super) fn push_all_exprs(&self, buf: &mut String) {
-        let Some(oe) = &self.on_error else {
-            return;
-        };
-        buf.push(' ');
-        buf.push_str(&oe.res.body_expr);
-        if let Some(se) = &oe.res.status_expr {
-            buf.push(' ');
-            buf.push_str(se);
-        }
-        for (k, v, _) in &oe.res.dyn_headers {
-            buf.push(' ');
-            buf.push_str(k);
-            buf.push(' ');
-            buf.push_str(v);
-        }
-        for p in &oe.res.preamble {
-            buf.push(' ');
-            buf.push_str(p);
+        if let Some(oe) = &self.on_error {
+            push_inline_response_exprs(&oe.res, buf);
         }
     }
 }
@@ -165,9 +170,51 @@ pub(super) struct LoggerMw {
 }
 
 #[derive(Clone)]
+pub(super) struct TimeoutCustomException {
+    pub(super) res: super::inliner::InlineResponse,
+    pub(super) has_user_call: bool,
+}
+
+#[derive(Clone)]
 pub(super) struct TimeoutMw {
     pub(super) duration_ms: u64,
+    pub(super) custom_exception: Option<TimeoutCustomException>,
     pub(super) skip_cond: Option<String>,
+}
+
+impl TimeoutMw {
+    pub(super) fn has_user_call(&self) -> bool {
+        self.custom_exception
+            .as_ref()
+            .is_some_and(|ex| ex.has_user_call)
+    }
+
+    pub(super) fn exception_uses_placeholders(&self) -> bool {
+        self.custom_exception
+            .as_ref()
+            .is_some_and(|ex| inline_response_uses_placeholders(&ex.res))
+    }
+
+    pub(super) fn has_unresolved_route_placeholders(&self) -> bool {
+        self.skip_cond
+            .as_deref()
+            .is_some_and(super::inliner_placeholder::contains_unresolved_mw_route_placeholder)
+            || self.custom_exception.as_ref().is_some_and(|ex| {
+                super::inliner_placeholder::inline_response_has_unresolved_mw_route_placeholder(
+                    &ex.res,
+                )
+            })
+    }
+
+    pub(super) fn push_all_exprs(&self, buf: &mut String) {
+        if let Some(cond) = &self.skip_cond {
+            buf.push(' ');
+            buf.push_str(cond);
+        }
+        if let Some(ex) = &self.custom_exception {
+            push_inline_response_exprs(&ex.res, buf);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1671,6 +1718,10 @@ impl StaticHeaderMw {
             .body_limits
             .iter()
             .any(BodyLimitGuard::on_error_uses_placeholders)
+            || self
+                .timeouts
+                .iter()
+                .any(TimeoutMw::exception_uses_placeholders)
         {
             return true;
         }
@@ -1733,7 +1784,7 @@ impl StaticHeaderMw {
             || self
                 .timeouts
                 .iter()
-                .any(|x| x.skip_cond.as_deref().is_some_and(has_rp))
+                .any(TimeoutMw::has_unresolved_route_placeholders)
             || self
                 .etags
                 .iter()
@@ -2065,5 +2116,39 @@ mod tests {
             skip_cond: None,
         };
         assert!(with_get_only.callbacks_use_placeholders());
+    }
+
+    #[test]
+    fn timeout_custom_exception_placeholder_and_expr_tracking() {
+        let to = TimeoutMw {
+            duration_ms: 50,
+            custom_exception: Some(TimeoutCustomException {
+                res: super::super::inliner::InlineResponse {
+                    kind: super::super::inliner::InlineKind::Body,
+                    body_expr: "`slow:${__PYRIS_MW_GET_tenant__}`".to_string(),
+                    status: 408,
+                    status_expr: None,
+                    extra_headers: Vec::new(),
+                    dyn_headers: Vec::new(),
+                    preamble: Vec::new(),
+                    steps: Vec::new(),
+                    has_user_call: true,
+                    is_async: false,
+                },
+                has_user_call: true,
+            }),
+            skip_cond: None,
+        };
+        assert!(to.has_user_call());
+        assert!(to.exception_uses_placeholders());
+        assert!(!to.has_unresolved_route_placeholders());
+        let mut buf = String::new();
+        to.push_all_exprs(&mut buf);
+        assert!(buf.contains("__PYRIS_MW_GET_tenant__"));
+        let mw = StaticHeaderMw {
+            timeouts: vec![to],
+            ..Default::default()
+        };
+        assert!(mw.custom_steps_use_var_placeholders());
     }
 }

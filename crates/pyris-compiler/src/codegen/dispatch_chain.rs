@@ -387,6 +387,11 @@ pub(super) fn try_inline_chain(
                 resolve_mw_var_placeholders_in_response(&mut oe.res, &promoted_vars, params);
             }
         }
+        for to in &mut mw.timeouts {
+            if let Some(ex) = &mut to.custom_exception {
+                resolve_mw_var_placeholders_in_response(&mut ex.res, &promoted_vars, params);
+            }
+        }
         for (_, expr, _) in &mut mw.pre_dyn {
             let resolved = resolve_mw_var_placeholders(expr, &promoted_vars, params);
             if super::inliner_placeholder::contains_unresolved_mw_route_placeholder(&resolved) {

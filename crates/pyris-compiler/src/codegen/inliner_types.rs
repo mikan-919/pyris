@@ -278,6 +278,99 @@ pub(super) fn parse_mw_error_response_fn<'a>(
     }
 }
 
+/// Parse the optional 2nd `exception` argument of `timeout(duration, exception)`:
+/// either a static `new HTTPException(...)` instance or a synchronous factory
+/// `(c) => new HTTPException(...)` / `(c) => { return new HTTPException(...); }` /
+/// `function(c) { return new HTTPException(...); }`.
+pub(super) fn parse_timeout_exception_arg<'a>(
+    arg_expr: &'a oxc_ast::ast::Expression<'a>,
+    official_mw: Option<&OfficialMwBindings>,
+    wrapped: &str,
+) -> Option<(InlineResponse, bool)> {
+    use oxc_ast::ast::{ArrowFunctionBody, BindingPattern, Expression, Statement};
+    let inner = arg_expr.get_inner_expression();
+    let (c_name, http_ex_expr) = match inner {
+        Expression::NewExpression(_) => ("__pyris_unused_c", inner),
+        Expression::ArrowFunctionExpression(af) => {
+            if af.r#async || af.params.rest.is_some() || af.params.items.len() > 1 {
+                return None;
+            }
+            let c_name = if let Some(p0) = af.params.items.first() {
+                match &p0.pattern {
+                    BindingPattern::BindingIdentifier(id) => id.name.as_str(),
+                    _ => return None,
+                }
+            } else {
+                "__pyris_unused_c"
+            };
+            let ret_expr = match &af.body {
+                ArrowFunctionBody::FunctionBody(fb) => {
+                    if fb.statements.len() != 1 {
+                        return None;
+                    }
+                    let Statement::ReturnStatement(ret) = &fb.statements[0] else {
+                        return None;
+                    };
+                    ret.argument.as_ref()?.get_inner_expression()
+                }
+                other => other.as_expression()?.get_inner_expression(),
+            };
+            (c_name, ret_expr)
+        }
+        Expression::FunctionExpression(fe) => {
+            if fe.r#async || fe.generator || fe.params.rest.is_some() || fe.params.items.len() > 1 {
+                return None;
+            }
+            let c_name = if let Some(p0) = fe.params.items.first() {
+                match &p0.pattern {
+                    BindingPattern::BindingIdentifier(id) => id.name.as_str(),
+                    _ => return None,
+                }
+            } else {
+                "__pyris_unused_c"
+            };
+            let body = fe.body.as_ref()?;
+            if body.statements.len() != 1 {
+                return None;
+            }
+            let Statement::ReturnStatement(ret) = &body.statements[0] else {
+                return None;
+            };
+            (c_name, ret.argument.as_ref()?.get_inner_expression())
+        }
+        _ => return None,
+    };
+    let ctx = InlineCtx {
+        c_name,
+        params: &[],
+        allow_await: false,
+        valid_targets: &[],
+        promoted_vars: &[],
+        known_string_vars: &[],
+        local_renames: &[],
+        official_mw,
+        route_path: None,
+        route_index: RouteIndexMode::Placeholder,
+        matched_routes: &[],
+        allow_mw_var_placeholders: true,
+        inlined_not_found: official_mw.and_then(|m| m.inlined_not_found.as_ref()),
+        post_res_var: None,
+        finalized: Some(false),
+        error_expr: Some("undefined"),
+    };
+    let mut has_user_call = false;
+    let res = super::inliner_resp::parse_http_exception_throw(
+        http_ex_expr,
+        ctx,
+        wrapped,
+        &mut has_user_call,
+    )?;
+    if res.is_async {
+        return None;
+    }
+    Some((res, has_user_call))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum InlineKind {
     Text,

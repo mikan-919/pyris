@@ -28,7 +28,7 @@ use super::middleware_fusion::{
     CacheMw, CompressMw, CorsOrigin, CustomMwStep, EtagMw, LoggerMw, PrettyJsonMw,
     SomeBranch, StaticHeaderMw, TimingMw,
 };
-use super::middleware_types::sha1_hex;
+use super::middleware_types::{TimeoutMw, sha1_hex};
 
 pub(super) use super::dispatch_inlined_steps::emit_inlined_steps;
 use super::dispatch_inlined_steps::{custom_post_uses_set_res, emit_custom_post_steps_js};
@@ -58,8 +58,8 @@ pub(super) fn emit_inlined_response_with_mws(
     let mut compress_info: Option<(usize, usize, &CompressMw)> = None;
     let mut cache_info: Option<(usize, usize, &CacheMw)> = None;
     let mut pretty_json_info: Option<(usize, usize, &PrettyJsonMw)> = None;
-    let mut min_timeout: Option<(usize, u64)> = None;
-    let mut cond_timeouts: Vec<(usize, u64, String)> = Vec::new();
+    let mut min_timeout: Option<(usize, &TimeoutMw)> = None;
+    let mut cond_timeouts: Vec<(usize, &TimeoutMw, String)> = Vec::new();
     for (mw_idx, mw) in mws.iter().enumerate() {
         let mw_prefix = format!("__pyris_m{mw_idx}_");
         let mut post_expr_scan = String::new();
@@ -105,9 +105,9 @@ pub(super) fn emit_inlined_response_with_mws(
         }
         for to in &mw.timeouts {
             if let Some(cond) = &to.skip_cond {
-                cond_timeouts.push((mw_idx, to.duration_ms, cond.clone()));
-            } else if min_timeout.is_none_or(|(_, cur)| to.duration_ms < cur) {
-                min_timeout = Some((mw_idx, to.duration_ms));
+                cond_timeouts.push((mw_idx, to, cond.clone()));
+            } else if min_timeout.is_none_or(|(_, cur)| to.duration_ms < cur.duration_ms) {
+                min_timeout = Some((mw_idx, to));
             }
         }
         for rid in &mw.request_ids {
@@ -1312,6 +1312,9 @@ pub(super) fn emit_inlined_response_with_mws(
         {
             post_guards = pre_guards.split_off(split_idx);
         }
+        let has_post_guard_decl = post_guards
+            .iter()
+            .any(|g| g.contains("const __pyris_") || g.contains("let __pyris_"));
         let mut inner = Vec::new();
         inner.extend(post_guards);
         inner.extend(async_guards);
@@ -1381,15 +1384,54 @@ pub(super) fn emit_inlined_response_with_mws(
                 },
             ));
         }
-        if let Some((to_idx, to_ms)) = min_timeout {
-            let outer_refs: Vec<&StaticHeaderMw> = mws[..to_idx].iter().collect();
-            let hdr_504 = emit_plain_text_status_hdr(504, &outer_refs, header_pool);
-            wraps.push((to_idx, AsyncWrap::Timeout(to_ms, hdr_504, None)));
+        let emit_timeout_arg =
+            |to_idx: usize, to: &TimeoutMw, header_pool: &mut FusedHeaderPool| -> Option<String> {
+                let outer_refs: Vec<&StaticHeaderMw> = mws[..to_idx].iter().collect();
+                let Some(ex) = &to.custom_exception else {
+                    return Some(emit_plain_text_status_hdr(504, &outer_refs, header_pool));
+                };
+                let throw_outer =
+                    guard_outer_mws_for_throw(&outer_refs, mws[to_idx].combine_group.as_deref());
+                let throw_outer_refs: Vec<&StaticHeaderMw> = throw_outer.iter().collect();
+                let ret_stmt = emit_custom_guard_return(
+                    &ex.res,
+                    true,
+                    &throw_outer_refs,
+                    "",
+                    head_aware,
+                    header_pool,
+                )?;
+                let arg = if ex.res.preamble.is_empty() {
+                    if let Some(expr) = ret_stmt
+                        .strip_prefix("return ")
+                        .and_then(|s| s.strip_suffix(';'))
+                    {
+                        format!("() => {expr}")
+                    } else {
+                        format!("() => {{ {ret_stmt} }}")
+                    }
+                } else {
+                    format!("() => {{ {} {ret_stmt} }}", ex.res.preamble.join(" "))
+                };
+                if has_post_guard_decl && arg.contains("__pyris_") {
+                    return None;
+                }
+                Some(arg)
+            };
+        if let Some((to_idx, to)) = min_timeout {
+            let Some(hdr_arg) = emit_timeout_arg(to_idx, to, header_pool) else {
+                return false;
+            };
+            wraps.push((to_idx, AsyncWrap::Timeout(to.duration_ms, hdr_arg, None)));
         }
-        for (to_idx, to_ms, skip_cond) in cond_timeouts {
-            let outer_refs: Vec<&StaticHeaderMw> = mws[..to_idx].iter().collect();
-            let hdr_504 = emit_plain_text_status_hdr(504, &outer_refs, header_pool);
-            wraps.push((to_idx, AsyncWrap::Timeout(to_ms, hdr_504, Some(skip_cond))));
+        for (to_idx, to, skip_cond) in cond_timeouts {
+            let Some(hdr_arg) = emit_timeout_arg(to_idx, to, header_pool) else {
+                return false;
+            };
+            wraps.push((
+                to_idx,
+                AsyncWrap::Timeout(to.duration_ms, hdr_arg, Some(skip_cond)),
+            ));
         }
         if let Some((tm_idx, _, _)) = timing_info {
             if let Some(setup) = tm_setup {

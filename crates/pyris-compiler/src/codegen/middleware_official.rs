@@ -730,7 +730,7 @@ pub(super) fn extract_official_middleware_call(
                 });
             }
             if official.timeout.contains(name) {
-                if call.arguments.len() != 1 {
+                if call.arguments.is_empty() || call.arguments.len() > 2 {
                     return None;
                 }
                 let arg_expr = call.arguments[0].as_expression()?;
@@ -738,9 +738,30 @@ pub(super) fn extract_official_middleware_call(
                 if duration_ms == 0 {
                     return None;
                 }
+                let custom_exception = if let Some(ex_arg) = call.arguments.get(1) {
+                    let ex_expr = ex_arg.as_expression()?.get_inner_expression();
+                    if matches!(ex_expr, Expression::Identifier(id) if id.name.as_str() == "undefined")
+                    {
+                        None
+                    } else {
+                        let (res, has_user_call) =
+                            super::inliner_types::parse_timeout_exception_arg(
+                                ex_expr,
+                                Some(official),
+                                wrapped,
+                            )?;
+                        Some(super::middleware_types::TimeoutCustomException {
+                            res,
+                            has_user_call,
+                        })
+                    }
+                } else {
+                    None
+                };
                 return Some(StaticHeaderMw {
                     timeouts: vec![TimeoutMw {
                         duration_ms,
+                        custom_exception,
                         skip_cond: None,
                     }],
                     ..Default::default()

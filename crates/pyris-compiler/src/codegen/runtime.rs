@@ -1167,7 +1167,7 @@ function __pyris_timeout(p, ms, hdr) {
   let t;
   return Promise.race([
     p,
-    new Promise((res) => { t = setTimeout(() => res(new Response("Gateway Timeout", hdr)), ms); }),
+    new Promise((res) => { t = setTimeout(() => res(typeof hdr === "function" ? hdr() : new Response("Gateway Timeout", hdr)), ms); }),
   ]).finally(() => clearTimeout(t));
 }
 "#,

@@ -5844,4 +5844,160 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("timeout(ms, exceptionFactory) custom HTTPException Zero-Context AOT parity with Hono v5", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const dir = join(import.meta.dir, `.tmp-timeout-cb-${Date.now()}`);
+    mkdirSync(dir, { recursive: true });
+    try {
+      const entry = join(dir, "app.ts");
+      const out = join(dir, "out.js");
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { timeout } from "hono/timeout";
+import { HTTPException } from "hono/http-exception";
+import { cors } from "hono/cors";
+import { requestId } from "hono/request-id";
+import { except } from "hono/combine";
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const app = new Hono<{ Variables: { tenant: string } }>();
+
+app.use(
+  "/t1/*",
+  timeout(30, (c) => new HTTPException(408, { message: \`slow:\${c.req.path}\` })),
+);
+app.get("/t1/fast", async (c) => c.text("fast-ok"));
+app.get("/t1/slow", async (c) => {
+  await sleep(75);
+  return c.text("too-late");
+});
+
+app.use("/t2/*", cors({ origin: "https://app.test" }));
+app.use("/t2/*", requestId({ generator: () => "rid-to-1" }));
+app.use("/t2/*", async (c, next) => {
+  c.set("tenant", c.req.header("x-tenant") || "anon");
+  await next();
+});
+app.use(
+  "/t2/*",
+  timeout(30, (c) =>
+    new HTTPException(504, {
+      res: Response.json(
+        { err: "timeout", tenant: c.get("tenant"), id: c.req.param("id") },
+        { status: 504, headers: { "x-retry-after": "5" } },
+      ),
+    }),
+  ),
+);
+app.get("/t2/items/:id", async (c) => {
+  await sleep(75);
+  return c.json({ ok: true });
+});
+
+app.use("/t3/static/*", timeout(30, new HTTPException(503, { message: "Busy" })));
+app.get("/t3/static/slow", async (c) => {
+  await sleep(75);
+  return c.text("late");
+});
+
+app.use(
+  "/t3/block/*",
+  timeout(30, (c) => {
+    return new HTTPException(504, { message: "blk:" + c.req.method });
+  }),
+);
+app.get("/t3/block/slow", async (c) => {
+  await sleep(75);
+  return c.text("late");
+});
+
+app.use(
+  "/t3/fn/*",
+  timeout(30, function (c) {
+    return new HTTPException(408, { message: "fn:" + c.req.path });
+  }),
+);
+app.get("/t3/fn/slow", async (c) => {
+  await sleep(75);
+  return c.text("late");
+});
+
+app.use(
+  "/t4/*",
+  except(
+    (c) => c.req.header("x-no-timeout") === "1",
+    timeout(25, () => new HTTPException(504, { message: "guarded" })),
+  ),
+);
+app.get("/t4/work", async (c) => {
+  await sleep(65);
+  return c.text("done");
+});
+
+export default app;
+`,
+      );
+      const bin = join(process.cwd(), "target/debug/pyris");
+      const res = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stderr: "pipe",
+        stdout: "pipe",
+      });
+      if (res.exitCode !== 0) {
+        throw new Error(
+          `pyris build --fail-on-fallback failed:\n${res.stdout.toString()}\n${res.stderr.toString()}`,
+        );
+      }
+
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("hono/timeout");
+      expect(code).not.toContain("hono/http-exception");
+      expect(code).not.toContain("hono/combine");
+
+      const honoApp = (await import(`${entry}?t=${Date.now()}`)).default;
+      const pyrisApp = (await import(`${out}?t=${Date.now()}`)).default;
+
+      const cases: Array<[string, () => Request]> = [
+        ["t1 fast", () => new Request("http://localhost/t1/fast")],
+        ["t1 slow 408", () => new Request("http://localhost/t1/slow")],
+        ["t1 slow HEAD", () => new Request("http://localhost/t1/slow", { method: "HEAD" })],
+        [
+          "t2 slow 504 JSON + cors + rid + tenant + param",
+          () =>
+            new Request("http://localhost/t2/items/42", {
+              headers: { origin: "https://app.test", "x-tenant": "acme" },
+            }),
+        ],
+        ["t3 static HTTPException 503", () => new Request("http://localhost/t3/static/slow")],
+        ["t3 block arrow 504", () => new Request("http://localhost/t3/block/slow")],
+        ["t3 function expr 408", () => new Request("http://localhost/t3/fn/slow")],
+        ["t4 except enforced 504", () => new Request("http://localhost/t4/work")],
+        [
+          "t4 except bypassed 200",
+          () => new Request("http://localhost/t4/work", { headers: { "x-no-timeout": "1" } }),
+        ],
+      ];
+
+      const normHeaders = (r: Response) => {
+        const entries = [...r.headers.entries()]
+          .filter(([k]) => k !== "content-type")
+          .sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+        const ct = (r.headers.get("content-type") ?? "text/plain")
+          .toLowerCase()
+          .replace(/;\s*charset=utf-8/i, "");
+        return [...entries, ["content-type", ct]];
+      };
+      for (const [label, mkReq] of cases) {
+        const [hRes, pRes] = await Promise.all([honoApp.fetch(mkReq()), pyrisApp.fetch(mkReq())]);
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+        expect(normHeaders(pRes), `${label} headers`).toEqual(normHeaders(hRes));
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
