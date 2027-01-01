@@ -643,3 +643,102 @@ pub(super) fn emit_options_preflight_fast_path(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cors(origin: CorsOrigin, omit_vary: bool) -> CorsMw {
+        CorsMw {
+            origin,
+            allow_methods: "GET,HEAD,PUT,POST,DELETE,PATCH".to_string(),
+            allow_methods_cb: None,
+            allow_headers: None,
+            expose_headers: None,
+            credentials: false,
+            max_age: None,
+            skip_cond: None,
+            omit_vary,
+        }
+    }
+
+    #[test]
+    fn preflight_retains_self_pre_dyn_and_set_cookie_while_dropping_overridden_dyn() {
+        let cm = test_cors(CorsOrigin::Single("https://app.test".to_string()), false);
+
+        // Single outer middleware must not treat its own non-append pre_dyn as overridden.
+        let mut self_mw = StaticHeaderMw::default();
+        self_mw.pre_dyn.push((
+            "x-self".to_string(),
+            "request.headers.get(\"x-self\") || \"1\"".to_string(),
+            false,
+        ));
+        let mut pool = FusedHeaderPool::default();
+        let self_js = emit_cors_preflight_return_ex(&cm, &[&self_mw], &mut pool, None, false);
+        assert!(
+            self_js.contains("x-self"),
+            "outer middleware's own pre_dyn must be preserved on OPTIONS preflight: {self_js}"
+        );
+
+        // Later outer middleware's non-append pre_dyn overrides earlier non-set-cookie pre_dyn,
+        // while set-cookie pre_dyn headers are always retained in order.
+        let mut mw0 = StaticHeaderMw::default();
+        mw0.pre_dyn.push((
+            "x-tag".to_string(),
+            "request.headers.get(\"x-first\") || \"a\"".to_string(),
+            false,
+        ));
+        mw0.pre_dyn
+            .push(("set-cookie".to_string(), "\"a=1\"".to_string(), true));
+
+        let mut mw1 = StaticHeaderMw::default();
+        mw1.pre_dyn.push((
+            "x-tag".to_string(),
+            "request.headers.get(\"x-second\") || \"b\"".to_string(),
+            false,
+        ));
+        mw1.pre_dyn
+            .push(("set-cookie".to_string(), "\"b=2\"".to_string(), false));
+
+        let mut pool2 = FusedHeaderPool::default();
+        let chain_js =
+            emit_cors_preflight_return_ex(&cm, &[&mw0, &mw1], &mut pool2, None, false);
+        assert!(
+            !chain_js.contains("x-first"),
+            "earlier non-set-cookie pre_dyn overridden by later pre_dyn must be dropped: {chain_js}"
+        );
+        assert!(
+            chain_js.contains("x-second"),
+            "later overriding pre_dyn must be emitted: {chain_js}"
+        );
+        assert!(
+            chain_js.contains("\"a=1\"") && chain_js.contains("\"b=2\""),
+            "set-cookie pre_dyn headers must never be dropped as overridden: {chain_js}"
+        );
+    }
+
+    #[test]
+    fn conditional_cors_headers_vary_respects_omit_vary_and_wildcard_origin() {
+        let any_cors = test_cors(CorsOrigin::Any, false);
+        let any_js = emit_conditional_cors_headers_js(&any_cors, "__h", "__skip");
+        assert!(
+            !any_js.contains("\"vary\""),
+            "wildcard cors() must not emit Vary: Origin: {any_js}"
+        );
+
+        let omit_cors = test_cors(CorsOrigin::Single("https://a.test".to_string()), true);
+        let omit_js = emit_conditional_cors_headers_js(&omit_cors, "__h", "__skip");
+        assert!(
+            !omit_js.contains("\"vary\""),
+            "cors() with omit_vary=true must not emit Vary: Origin: {omit_js}"
+        );
+
+        let single_cors = test_cors(CorsOrigin::Single("https://a.test".to_string()), false);
+        let single_js = emit_conditional_cors_headers_js(&single_cors, "__h", "__skip");
+        assert!(
+            single_js.contains("\"vary\""),
+            "non-wildcard cors() with omit_vary=false must emit Vary: Origin: {single_js}"
+        );
+    }
+}
+
+
