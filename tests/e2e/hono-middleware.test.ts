@@ -5123,4 +5123,156 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("outer cors & requestId headers are preserved on official guard short-circuit 401/403/413 responses (Pyris === Hono v5)", async () => {
+    const dir = mkdtempSync(`${import.meta.dir}/.tmp-cors-guards-`);
+    try {
+      const entry = `${dir}/app.ts`;
+      const out = `${dir}/app.out.js`;
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { cors } from "hono/cors";
+import { requestId } from "hono/request-id";
+import { bearerAuth } from "hono/bearer-auth";
+import { basicAuth } from "hono/basic-auth";
+import { bodyLimit } from "hono/body-limit";
+import { ipRestriction } from "hono/ip-restriction";
+import { jwt } from "hono/jwt";
+import { some } from "hono/combine";
+
+const app = new Hono();
+
+app.use("/bearer/*", requestId());
+app.use("/bearer/*", cors({ origin: ["https://app.example.com"], credentials: true, exposeHeaders: ["X-Request-Id"] }));
+app.use("/bearer/*", bearerAuth({ token: "secret" }));
+app.get("/bearer/ok", (c) => c.text("ok"));
+
+app.use("/basic/*", cors({ origin: ["https://app.example.com"] }));
+app.use("/basic/*", basicAuth({ username: "u", password: "p" }));
+app.get("/basic/ok", (c) => c.text("ok"));
+
+app.use("/limit/*", cors({ origin: ["https://app.example.com"] }));
+app.use("/limit/*", bodyLimit({ maxSize: 4 }));
+app.post("/limit/ok", (c) => c.text("ok"));
+
+app.use("/ip/*", cors({ origin: ["https://app.example.com"] }));
+app.use("/ip/*", ipRestriction((c) => c.req.header("x-ip") || "", { denyList: ["1.2.3.4"] }));
+app.get("/ip/ok", (c) => c.text("ok"));
+
+app.use("/jwt/*", cors({ origin: ["https://app.example.com"] }));
+app.use("/jwt/*", jwt({ secret: "s3cr3t", alg: "HS256" }));
+app.get("/jwt/ok", (c) => c.text("ok"));
+
+app.use("/wild/*", cors());
+app.use("/wild/*", bearerAuth({ token: "secret" }));
+app.get("/wild/ok", (c) => c.text("ok"));
+
+app.use("/some/*", cors({ origin: ["https://app.example.com"] }));
+app.use("/some/*", some(bearerAuth({ token: "a" }), basicAuth({ username: "u", password: "p" })));
+app.get("/some/ok", (c) => c.text("ok"));
+
+app.use("/dyn/*", cors({ origin: (origin) => (origin.endsWith(".example.com") ? origin : "") }));
+app.use("/dyn/*", bearerAuth({ token: "secret" }));
+app.get("/dyn/ok", (c) => c.text("ok"));
+
+export default app;
+`,
+      );
+      const bin = `${import.meta.dir}/../../target/debug/pyris`;
+      const res = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const cases: Array<[string, Request]> = [
+        [
+          "bearer 401 allowed origin + requestId",
+          new Request("http://localhost/bearer/ok", {
+            headers: { Origin: "https://app.example.com", "X-Request-Id": "req-123" },
+          }),
+        ],
+        [
+          "bearer 401 disallowed origin",
+          new Request("http://localhost/bearer/ok", {
+            headers: { Origin: "https://evil.example.com", "X-Request-Id": "req-456" },
+          }),
+        ],
+        [
+          "bearer scoped 404 -> 401 allowed origin",
+          new Request("http://localhost/bearer/missing", {
+            headers: { Origin: "https://app.example.com", "X-Request-Id": "req-789" },
+          }),
+        ],
+        [
+          "basic 401 allowed origin",
+          new Request("http://localhost/basic/ok", {
+            headers: { Origin: "https://app.example.com" },
+          }),
+        ],
+        [
+          "bodyLimit 413 allowed origin",
+          new Request("http://localhost/limit/ok", {
+            method: "POST",
+            headers: { Origin: "https://app.example.com", "Content-Type": "text/plain" },
+            body: "123456789",
+          }),
+        ],
+        [
+          "ipRestriction 403 allowed origin",
+          new Request("http://localhost/ip/ok", {
+            headers: { Origin: "https://app.example.com", "x-ip": "1.2.3.4" },
+          }),
+        ],
+        [
+          "jwt 401 allowed origin",
+          new Request("http://localhost/jwt/ok", {
+            headers: { Origin: "https://app.example.com" },
+          }),
+        ],
+        [
+          "wildcard cors + bearer 401",
+          new Request("http://localhost/wild/ok", {
+            headers: { Origin: "https://any.example.com" },
+          }),
+        ],
+        [
+          "some(bearer, basic) 401 allowed origin",
+          new Request("http://localhost/some/ok", {
+            headers: { Origin: "https://app.example.com" },
+          }),
+        ],
+        [
+          "dynamic cors + bearer 401 allowed origin",
+          new Request("http://localhost/dyn/ok", {
+            headers: { Origin: "https://sub.example.com" },
+          }),
+        ],
+        [
+          "dynamic cors + bearer 401 denied origin",
+          new Request("http://localhost/dyn/ok", {
+            headers: { Origin: "https://evil.org" },
+          }),
+        ],
+      ];
+
+      for (const [label, req] of cases) {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+        expect(Object.fromEntries(pRes.headers.entries()), `${label} headers`).toEqual(
+          Object.fromEntries(hRes.headers.entries()),
+        );
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

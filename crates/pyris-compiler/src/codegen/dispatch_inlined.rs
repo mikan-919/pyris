@@ -7,10 +7,10 @@ use crate::trie::TrieParam;
 use super::FusedHeaderPool;
 use super::dispatch_cors::emit_cors_preflight_return_ex;
 use super::dispatch_guards::{
-    emit_csrf_guard_js_with_ret, emit_custom_control_step_js, emit_ip_restriction_guard_js, emit_jwt_guard_parts,
-    emit_method_override_guard_parts, emit_mount_guard_js, emit_plain_text_status_hdr,
-    emit_request_id_stmt, emit_some_guard_js_with_jwt,
-    emit_trailing_slash_guard_js,
+    emit_csrf_guard_js_with_ret, emit_custom_control_step_js, emit_ip_restriction_guard_js,
+    emit_jwt_guard_parts, emit_method_override_guard_parts, emit_mount_guard_js,
+    emit_official_guard_return, emit_plain_text_status_hdr, emit_request_id_stmt,
+    emit_some_guard_js_with_jwt, emit_trailing_slash_guard_js,
 };
 use super::dispatch_helpers::{
     can_inline_header_const_into_next_guard, compute_const_folded_setvars, emit_fast_decode,
@@ -399,60 +399,41 @@ pub(super) fn emit_inlined_response_with_mws(
             &mut auth_guards
         };
         for tok in &mw.bearer_tokens {
-            let mut h = BTreeMap::new();
-            h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
-            h.insert("www-authenticate".to_string(), "Bearer realm=\"\"".to_string());
-            for outer in &mws[..mw_idx] {
-                for (k, v) in &outer.pre {
-                    h.insert(k.to_ascii_lowercase(), v.clone());
-                }
-            }
-            for outer in mws[..mw_idx].iter().rev() {
-                for (k, v) in &outer.post {
-                    h.insert(k.to_ascii_lowercase(), v.clone());
-                }
-                for k in &outer.post_delete {
-                    h.remove(&k.to_ascii_lowercase());
-                }
-            }
-            let hdr = header_pool.intern(401, h);
+            let ret_401 = emit_official_guard_return(
+                401,
+                "Unauthorized",
+                false,
+                vec![("www-authenticate".to_string(), "Bearer realm=\"\"".to_string())],
+                &outer_refs,
+                header_pool,
+            );
             let expected = format!("Bearer {tok}");
             target_guards.push(format!(
-                "if (request.headers.get(\"authorization\") !== {expected:?}) return new Response(\"Unauthorized\", {hdr});"
+                "if (request.headers.get(\"authorization\") !== {expected:?}) {ret_401}"
             ));
         }
         for ba in &mw.basic_auths {
-            let mut h = BTreeMap::new();
-            h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
             let escaped_realm = ba.realm.replace('\\', "\\\\").replace('"', "\\\"");
-            h.insert(
-                "www-authenticate".to_string(),
-                format!("Basic realm=\"{escaped_realm}\""),
+            let ret_401 = emit_official_guard_return(
+                401,
+                &ba.invalid_message,
+                false,
+                vec![(
+                    "www-authenticate".to_string(),
+                    format!("Basic realm=\"{escaped_realm}\""),
+                )],
+                &outer_refs,
+                header_pool,
             );
-            for outer in &mws[..mw_idx] {
-                for (k, v) in &outer.pre {
-                    h.insert(k.to_ascii_lowercase(), v.clone());
-                }
-            }
-            for outer in mws[..mw_idx].iter().rev() {
-                for (k, v) in &outer.post {
-                    h.insert(k.to_ascii_lowercase(), v.clone());
-                }
-                for k in &outer.post_delete {
-                    h.remove(&k.to_ascii_lowercase());
-                }
-            }
-            let hdr = header_pool.intern(401, h);
             let expected_full = format!("Basic {}", ba.expected_b64);
             let expected_b64 = &ba.expected_b64;
-            let msg = &ba.invalid_message;
             if mw.basic_auths.len() == 1 {
                 target_guards.push(format!(
-                    "const __ba{mw_idx} = request.headers.get(\"authorization\"); if (__ba{mw_idx} !== {expected_full:?} && (!__ba{mw_idx} || !__BASIC_AUTH_RE.test(__ba{mw_idx}) || __ba{mw_idx}.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr});"
+                    "const __ba{mw_idx} = request.headers.get(\"authorization\"); if (__ba{mw_idx} !== {expected_full:?} && (!__ba{mw_idx} || !__BASIC_AUTH_RE.test(__ba{mw_idx}) || __ba{mw_idx}.trim().slice(5).trim() !== {expected_b64:?})) {ret_401}"
                 ));
             } else {
                 target_guards.push(format!(
-                    "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !__BASIC_AUTH_RE.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr}); }}"
+                    "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !__BASIC_AUTH_RE.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) {ret_401} }}"
                 ));
             }
         }
@@ -466,42 +447,14 @@ pub(super) fn emit_inlined_response_with_mws(
                 if cg.is_async() {
                     entered_async = true;
                 }
-                let mut h = BTreeMap::new();
-                for outer in &mws[..mw_idx] {
-                    for (k, v) in &outer.pre {
-                        h.insert(k.to_ascii_lowercase(), v.clone());
-                    }
-                }
-                for outer in mws[..mw_idx].iter().rev() {
-                    for (k, v) in &outer.post {
-                        h.insert(k.to_ascii_lowercase(), v.clone());
-                    }
-                    for k in &outer.post_delete {
-                        h.remove(&k.to_ascii_lowercase());
-                    }
-                }
-                let hdr = header_pool.intern(403, h);
-                let csrf_res = InlineResponse {
-                    kind: InlineKind::Body,
-                    body_expr: "\"Forbidden\"".to_string(),
-                    status: 403,
-                    status_expr: None,
-                    extra_headers: Vec::new(),
-                    dyn_headers: Vec::new(),
-                    preamble: Vec::new(),
-                    steps: Vec::new(),
-                    has_user_call: false,
-                    is_async: false,
-                };
-                let ret_403 = emit_custom_guard_return(
-                    &csrf_res,
-                    true,
-                    &outer_refs,
-                    "",
+                let ret_403 = emit_official_guard_return(
+                    403,
+                    "Forbidden",
                     false,
+                    Vec::new(),
+                    &outer_refs,
                     header_pool,
-                )
-                .unwrap_or_else(|| format!("return new Response(\"Forbidden\", {hdr});"));
+                );
                 let csrf_target = if entered_async {
                     &mut async_guards
                 } else {
@@ -521,25 +474,16 @@ pub(super) fn emit_inlined_response_with_mws(
             &mut auth_guards
         };
         for (ii, ir) in mw.ip_restrictions.iter().enumerate() {
-            let mut h = BTreeMap::new();
-            for outer in &mws[..mw_idx] {
-                for (k, v) in &outer.pre {
-                    h.insert(k.to_ascii_lowercase(), v.clone());
-                }
-            }
-            h.entry("content-type".to_string())
-                .or_insert_with(|| "text/plain; charset=UTF-8".to_string());
-            for outer in mws[..mw_idx].iter().rev() {
-                for (k, v) in &outer.post {
-                    h.insert(k.to_ascii_lowercase(), v.clone());
-                }
-                for k in &outer.post_delete {
-                    h.remove(&k.to_ascii_lowercase());
-                }
-            }
-            let hdr = header_pool.intern(403, h);
+            let ret_403 = emit_official_guard_return(
+                403,
+                "Forbidden",
+                true,
+                Vec::new(),
+                &outer_refs,
+                header_pool,
+            );
             let uid = mw_idx * 16 + ii;
-            target_guards.push(emit_ip_restriction_guard_js(ir, &hdr, uid));
+            target_guards.push(emit_ip_restriction_guard_js(ir, &ret_403, uid));
         }
         for (si, branches) in mw.some_guards.iter().enumerate() {
             let outer_refs: Vec<&StaticHeaderMw> = mws[..mw_idx].iter().collect();
@@ -596,17 +540,29 @@ pub(super) fn emit_inlined_response_with_mws(
             let bl_entries: Vec<(u64, String)> = mw
                 .body_limits
                 .iter()
-                .map(|bl| (bl.max_size, emit_plain_text_status_hdr(413, &outer_refs, header_pool)))
+                .map(|bl| {
+                    (
+                        bl.max_size,
+                        emit_official_guard_return(
+                            413,
+                            "Payload Too Large",
+                            false,
+                            Vec::new(),
+                            &outer_refs,
+                            header_pool,
+                        ),
+                    )
+                })
                 .collect();
-            for &(max_sz, ref hdr_413) in &bl_entries {
+            for &(max_sz, ref ret_413) in &bl_entries {
                 target_guards.push(format!(
-                    "if (request.body && request.headers.has(\"content-length\") && !request.headers.has(\"transfer-encoding\") && parseInt(request.headers.get(\"content-length\") || \"0\", 10) > {max_sz}) return new Response(\"Payload Too Large\", {hdr_413});"
+                    "if (request.body && request.headers.has(\"content-length\") && !request.headers.has(\"transfer-encoding\") && parseInt(request.headers.get(\"content-length\") || \"0\", 10) > {max_sz}) {ret_413}"
                 ));
             }
             entered_async = true;
-            for &(max_sz, ref hdr_413) in &bl_entries {
+            for &(max_sz, ref ret_413) in &bl_entries {
                 async_guards.push(format!(
-                    "if (request.body && (!request.headers.has(\"content-length\") || request.headers.has(\"transfer-encoding\"))) {{ const __bl = await __pyris_body_limit(request, {max_sz}); if (__bl === null) return new Response(\"Payload Too Large\", {hdr_413}); request = __bl; }}"
+                    "if (request.body && (!request.headers.has(\"content-length\") || request.headers.has(\"transfer-encoding\"))) {{ const __bl = await __pyris_body_limit(request, {max_sz}); if (__bl === null) {ret_413} request = __bl; }}"
                 ));
             }
         }

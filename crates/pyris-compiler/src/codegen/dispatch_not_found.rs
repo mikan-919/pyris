@@ -11,7 +11,7 @@ use super::dispatch::*;
 use super::dispatch_inlined::emit_inlined_response_with_mws;
 use super::dispatch_guards::{
     emit_csrf_guard_js, emit_custom_control_step_js, emit_ip_restriction_guard_js,
-    emit_some_guard_js_with_jwt,
+    emit_official_guard_return, emit_some_guard_js_with_jwt,
 };
 use super::inliner::{
     InlineKind, InlineResponse, resolve_mw_var_placeholders,
@@ -155,99 +155,64 @@ pub(super) fn emit_sync_404_guards(
         }
     }
     for tok in &mw_val.bearer_tokens {
-        let mut h = BTreeMap::new();
-        h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
-        h.insert("www-authenticate".to_string(), "Bearer realm=\"\"".to_string());
-        for outer in outer_refs {
-            for (k, v) in &outer.pre {
-                h.insert(k.to_ascii_lowercase(), v.clone());
-            }
-        }
-        for outer in outer_refs.iter().rev() {
-            for (k, v) in &outer.post {
-                h.insert(k.to_ascii_lowercase(), v.clone());
-            }
-            for k in &outer.post_delete {
-                h.remove(&k.to_ascii_lowercase());
-            }
-        }
-        let hdr = header_pool.intern(401, h);
+        let ret_401 = emit_official_guard_return(
+            401,
+            "Unauthorized",
+            false,
+            vec![("www-authenticate".to_string(), "Bearer realm=\"\"".to_string())],
+            outer_refs,
+            header_pool,
+        );
         let expected = format!("Bearer {tok}");
         guards.push(format!(
-            "if (request.headers.get(\"authorization\") !== {expected:?}) return new Response(\"Unauthorized\", {hdr});"
+            "if (request.headers.get(\"authorization\") !== {expected:?}) {ret_401}"
         ));
     }
     for (bi, ba) in mw_val.basic_auths.iter().enumerate() {
-        let mut h = BTreeMap::new();
-        h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
         let escaped_realm = ba.realm.replace('\\', "\\\\").replace('"', "\\\"");
-        h.insert(
-            "www-authenticate".to_string(),
-            format!("Basic realm=\"{escaped_realm}\""),
+        let ret_401 = emit_official_guard_return(
+            401,
+            &ba.invalid_message,
+            false,
+            vec![(
+                "www-authenticate".to_string(),
+                format!("Basic realm=\"{escaped_realm}\""),
+            )],
+            outer_refs,
+            header_pool,
         );
-        for outer in outer_refs {
-            for (k, v) in &outer.pre {
-                h.insert(k.to_ascii_lowercase(), v.clone());
-            }
-        }
-        for outer in outer_refs.iter().rev() {
-            for (k, v) in &outer.post {
-                h.insert(k.to_ascii_lowercase(), v.clone());
-            }
-            for k in &outer.post_delete {
-                h.remove(&k.to_ascii_lowercase());
-            }
-        }
-        let hdr = header_pool.intern(401, h);
         let expected_full = format!("Basic {}", ba.expected_b64);
         let expected_b64 = &ba.expected_b64;
-        let msg = &ba.invalid_message;
         let var = if bi == 0 {
             ba_var.to_string()
         } else {
             format!("{ba_var}_{bi}")
         };
         guards.push(format!(
-            "const {var} = request.headers.get(\"authorization\"); if ({var} !== {expected_full:?} && (!{var} || !__BASIC_AUTH_RE.test({var}) || {var}.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr});"
+            "const {var} = request.headers.get(\"authorization\"); if ({var} !== {expected_full:?} && (!{var} || !__BASIC_AUTH_RE.test({var}) || {var}.trim().slice(5).trim() !== {expected_b64:?})) {ret_401}"
         ));
     }
     for cg in &mw_val.csrf_guards {
-        let mut h = BTreeMap::new();
-        for outer in outer_refs {
-            for (k, v) in &outer.pre {
-                h.insert(k.to_ascii_lowercase(), v.clone());
-            }
-        }
-        for outer in outer_refs.iter().rev() {
-            for (k, v) in &outer.post {
-                h.insert(k.to_ascii_lowercase(), v.clone());
-            }
-            for k in &outer.post_delete {
-                h.remove(&k.to_ascii_lowercase());
-            }
-        }
-        let hdr = header_pool.intern(403, h);
-        guards.push(emit_csrf_guard_js(cg, &hdr, false));
+        let ret_403 = emit_official_guard_return(
+            403,
+            "Forbidden",
+            false,
+            Vec::new(),
+            outer_refs,
+            header_pool,
+        );
+        guards.push(emit_csrf_guard_js(cg, &ret_403, false));
     }
     for (ii, ir) in mw_val.ip_restrictions.iter().enumerate() {
-        let mut h = BTreeMap::new();
-        for outer in outer_refs {
-            for (k, v) in &outer.pre {
-                h.insert(k.to_ascii_lowercase(), v.clone());
-            }
-        }
-        h.entry("content-type".to_string())
-            .or_insert_with(|| "text/plain; charset=UTF-8".to_string());
-        for outer in outer_refs.iter().rev() {
-            for (k, v) in &outer.post {
-                h.insert(k.to_ascii_lowercase(), v.clone());
-            }
-            for k in &outer.post_delete {
-                h.remove(&k.to_ascii_lowercase());
-            }
-        }
-        let hdr = header_pool.intern(403, h);
-        guards.push(emit_ip_restriction_guard_js(ir, &hdr, ii));
+        let ret_403 = emit_official_guard_return(
+            403,
+            "Forbidden",
+            true,
+            Vec::new(),
+            outer_refs,
+            header_pool,
+        );
+        guards.push(emit_ip_restriction_guard_js(ir, &ret_403, ii));
     }
     for (si, branches) in mw_val.some_guards.iter().enumerate() {
         guards.push(emit_some_guard_js_with_jwt(

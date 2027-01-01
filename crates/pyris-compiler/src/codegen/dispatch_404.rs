@@ -1,6 +1,6 @@
 //! Hybrid dynamic fallback, OPTIONS preflight, and 404 middleware fusion codegen extracted from `dispatch.rs`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use crate::ir::{AppIR, HttpMethod};
 use crate::jsx_aot::JsxContext;
@@ -14,7 +14,7 @@ use super::dispatch_cors::{emit_cors_preflight_guard, emit_options_preflight_fas
 use super::dispatch_guards::{
     emit_csrf_guard_js_with_ret, emit_custom_control_step_js, emit_ip_restriction_guard_js,
     emit_jwt_guard_parts, emit_method_override_guard_parts, emit_mount_guard_js,
-    emit_plain_text_status_hdr, emit_request_id_stmt, emit_some_guard_js,
+    emit_official_guard_return, emit_request_id_stmt, emit_some_guard_js,
     emit_some_guard_js_with_jwt, emit_trailing_slash_guard_js, mount_strip_len,
 };
 use super::dispatch_helpers::{
@@ -432,74 +432,71 @@ pub(super) fn emit_404_and_fallback(
             if mw_val.custom_steps_is_async {
                 entered_async_nf = true;
             }
+            let outer_covering_404: Vec<StaticHeaderMw> = parsed_entries[..i]
+                .iter()
+                .filter(|(op, _)| mw_path_covers(op, mw_path))
+                .map(|(op, outer)| {
+                    let is_global = *op == "*" || *op == "/*";
+                    let safe_cors = outer.cors.as_ref().filter(|cm| {
+                        cm.skip_cond.is_none()
+                            && !matches!(cm.origin, super::middleware_fusion::CorsOrigin::Dynamic { .. })
+                    });
+                    StaticHeaderMw {
+                        pre: outer.pre.clone(),
+                        post: outer.post.clone(),
+                        post_delete: outer.post_delete.clone(),
+                        cors: safe_cors.cloned(),
+                        request_ids: if is_global && global_req_id.is_some() {
+                            outer.request_ids.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            let outer_covering_refs: Vec<&StaticHeaderMw> = outer_covering_404.iter().collect();
             let guards = if entered_async_nf {
                 &mut async_guards
             } else {
                 &mut sync_guards
             };
             for tok in &mw_val.bearer_tokens {
-                let mut h = BTreeMap::new();
-                h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
-                h.insert("www-authenticate".to_string(), "Bearer realm=\"\"".to_string());
-                for (op, outer) in &parsed_entries[..i] {
-                    if *op == "*" || *op == "/*" {
-                        for (k, v) in &outer.pre {
-                            h.insert(k.to_ascii_lowercase(), v.clone());
-                        }
-                    }
-                }
-                for (op, outer) in parsed_entries[..i].iter().rev() {
-                    if *op == "*" || *op == "/*" {
-                        for (k, v) in &outer.post {
-                            h.insert(k.to_ascii_lowercase(), v.clone());
-                        }
-                        for k in &outer.post_delete {
-                            h.remove(&k.to_ascii_lowercase());
-                        }
-                    }
-                }
-                let hdr = header_pool.intern(401, h);
+                let ret_401 = emit_official_guard_return(
+                    401,
+                    "Unauthorized",
+                    false,
+                    vec![("www-authenticate".to_string(), "Bearer realm=\"\"".to_string())],
+                    &outer_covering_refs,
+                    header_pool,
+                );
                 let expected = format!("Bearer {tok}");
                 guards.push(format!(
-                    "if (request.headers.get(\"authorization\") !== {expected:?}) return new Response(\"Unauthorized\", {hdr});"
+                    "if (request.headers.get(\"authorization\") !== {expected:?}) {ret_401}"
                 ));
             }
             for ba in &mw_val.basic_auths {
-                let mut h = BTreeMap::new();
-                h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
                 let escaped_realm = ba.realm.replace('\\', "\\\\").replace('"', "\\\"");
-                h.insert(
-                    "www-authenticate".to_string(),
-                    format!("Basic realm=\"{escaped_realm}\""),
+                let ret_401 = emit_official_guard_return(
+                    401,
+                    &ba.invalid_message,
+                    false,
+                    vec![(
+                        "www-authenticate".to_string(),
+                        format!("Basic realm=\"{escaped_realm}\""),
+                    )],
+                    &outer_covering_refs,
+                    header_pool,
                 );
-                for (op, outer) in &parsed_entries[..i] {
-                    if *op == "*" || *op == "/*" {
-                        for (k, v) in &outer.pre {
-                            h.insert(k.to_ascii_lowercase(), v.clone());
-                        }
-                    }
-                }
-                for (op, outer) in parsed_entries[..i].iter().rev() {
-                    if *op == "*" || *op == "/*" {
-                        for (k, v) in &outer.post {
-                            h.insert(k.to_ascii_lowercase(), v.clone());
-                        }
-                        for k in &outer.post_delete {
-                            h.remove(&k.to_ascii_lowercase());
-                        }
-                    }
-                }
-                let hdr = header_pool.intern(401, h);
                 let expected_full = format!("Basic {}", ba.expected_b64);
                 let expected_b64 = &ba.expected_b64;
-                let msg = &ba.invalid_message;
                 if mw_val.basic_auths.len() == 1 {
                     guards.push(format!(
-                        "const __ba{i} = request.headers.get(\"authorization\"); if (__ba{i} !== {expected_full:?} && (!__ba{i} || !__BASIC_AUTH_RE.test(__ba{i}) || __ba{i}.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr});"
+                        "const __ba{i} = request.headers.get(\"authorization\"); if (__ba{i} !== {expected_full:?} && (!__ba{i} || !__BASIC_AUTH_RE.test(__ba{i}) || __ba{i}.trim().slice(5).trim() !== {expected_b64:?})) {ret_401}"
                     ));
                 } else {
                     guards.push(format!(
-                        "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !__BASIC_AUTH_RE.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) return new Response({msg:?}, {hdr}); }}"
+                        "{{ const __ba = request.headers.get(\"authorization\"); if (__ba !== {expected_full:?} && (!__ba || !__BASIC_AUTH_RE.test(__ba) || __ba.trim().slice(5).trim() !== {expected_b64:?})) {ret_401} }}"
                     ));
                 }
             }
@@ -507,26 +504,14 @@ pub(super) fn emit_404_and_fallback(
                 if cg.is_async() {
                     entered_async_nf = true;
                 }
-                let mut h = BTreeMap::new();
-                for (op, outer) in &parsed_entries[..i] {
-                    if *op == "*" || *op == "/*" {
-                        for (k, v) in &outer.pre {
-                            h.insert(k.to_ascii_lowercase(), v.clone());
-                        }
-                    }
-                }
-                for (op, outer) in parsed_entries[..i].iter().rev() {
-                    if *op == "*" || *op == "/*" {
-                        for (k, v) in &outer.post {
-                            h.insert(k.to_ascii_lowercase(), v.clone());
-                        }
-                        for k in &outer.post_delete {
-                            h.remove(&k.to_ascii_lowercase());
-                        }
-                    }
-                }
-                let hdr = header_pool.intern(403, h);
-                let ret_403 = format!("return new Response(\"Forbidden\", {hdr});");
+                let ret_403 = emit_official_guard_return(
+                    403,
+                    "Forbidden",
+                    false,
+                    Vec::new(),
+                    &outer_covering_refs,
+                    header_pool,
+                );
                 let csrf_target = if entered_async_nf {
                     &mut async_guards
                 } else {
@@ -545,39 +530,21 @@ pub(super) fn emit_404_and_fallback(
                 &mut sync_guards
             };
             for (ii, ir) in mw_val.ip_restrictions.iter().enumerate() {
-                let mut h = BTreeMap::new();
-                for (op, outer) in &parsed_entries[..i] {
-                    if *op == "*" || *op == "/*" {
-                        for (k, v) in &outer.pre {
-                            h.insert(k.to_ascii_lowercase(), v.clone());
-                        }
-                    }
-                }
-                h.entry("content-type".to_string())
-                    .or_insert_with(|| "text/plain; charset=UTF-8".to_string());
-                for (op, outer) in parsed_entries[..i].iter().rev() {
-                    if *op == "*" || *op == "/*" {
-                        for (k, v) in &outer.post {
-                            h.insert(k.to_ascii_lowercase(), v.clone());
-                        }
-                        for k in &outer.post_delete {
-                            h.remove(&k.to_ascii_lowercase());
-                        }
-                    }
-                }
-                let hdr = header_pool.intern(403, h);
-                guards.push(emit_ip_restriction_guard_js(ir, &hdr, i * 16 + ii));
+                let ret_403 = emit_official_guard_return(
+                    403,
+                    "Forbidden",
+                    true,
+                    Vec::new(),
+                    &outer_covering_refs,
+                    header_pool,
+                );
+                guards.push(emit_ip_restriction_guard_js(ir, &ret_403, i * 16 + ii));
             }
             for (si, branches) in mw_val.some_guards.iter().enumerate() {
-                let outer_global: Vec<&StaticHeaderMw> = parsed_entries[..i]
-                    .iter()
-                    .filter(|(op, _)| *op == "*" || *op == "/*")
-                    .map(|(_, outer)| outer)
-                    .collect();
                 if branches.iter().any(SomeBranch::has_async) {
                     let sg_js = emit_some_guard_js_with_jwt(
                         branches,
-                        &outer_global,
+                        &outer_covering_refs,
                         header_pool,
                         i * 16 + si,
                         None,
@@ -590,7 +557,7 @@ pub(super) fn emit_404_and_fallback(
                 } else {
                     guards.push(emit_some_guard_js(
                         branches,
-                        &outer_global,
+                        &outer_covering_refs,
                         header_pool,
                         i * 16 + si,
                     ));
@@ -624,26 +591,23 @@ pub(super) fn emit_404_and_fallback(
                 }
             }
             for bl in &mw_val.body_limits {
-                let outer_global: Vec<&StaticHeaderMw> = parsed_entries[..i]
-                    .iter()
-                    .filter(|(op, _)| *op == "*" || *op == "/*")
-                    .map(|(_, outer)| outer)
-                    .collect();
-                let hdr_413 = emit_plain_text_status_hdr(413, &outer_global, header_pool);
+                let ret_413 = emit_official_guard_return(
+                    413,
+                    "Payload Too Large",
+                    false,
+                    Vec::new(),
+                    &outer_covering_refs,
+                    header_pool,
+                );
                 let max_sz = bl.max_size;
                 guards.push(format!(
-                    "if (request.body) {{ if (request.headers.has(\"content-length\") && !request.headers.has(\"transfer-encoding\")) {{ if (parseInt(request.headers.get(\"content-length\") || \"0\", 10) > {max_sz}) return new Response(\"Payload Too Large\", {hdr_413}); }} else {{ return (async () => {{ try {{ const __bl = await __pyris_body_limit(request, {max_sz}); if (__bl === null) return new Response(\"Payload Too Large\", {hdr_413}); {global_404_ret_stmt} }} catch (err) {{ {async_catch} }} }})(); }} }}"
+                    "if (request.body) {{ if (request.headers.has(\"content-length\") && !request.headers.has(\"transfer-encoding\")) {{ if (parseInt(request.headers.get(\"content-length\") || \"0\", 10) > {max_sz}) {ret_413} }} else {{ return (async () => {{ try {{ const __bl = await __pyris_body_limit(request, {max_sz}); if (__bl === null) {ret_413} {global_404_ret_stmt} }} catch (err) {{ {async_catch} }} }})(); }} }}"
                 ));
             }
             for (ji, jg) in mw_val.jwt_auths.iter().enumerate() {
-                let outer_global: Vec<&StaticHeaderMw> = parsed_entries[..i]
-                    .iter()
-                    .filter(|(op, _)| *op == "*" || *op == "/*")
-                    .map(|(_, outer)| outer)
-                    .collect();
                 let suffix = format!("nf{i}_{ji}");
                 let (sync_js, async_js) =
-                    emit_jwt_guard_parts(jg, &suffix, &outer_global, header_pool);
+                    emit_jwt_guard_parts(jg, &suffix, &outer_covering_refs, header_pool);
                 guards.push(format!(
                     "{sync_js} return (async () => {{ try {{ {async_js} {global_404_ret_stmt} }} catch (err) {{ {async_catch} }} }})();"
                 ));

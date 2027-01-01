@@ -3,9 +3,12 @@
 use std::collections::BTreeMap;
 
 use super::FusedHeaderPool;
+use super::dispatch::append_vary_header;
+use super::dispatch_cors::emit_conditional_cors_headers_js;
 use super::dispatch_return::emit_custom_guard_return;
+use super::inliner::{InlineKind, InlineResponse};
 use super::middleware_fusion::{
-    CsrfGuard, CustomMwStep, Ip4Rule, IpRestrictionGuard, JwtAuthGuard, JwtAuthKind,
+    CorsOrigin, CsrfGuard, CustomMwStep, Ip4Rule, IpRestrictionGuard, JwtAuthGuard, JwtAuthKind,
     MethodOverrideMode, MethodOverrideMw, MountMw, RequestIdMw, SomeBranch, StaticHeaderMw,
     TrailingSlashKind, TrailingSlashMw,
 };
@@ -105,10 +108,8 @@ pub(super) fn emit_plain_text_status_hdr(
         .or_insert_with(|| "text/plain; charset=UTF-8".to_string());
     for outer in outer_mws.iter().rev() {
         if let Some(cm) = &outer.cors {
-            if cm.skip_cond.is_none()
-                && !matches!(cm.origin, super::middleware_fusion::CorsOrigin::Any)
-            {
-                super::dispatch::append_vary_header(&mut h, "Origin");
+            if cm.skip_cond.is_none() && !matches!(cm.origin, CorsOrigin::Any) {
+                append_vary_header(&mut h, "Origin");
             }
         }
         for (k, v) in &outer.post {
@@ -119,6 +120,63 @@ pub(super) fn emit_plain_text_status_hdr(
         }
     }
     header_pool.intern(status, h)
+}
+
+/// Emits the short-circuit `return ...` statement for an official Hono guard (`bearerAuth`,
+/// `basicAuth`, `bodyLimit`, `csrf`, `ipRestriction`, `some(...)`), preserving all outer
+/// middleware headers (`pre`, `pre_dyn`, `post`, `post_delete`, `cors`, and `requestId`).
+pub(super) fn emit_official_guard_return(
+    status: u16,
+    body_text: &str,
+    is_text: bool,
+    extra_headers: Vec<(String, String)>,
+    outer_mws: &[&StaticHeaderMw],
+    header_pool: &mut FusedHeaderPool,
+) -> String {
+    let guard_res = InlineResponse {
+        kind: if is_text {
+            InlineKind::Text
+        } else {
+            InlineKind::Body
+        },
+        body_expr: format!("{body_text:?}"),
+        status,
+        status_expr: None,
+        extra_headers: extra_headers.clone(),
+        dyn_headers: Vec::new(),
+        preamble: Vec::new(),
+        steps: Vec::new(),
+        has_user_call: false,
+        is_async: false,
+    };
+    if let Some(stmt) =
+        emit_custom_guard_return(&guard_res, !is_text, outer_mws, "", false, header_pool)
+    {
+        return stmt;
+    }
+    let mut h = BTreeMap::new();
+    for outer in outer_mws {
+        for (k, v) in &outer.pre {
+            h.insert(k.to_ascii_lowercase(), v.clone());
+        }
+    }
+    if is_text {
+        h.entry("content-type".to_string())
+            .or_insert_with(|| "text/plain; charset=UTF-8".to_string());
+    }
+    for (k, v) in extra_headers {
+        h.insert(k.to_ascii_lowercase(), v);
+    }
+    for outer in outer_mws.iter().rev() {
+        for (k, v) in &outer.post {
+            h.insert(k.to_ascii_lowercase(), v.clone());
+        }
+        for k in &outer.post_delete {
+            h.remove(&k.to_ascii_lowercase());
+        }
+    }
+    let hdr = header_pool.intern(status, h);
+    format!("return new Response({body_text:?}, {hdr});")
 }
 
 fn jwt_verify_opts_expr(jg: &JwtAuthGuard) -> String {
@@ -189,12 +247,84 @@ pub(super) fn emit_jwt_guard_parts(
     header_pool: &mut FusedHeaderPool,
 ) -> (String, String) {
     let mut h = BTreeMap::new();
+    let mut dyn_hdr_stmts: Vec<String> = Vec::new();
     for outer in outer_mws {
         for (k, v) in &outer.pre {
             h.insert(k.to_ascii_lowercase(), v.clone());
         }
+        for (k, v, append) in &outer.pre_dyn {
+            if !v.contains("__PYRIS_MW_") {
+                let kl = k.to_ascii_lowercase();
+                if *append || kl == "set-cookie" {
+                    dyn_hdr_stmts.push(format!("__r.headers.append({kl:?}, {v});"));
+                } else {
+                    dyn_hdr_stmts.push(format!("__r.headers.set({kl:?}, {v});"));
+                }
+            }
+        }
     }
     for outer in outer_mws.iter().rev() {
+        if let Some(cm) = &outer.cors {
+            if cm.skip_cond.is_some() {
+                dyn_hdr_stmts.push(emit_conditional_cors_headers_js(
+                    cm,
+                    "__r.headers",
+                    "__pyris_cors_skip",
+                ));
+            } else {
+                if cm.credentials {
+                    h.insert("access-control-allow-credentials".to_string(), "true".to_string());
+                }
+                if let Some(exp) = &cm.expose_headers {
+                    if !exp.is_empty() {
+                        h.insert("access-control-expose-headers".to_string(), exp.clone());
+                    }
+                }
+                match &cm.origin {
+                    CorsOrigin::Any => {
+                        h.insert("access-control-allow-origin".to_string(), "*".to_string());
+                    }
+                    CorsOrigin::Single(s) => {
+                        append_vary_header(&mut h, "Origin");
+                        if !s.is_empty() {
+                            h.insert("access-control-allow-origin".to_string(), s.clone());
+                        }
+                    }
+                    CorsOrigin::List(list) => {
+                        append_vary_header(&mut h, "Origin");
+                        let cond = list
+                            .iter()
+                            .map(|o| format!("__co === {o:?}"))
+                            .collect::<Vec<_>>()
+                            .join(" || ");
+                        dyn_hdr_stmts.push(format!(
+                            "const __co = request.headers.get(\"origin\"); if ({cond}) __r.headers.set(\"access-control-allow-origin\", __co);"
+                        ));
+                    }
+                    CorsOrigin::Dynamic { .. } => {
+                        append_vary_header(&mut h, "Origin");
+                        dyn_hdr_stmts.push(
+                            "if (__pyris_co) __r.headers.set(\"access-control-allow-origin\", __pyris_co);"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(rid) = outer.request_ids.last() {
+            if let Some(hname) = &rid.header_name {
+                let hname_lower = hname.to_ascii_lowercase();
+                if rid.skip_cond.is_some() {
+                    dyn_hdr_stmts.push(format!(
+                        "if (__pyris_req_id_opt !== undefined) __r.headers.set({hname_lower:?}, __pyris_req_id_opt);"
+                    ));
+                } else {
+                    dyn_hdr_stmts.push(format!(
+                        "__r.headers.set({hname_lower:?}, __pyris_req_id);"
+                    ));
+                }
+            }
+        }
         for (k, v) in &outer.post {
             h.insert(k.to_ascii_lowercase(), v.clone());
         }
@@ -211,6 +341,16 @@ pub(super) fn emit_jwt_guard_parts(
         Some(r) => format!("{r:?}"),
         None => "null".to_string(),
     };
+    let mk_401_ret = |err: &str, desc: &str| -> String {
+        if dyn_hdr_stmts.is_empty() {
+            format!("return __pyris_jwt_401(request, {realm_expr}, {err:?}, {desc:?}, {base_hdr});")
+        } else {
+            format!(
+                "{{ const __r = __pyris_jwt_401(request, {realm_expr}, {err:?}, {desc:?}, {base_hdr}); {} return __r; }}",
+                dyn_hdr_stmts.join(" ")
+            )
+        }
+    };
     let opts_expr = jwt_verify_opts_expr(jg);
     let hdr_name = &jg.header_name;
     let cookie_else = match &jg.cookie {
@@ -221,21 +361,22 @@ pub(super) fn emit_jwt_guard_parts(
     let missing_guard = if allow_anon {
         String::new()
     } else {
-        format!(
-            " if (!__jt{suffix}) return __pyris_jwt_401(request, {realm_expr}, \"invalid_request\", \"no authorization included in request\", {base_hdr});"
-        )
+        let ret = mk_401_ret("invalid_request", "no authorization included in request");
+        format!(" if (!__jt{suffix}) {ret}")
     };
+    let bad_struct_ret = mk_401_ret("invalid_request", "invalid credentials structure");
     let sync_js = format!(
-        "const __jc{suffix} = request.headers.get({hdr_name:?}); let __jt{suffix}; if (__jc{suffix}) {{ const __jp{suffix} = __jc{suffix}.split(/\\s+/); if (__jp{suffix}.length !== 2 || __jp{suffix}[0].toLowerCase() !== \"bearer\") return __pyris_jwt_401(request, {realm_expr}, \"invalid_request\", \"invalid credentials structure\", {base_hdr}); __jt{suffix} = __jp{suffix}[1]; }}{cookie_else}{missing_guard}"
+        "const __jc{suffix} = request.headers.get({hdr_name:?}); let __jt{suffix}; if (__jc{suffix}) {{ const __jp{suffix} = __jc{suffix}.split(/\\s+/); if (__jp{suffix}.length !== 2 || __jp{suffix}[0].toLowerCase() !== \"bearer\") {bad_struct_ret} __jt{suffix} = __jp{suffix}[1]; }}{cookie_else}{missing_guard}"
     );
     let verify_call = jwt_verify_call_expr(jg, &format!("__jt{suffix}"), &opts_expr);
+    let verify_fail_ret = mk_401_ret("invalid_token", "token verification failure");
     let async_js = if allow_anon {
         format!(
-            "let __pyris_jwt_{suffix}; if (__jt{suffix}) {{ __pyris_jwt_{suffix} = {verify_call}; if (!__pyris_jwt_{suffix}) return __pyris_jwt_401(request, {realm_expr}, \"invalid_token\", \"token verification failure\", {base_hdr}); }}"
+            "let __pyris_jwt_{suffix}; if (__jt{suffix}) {{ __pyris_jwt_{suffix} = {verify_call}; if (!__pyris_jwt_{suffix}) {verify_fail_ret} }}"
         )
     } else {
         format!(
-            "const __pyris_jwt_{suffix} = {verify_call}; if (!__pyris_jwt_{suffix}) return __pyris_jwt_401(request, {realm_expr}, \"invalid_token\", \"token verification failure\", {base_hdr});"
+            "const __pyris_jwt_{suffix} = {verify_call}; if (!__pyris_jwt_{suffix}) {verify_fail_ret}"
         )
     };
     (sync_js, async_js)
@@ -272,7 +413,7 @@ fn format_ip4_rule_list(rules: &[Ip4Rule], ip4_var: &str) -> String {
 
 pub(super) fn emit_ip_restriction_guard_js(
     ir: &IpRestrictionGuard,
-    hdr: &str,
+    ret_403: &str,
     uid: usize,
 ) -> String {
     let raw_var = format!("__pyris_ipr_{uid}");
@@ -282,23 +423,19 @@ pub(super) fn emit_ip_restriction_guard_js(
         format!(
             "const {ip4_var} = __pyris_ip4(typeof {raw_var} === \"string\" ? {raw_var} : {raw_var}?.remote?.address);"
         ),
-        format!("if ({ip4_var} === -1) return new Response(\"Forbidden\", {hdr});"),
+        format!("if ({ip4_var} === -1) {ret_403}"),
     ];
     if !ir.deny_rules.is_empty() {
         if ir.deny_rules.iter().any(|r| matches!(r, Ip4Rule::Wildcard)) {
-            parts.push(format!("return new Response(\"Forbidden\", {hdr});"));
+            parts.push(ret_403.to_string());
             return parts.join(" ");
         }
         let cond = format_ip4_rule_list(&ir.deny_rules, &ip4_var);
-        parts.push(format!(
-            "if ({ip4_var} >= 0 && ({cond})) return new Response(\"Forbidden\", {hdr});"
-        ));
+        parts.push(format!("if ({ip4_var} >= 0 && ({cond})) {ret_403}"));
     }
     if ir.has_allow_list && !ir.allow_rules.iter().any(|r| matches!(r, Ip4Rule::Wildcard)) {
         let cond = format_ip4_rule_list(&ir.allow_rules, &ip4_var);
-        parts.push(format!(
-            "if ({ip4_var} < 0 || !({cond})) return new Response(\"Forbidden\", {hdr});"
-        ));
+        parts.push(format!("if ({ip4_var} < 0 || !({cond})) {ret_403}"));
     }
     parts.join(" ")
 }
@@ -651,22 +788,6 @@ pub(super) fn emit_some_guard_js_with_jwt(
     some_guard_vars: &[(String, String, Option<String>)],
     declare_vars: bool,
 ) -> String {
-    let apply_outer_headers = |h: &mut BTreeMap<String, String>| {
-        for outer in outer_refs {
-            for (k, v) in &outer.pre {
-                h.insert(k.to_ascii_lowercase(), v.clone());
-            }
-        }
-        for outer in outer_refs.iter().rev() {
-            for (k, v) in &outer.post {
-                h.insert(k.to_ascii_lowercase(), v.clone());
-            }
-            for k in &outer.post_delete {
-                h.remove(&k.to_ascii_lowercase());
-            }
-        }
-    };
-
     fn flatten_any<'a>(items: &'a [SomeBranch], out: &mut Vec<&'a SomeBranch>) {
         for item in items {
             if let SomeBranch::Any(sub) = item {
@@ -687,33 +808,40 @@ pub(super) fn emit_some_guard_js_with_jwt(
             SomeBranch::Bearer(tok) => {
                 let expected = format!("Bearer {tok}");
                 if is_last {
-                    let mut h_no = BTreeMap::new();
-                    h_no.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
-                    h_no.insert("www-authenticate".to_string(), "Bearer realm=\"\"".to_string());
-                    apply_outer_headers(&mut h_no);
-                    let hdr_no = header_pool.intern(401, h_no);
-
-                    let mut h_fmt = BTreeMap::new();
-                    h_fmt.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
-                    h_fmt.insert(
-                        "www-authenticate".to_string(),
-                        "Bearer error=\"invalid_request\"".to_string(),
+                    let ret_no = emit_official_guard_return(
+                        401,
+                        "Unauthorized",
+                        false,
+                        vec![("www-authenticate".to_string(), "Bearer realm=\"\"".to_string())],
+                        outer_refs,
+                        header_pool,
                     );
-                    apply_outer_headers(&mut h_fmt);
-                    let hdr_fmt = header_pool.intern(400, h_fmt);
-
-                    let mut h_inv = BTreeMap::new();
-                    h_inv.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
-                    h_inv.insert(
-                        "www-authenticate".to_string(),
-                        "Bearer error=\"invalid_token\"".to_string(),
+                    let ret_fmt = emit_official_guard_return(
+                        400,
+                        "Bad Request",
+                        false,
+                        vec![(
+                            "www-authenticate".to_string(),
+                            "Bearer error=\"invalid_request\"".to_string(),
+                        )],
+                        outer_refs,
+                        header_pool,
                     );
-                    apply_outer_headers(&mut h_inv);
-                    let hdr_inv = header_pool.intern(401, h_inv);
+                    let ret_inv = emit_official_guard_return(
+                        401,
+                        "Unauthorized",
+                        false,
+                        vec![(
+                            "www-authenticate".to_string(),
+                            "Bearer error=\"invalid_token\"".to_string(),
+                        )],
+                        outer_refs,
+                        header_pool,
+                    );
 
                     let avar = format!("__pyris_sb_{uid}_{bi}");
                     body.push(format!(
-                        "const {avar} = request.headers.get(\"authorization\"); if ({avar} !== {expected:?}) {{ if (!{avar}) return new Response(\"Unauthorized\", {hdr_no}); if (!/^Bearer +[A-Za-z0-9._~+\\/-]+=*$/.test({avar})) return new Response(\"Bad Request\", {hdr_fmt}); return new Response(\"Unauthorized\", {hdr_inv}); }}"
+                        "const {avar} = request.headers.get(\"authorization\"); if ({avar} !== {expected:?}) {{ if (!{avar}) {ret_no} if (!/^Bearer +[A-Za-z0-9._~+\\/-]+=*$/.test({avar})) {ret_fmt} {ret_inv} }}"
                     ));
                 } else {
                     body.push(format!(
@@ -729,18 +857,20 @@ pub(super) fn emit_some_guard_js_with_jwt(
                     "{bvar} !== {expected_full:?} && (!{bvar} || !__BASIC_AUTH_RE.test({bvar}) || {bvar}.trim().slice(5).trim() !== {expected_b64:?})"
                 );
                 if is_last {
-                    let mut h = BTreeMap::new();
-                    h.insert("content-type".to_string(), "text/plain; charset=UTF-8".to_string());
                     let escaped_realm = ba.realm.replace('\\', "\\\\").replace('"', "\\\"");
-                    h.insert(
-                        "www-authenticate".to_string(),
-                        format!("Basic realm=\"{escaped_realm}\""),
+                    let ret_401 = emit_official_guard_return(
+                        401,
+                        &ba.invalid_message,
+                        false,
+                        vec![(
+                            "www-authenticate".to_string(),
+                            format!("Basic realm=\"{escaped_realm}\""),
+                        )],
+                        outer_refs,
+                        header_pool,
                     );
-                    apply_outer_headers(&mut h);
-                    let hdr = header_pool.intern(401, h);
-                    let msg = &ba.invalid_message;
                     body.push(format!(
-                        "const {bvar} = request.headers.get(\"authorization\"); if ({fail_cond}) return new Response({msg:?}, {hdr});"
+                        "const {bvar} = request.headers.get(\"authorization\"); if ({fail_cond}) {ret_401}"
                     ));
                 } else {
                     body.push(format!(
@@ -773,20 +903,19 @@ pub(super) fn emit_some_guard_js_with_jwt(
                     ir.get_ip_expr
                 );
                 if is_last {
-                    let mut h = BTreeMap::new();
-                    apply_outer_headers(&mut h);
-                    h.entry("content-type".to_string())
-                        .or_insert_with(|| "text/plain; charset=UTF-8".to_string());
-                    let hdr = header_pool.intern(403, h);
+                    let ret_403 = emit_official_guard_return(
+                        403,
+                        "Forbidden",
+                        true,
+                        Vec::new(),
+                        outer_refs,
+                        header_pool,
+                    );
                     if always_fail {
-                        body.push(format!(
-                            "{setup} return new Response(\"Forbidden\", {hdr});"
-                        ));
+                        body.push(format!("{setup} {ret_403}"));
                     } else {
                         let fail_cond = fail_parts.join(" || ");
-                        body.push(format!(
-                            "{setup} if ({fail_cond}) return new Response(\"Forbidden\", {hdr});"
-                        ));
+                        body.push(format!("{setup} if ({fail_cond}) {ret_403}"));
                     }
                 } else if !always_fail {
                     let fail_cond = fail_parts.join(" || ");
@@ -795,10 +924,14 @@ pub(super) fn emit_some_guard_js_with_jwt(
             }
             SomeBranch::Csrf(cg) => {
                 if is_last {
-                    let mut h = BTreeMap::new();
-                    apply_outer_headers(&mut h);
-                    let hdr = header_pool.intern(403, h);
-                    let ret = format!("return new Response(\"Forbidden\", {hdr});");
+                    let ret = emit_official_guard_return(
+                        403,
+                        "Forbidden",
+                        false,
+                        Vec::new(),
+                        outer_refs,
+                        header_pool,
+                    );
                     body.push(emit_csrf_guard_js_with_ret(cg, &ret, false, uid * 32 + bi));
                 } else if cg.has_callback() {
                     let branch_lbl = format!("__pyris_sb_{uid}_{bi}");
@@ -870,10 +1003,17 @@ pub(super) fn emit_some_guard_js_with_jwt(
             SomeBranch::BodyLimit(bl) => {
                 let max_sz = bl.max_size;
                 if is_last {
-                    let hdr_413 = emit_plain_text_status_hdr(413, outer_refs, header_pool);
+                    let ret_413 = emit_official_guard_return(
+                        413,
+                        "Payload Too Large",
+                        false,
+                        Vec::new(),
+                        outer_refs,
+                        header_pool,
+                    );
                     let bv = format!("__bl_{uid}_{bi}");
                     body.push(format!(
-                        "if (request.body) {{ if (request.headers.has(\"content-length\") && !request.headers.has(\"transfer-encoding\")) {{ if (parseInt(request.headers.get(\"content-length\") || \"0\", 10) > {max_sz}) return new Response(\"Payload Too Large\", {hdr_413}); }} else {{ const {bv} = await __pyris_body_limit(request, {max_sz}); if ({bv} === null) return new Response(\"Payload Too Large\", {hdr_413}); request = {bv}; }} }}"
+                        "if (request.body) {{ if (request.headers.has(\"content-length\") && !request.headers.has(\"transfer-encoding\")) {{ if (parseInt(request.headers.get(\"content-length\") || \"0\", 10) > {max_sz}) {ret_413} }} else {{ const {bv} = await __pyris_body_limit(request, {max_sz}); if ({bv} === null) {ret_413} request = {bv}; }} }}"
                     ));
                 } else {
                     let bv = format!("__bl_{uid}_{bi}");
@@ -1154,7 +1294,6 @@ pub(super) fn emit_csrf_guard_js_with_ret(
     )
 }
 
-pub(super) fn emit_csrf_guard_js(cg: &CsrfGuard, hdr: &str, skip_method_check: bool) -> String {
-    let ret = format!("return new Response(\"Forbidden\", {hdr});");
-    emit_csrf_guard_js_with_ret(cg, &ret, skip_method_check, 0)
+pub(super) fn emit_csrf_guard_js(cg: &CsrfGuard, ret_403: &str, skip_method_check: bool) -> String {
+    emit_csrf_guard_js_with_ret(cg, ret_403, skip_method_check, 0)
 }
