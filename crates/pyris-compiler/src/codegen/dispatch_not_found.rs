@@ -11,7 +11,7 @@ use super::dispatch::*;
 use super::dispatch_inlined::emit_inlined_response_with_mws;
 use super::dispatch_guards::{
     emit_csrf_guard_js, emit_custom_control_step_js, emit_ip_restriction_guard_js,
-    emit_official_guard_return, emit_some_guard_js_with_jwt,
+    emit_official_guard_return, emit_some_guard_js_with_jwt, guard_outer_mws_for_throw,
 };
 use super::inliner::{
     InlineKind, InlineResponse, resolve_mw_var_placeholders,
@@ -154,13 +154,15 @@ pub(super) fn emit_sync_404_guards(
             }
         }
     }
+    let throw_outer_owned = guard_outer_mws_for_throw(outer_refs, mw_val.combine_group.as_deref());
+    let throw_outer_refs: Vec<&StaticHeaderMw> = throw_outer_owned.iter().collect();
     for tok in &mw_val.bearer_tokens {
         let ret_401 = emit_official_guard_return(
             401,
             "Unauthorized",
             false,
             vec![("www-authenticate".to_string(), "Bearer realm=\"\"".to_string())],
-            outer_refs,
+            &throw_outer_refs,
             header_pool,
         );
         let expected = format!("Bearer {tok}");
@@ -178,7 +180,7 @@ pub(super) fn emit_sync_404_guards(
                 "www-authenticate".to_string(),
                 format!("Basic realm=\"{escaped_realm}\""),
             )],
-            outer_refs,
+            &throw_outer_refs,
             header_pool,
         );
         let expected_full = format!("Basic {}", ba.expected_b64);
@@ -198,7 +200,7 @@ pub(super) fn emit_sync_404_guards(
             "Forbidden",
             false,
             Vec::new(),
-            outer_refs,
+            &throw_outer_refs,
             header_pool,
         );
         guards.push(emit_csrf_guard_js(cg, &ret_403, false));
@@ -209,7 +211,7 @@ pub(super) fn emit_sync_404_guards(
             "Forbidden",
             true,
             Vec::new(),
-            outer_refs,
+            &throw_outer_refs,
             header_pool,
         );
         guards.push(emit_ip_restriction_guard_js(ir, &ret_403, ii));
@@ -217,7 +219,7 @@ pub(super) fn emit_sync_404_guards(
     for (si, branches) in mw_val.some_guards.iter().enumerate() {
         guards.push(emit_some_guard_js_with_jwt(
             branches,
-            outer_refs,
+            &throw_outer_refs,
             header_pool,
             si,
             None,
@@ -682,7 +684,8 @@ pub(super) fn emit_unified_404_middlewares(
             if h.id.contains("__c") && mc.contains(".routeIndex") {
                 return false;
             }
-            if let Some(m) = extract_static_header_middleware(mc, official_mw) {
+            if let Some(mut m) = extract_static_header_middleware(mc, official_mw) {
+                m.combine_group = h.id.split_once("__c").map(|(p, _)| p.to_string());
                 if !m.z_validators.is_empty()
                     || !m.hono_validators.is_empty()
                     || !m.caches.is_empty()

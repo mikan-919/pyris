@@ -10,7 +10,7 @@ use super::dispatch_guards::{
     emit_csrf_guard_js_with_ret, emit_custom_control_step_js, emit_ip_restriction_guard_js,
     emit_jwt_guard_parts, emit_method_override_guard_parts, emit_mount_guard_js,
     emit_official_guard_return, emit_plain_text_status_hdr, emit_request_id_stmt,
-    emit_some_guard_js_with_jwt, emit_trailing_slash_guard_js,
+    emit_some_guard_js_with_jwt, emit_trailing_slash_guard_js, guard_outer_mws_for_throw,
 };
 use super::dispatch_helpers::{
     can_inline_header_const_into_next_guard, compute_const_folded_setvars, emit_fast_decode,
@@ -398,13 +398,15 @@ pub(super) fn emit_inlined_response_with_mws(
         } else {
             &mut auth_guards
         };
+        let throw_outer_owned = guard_outer_mws_for_throw(&outer_refs, mw.combine_group.as_deref());
+        let throw_outer_refs: Vec<&StaticHeaderMw> = throw_outer_owned.iter().collect();
         for tok in &mw.bearer_tokens {
             let ret_401 = emit_official_guard_return(
                 401,
                 "Unauthorized",
                 false,
                 vec![("www-authenticate".to_string(), "Bearer realm=\"\"".to_string())],
-                &outer_refs,
+                &throw_outer_refs,
                 header_pool,
             );
             let expected = format!("Bearer {tok}");
@@ -422,7 +424,7 @@ pub(super) fn emit_inlined_response_with_mws(
                     "www-authenticate".to_string(),
                     format!("Basic realm=\"{escaped_realm}\""),
                 )],
-                &outer_refs,
+                &throw_outer_refs,
                 header_pool,
             );
             let expected_full = format!("Basic {}", ba.expected_b64);
@@ -452,7 +454,7 @@ pub(super) fn emit_inlined_response_with_mws(
                     "Forbidden",
                     false,
                     Vec::new(),
-                    &outer_refs,
+                    &throw_outer_refs,
                     header_pool,
                 );
                 let csrf_target = if entered_async {
@@ -479,14 +481,13 @@ pub(super) fn emit_inlined_response_with_mws(
                 "Forbidden",
                 true,
                 Vec::new(),
-                &outer_refs,
+                &throw_outer_refs,
                 header_pool,
             );
             let uid = mw_idx * 16 + ii;
             target_guards.push(emit_ip_restriction_guard_js(ir, &ret_403, uid));
         }
         for (si, branches) in mw.some_guards.iter().enumerate() {
-            let outer_refs: Vec<&StaticHeaderMw> = mws[..mw_idx].iter().collect();
             let uid = mw_idx * 16 + si;
             if branches.iter().any(SomeBranch::has_async) {
                 let jwt_var = format!("__pyris_sjwt_{mw_idx}_{si}");
@@ -494,7 +495,7 @@ pub(super) fn emit_inlined_response_with_mws(
                 entered_async = true;
                 async_guards.push(emit_some_guard_js_with_jwt(
                     branches,
-                    &outer_refs,
+                    &throw_outer_refs,
                     header_pool,
                     uid,
                     has_jwt.then_some(jwt_var.as_str()),
@@ -509,7 +510,7 @@ pub(super) fn emit_inlined_response_with_mws(
                 };
                 dst.push(emit_some_guard_js_with_jwt(
                     branches,
-                    &outer_refs,
+                    &throw_outer_refs,
                     header_pool,
                     uid,
                     None,
@@ -536,7 +537,6 @@ pub(super) fn emit_inlined_response_with_mws(
         }
         // Round 76 (v0.6.0): hono/body-limit Zero-Context guard (sync Content-Length fast path + async stream fallback)
         if !is_get_or_head && !mw.body_limits.is_empty() {
-            let outer_refs: Vec<&StaticHeaderMw> = mws[..mw_idx].iter().collect();
             let bl_entries: Vec<(u64, String)> = mw
                 .body_limits
                 .iter()
@@ -548,7 +548,7 @@ pub(super) fn emit_inlined_response_with_mws(
                             "Payload Too Large",
                             false,
                             Vec::new(),
-                            &outer_refs,
+                            &throw_outer_refs,
                             header_pool,
                         ),
                     )
@@ -568,7 +568,6 @@ pub(super) fn emit_inlined_response_with_mws(
         }
         // Round 81 (v0.6.6): hono/jwt Zero-Context guard (sync header/cookie extract + async WebCrypto HMAC verify)
         if !mw.jwt_auths.is_empty() {
-            let outer_refs: Vec<&StaticHeaderMw> = mws[..mw_idx].iter().collect();
             for (ji, jg) in mw.jwt_auths.iter().enumerate() {
                 let suffix = if mw.jwt_auths.len() == 1 {
                     format!("{mw_idx}")
@@ -576,7 +575,7 @@ pub(super) fn emit_inlined_response_with_mws(
                     format!("{mw_idx}_{ji}")
                 };
                 let (sync_js, async_js) =
-                    emit_jwt_guard_parts(jg, &suffix, &outer_refs, header_pool);
+                    emit_jwt_guard_parts(jg, &suffix, &throw_outer_refs, header_pool);
                 let target_sync = if entered_async {
                     &mut async_guards
                 } else {

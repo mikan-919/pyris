@@ -1113,6 +1113,7 @@ pub(super) struct CorsMw {
     pub(super) credentials: bool,
     pub(super) max_age: Option<i64>,
     pub(super) skip_cond: Option<String>,
+    pub(super) omit_vary: bool,
 }
 
 #[derive(Clone)]
@@ -1481,6 +1482,9 @@ pub(super) struct StaticHeaderMw {
     pub(super) custom_post_steps: Vec<CustomPostStep>,
     pub(super) custom_post_has_user_call: bool,
     pub(super) custom_post_is_async: bool,
+    /// Shared `hono/combine` `every(...)` group prefix (from `mw_id` before `"__c"`), used so an
+    /// inner `HTTPException` throw omits outer `cors()` post-`next()` `Vary: Origin`.
+    pub(super) combine_group: Option<String>,
 }
 
 impl StaticHeaderMw {

@@ -334,6 +334,7 @@ pub(super) fn extract_official_middleware_call(
                             credentials,
                             max_age,
                             skip_cond: None,
+                            omit_vary: false,
                         }),
                         ..Default::default()
                     });

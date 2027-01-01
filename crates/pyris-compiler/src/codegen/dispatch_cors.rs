@@ -302,7 +302,7 @@ pub(super) fn emit_conditional_cors_headers_js(
         }
         _ => {}
     }
-    if !matches!(cm.origin, CorsOrigin::Any) {
+    if !cm.omit_vary && !matches!(cm.origin, CorsOrigin::Any) {
         ops.push(format!(
             "const __cv = {hdrs_expr}.get(\"vary\"); {hdrs_expr}.set(\"vary\", __cv ? (__cv.includes(\"Origin\") ? __cv : __cv + \", Origin\") : \"Origin\");"
         ));

@@ -108,7 +108,7 @@ pub(super) fn emit_plain_text_status_hdr(
         .or_insert_with(|| "text/plain; charset=UTF-8".to_string());
     for outer in outer_mws.iter().rev() {
         if let Some(cm) = &outer.cors {
-            if cm.skip_cond.is_none() && !matches!(cm.origin, CorsOrigin::Any) {
+            if cm.skip_cond.is_none() && !cm.omit_vary && !matches!(cm.origin, CorsOrigin::Any) {
                 append_vary_header(&mut h, "Origin");
             }
         }
@@ -120,6 +120,28 @@ pub(super) fn emit_plain_text_status_hdr(
         }
     }
     header_pool.intern(status, h)
+}
+
+/// Clones `outer_mws` for an official guard that throws `HTTPException`, marking `cors.omit_vary`
+/// on any outer `cors()` that belongs to the same `hono/combine` `every(...)` group (because
+/// `every()` runs `compose()` without `onError`, so an inner throw aborts `cors()` before its
+/// post-`next()` `Vary: Origin` append while keeping pre-`next()` `Access-Control-Allow-Origin`).
+pub(super) fn guard_outer_mws_for_throw(
+    outer_mws: &[&StaticHeaderMw],
+    cur_group: Option<&str>,
+) -> Vec<StaticHeaderMw> {
+    outer_mws
+        .iter()
+        .map(|outer| {
+            let mut cloned = (*outer).clone();
+            if cur_group.is_some() && cloned.combine_group.as_deref() == cur_group {
+                if let Some(cm) = cloned.cors.as_mut() {
+                    cm.omit_vary = true;
+                }
+            }
+            cloned
+        })
+        .collect()
 }
 
 /// Emits the short-circuit `return ...` statement for an official Hono guard (`bearerAuth`,
@@ -285,13 +307,17 @@ pub(super) fn emit_jwt_guard_parts(
                         h.insert("access-control-allow-origin".to_string(), "*".to_string());
                     }
                     CorsOrigin::Single(s) => {
-                        append_vary_header(&mut h, "Origin");
+                        if !cm.omit_vary {
+                            append_vary_header(&mut h, "Origin");
+                        }
                         if !s.is_empty() {
                             h.insert("access-control-allow-origin".to_string(), s.clone());
                         }
                     }
                     CorsOrigin::List(list) => {
-                        append_vary_header(&mut h, "Origin");
+                        if !cm.omit_vary {
+                            append_vary_header(&mut h, "Origin");
+                        }
                         let cond = list
                             .iter()
                             .map(|o| format!("__co === {o:?}"))
@@ -302,7 +328,9 @@ pub(super) fn emit_jwt_guard_parts(
                         ));
                     }
                     CorsOrigin::Dynamic { .. } => {
-                        append_vary_header(&mut h, "Origin");
+                        if !cm.omit_vary {
+                            append_vary_header(&mut h, "Origin");
+                        }
                         dyn_hdr_stmts.push(
                             "if (__pyris_co) __r.headers.set(\"access-control-allow-origin\", __pyris_co);"
                                 .to_string(),

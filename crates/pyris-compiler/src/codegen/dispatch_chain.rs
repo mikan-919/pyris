@@ -119,6 +119,7 @@ pub(super) fn try_inline_chain(
             return None;
         }
         if let Some(mut parsed_mw) = extract_static_header_middleware(mw_code, official_mw) {
+            parsed_mw.combine_group = mw_id.split_once("__c").map(|(p, _)| p.to_string());
             if parsed_mw.cors.is_some() {
                 let _ = allow_non_options_mw;
                 cors_count += 1;

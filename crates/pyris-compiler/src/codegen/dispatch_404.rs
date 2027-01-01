@@ -115,10 +115,11 @@ pub(super) fn emit_404_and_fallback(
         let mut parsed_excepts: Vec<&[crate::path::ParsedPath]> = Vec::new();
         for mw in &sorted_mws {
             for h in &mw.handlers {
-                if let Some(m) = handler_code_map
+                if let Some(mut m) = handler_code_map
                     .get(&h.id)
                     .and_then(|mc| extract_static_header_middleware(mc, &official_mw))
                 {
+                    m.combine_group = h.id.split_once("__c").map(|(p, _)| p.to_string());
                     parsed_entries.push((mw.path.raw.as_str(), m));
                     parsed_excepts.push(mw.except_paths.as_slice());
                 }
@@ -437,15 +438,28 @@ pub(super) fn emit_404_and_fallback(
                 .filter(|(op, _)| mw_path_covers(op, mw_path))
                 .map(|(op, outer)| {
                     let is_global = *op == "*" || *op == "/*";
-                    let safe_cors = outer.cors.as_ref().filter(|cm| {
-                        cm.skip_cond.is_none()
-                            && !matches!(cm.origin, super::middleware_fusion::CorsOrigin::Dynamic { .. })
-                    });
+                    let mut safe_cors = outer
+                        .cors
+                        .as_ref()
+                        .filter(|cm| {
+                            cm.skip_cond.is_none()
+                                && !matches!(
+                                    cm.origin,
+                                    super::middleware_fusion::CorsOrigin::Dynamic { .. }
+                                )
+                        })
+                        .cloned();
+                    if mw_val.combine_group.is_some() && outer.combine_group == mw_val.combine_group
+                    {
+                        if let Some(cm) = safe_cors.as_mut() {
+                            cm.omit_vary = true;
+                        }
+                    }
                     StaticHeaderMw {
                         pre: outer.pre.clone(),
                         post: outer.post.clone(),
                         post_delete: outer.post_delete.clone(),
-                        cors: safe_cors.cloned(),
+                        cors: safe_cors,
                         request_ids: if is_global && global_req_id.is_some() {
                             outer.request_ids.clone()
                         } else {

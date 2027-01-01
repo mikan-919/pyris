@@ -535,7 +535,7 @@ fn build_inlined_return_stmt_inner(
         let mut post_overwritten = HashSet::new();
         for mw in mws.iter().rev() {
             if let Some(cm) = &mw.cors {
-                if cm.skip_cond.is_none() && !matches!(cm.origin, CorsOrigin::Any) {
+                if cm.skip_cond.is_none() && !cm.omit_vary && !matches!(cm.origin, CorsOrigin::Any) {
                     append_vary_header(&mut headers, "Origin");
                 }
             }
@@ -576,7 +576,7 @@ fn build_inlined_return_stmt_inner(
     }
     for mw in mws.iter().rev() {
         if let Some(cm) = &mw.cors {
-            if cm.skip_cond.is_none() && !matches!(cm.origin, CorsOrigin::Any) {
+            if cm.skip_cond.is_none() && !cm.omit_vary && !matches!(cm.origin, CorsOrigin::Any) {
                 append_vary_header(&mut headers, "Origin");
             }
         }
