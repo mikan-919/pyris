@@ -7,10 +7,11 @@ use crate::trie::TrieParam;
 use super::FusedHeaderPool;
 use super::dispatch_cors::emit_cors_preflight_return_ex;
 use super::dispatch_guards::{
-    emit_csrf_guard_js_with_ret, emit_custom_control_step_js, emit_ip_restriction_guard_js,
-    emit_jwt_guard_parts, emit_method_override_guard_parts, emit_mount_guard_js,
-    emit_official_guard_return, emit_plain_text_status_hdr, emit_request_id_stmt,
-    emit_some_guard_js_with_jwt, emit_trailing_slash_guard_js, guard_outer_mws_for_throw,
+    emit_body_limit_error_return, emit_csrf_guard_js_with_ret, emit_custom_control_step_js,
+    emit_ip_restriction_guard_js, emit_jwt_guard_parts, emit_method_override_guard_parts,
+    emit_mount_guard_js, emit_official_guard_return, emit_plain_text_status_hdr,
+    emit_request_id_stmt, emit_some_guard_js_with_jwt, emit_trailing_slash_guard_js,
+    guard_outer_mws_for_throw,
 };
 use super::dispatch_helpers::{
     can_inline_header_const_into_next_guard, compute_const_folded_setvars, emit_fast_decode,
@@ -537,23 +538,19 @@ pub(super) fn emit_inlined_response_with_mws(
         }
         // Round 76 (v0.6.0): hono/body-limit Zero-Context guard (sync Content-Length fast path + async stream fallback)
         if !is_get_or_head && !mw.body_limits.is_empty() {
-            let bl_entries: Vec<(u64, String)> = mw
-                .body_limits
-                .iter()
-                .map(|bl| {
-                    (
-                        bl.max_size,
-                        emit_official_guard_return(
-                            413,
-                            "Payload Too Large",
-                            false,
-                            Vec::new(),
-                            &throw_outer_refs,
-                            header_pool,
-                        ),
-                    )
-                })
-                .collect();
+            let mut bl_entries: Vec<(u64, String)> = Vec::with_capacity(mw.body_limits.len());
+            for bl in &mw.body_limits {
+                let Some(ret_413) = emit_body_limit_error_return(
+                    bl,
+                    &outer_refs,
+                    &throw_outer_refs,
+                    head_aware,
+                    header_pool,
+                ) else {
+                    return false;
+                };
+                bl_entries.push((bl.max_size, ret_413));
+            }
             for &(max_sz, ref ret_413) in &bl_entries {
                 target_guards.push(format!(
                     "if (request.body && request.headers.has(\"content-length\") && !request.headers.has(\"transfer-encoding\") && parseInt(request.headers.get(\"content-length\") || \"0\", 10) > {max_sz}) {ret_413}"

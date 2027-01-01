@@ -382,6 +382,11 @@ pub(super) fn try_inline_chain(
                 cb.expr_js = resolve_mw_var_placeholders(&cb.expr_js, &promoted_vars, params);
             }
         }
+        for bl in &mut mw.body_limits {
+            if let Some(oe) = &mut bl.on_error {
+                resolve_mw_var_placeholders_in_response(&mut oe.res, &promoted_vars, params);
+            }
+        }
         for (_, expr, _) in &mut mw.pre_dyn {
             let resolved = resolve_mw_var_placeholders(expr, &promoted_vars, params);
             if super::inliner_placeholder::contains_unresolved_mw_route_placeholder(&resolved) {

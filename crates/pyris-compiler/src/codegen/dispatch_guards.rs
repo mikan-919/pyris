@@ -8,10 +8,42 @@ use super::dispatch_cors::emit_conditional_cors_headers_js;
 use super::dispatch_return::emit_custom_guard_return;
 use super::inliner::{InlineKind, InlineResponse};
 use super::middleware_fusion::{
-    CorsOrigin, CsrfGuard, CustomMwStep, Ip4Rule, IpRestrictionGuard, JwtAuthGuard, JwtAuthKind,
-    MethodOverrideMode, MethodOverrideMw, MountMw, RequestIdMw, SomeBranch, StaticHeaderMw,
-    TrailingSlashKind, TrailingSlashMw,
+    BodyLimitGuard, CorsOrigin, CsrfGuard, CustomMwStep, Ip4Rule, IpRestrictionGuard,
+    JwtAuthGuard, JwtAuthKind, MethodOverrideMode, MethodOverrideMw, MountMw, RequestIdMw,
+    SomeBranch, StaticHeaderMw, TrailingSlashKind, TrailingSlashMw,
 };
+
+pub(super) fn emit_body_limit_error_return(
+    bl: &BodyLimitGuard,
+    outer_refs: &[&StaticHeaderMw],
+    throw_outer_refs: &[&StaticHeaderMw],
+    head_aware: bool,
+    header_pool: &mut FusedHeaderPool,
+) -> Option<String> {
+    if let Some(oe) = &bl.on_error {
+        let mws = if oe.is_throw {
+            throw_outer_refs
+        } else {
+            outer_refs
+        };
+        let ret_stmt =
+            emit_custom_guard_return(&oe.res, oe.is_throw, mws, "", head_aware, header_pool)?;
+        if oe.res.preamble.is_empty() {
+            Some(ret_stmt)
+        } else {
+            Some(format!("{{ {} {ret_stmt} }}", oe.res.preamble.join(" ")))
+        }
+    } else {
+        Some(emit_official_guard_return(
+            413,
+            "Payload Too Large",
+            false,
+            Vec::new(),
+            throw_outer_refs,
+            header_pool,
+        ))
+    }
+}
 
 pub(super) fn emit_request_id_stmt(rid: &RequestIdMw) -> String {
     let gen_expr = rid
@@ -1035,18 +1067,50 @@ pub(super) fn emit_some_guard_js_with_jwt(
             }
             SomeBranch::BodyLimit(bl) => {
                 let max_sz = bl.max_size;
+                let non_throw_custom = bl.on_error.as_ref().is_some_and(|oe| !oe.is_throw);
                 if is_last {
-                    let ret_413 = emit_official_guard_return(
-                        413,
-                        "Payload Too Large",
-                        false,
-                        Vec::new(),
+                    let ret_413 = emit_body_limit_error_return(
+                        bl,
                         outer_refs,
+                        outer_refs,
+                        false,
                         header_pool,
-                    );
+                    )
+                    .unwrap_or_else(|| {
+                        emit_official_guard_return(
+                            413,
+                            "Payload Too Large",
+                            false,
+                            Vec::new(),
+                            outer_refs,
+                            header_pool,
+                        )
+                    });
                     let bv = format!("__bl_{uid}_{bi}");
                     body.push(format!(
                         "if (request.body) {{ if (request.headers.has(\"content-length\") && !request.headers.has(\"transfer-encoding\")) {{ if (parseInt(request.headers.get(\"content-length\") || \"0\", 10) > {max_sz}) {ret_413} }} else {{ const {bv} = await __pyris_body_limit(request, {max_sz}); if ({bv} === null) {ret_413} request = {bv}; }} }}"
+                    ));
+                } else if non_throw_custom {
+                    let ret_err = emit_body_limit_error_return(
+                        bl,
+                        outer_refs,
+                        outer_refs,
+                        false,
+                        header_pool,
+                    )
+                    .unwrap_or_else(|| {
+                        emit_official_guard_return(
+                            413,
+                            "Payload Too Large",
+                            false,
+                            Vec::new(),
+                            outer_refs,
+                            header_pool,
+                        )
+                    });
+                    let bv = format!("__bl_{uid}_{bi}");
+                    body.push(format!(
+                        "if (!request.body) break {lbl}; if (request.headers.has(\"content-length\") && !request.headers.has(\"transfer-encoding\")) {{ if (parseInt(request.headers.get(\"content-length\") || \"0\", 10) > {max_sz}) {ret_err} break {lbl}; }} else {{ const {bv} = await __pyris_body_limit(request, {max_sz}); if ({bv} === null) {ret_err} request = {bv}; break {lbl}; }}"
                     ));
                 } else {
                     let bv = format!("__bl_{uid}_{bi}");

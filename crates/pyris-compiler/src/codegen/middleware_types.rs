@@ -91,9 +91,71 @@ pub(super) struct TrailingSlashMw {
     pub(super) skip_cond: Option<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
+pub(super) struct BodyLimitOnError {
+    pub(super) res: super::inliner::InlineResponse,
+    pub(super) has_user_call: bool,
+    pub(super) is_throw: bool,
+}
+
+#[derive(Clone)]
 pub(super) struct BodyLimitGuard {
     pub(super) max_size: u64,
+    pub(super) on_error: Option<BodyLimitOnError>,
+}
+
+impl BodyLimitGuard {
+    pub(super) fn has_user_call(&self) -> bool {
+        self.on_error.as_ref().is_some_and(|oe| oe.has_user_call)
+    }
+
+    pub(super) fn on_error_uses_placeholders(&self) -> bool {
+        let Some(oe) = &self.on_error else {
+            return false;
+        };
+        let has_any_ph = |s: &str| {
+            s.contains("__PYRIS_MW_GET_")
+                || s.contains("__PYRIS_MW_PARAM_")
+                || s.contains("__PYRIS_MW_ALL_PARAMS__")
+                || super::inliner_placeholder::contains_unresolved_mw_route_placeholder(s)
+        };
+        has_any_ph(&oe.res.body_expr)
+            || oe.res.status_expr.as_deref().is_some_and(has_any_ph)
+            || oe
+                .res
+                .dyn_headers
+                .iter()
+                .any(|(k, v, _)| has_any_ph(k) || has_any_ph(v))
+            || oe.res.preamble.iter().any(|p| has_any_ph(p))
+    }
+
+    pub(super) fn has_unresolved_route_placeholders(&self) -> bool {
+        self.on_error.as_ref().is_some_and(|oe| {
+            super::inliner_placeholder::inline_response_has_unresolved_mw_route_placeholder(&oe.res)
+        })
+    }
+
+    pub(super) fn push_all_exprs(&self, buf: &mut String) {
+        let Some(oe) = &self.on_error else {
+            return;
+        };
+        buf.push(' ');
+        buf.push_str(&oe.res.body_expr);
+        if let Some(se) = &oe.res.status_expr {
+            buf.push(' ');
+            buf.push_str(se);
+        }
+        for (k, v, _) in &oe.res.dyn_headers {
+            buf.push(' ');
+            buf.push_str(k);
+            buf.push(' ');
+            buf.push_str(v);
+        }
+        for p in &oe.res.preamble {
+            buf.push(' ');
+            buf.push_str(p);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1284,6 +1346,7 @@ impl SomeBranch {
     pub(super) fn has_user_call(&self) -> bool {
         match self {
             Self::Csrf(cg) => cg.has_user_call(),
+            Self::BodyLimit(bl) => bl.has_user_call(),
             Self::CustomSteps { has_user_call, .. } => *has_user_call,
             Self::Any(list) | Self::All(list) => list.iter().any(Self::has_user_call),
             _ => false,
@@ -1322,6 +1385,7 @@ impl SomeBranch {
                         .as_ref()
                         .is_some_and(|c| has_any_ph(&c.expr_js))
             }
+            Self::BodyLimit(bl) => bl.on_error_uses_placeholders(),
             Self::CustomSteps { steps, .. } => {
                 steps.iter().any(|s| s.has_var_placeholders(true))
             }
@@ -1341,6 +1405,7 @@ impl SomeBranch {
                         .as_ref()
                         .is_some_and(|c| has_rp(&c.expr_js))
             }
+            Self::BodyLimit(bl) => bl.has_unresolved_route_placeholders(),
             Self::CustomSteps { steps, .. } => {
                 steps.iter().any(CustomMwStep::has_unresolved_route_placeholders)
             }
@@ -1367,6 +1432,15 @@ impl SomeBranch {
                 }
                 if let Some(cb) = &mut cg.sec_fetch_site_cb {
                     cb.expr_js = resolve_mw_var_placeholders(&cb.expr_js, promoted_vars, params);
+                }
+            }
+            Self::BodyLimit(bl) => {
+                if let Some(oe) = &mut bl.on_error {
+                    super::inliner::resolve_mw_var_placeholders_in_response(
+                        &mut oe.res,
+                        promoted_vars,
+                        params,
+                    );
                 }
             }
             Self::CustomSteps { steps, .. } => {
@@ -1403,6 +1477,7 @@ impl SomeBranch {
                     buf.push_str(&cb.expr_js);
                 }
             }
+            Self::BodyLimit(bl) => bl.push_all_exprs(buf),
             Self::CustomSteps { steps, .. } => {
                 for step in steps {
                     step.push_all_exprs(buf);
@@ -1593,6 +1668,13 @@ impl StaticHeaderMw {
             return true;
         }
         if self
+            .body_limits
+            .iter()
+            .any(BodyLimitGuard::on_error_uses_placeholders)
+        {
+            return true;
+        }
+        if self
             .custom_steps_skip_cond
             .as_deref()
             .is_some_and(has_any_ph)
@@ -1698,6 +1780,10 @@ impl StaticHeaderMw {
                 .method_overrides
                 .iter()
                 .any(|x| x.skip_cond.as_deref().is_some_and(has_rp))
+            || self
+                .body_limits
+                .iter()
+                .any(BodyLimitGuard::has_unresolved_route_placeholders)
         {
             return true;
         }
@@ -1902,5 +1988,42 @@ mod tests {
         };
         assert!(with_cbs.has_user_call());
         assert!(with_cbs.callbacks_use_placeholders());
+    }
+
+    #[test]
+    fn body_limit_guard_on_error_tracks_user_call_and_placeholders() {
+        let plain = BodyLimitGuard {
+            max_size: 1024,
+            on_error: None,
+        };
+        assert!(!plain.has_user_call());
+        assert!(!plain.on_error_uses_placeholders());
+        assert!(!plain.has_unresolved_route_placeholders());
+
+        let with_cb = BodyLimitGuard {
+            max_size: 16,
+            on_error: Some(BodyLimitOnError {
+                res: crate::codegen::inliner::InlineResponse {
+                    kind: crate::codegen::inliner::InlineKind::Text,
+                    body_expr: "\"over:\" + __PYRIS_MW_GET_tenant__ + \":\" + __PYRIS_MW_PARAM_id__"
+                        .to_string(),
+                    status: 413,
+                    status_expr: None,
+                    extra_headers: Vec::new(),
+                    dyn_headers: Vec::new(),
+                    preamble: Vec::new(),
+                    steps: Vec::new(),
+                    has_user_call: true,
+                    is_async: false,
+                },
+                has_user_call: true,
+                is_throw: false,
+            }),
+        };
+        assert!(with_cb.has_user_call());
+        assert!(with_cb.on_error_uses_placeholders());
+        let mut buf = String::new();
+        with_cb.push_all_exprs(&mut buf);
+        assert!(buf.contains("__PYRIS_MW_GET_tenant__"));
     }
 }

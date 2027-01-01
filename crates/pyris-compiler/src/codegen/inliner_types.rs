@@ -167,6 +167,117 @@ pub(super) fn parse_mw_guard_response<'a>(
     }
 }
 
+/// Parse an error-response callback `(c) => c.json(...)` / `(c) => { return ...; }` /
+/// `(c) => { throw new HTTPException(...); }` / `function(c) { ... }` used by official
+/// middleware options such as `bodyLimit({ onError })`.
+/// Returns `(InlineResponse, has_user_call, is_http_exception_throw)`.
+pub(super) fn parse_mw_error_response_fn<'a>(
+    fn_expr: &'a oxc_ast::ast::Expression<'a>,
+    official_mw: Option<&OfficialMwBindings>,
+    wrapped: &str,
+) -> Option<(InlineResponse, bool, bool)> {
+    use oxc_ast::ast::{ArrowFunctionBody, BindingPattern, Expression};
+    let inner = fn_expr.get_inner_expression();
+    match inner {
+        Expression::ArrowFunctionExpression(af) => {
+            if af.r#async || af.params.rest.is_some() || af.params.items.len() > 1 {
+                return None;
+            }
+            let c_name = if let Some(p0) = af.params.items.first() {
+                match &p0.pattern {
+                    BindingPattern::BindingIdentifier(id) => id.name.as_str(),
+                    _ => return None,
+                }
+            } else {
+                "__pyris_unused_c"
+            };
+            match &af.body {
+                ArrowFunctionBody::FunctionBody(fb) => {
+                    if fb.statements.len() != 1 {
+                        return None;
+                    }
+                    parse_mw_guard_response(
+                        &fb.statements[0],
+                        c_name,
+                        &[],
+                        Vec::new(),
+                        Vec::new(),
+                        official_mw,
+                        wrapped,
+                    )
+                }
+                other => {
+                    let expr = other.as_expression()?;
+                    let ctx = InlineCtx {
+                        c_name,
+                        params: &[],
+                        allow_await: false,
+                        valid_targets: &[],
+                        promoted_vars: &[],
+                        known_string_vars: &[],
+                        local_renames: &[],
+                        official_mw,
+                        route_path: None,
+                        route_index: RouteIndexMode::Placeholder,
+                        matched_routes: &[],
+                        allow_mw_var_placeholders: true,
+                        inlined_not_found: official_mw.and_then(|m| m.inlined_not_found.as_ref()),
+                        post_res_var: None,
+                        finalized: Some(false),
+                        error_expr: Some("undefined"),
+                    };
+                    let empty_jsx = JsxContext::default();
+                    let mut has_user_call = false;
+                    let res = parse_inline_return_expr(
+                        expr,
+                        ctx,
+                        wrapped,
+                        None,
+                        None,
+                        Vec::new(),
+                        Vec::new(),
+                        &mut has_user_call,
+                        &empty_jsx,
+                        None,
+                        false,
+                    )?;
+                    if res.is_async {
+                        return None;
+                    }
+                    Some((res, has_user_call, false))
+                }
+            }
+        }
+        Expression::FunctionExpression(fe) => {
+            if fe.r#async || fe.generator || fe.params.rest.is_some() || fe.params.items.len() > 1 {
+                return None;
+            }
+            let c_name = if let Some(p0) = fe.params.items.first() {
+                match &p0.pattern {
+                    BindingPattern::BindingIdentifier(id) => id.name.as_str(),
+                    _ => return None,
+                }
+            } else {
+                "__pyris_unused_c"
+            };
+            let body = fe.body.as_ref()?;
+            if body.statements.len() != 1 {
+                return None;
+            }
+            parse_mw_guard_response(
+                &body.statements[0],
+                c_name,
+                &[],
+                Vec::new(),
+                Vec::new(),
+                official_mw,
+                wrapped,
+            )
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum InlineKind {
     Text,

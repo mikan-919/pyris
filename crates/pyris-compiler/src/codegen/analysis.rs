@@ -323,6 +323,7 @@ pub(super) fn analyze_runtime_features(
                             .any(|cg| cg.has_user_call() && !cg.is_async())
                         || m.request_ids.iter().any(|rid| rid.has_user_call())
                         || m.caches.iter().any(|ca| ca.has_user_call())
+                        || m.body_limits.iter().any(|bl| bl.has_user_call())
                     {
                         has_user_call = true;
                     }
@@ -429,6 +430,22 @@ pub(super) fn analyze_runtime_features(
                             mw_404_expr.push_str(cond);
                         }
                     }
+                    for bl in &m.body_limits {
+                        bl.push_all_exprs(&mut mw_404_expr);
+                        if let Some(oe) = &bl.on_error {
+                            if oe.res.status == 200
+                                && oe.res.status_expr.is_none()
+                                && oe.res.extra_headers.is_empty()
+                                && oe.res.dyn_headers.is_empty()
+                            {
+                                match oe.res.kind {
+                                    InlineKind::Json => needs_json_const = true,
+                                    InlineKind::Html => needs_html_const = true,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                     for mo in &m.method_overrides {
                         if let Some(cond) = &mo.skip_cond {
                             mw_404_expr.push(' ');
@@ -525,7 +542,8 @@ pub(super) fn analyze_runtime_features(
                         })
                         || mw.csrf_guards.iter().any(|cg| cg.has_user_call())
                         || mw.request_ids.iter().any(|rid| rid.has_user_call())
-                        || mw.caches.iter().any(|ca| ca.has_user_call()))
+                        || mw.caches.iter().any(|ca| ca.has_user_call())
+                        || mw.body_limits.iter().any(|bl| bl.has_user_call()))
                         && !inlined.is_async
                     {
                         has_user_call = true;
@@ -578,6 +596,23 @@ pub(super) fn analyze_runtime_features(
                         if let Some(cond) = &ca.skip_cond {
                             all_expr.push(' ');
                             all_expr.push_str(cond);
+                        }
+                    }
+                    for bl in &mw.body_limits {
+                        bl.push_all_exprs(&mut all_expr);
+                        if let Some(oe) = &bl.on_error {
+                            if mw_idx == 0
+                                && oe.res.status == 200
+                                && oe.res.status_expr.is_none()
+                                && oe.res.extra_headers.is_empty()
+                                && oe.res.dyn_headers.is_empty()
+                            {
+                                match oe.res.kind {
+                                    InlineKind::Json => needs_json_const = true,
+                                    InlineKind::Html => needs_html_const = true,
+                                    _ => {}
+                                }
+                            }
                         }
                     }
                     for cps in &mw.custom_post_steps {

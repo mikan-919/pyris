@@ -664,6 +664,7 @@ pub(super) fn extract_official_middleware_call(
                     return None;
                 };
                 let mut max_size: Option<u64> = None;
+                let mut on_error: Option<BodyLimitOnError> = None;
                 for prop in &obj.properties {
                     let ObjectPropertyKind::ObjectProperty(p) = prop else {
                         return None;
@@ -682,13 +683,30 @@ pub(super) fn extract_official_middleware_call(
                                 return None;
                             }
                         }
-                        // custom `onError` or unknown options fall back to Hono runtime
+                        "onError" => {
+                            let inner = p.value.get_inner_expression();
+                            if matches!(inner, Expression::Identifier(id) if id.name.as_str() == "undefined") {
+                                on_error = None;
+                            } else {
+                                let (res, has_user_call, is_throw) =
+                                    super::inliner_types::parse_mw_error_response_fn(
+                                        &p.value,
+                                        Some(official),
+                                        wrapped,
+                                    )?;
+                                on_error = Some(BodyLimitOnError {
+                                    res,
+                                    has_user_call,
+                                    is_throw,
+                                });
+                            }
+                        }
                         _ => return None,
                     }
                 }
                 let max_size = max_size?;
                 return Some(StaticHeaderMw {
-                    body_limits: vec![BodyLimitGuard { max_size }],
+                    body_limits: vec![BodyLimitGuard { max_size, on_error }],
                     ..Default::default()
                 });
             }

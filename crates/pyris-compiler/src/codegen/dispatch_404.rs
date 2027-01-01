@@ -12,9 +12,9 @@ use super::analysis::{
 };
 use super::dispatch_cors::{emit_cors_preflight_guard, emit_options_preflight_fast_path};
 use super::dispatch_guards::{
-    emit_csrf_guard_js_with_ret, emit_custom_control_step_js, emit_ip_restriction_guard_js,
-    emit_jwt_guard_parts, emit_method_override_guard_parts, emit_mount_guard_js,
-    emit_official_guard_return, emit_request_id_stmt, emit_some_guard_js,
+    emit_body_limit_error_return, emit_csrf_guard_js_with_ret, emit_custom_control_step_js,
+    emit_ip_restriction_guard_js, emit_jwt_guard_parts, emit_method_override_guard_parts,
+    emit_mount_guard_js, emit_official_guard_return, emit_request_id_stmt, emit_some_guard_js,
     emit_some_guard_js_with_jwt, emit_trailing_slash_guard_js, mount_strip_len,
 };
 use super::dispatch_helpers::{
@@ -605,14 +605,23 @@ pub(super) fn emit_404_and_fallback(
                 }
             }
             for bl in &mw_val.body_limits {
-                let ret_413 = emit_official_guard_return(
-                    413,
-                    "Payload Too Large",
-                    false,
-                    Vec::new(),
+                let ret_413 = emit_body_limit_error_return(
+                    bl,
                     &outer_covering_refs,
+                    &outer_covering_refs,
+                    false,
                     header_pool,
-                );
+                )
+                .unwrap_or_else(|| {
+                    emit_official_guard_return(
+                        413,
+                        "Payload Too Large",
+                        false,
+                        Vec::new(),
+                        &outer_covering_refs,
+                        header_pool,
+                    )
+                });
                 let max_sz = bl.max_size;
                 guards.push(format!(
                     "if (request.body) {{ if (request.headers.has(\"content-length\") && !request.headers.has(\"transfer-encoding\")) {{ if (parseInt(request.headers.get(\"content-length\") || \"0\", 10) > {max_sz}) {ret_413} }} else {{ return (async () => {{ try {{ const __bl = await __pyris_body_limit(request, {max_sz}); if (__bl === null) {ret_413} {global_404_ret_stmt} }} catch (err) {{ {async_catch} }} }})(); }} }}"

@@ -5623,4 +5623,225 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("bodyLimit({ onError }) custom callback Zero-Context AOT parity with Hono v5", async () => {
+    const dir = mkdtempSync(new URL("./dist/body-limit-onerror-", import.meta.url).pathname);
+    try {
+      const entry = `${dir}/app.ts`;
+      const out = `${dir}/app.pyris.js`;
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import { cors } from "hono/cors";
+import { requestId } from "hono/request-id";
+import { except } from "hono/combine";
+import { HTTPException } from "hono/http-exception";
+
+type Env = { Variables: { tenant: string } };
+const app = new Hono<Env>();
+
+// 1. Expression-body onError returning c.json(..., 413) with c.req.path
+app.use(
+  "/b1/*",
+  bodyLimit({
+    maxSize: 16,
+    onError: (c) => c.json({ error: "too_large", path: c.req.path }, 413),
+  }),
+);
+app.post("/b1/upload", async (c) => c.json({ ok: true, len: (await c.req.text()).length }));
+
+// 2. Block-body onError reading outer c.get("tenant") + c.req.param("id") with outer cors() + requestId()
+app.use("/b2/*", cors({ origin: "*" }));
+app.use("/b2/*", requestId({ generator: () => "rid-fixed-1" }));
+app.use("/b2/*", async (c, next) => {
+  c.set("tenant", c.req.header("x-tenant") ?? "anon");
+  await next();
+});
+app.use(
+  "/b2/*",
+  bodyLimit({
+    maxSize: 10,
+    onError: (c) => {
+      return c.text("custom:" + (c.req.param("id") ?? "none") + ":" + c.get("tenant"), 413);
+    },
+  }),
+);
+app.post("/b2/items/:id", async (c) =>
+  c.json({ id: c.req.param("id"), tenant: c.get("tenant"), body: await c.req.text() }),
+);
+
+// 3. Throwing custom HTTPException from onError
+app.use(
+  "/b3/*",
+  bodyLimit({
+    maxSize: 8,
+    onError: (c) => {
+      throw new HTTPException(413, { message: "thrown_limit:" + c.req.path });
+    },
+  }),
+);
+app.post("/b3/push", async (c) => c.text("ok:" + (await c.req.text())));
+
+// 4. hono/combine except() + bodyLimit({ onError })
+app.use(
+  "/b4/*",
+  except(
+    (c) => c.req.header("x-unlimited") === "1",
+    bodyLimit({
+      maxSize: 8,
+      onError: (c) => c.json({ over: true }, 413),
+    }),
+  ),
+);
+app.post("/b4/data", async (c) => c.json({ len: (await c.req.text()).length }));
+
+export default app;
+`,
+      );
+      const bin = `${import.meta.dir}/../../target/debug/pyris`;
+      const res = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain('"hono/body-limit"');
+      expect(code).not.toContain('"hono/combine"');
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const makeStreamReq = (url: string, chunks: string[], headers: Record<string, string> = {}) =>
+        new Request(url, {
+          method: "POST",
+          headers,
+          body: new ReadableStream({
+            start(ctrl) {
+              for (const ch of chunks) ctrl.enqueue(new TextEncoder().encode(ch));
+              ctrl.close();
+            },
+          }),
+        });
+
+      const cases: Array<[string, () => Request]> = [
+        [
+          "b1 within limit (content-length)",
+          () =>
+            new Request("http://localhost/b1/upload", {
+              method: "POST",
+              headers: { "content-length": "5" },
+              body: "hello",
+            }),
+        ],
+        [
+          "b1 over limit (content-length)",
+          () =>
+            new Request("http://localhost/b1/upload", {
+              method: "POST",
+              headers: { "content-length": "25" },
+              body: "1234567890123456789012345",
+            }),
+        ],
+        [
+          "b1 within limit (stream)",
+          () => makeStreamReq("http://localhost/b1/upload", ["hello", "world"]),
+        ],
+        [
+          "b1 over limit (stream)",
+          () => makeStreamReq("http://localhost/b1/upload", ["1234567890", "1234567890"]),
+        ],
+        [
+          "b1 404 over limit",
+          () =>
+            new Request("http://localhost/b1/missing", {
+              method: "POST",
+              headers: { "content-length": "25" },
+              body: "1234567890123456789012345",
+            }),
+        ],
+        [
+          "b2 within limit with tenant+param+cors+rid",
+          () =>
+            new Request("http://localhost/b2/items/42", {
+              method: "POST",
+              headers: { "content-length": "4", "x-tenant": "acme" },
+              body: "test",
+            }),
+        ],
+        [
+          "b2 over limit (content-length) retains cors+rid+tenant+param",
+          () =>
+            new Request("http://localhost/b2/items/42", {
+              method: "POST",
+              headers: { "content-length": "15", "x-tenant": "acme" },
+              body: "123456789012345",
+            }),
+        ],
+        [
+          "b2 over limit (stream) retains cors+rid+tenant+param",
+          () =>
+            makeStreamReq("http://localhost/b2/items/99", ["123456", "789012"], {
+              "x-tenant": "beta",
+            }),
+        ],
+        [
+          "b3 within limit",
+          () =>
+            new Request("http://localhost/b3/push", {
+              method: "POST",
+              headers: { "content-length": "4" },
+              body: "good",
+            }),
+        ],
+        [
+          "b3 over limit throws custom HTTPException",
+          () =>
+            new Request("http://localhost/b3/push", {
+              method: "POST",
+              headers: { "content-length": "12" },
+              body: "123456789012",
+            }),
+        ],
+        [
+          "b4 except not bypassed over limit",
+          () =>
+            new Request("http://localhost/b4/data", {
+              method: "POST",
+              headers: { "content-length": "12" },
+              body: "123456789012",
+            }),
+        ],
+        [
+          "b4 except bypassed over limit",
+          () =>
+            new Request("http://localhost/b4/data", {
+              method: "POST",
+              headers: { "content-length": "12", "x-unlimited": "1" },
+              body: "123456789012",
+            }),
+        ],
+      ];
+
+      const normHeaders = (r: Response) => {
+        const entries = [...r.headers.entries()]
+          .filter(([k]) => k !== "content-type")
+          .sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+        const ct = (r.headers.get("content-type") ?? "text/plain")
+          .toLowerCase()
+          .replace(/;\s*charset=utf-8/i, "");
+        return [...entries, ["content-type", ct]];
+      };
+      for (const [label, mkReq] of cases) {
+        const hRes = await honoApp.fetch(mkReq());
+        const pRes = await pyrisApp.fetch(mkReq());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+        expect(normHeaders(pRes), `${label} headers`).toEqual(normHeaders(hRes));
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
