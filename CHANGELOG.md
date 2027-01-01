@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.105] - 2027-01-01
+
+### Added
+- **Zero-Context AOT fusion for `bearerAuth` & `basicAuth` dynamic error message callbacks (`crates/pyris-compiler/src/codegen/analysis.rs`, `mod.rs`, `runtime.rs`, `dispatch_return.rs`, `middleware_auth.rs`)**:
+  - Extended `extract_bearer_auth_extended` to fuse `noAuthenticationHeader.{message, wwwAuthenticateHeader}`, `invalidAuthenticationHeader.{message, wwwAuthenticateHeader}`, and `invalidToken.{message, wwwAuthenticateHeader}` (plus legacy `noAuthenticationHeaderMessage`, `invalidAuthenticationHeaderMessage`, `invalidTokenMessage`) supporting sync/async `(c) => ...` callbacks, static objects (JSON), `Response` returns, and property-order-independent `prefix`/`realm` resolution, eliminating `__PyrisContext` and pruning `hono/bearer-auth` and `hono/combine` imports.
+  - Extended `extract_basic_auth_extended` to fuse static `username`/`password` alongside `verifyUser` with sync/async/object `invalidUserMessage` callbacks, while tracking per-guard `first_async_idx` so outer `async` middleware stays properly awaited.
+  - Added on-demand `__pyris_auth_err(status, www, msg, wwwPrefix, allowRes)` runtime helper (`needs_auth_err_helper`, 0 bytes when unused) and extended `emit_custom_guard_return` in `dispatch_return.rs` to preserve `HEAD` empty-body parity and merge outer `cors()`/`requestId()`/`pre`/`post`/`pre_dyn` headers (including `set-cookie` append) via an outer probe.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 54 assertions across 17 multi-scope and single-scope `bearerAuth`/`basicAuth` error callback, object message, `Response` return, `HEAD`, outer `cors()`+`requestId()`, and `hono/combine` `except()` scenarios) in `tests/e2e/hono-middleware.test.ts`.
+
 ## [1.1.104] - 2027-01-01
 
 ### Added
