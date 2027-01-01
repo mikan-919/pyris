@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.107] - 2027-01-02
+
+### Added
+- **Zero-Context AOT fusion for `ipRestriction(getConnInfo, rules, onError)` 3rd-arg `onError` callbacks (`crates/pyris-compiler/src/codegen/inliner_types.rs`, `middleware_types.rs`, `middleware_official.rs`, `dispatch_guards.rs`, `dispatch_inlined.rs`, `dispatch_404.rs`, `dispatch_not_found.rs`, `dispatch_chain.rs`, `analysis.rs`, `analysis_404.rs`)**:
+  - Extended `parse_mw_error_response_fn_with_first_arg` and `IpRestrictionGuard` to fuse 3-argument `ipRestriction(getIP, rules, onError)` callbacks — including `(remote, c) => ...`, destructured `({ addr, type }, c) => ...`, block-body arrows, `function(remote, c)`, `async`/`await` callbacks, `throw new HTTPException(...)`, and explicit `undefined` — eliminating `__PyrisContext` and pruning `hono/ip-restriction` and `hono/combine` imports.
+  - Preserved exact `hono@5.0.0` semantics: missing or invalid IP addresses (`!addr` / `ip4 === -1`) continue throwing default `403 Forbidden` without invoking `onError`, while denied or non-allowed IPs lazily materialize `{ addr, type }` only on the blocked branch (`addressType || (addr.includes(":") ? "IPv6" : "IPv4")`), preserve `HEAD` empty-body parity, merge outer `cors()`/`requestId()`/`c.set()`/`pre`/`post` headers, resolve route `c.req.param()` placeholders, and work across `hono/combine` `except()`/`some()` and 404 paths.
+  - Shared `emit_mw_on_error_return` between `BodyLimitGuard` and `IpRestrictionGuard` to maintain zero dead symbols and zero structural clones (`@karikomi`: `85 modules, 69,624 SLOC | dead=0, clones=0`).
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 61 assertions across 19 scenarios covering `denyList` static/CIDR, `allowList`, destructured `{ addr, type }`, `ConnInfo`, missing/invalid IP, `HEAD` route & 404, outer `cors()`+`requestId()`+`c.set()`+`:id`, `HTTPException(451)`, `async` helper, `except()`, and `undefined`) in `tests/e2e/hono-middleware.test.ts` plus unit tests in `middleware_types.rs`.
+
 ## [1.1.106] - 2027-01-01
 
 ### Fixed
