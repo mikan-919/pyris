@@ -2,6 +2,18 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.106] - 2027-01-01
+
+### Fixed
+- **404 fusion placeholder resolution for `timing({ enabled, crossOrigin })` and `cache({ cacheName, keyGenerator })` (`crates/pyris-compiler/src/codegen/dispatch_not_found.rs`)**:
+  - Resolved `__PYRIS_MW_GET_*` placeholders for `mw.timings` and `mw.caches` in `dispatch_not_found.rs` identically to `dispatch_chain.rs`, fixing a runtime `ReferenceError` where outer `c.set()` variables referenced by `timing({ crossOrigin: (c) => c.get(...) })` leaked unresolved into fused 404 handlers.
+
+### Testing & Quality
+- **Cycle 105–107 callback fusion mutation-resistance hardening & module hygiene audit (`crates/pyris-compiler/tests/yusaburi_c108_callbacks.rs`, `crates/pyris-compiler/src/codegen/middleware_types.rs`)**:
+  - Audited Cycle 105–107 (`timeout`, `timing`, `bearerAuth`/`basicAuth` dynamic error callbacks) codegen diffs via `@yusaburi` surgical micro-mutation testing (`--diff v1.1.102`), raising raw kill rate from **20.8% (`5/24`)** to **87.5% (`21/24`)** with **100.0% effective kill score** (`422/422` strong tests, `0` weak, `0` hollow, `3` line-grounded equivalent-mutant witnesses verified via `yusaburi verify --require-shake --fail-on-weak --min-score 80.0`).
+  - Added boundary regression tests covering `timeout(ms, exception)` arity/async/block/`undefined`/identifier/3-arg/`has_user_call`/post-guard `const __pyris_` boundaries, `timing` 404 single/param-path/placeholder/`has_user_call` boundaries, `bearerAuth` outer `requestId()` header-probe merging and sync-before-async `first_async_idx` ordering, and `TimingMw`/`TimeoutMw` placeholder unit tests.
+  - Confirmed zero dead symbols and zero structural clones via `@karikomi` (`85 modules, 69,260 SLOC | dead=0, clones=0`) and verified all non-`lib.rs` compiler `.rs` files remain under the 2,500-line hygiene ceiling via `@mitori` (largest: `middleware_types.rs` at `2,277` lines, `inliner.rs` at `2,185` lines).
+
 ## [1.1.105] - 2027-01-01
 
 ### Added
