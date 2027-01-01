@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.99] - 2027-01-01
+
+### Added
+- **Zero-Context AOT fusion for `requestId({ generator: (c) => ... })` callbacks (`crates/pyris-compiler/src/codegen/inliner_mw.rs`, `inliner.rs`, `middleware_types.rs`, `middleware_official.rs`, `dispatch_guards.rs`, `dispatch_chain.rs`, `dispatch_not_found.rs`, `analysis.rs`, `analysis_404.rs`)**:
+  - Added `rewrite_sync_mw_callback_fn` (shared with `rewrite_mw_callback_fn`) and `RequestIdMw::generator_cb` to fuse synchronous arrow-expression, block-body, and 0-arg `generator` callbacks directly into `emit_request_id_stmt`, eliminating `__PyrisContext` and pruning `hono/request-id` and `hono/combine` imports.
+  - Matches `hono@5.0.0` `requestId` semantics across custom `headerName` / empty `headerName: ""` / `limitLength`, incoming header reuse vs. invalid/over-limit regeneration, outer `c.set()` / route `c.req.param()` placeholder resolution (resolved prior to self-`requestId` promotion to avoid TDZ), `hono/combine` `except()`, and 404 responses.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 43 assertions across 13 scenarios) in `tests/e2e/hono-middleware.test.ts`.
+
 ## [1.1.98] - 2027-01-01
 
 ### Changed
