@@ -907,6 +907,8 @@ pub(super) fn extract_official_middleware_call(
                     return None;
                 };
                 let mut cache_name: Option<String> = None;
+                let mut cache_name_cb = None;
+                let mut key_generator_cb = None;
                 let mut wait = false;
                 let mut cache_control: Vec<(String, Option<String>)> = Vec::new();
                 let mut vary: Vec<String> = Vec::new();
@@ -923,10 +925,33 @@ pub(super) fn extract_official_middleware_call(
                     };
                     match key {
                         "cacheName" => {
-                            let Expression::StringLiteral(s) = &p.value else {
-                                return None;
-                            };
-                            cache_name = Some(s.value.as_str()?.to_string());
+                            if let Some(s) = official.resolve_const_str(&p.value) {
+                                cache_name = Some(s.to_string());
+                                cache_name_cb = None;
+                            } else {
+                                let cb = super::inliner::rewrite_mw_callback_fn(
+                                    &p.value,
+                                    &[],
+                                    Some(official),
+                                    wrapped,
+                                )?;
+                                cache_name = None;
+                                cache_name_cb = Some(cb);
+                            }
+                        }
+                        "keyGenerator" => {
+                            if matches!(&p.value, Expression::Identifier(id) if id.name == "undefined")
+                            {
+                                key_generator_cb = None;
+                            } else {
+                                let cb = super::inliner::rewrite_mw_callback_fn(
+                                    &p.value,
+                                    &[],
+                                    Some(official),
+                                    wrapped,
+                                )?;
+                                key_generator_cb = Some(cb);
+                            }
                         }
                         "wait" => match &p.value {
                             Expression::BooleanLiteral(b) => wait = b.value,
@@ -1018,10 +1043,14 @@ pub(super) fn extract_official_middleware_call(
                         _ => return None,
                     }
                 }
-                let cache_name = cache_name?;
+                if cache_name.is_none() && cache_name_cb.is_none() {
+                    return None;
+                }
                 return Some(StaticHeaderMw {
                     caches: vec![CacheMw {
                         cache_name,
+                        cache_name_cb,
+                        key_generator_cb,
                         wait,
                         cache_control,
                         vary,

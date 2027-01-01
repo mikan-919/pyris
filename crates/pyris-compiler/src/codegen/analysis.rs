@@ -322,6 +322,7 @@ pub(super) fn analyze_runtime_features(
                             .iter()
                             .any(|cg| cg.has_user_call() && !cg.is_async())
                         || m.request_ids.iter().any(|rid| rid.has_user_call())
+                        || m.caches.iter().any(|ca| ca.has_user_call())
                     {
                         has_user_call = true;
                     }
@@ -415,6 +416,14 @@ pub(super) fn analyze_runtime_features(
                         }
                     }
                     for ca in &m.caches {
+                        if let Some(cb) = &ca.cache_name_cb {
+                            mw_404_expr.push(' ');
+                            mw_404_expr.push_str(&cb.expr_js);
+                        }
+                        if let Some(cb) = &ca.key_generator_cb {
+                            mw_404_expr.push(' ');
+                            mw_404_expr.push_str(&cb.expr_js);
+                        }
                         if let Some(cond) = &ca.skip_cond {
                             mw_404_expr.push(' ');
                             mw_404_expr.push_str(cond);
@@ -515,7 +524,8 @@ pub(super) fn analyze_runtime_features(
                                     .is_some_and(|cb| cb.has_user_call)
                         })
                         || mw.csrf_guards.iter().any(|cg| cg.has_user_call())
-                        || mw.request_ids.iter().any(|rid| rid.has_user_call()))
+                        || mw.request_ids.iter().any(|rid| rid.has_user_call())
+                        || mw.caches.iter().any(|ca| ca.has_user_call()))
                         && !inlined.is_async
                     {
                         has_user_call = true;
@@ -552,6 +562,20 @@ pub(super) fn analyze_runtime_features(
                             all_expr.push_str(&cb.expr_js);
                         }
                         if let Some(cond) = &rid.skip_cond {
+                            all_expr.push(' ');
+                            all_expr.push_str(cond);
+                        }
+                    }
+                    for ca in &mw.caches {
+                        if let Some(cb) = &ca.cache_name_cb {
+                            all_expr.push(' ');
+                            all_expr.push_str(&cb.expr_js);
+                        }
+                        if let Some(cb) = &ca.key_generator_cb {
+                            all_expr.push(' ');
+                            all_expr.push_str(&cb.expr_js);
+                        }
+                        if let Some(cond) = &ca.skip_cond {
                             all_expr.push(' ');
                             all_expr.push_str(cond);
                         }

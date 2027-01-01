@@ -13,7 +13,15 @@ pub(super) fn format_cache_call_args(ca: &CacheMw) -> (&'static str, String) {
     } else {
         "__pyris_cache"
     };
-    let name_s = format!("{:?}", ca.cache_name);
+    let name_s = if let Some(cb) = &ca.cache_name_cb {
+        if cb.is_async {
+            format!("async () => {}", cb.expr_js)
+        } else {
+            format!("() => {}", cb.expr_js)
+        }
+    } else {
+        format!("{:?}", ca.cache_name.as_deref().unwrap_or(""))
+    };
     let wait_s = if ca.wait { "true" } else { "false" };
     let cc_s = if ca.cache_control.is_empty() {
         "null".to_string()
@@ -44,7 +52,19 @@ pub(super) fn format_cache_call_args(ca: &CacheMw) -> (&'static str, String) {
             .collect();
         format!("[{}]", items.join(", "))
     };
-    (fn_name, format!("{name_s}, {wait_s}, {cc_s}, {vary_s}, {codes_s}"))
+    let key_s = if let Some(cb) = &ca.key_generator_cb {
+        if cb.is_async {
+            format!("async () => {}", cb.expr_js)
+        } else {
+            format!("() => {}", cb.expr_js)
+        }
+    } else {
+        "null".to_string()
+    };
+    (
+        fn_name,
+        format!("{name_s}, {wait_s}, {cc_s}, {vary_s}, {codes_s}, {key_s}"),
+    )
 }
 
 pub(super) fn append_vary_header(headers: &mut BTreeMap<String, String>, token: &str) {

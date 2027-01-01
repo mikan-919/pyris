@@ -187,9 +187,10 @@ function __pyris_compress(res, req, fixed, threshold) {
         out.push_str(
             r#"
 const __PYRIS_CACHE_SKIP_CC = /(?:^|,\s*)(?:private|no-(?:store|cache))(?:\s*(?:=|,|$))/i;
-async function __pyris_cache_async(req, executionCtx, cacheName, wait, ccDirs, varyDirs, statusCodes, nextFn) {
+async function __pyris_cache_async(req, executionCtx, cacheName, wait, ccDirs, varyDirs, statusCodes, keyFn, nextFn) {
+  const rawKey = keyFn ? await keyFn() : req.url;
   const cu = new URL("/.hono/cache", req.url);
-  cu.searchParams.append("__hono_cache_key", req.url);
+  cu.searchParams.append("__hono_cache_key", rawKey);
   cu.searchParams.append("__hono_cache_method", "GET");
   if (varyDirs) {
     for (let i = 0; i < varyDirs.length; i++) {
@@ -198,7 +199,8 @@ async function __pyris_cache_async(req, executionCtx, cacheName, wait, ccDirs, v
     }
   }
   const ck = cu.href;
-  const cs = await globalThis.caches.open(cacheName);
+  const cn = typeof cacheName === "function" ? await cacheName() : cacheName;
+  const cs = await globalThis.caches.open(cn);
   const hit = await cs.match(ck);
   if (hit) return new Response(hit.body, hit);
   let res = await nextFn();
@@ -244,11 +246,11 @@ async function __pyris_cache_async(req, executionCtx, cacheName, wait, ccDirs, v
   }
   return res;
 }
-function __pyris_cache(req, executionCtx, cacheName, wait, ccDirs, varyDirs, statusCodes, nextFn) {
+function __pyris_cache(req, executionCtx, cacheName, wait, ccDirs, varyDirs, statusCodes, keyFn, nextFn) {
   if (typeof globalThis.caches === "undefined" || req.method !== "GET" || req.headers.has("authorization")) {
     return nextFn();
   }
-  return __pyris_cache_async(req, executionCtx, cacheName, wait, ccDirs, varyDirs, statusCodes, nextFn);
+  return __pyris_cache_async(req, executionCtx, cacheName, wait, ccDirs, varyDirs, statusCodes, keyFn, nextFn);
 }
 "#,
         );

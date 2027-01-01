@@ -1447,15 +1447,39 @@ pub(super) struct MountMw {
     pub(super) strip_len: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(super) struct CacheMw {
-    pub(super) cache_name: String,
+    pub(super) cache_name: Option<String>,
+    pub(super) cache_name_cb: Option<super::inliner::MwCallbackExpr>,
+    pub(super) key_generator_cb: Option<super::inliner::MwCallbackExpr>,
     pub(super) wait: bool,
     pub(super) cache_control: Vec<(String, Option<String>)>,
     pub(super) vary: Vec<String>,
     pub(super) cacheable_status_codes: Vec<u16>,
     pub(super) log_not_available: bool,
     pub(super) skip_cond: Option<String>,
+}
+
+impl CacheMw {
+    pub(super) fn has_user_call(&self) -> bool {
+        self.cache_name_cb.as_ref().is_some_and(|cb| cb.has_user_call)
+            || self
+                .key_generator_cb
+                .as_ref()
+                .is_some_and(|cb| cb.has_user_call)
+    }
+
+    pub(super) fn callbacks_use_placeholders(&self) -> bool {
+        let uses_ph = |cb: &super::inliner::MwCallbackExpr| {
+            super::inliner_placeholder::contains_unresolved_mw_route_placeholder(&cb.expr_js)
+                || cb.expr_js.contains("__PYRIS_MW_GET_")
+                || cb.expr_js.contains("__PYRIS_MW_PARAM_")
+                || cb.expr_js.contains("__PYRIS_MW_ALL_PARAMS__")
+                || cb.expr_js.contains("__PYRIS_MW_VALID_")
+        };
+        self.cache_name_cb.as_ref().is_some_and(uses_ph)
+            || self.key_generator_cb.as_ref().is_some_and(uses_ph)
+    }
 }
 
 #[derive(Default, Clone)]
@@ -1557,6 +1581,17 @@ impl StaticHeaderMw {
         }) {
             return true;
         }
+        if self.caches.iter().any(|ca| {
+            ca.cache_name_cb
+                .as_ref()
+                .is_some_and(|cb| has_any_ph(&cb.expr_js))
+                || ca
+                    .key_generator_cb
+                    .as_ref()
+                    .is_some_and(|cb| has_any_ph(&cb.expr_js))
+        }) {
+            return true;
+        }
         if self
             .custom_steps_skip_cond
             .as_deref()
@@ -1652,10 +1687,13 @@ impl StaticHeaderMw {
                 .language_detectors
                 .iter()
                 .any(|x| x.skip_cond.as_deref().is_some_and(has_rp))
-            || self
-                .caches
-                .iter()
-                .any(|x| x.skip_cond.as_deref().is_some_and(has_rp))
+            || self.caches.iter().any(|x| {
+                x.skip_cond.as_deref().is_some_and(has_rp)
+                    || x.cache_name_cb.as_ref().is_some_and(|cb| has_rp(&cb.expr_js))
+                    || x.key_generator_cb
+                        .as_ref()
+                        .is_some_and(|cb| has_rp(&cb.expr_js))
+            })
             || self
                 .method_overrides
                 .iter()
@@ -1825,5 +1863,44 @@ mod tests {
         guard.check_guard_consts(1, &mut json1, &mut html1);
         assert!(!json1);
         assert!(!html1);
+    }
+
+    #[test]
+    fn cache_mw_callback_flags_and_placeholders() {
+        let static_cache = CacheMw {
+            cache_name: Some("v1".to_string()),
+            cache_name_cb: None,
+            key_generator_cb: None,
+            wait: false,
+            cache_control: Vec::new(),
+            vary: Vec::new(),
+            cacheable_status_codes: vec![200],
+            log_not_available: true,
+            skip_cond: None,
+        };
+        assert!(!static_cache.has_user_call());
+        assert!(!static_cache.callbacks_use_placeholders());
+
+        let with_cbs = CacheMw {
+            cache_name: None,
+            cache_name_cb: Some(MwCallbackExpr {
+                expr_js: "(\"ns:\" + __PYRIS_MW_GET_tenant__)".to_string(),
+                is_async: false,
+                has_user_call: false,
+            }),
+            key_generator_cb: Some(MwCallbackExpr {
+                expr_js: "(await env.RESOLVE_KEY(__PYRIS_MW_PARAM_id__))".to_string(),
+                is_async: true,
+                has_user_call: true,
+            }),
+            wait: true,
+            cache_control: Vec::new(),
+            vary: Vec::new(),
+            cacheable_status_codes: vec![200, 201],
+            log_not_available: true,
+            skip_cond: None,
+        };
+        assert!(with_cbs.has_user_call());
+        assert!(with_cbs.callbacks_use_placeholders());
     }
 }

@@ -311,6 +311,14 @@ pub(super) fn try_inline_chain(
             request_id_count += 1;
             promoted_vars.push(("requestId".to_string(), rid.var_name().to_string()));
         }
+        for ca in &mut mw.caches {
+            if let Some(cb) = &mut ca.cache_name_cb {
+                cb.expr_js = resolve_mw_var_placeholders(&cb.expr_js, &promoted_vars, params);
+            }
+            if let Some(cb) = &mut ca.key_generator_cb {
+                cb.expr_js = resolve_mw_var_placeholders(&cb.expr_js, &promoted_vars, params);
+            }
+        }
         for ld in &mw.language_detectors {
             promoted_vars.push(("language".to_string(), ld.var_name().to_string()));
             if ld.skip_cond.is_none() {

@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Hono } from "hono";
 import { cache } from "hono/cache";
+import { except } from "hono/combine";
 import { proxy } from "hono/proxy";
 // @ts-ignore — generated at build time by `pyris build`
 import worker from "../../examples/cloudflare-workers/dist/index.js";
@@ -466,6 +467,306 @@ export default app2;
       expect(await pNoCtx.json()).toEqual(await hNoCtx.json());
     } finally {
       upstream.stop(true);
+      if (prevCaches === undefined) {
+        delete (globalThis as Record<string, unknown>).caches;
+      } else {
+        (globalThis as Record<string, unknown>).caches = prevCaches;
+      }
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("cache({ keyGenerator, cacheName }) sync/async callbacks + except() match live Hono v5 with --fail-on-fallback", async () => {
+    const tmpDir = mkdtempSync(new URL("./dist/cache-cb-", import.meta.url).pathname);
+    const prevCaches = (globalThis as Record<string, unknown>).caches;
+    const pyrisBin = resolve(import.meta.dir, "../../target/debug/pyris");
+    try {
+      const appSrc = `import { Hono } from "hono";
+import { cache } from "hono/cache";
+import { except } from "hono/combine";
+
+type Env = {
+  Bindings: {
+    NS_PREFIX: string;
+    RESOLVE_KEY: (id: string, tenant: string) => Promise<string>;
+  };
+  Variables: {
+    tenant: string;
+  };
+};
+
+let syncHits = 0;
+let asyncHits = 0;
+let exceptHits = 0;
+
+const app = new Hono<Env>();
+
+// 1. Sync keyGenerator + sync cacheName (ignores utm query param, partitions by x-region)
+app.use(
+  "/sync/*",
+  cache({
+    cacheName: (c) => "sync-" + (c.req.header("x-region") ?? "us"),
+    keyGenerator: (c) => c.req.path + "?v=" + (c.req.query("v") ?? "0"),
+    cacheControl: "public, max-age=120",
+    vary: ["Accept-Language"],
+    wait: true,
+  }),
+);
+app.get("/sync/:slug", (c) => {
+  syncHits++;
+  return c.json({
+    slug: c.req.param("slug"),
+    v: c.req.query("v") ?? "0",
+    lang: c.req.header("accept-language") ?? "en",
+    hits: syncHits,
+  });
+});
+
+// 2. Async keyGenerator + async cacheName using outer c.set() + route c.req.param() + c.env
+app.use("/async/*", async (c, next) => {
+  c.set("tenant", c.req.header("x-tenant") ?? "default");
+  await next();
+});
+app.use(
+  "/async/:id",
+  cache({
+    cacheName: async (c) => \`\${c.env.NS_PREFIX}:\${c.get("tenant")}\`,
+    keyGenerator: async (c) => await c.env.RESOLVE_KEY(c.req.param("id"), c.get("tenant")),
+    wait: true,
+    cacheableStatusCodes: [200, 201],
+  }),
+);
+app.get("/async/:id", (c) => {
+  asyncHits++;
+  return c.json({ id: c.req.param("id"), tenant: c.get("tenant"), hits: asyncHits }, 201);
+});
+
+// 3. hono/combine except() + dynamic cacheName & keyGenerator
+app.use(
+  "/cond/*",
+  except(
+    (c) => c.req.header("x-bypass") === "1",
+    cache({
+      cacheName: (c) => "cond-" + (c.req.header("x-region") ?? "us"),
+      keyGenerator: (c) => "k:" + c.req.path,
+      wait: true,
+    }),
+  ),
+);
+app.get("/cond/item", (c) => {
+  exceptHits++;
+  return c.json({ hits: exceptHits });
+});
+
+export default app;
+`;
+      const srcFile = join(tmpDir, "cache-cb.ts");
+      const outFile = join(tmpDir, "cache-cb.js");
+      writeFileSync(srcFile, appSrc);
+
+      const buildRes = Bun.spawnSync(
+        [pyrisBin, "build", srcFile, "--fail-on-fallback", "-o", outFile],
+        { cwd: tmpDir, stdout: "pipe", stderr: "pipe" },
+      );
+      if (buildRes.exitCode !== 0) {
+        throw new Error(
+          `pyris build failed (${buildRes.exitCode}): ${buildRes.stderr.toString()}`,
+        );
+      }
+
+      const compiledJs = await Bun.file(outFile).text();
+      expect(compiledJs).toContain("__pyris_cache_w(");
+
+      // Also verify single-scope dynamic cache() + except() prunes hono/cache, hono/combine, and __PyrisContext completely
+      const singleSrc = `import { Hono } from "hono";
+import { cache } from "hono/cache";
+import { except } from "hono/combine";
+const app = new Hono();
+app.use(
+  "/p/*",
+  except(
+    (c) => c.req.header("x-bypass") === "1",
+    cache({
+      cacheName: (c) => "p-" + (c.req.header("x-region") ?? "us"),
+      keyGenerator: (c) => c.req.path + "?v=" + (c.req.query("v") ?? "0"),
+      wait: true,
+    }),
+  ),
+);
+app.get("/p/item", (c) => c.json({ ok: true }));
+export default app;
+`;
+      const singleSrcFile = join(tmpDir, "single-cache-cb.ts");
+      const singleOutFile = join(tmpDir, "single-cache-cb.js");
+      writeFileSync(singleSrcFile, singleSrc);
+      const singleBuild = Bun.spawnSync(
+        [pyrisBin, "build", singleSrcFile, "--fail-on-fallback", "-o", singleOutFile],
+        { cwd: tmpDir, stdout: "pipe", stderr: "pipe" },
+      );
+      expect(singleBuild.exitCode).toBe(0);
+      const singleJs = await Bun.file(singleOutFile).text();
+      expect(singleJs).not.toContain('"hono/cache"');
+      expect(singleJs).not.toContain('"hono/combine"');
+      expect(singleJs).not.toContain("class __PyrisContext");
+
+      const pyrisWorker = (await import(`${pathToFileURL(outFile).href}?t=${Date.now()}`)).default;
+
+      // Build identical live Hono v5 reference app
+      const makeHonoRef = () => {
+        let syncHits = 0;
+        let asyncHits = 0;
+        let exceptHits = 0;
+        const h = new Hono<{
+          Bindings: {
+            NS_PREFIX: string;
+            RESOLVE_KEY: (id: string, tenant: string) => Promise<string>;
+          };
+          Variables: { tenant: string };
+        }>();
+        h.use(
+          "/sync/*",
+          cache({
+            cacheName: (c) => "sync-" + (c.req.header("x-region") ?? "us"),
+            keyGenerator: (c) => c.req.path + "?v=" + (c.req.query("v") ?? "0"),
+            cacheControl: "public, max-age=120",
+            vary: ["Accept-Language"],
+            wait: true,
+          }),
+        );
+        h.get("/sync/:slug", (c) => {
+          syncHits++;
+          return c.json({
+            slug: c.req.param("slug"),
+            v: c.req.query("v") ?? "0",
+            lang: c.req.header("accept-language") ?? "en",
+            hits: syncHits,
+          });
+        });
+        h.use("/async/*", async (c, next) => {
+          c.set("tenant", c.req.header("x-tenant") ?? "default");
+          await next();
+        });
+        h.use(
+          "/async/:id",
+          cache({
+            cacheName: async (c) => `${c.env.NS_PREFIX}:${c.get("tenant")}`,
+            keyGenerator: async (c) => await c.env.RESOLVE_KEY(c.req.param("id"), c.get("tenant")),
+            wait: true,
+            cacheableStatusCodes: [200, 201],
+          }),
+        );
+        h.get("/async/:id", (c) => {
+          asyncHits++;
+          return c.json({ id: c.req.param("id"), tenant: c.get("tenant"), hits: asyncHits }, 201);
+        });
+        h.use(
+          "/cond/*",
+          except(
+            (c) => c.req.header("x-bypass") === "1",
+            cache({
+              cacheName: (c) => "cond-" + (c.req.header("x-region") ?? "us"),
+              keyGenerator: (c) => "k:" + c.req.path,
+              wait: true,
+            }),
+          ),
+        );
+        h.get("/cond/item", (c) => {
+          exceptHits++;
+          return c.json({ hits: exceptHits });
+        });
+        return h;
+      };
+
+      const pyrisCacheMock = createWorkersCacheStorageMock();
+      const honoCacheMock = createWorkersCacheStorageMock();
+      (globalThis as Record<string, unknown>).caches = honoCacheMock.caches;
+      const honoRef = makeHonoRef();
+      const mkEnv = () => ({
+        NS_PREFIX: "ns",
+        RESOLVE_KEY: async (id: string, tenant: string) => {
+          await Promise.resolve();
+          return `https://worker.example/resolved/${tenant}/${id}`;
+        },
+      });
+      const pEnv = mkEnv();
+      const hEnv = mkEnv();
+
+      const callBoth = async (url: string, init?: RequestInit) => {
+        (globalThis as Record<string, unknown>).caches = pyrisCacheMock.caches;
+        const pRes = await pyrisWorker.fetch(new Request(url, init), pEnv, createMockExecutionCtx().ctx);
+        (globalThis as Record<string, unknown>).caches = honoCacheMock.caches;
+        const hRes = await honoRef.fetch(new Request(url, init), hEnv, createMockExecutionCtx().ctx);
+        expect(pRes.status).toBe(hRes.status);
+        expect(pRes.headers.get("cache-control")).toBe(hRes.headers.get("cache-control"));
+        expect(pRes.headers.get("vary")).toBe(hRes.headers.get("vary"));
+        const pBody = await pRes.json();
+        const hBody = await hRes.json();
+        expect(pBody).toEqual(hBody);
+        return pBody;
+      };
+
+      // Sync keyGenerator: utm ignored -> 2nd request hits cache (hits stays 1)
+      const s1 = await callBoth("https://worker.example/sync/alpha?v=1&utm=a", {
+        headers: { "x-region": "jp", "accept-language": "ja" },
+      });
+      expect(s1).toEqual({ slug: "alpha", v: "1", lang: "ja", hits: 1 });
+      const s2 = await callBoth("https://worker.example/sync/alpha?v=1&utm=b", {
+        headers: { "x-region": "jp", "accept-language": "ja" },
+      });
+      expect(s2).toEqual({ slug: "alpha", v: "1", lang: "ja", hits: 1 });
+
+      // Different x-region -> different cacheName namespace -> cache miss (hits becomes 2)
+      const s3 = await callBoth("https://worker.example/sync/alpha?v=1&utm=b", {
+        headers: { "x-region": "eu", "accept-language": "ja" },
+      });
+      expect(s3).toEqual({ slug: "alpha", v: "1", lang: "ja", hits: 2 });
+
+      // Different Accept-Language (vary) -> cache miss (hits becomes 3)
+      const s4 = await callBoth("https://worker.example/sync/alpha?v=1", {
+        headers: { "x-region": "jp", "accept-language": "en" },
+      });
+      expect(s4).toEqual({ slug: "alpha", v: "1", lang: "en", hits: 3 });
+
+      // Authorization header bypasses cache (hits becomes 4)
+      const sAuth = await callBoth("https://worker.example/sync/alpha?v=1", {
+        headers: { "x-region": "jp", "accept-language": "ja", authorization: "Bearer tok" },
+      });
+      expect(sAuth).toEqual({ slug: "alpha", v: "1", lang: "ja", hits: 4 });
+
+      // Async keyGenerator + async cacheName + outer c.set + route param + status 201
+      const a1 = await callBoth("https://worker.example/async/42?ignored=1", {
+        headers: { "x-tenant": "acme" },
+      });
+      expect(a1).toEqual({ id: "42", tenant: "acme", hits: 1 });
+      const a2 = await callBoth("https://worker.example/async/42?ignored=2", {
+        headers: { "x-tenant": "acme" },
+      });
+      expect(a2).toEqual({ id: "42", tenant: "acme", hits: 1 });
+      const a3 = await callBoth("https://worker.example/async/42", {
+        headers: { "x-tenant": "beta" },
+      });
+      expect(a3).toEqual({ id: "42", tenant: "beta", hits: 2 });
+
+      // except() bypass vs cached
+      const c1 = await callBoth("https://worker.example/cond/item?a=1");
+      expect(c1).toEqual({ hits: 1 });
+      const c2 = await callBoth("https://worker.example/cond/item?a=2");
+      expect(c2).toEqual({ hits: 1 });
+      const cBypass = await callBoth("https://worker.example/cond/item?a=2", {
+        headers: { "x-bypass": "1" },
+      });
+      expect(cBypass).toEqual({ hits: 2 });
+
+      // Verify identical cache namespaces opened between Pyris and Hono v5
+      expect([...pyrisCacheMock.namespaces.keys()].sort()).toEqual(
+        [...honoCacheMock.namespaces.keys()].sort(),
+      );
+      for (const ns of pyrisCacheMock.namespaces.keys()) {
+        expect([...pyrisCacheMock.namespaces.get(ns)!.keys()].sort()).toEqual(
+          [...honoCacheMock.namespaces.get(ns)!.keys()].sort(),
+        );
+      }
+    } finally {
       if (prevCaches === undefined) {
         delete (globalThis as Record<string, unknown>).caches;
       } else {

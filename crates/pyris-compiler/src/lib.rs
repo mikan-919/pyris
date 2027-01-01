@@ -4595,20 +4595,39 @@ export default app;
             out_warn.code
         );
 
-        // 3. Dynamic keyGenerator or vary: "*" bails out cleanly to runtime hono/cache
+        // 3. Dynamic keyGenerator & cacheName callbacks fuse cleanly to Zero-Context
+        let src_dyn = r#"
+import { Hono } from "hono";
+import { cache } from "hono/cache";
+
+const app = new Hono();
+app.get("/dyn", cache({ cacheName: async (c) => "dyn-" + (c.req.header("x-r") ?? "us"), keyGenerator: (c) => c.req.url }), (c) => c.text("dyn"));
+
+export default app;
+"#;
+        let out_dyn = compile_source(src_dyn, "r88_dyn.ts", &CompileOptions::default()).unwrap();
+        assert!(
+            !out_dyn.code.contains("\"hono/cache\"")
+                && !out_dyn.code.contains("__PyrisContext")
+                && out_dyn.code.contains("__pyris_cache_w("),
+            "expected dynamic keyGenerator/cacheName in cache() to fuse to Zero-Context:\n{}",
+            out_dyn.code
+        );
+
+        // 4. Unsupported vary: "*" still bails out cleanly to runtime hono/cache
         let src_bail = r#"
 import { Hono } from "hono";
 import { cache } from "hono/cache";
 
 const app = new Hono();
-app.get("/dyn", cache({ cacheName: "dyn", keyGenerator: (c) => c.req.url }), (c) => c.text("dyn"));
+app.get("/bail", cache({ cacheName: "bail", vary: "*" }), (c) => c.text("bail"));
 
 export default app;
 "#;
         let out_bail = compile_source(src_bail, "r88_bail.ts", &CompileOptions::default()).unwrap();
         assert!(
             out_bail.code.contains("\"hono/cache\""),
-            "expected dynamic keyGenerator in cache() to bail out cleanly:\n{}",
+            "expected vary: \"*\" in cache() to bail out cleanly:\n{}",
             out_bail.code
         );
     }

@@ -287,6 +287,7 @@ pub(super) fn can_fuse_404_middlewares(
                     total_caches += m.caches.len();
                     if total_caches > 1
                         || !super::dispatch::is_simple_static_mw_path(&mw.path.raw)
+                        || m.caches.iter().any(|ca| ca.callbacks_use_placeholders())
                     {
                         return false;
                     }
@@ -643,7 +644,11 @@ pub(super) fn find_disjoint_fusable_404_mws(
                 has_compress = true;
             }
             if !m.caches.is_empty() {
-                if overlaps_other || has_cache || m.caches.len() > 1 {
+                if overlaps_other
+                    || has_cache
+                    || m.caches.len() > 1
+                    || m.caches.iter().any(|ca| ca.callbacks_use_placeholders())
+                {
                     return false;
                 }
                 has_cache = true;
