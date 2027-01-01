@@ -2,6 +2,13 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.95] - 2027-01-01
+
+### Fixed
+- **Unified E2E test suites onto the freshly built `target/debug/pyris` binary to eliminate CI `ENOENT` and local stale-binary drift (`tests/e2e/hono-middleware.test.ts`, `tests/e2e/multi.test.ts`, `tests/e2e/combine-except.test.ts`, `tests/e2e/pyris.test.ts`)**:
+  - Replaced all 20 hardcoded `target/release/pyris` paths across `tests/e2e/hono-middleware.test.ts` (15), `tests/e2e/multi.test.ts` (4), and `tests/e2e/combine-except.test.ts` (1) with `target/debug/pyris`, matching `bun run test:e2e`'s `cargo run -p pyris-cli` build target so clean CI runners (`ci.yml`) no longer fail with `ENOENT` and local runs always execute the freshly compiled binary.
+  - Added a regression guard test in `tests/e2e/pyris.test.ts` verifying that no `tests/e2e/*.test.ts` file hardcodes the release binary path.
+
 ## [1.1.94] - 2027-01-01
 
 ### Changed
