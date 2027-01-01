@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.100] - 2027-01-01
+
+### Added
+- **Zero-Context AOT fusion for `cache({ keyGenerator, cacheName })` sync/async callbacks (`crates/pyris-compiler/src/codegen/middleware_types.rs`, `middleware_official.rs`, `dispatch_helpers.rs`, `runtime_mw.rs`, `dispatch_chain.rs`, `analysis.rs`, `analysis_404.rs`)**:
+  - Extended `CacheMw` with `cache_name_cb` and `key_generator_cb` (`Option<MwCallbackExpr>`) and extracted sync/async `(c) => string | Promise<string>` callbacks via `rewrite_mw_callback_fn` (plus top-level `const` string folding for `cacheName`), eliminating `__PyrisContext` and pruning `hono/cache` and `hono/combine` imports.
+  - Extended `__pyris_cache` / `__pyris_cache_async` to evaluate `keyGenerator` before `cacheName` identically to `hono@5.0.0`, resolving outer `c.set()` / route `c.req.param()` / `c.env` placeholders in `dispatch_chain.rs` while guarding 404 fusion against unresolved placeholders in `analysis_404.rs`.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0` with emulated `CacheStorage`, 66 assertions covering sync/async `keyGenerator` & `cacheName`, `vary`, `cacheControl`, `cacheableStatusCodes`, `Authorization` bypass, and `hono/combine` `except()`) in `tests/e2e/cloudflare-workers.test.ts`.
+
 ## [1.1.99] - 2027-01-01
 
 ### Added
