@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.103] - 2027-01-01
+
+### Added
+- **Zero-Context AOT fusion for `timeout(ms, exception)` custom `HTTPException` instances and factory callbacks (`crates/pyris-compiler/src/codegen/inliner_types.rs`, `middleware_types.rs`, `middleware_official.rs`, `runtime.rs`, `dispatch_chain.rs`, `dispatch_inlined.rs`, `analysis.rs`)**:
+  - Added `parse_timeout_exception_arg` and `TimeoutCustomException` to fuse static `new HTTPException(...)` instances and synchronous `(c) => new HTTPException(...)` / `(c) => { return new HTTPException(...); }` / `function(c) { return new HTTPException(...); }` factories (including custom `{ message }` and `{ res: Response.json(...) | new Response(...) }` payloads), eliminating `__PyrisContext` and pruning `hono/timeout`, `hono/http-exception`, and `hono/combine` imports.
+  - Extended `__pyris_timeout(p, ms, hdr)` to lazily invoke callable `hdr()` factories only when the timer expires, preserving outer `cors()` / `requestId()` / `pre` / `post` throw headers, `HEAD` empty-body parity, outer `c.set()` and route `c.req.param()` placeholder resolution, and `hono/combine` `except()` guards while safely falling back for `async` factories or post-guard scoped variable captures.
+  - Extracted shared `inline_response_uses_placeholders` and `push_inline_response_exprs` helpers in `middleware_types.rs` (deduplicating `BodyLimitGuard` and `TimeoutMw` to maintain `0` dead symbols and `0` structural clones under `@karikomi`).
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 31 assertions across fast/slow/HEAD, outer `cors()`+`requestId()`+`c.set()`+`param`, static/block/function factories, and `hono/combine` `except()`) in `tests/e2e/hono-middleware.test.ts` plus unit tests in `middleware_types.rs`.
+
 ## [1.1.102] - 2027-01-01
 
 ### Testing & Quality
