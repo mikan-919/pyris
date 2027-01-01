@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.104] - 2027-01-01
+
+### Added
+- **Zero-Context AOT fusion for `timing({ enabled, crossOrigin })` dynamic predicate/origin callbacks (`crates/pyris-compiler/src/codegen/middleware_types.rs`, `middleware_official.rs`, `dispatch_helpers.rs`, `dispatch_chain.rs`, `analysis.rs`, `analysis_404.rs`)**:
+  - Extended `TimingMw` with `enabled_cb` and `cross_origin_cb` (`Option<MwCallbackExpr>`) and wired `rewrite_sync_mw_callback_fn` (plus top-level `const` string folding for `totalDescription` and static `crossOrigin`) to fuse expression arrows, block-body arrows, and `function(c)` expressions directly into `emit_timing_setup_and_finish`, eliminating `__PyrisContext` and pruning `hono/timing` and `hono/combine` imports.
+  - Preserved exact `hono@5.0.0` `timing` evaluation semantics: `crossOrigin(c)` is evaluated only when `enabled(c)` is truthy and mapped via `typeof v === "string" ? v : v ? "*" : null`, with full `setMetric`/`startTime`/`endTime`, outer `c.set()` and route `c.req.param()` placeholder resolution, `hono/combine` `except()` skip guards, and 404 fusion placeholder guards.
+  - Extracted shared `mw_cb_uses_placeholders` helper in `middleware_types.rs` (deduplicating `CacheMw` and `TimingMw` to maintain `0` dead symbols and `0` structural clones under `@karikomi`).
+  - Added Differential E2E parity tests (`--fail-on-fallback` + live `hono@5.0.0`, 50 assertions across 15 multi-scope & single-scope header/query/param/`c.get`/`setMetric`/`except`/404 scenarios) in `tests/e2e/hono-middleware.test.ts` plus unit tests in `middleware_types.rs`.
+
 ## [1.1.103] - 2027-01-01
 
 ### Added
