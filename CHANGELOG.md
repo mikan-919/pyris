@@ -2,6 +2,18 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.96] - 2027-01-01
+
+### Added
+- **Zero-Context AOT fusion for `cors()` combined with pre-`next()` `Vary` append (`c.header("Vary", ..., { append: true })`) across matched routes and 404 responses (`crates/pyris-compiler/src/codegen/dispatch_chain.rs`, `dispatch_not_found.rs`)**:
+  - Extracted shared `merge_pre_dyn_headers_with_cors_vary` helper so unconditional non-wildcard `cors()` paired with static or dynamic pre-`next()` `Vary` appends sets `CorsMw::omit_vary = true` and appends trailing `("vary", "\"Origin\"", true)` after `pre_dyn` and handler headers, matching `hono@5.0.0` `Headers.append` ordering (including `Accept-Language, Origin`, dynamic `X-Tenant, Origin`, and duplicate `Origin, Origin`) while preserving safe fallback for runtime-conditional `except(cond, cors(...))` or `post`/`post_delete` `Vary` mutations.
+
+### Fixed
+- **Outer `pre_dyn` header & `Vary` append ordering parity on `OPTIONS` CORS preflight responses (`crates/pyris-compiler/src/codegen/dispatch_cors.rs`)**:
+  - Updated `emit_cors_preflight_return_ex` to apply outer `pre_dyn` headers on `204` preflight responses (with zero overhead when empty) and defer `Vary: Origin` and `Vary: Access-Control-Request-Headers` appends behind outer `pre_dyn` `Vary` entries across single, list, wildcard, and dynamic-origin `cors()`.
+  - Guarded `is_pure_static_header_mw` against unresolved `__PYRIS_MW_` / `__pyris_chd` `pre_dyn` expressions and added `m.pre_dyn.is_empty()` to `is_options_noop_mw`.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 68 assertions across 22 `GET` / `OPTIONS` / `404` scenarios) in `tests/e2e/hono-middleware.test.ts` and updated unit/integration assertions in `crates/pyris-compiler/tests/combine_except_predicate.rs`.
+
 ## [1.1.95] - 2027-01-01
 
 ### Fixed
