@@ -601,3 +601,40 @@ pub(super) fn can_inline_on_error(app: &AppIR, jsx_ctx: &JsxContext) -> Option<I
     }
     Some(inlined)
 }
+
+#[cfg(test)]
+mod external_const_prune_tests {
+    use super::is_prunable_imported_const_import;
+    use crate::ir::ExternalConstValue;
+    use std::collections::HashMap;
+
+    #[test]
+    fn prunes_only_unused_relative_external_const_imports() {
+        let mut consts = HashMap::new();
+        consts.insert(
+            "API_TOKEN".to_string(),
+            ExternalConstValue::Str("secret".to_string()),
+        );
+        assert!(is_prunable_imported_const_import(
+            r#"import { API_TOKEN } from "./config";"#,
+            &consts,
+            "export default { fetch() { return new Response('ok'); } };"
+        ));
+        assert!(!is_prunable_imported_const_import(
+            r#"import { API_TOKEN } from "./config";"#,
+            &consts,
+            "export default { fetch() { return new Response(API_TOKEN); } };"
+        ));
+        assert!(!is_prunable_imported_const_import(
+            "const notAnImport = 1;",
+            &consts,
+            ""
+        ));
+        assert!(!is_prunable_imported_const_import(
+            r#"import { API_TOKEN } from "external-pkg";"#,
+            &consts,
+            ""
+        ));
+    }
+}
+
