@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.93] - 2027-01-01
+
+### Fixed
+- **Outer `cors()` & `requestId()` headers preserved on official guard short-circuit `401` / `403` / `413` responses (`crates/pyris-compiler/src/codegen/dispatch_guards.rs`, `dispatch_inlined.rs`, `dispatch_404.rs`, `dispatch_not_found.rs`)**:
+  - Added unified `emit_official_guard_return` (backed by `emit_custom_guard_return`) and routed `bearerAuth`, `basicAuth`, `bodyLimit`, `ipRestriction`, `csrf`, and `hono/combine` `some(...)` short-circuit returns across route dispatch (`dispatch_inlined.rs`), 404 guards (`dispatch_404.rs`), and unified 404 (`dispatch_not_found.rs`) through it, preserving outer `Access-Control-Allow-Origin`, `Access-Control-Allow-Credentials`, `Access-Control-Expose-Headers`, `Vary: Origin`, `X-Request-Id`, and `pre_dyn` headers (with zero overhead when no outer CORS/`requestId` is present) while removing spurious `content-type: text/plain; charset=UTF-8` on `HTTPException`-based guards (`bearerAuth`, `basicAuth`, `bodyLimit`) to match `hono@5.0.0`.
+  - Extended `emit_jwt_guard_parts` to apply static/dynamic/conditional outer `cors()`, `requestId()`, and `pre_dyn` headers onto `__pyris_jwt_401(...)` responses.
+  - Updated `dispatch_404.rs` to collect covering outer middlewares via `mw_path_covers(op, mw_path)` so scoped 404 guard short-circuits (e.g., `/bearer/missing` under `app.use("/bearer/*", cors(...))`) preserve outer CORS headers identically to `hono@5.0.0`.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 35 assertions across 11 scenarios covering `bearerAuth`, `basicAuth`, `bodyLimit`, `ipRestriction`, `jwt`, wildcard `cors()`, `some(bearerAuth, basicAuth)`, dynamic `cors({ origin: fn })`, `requestId()`, and scoped 404) in `tests/e2e/hono-middleware.test.ts`.
+
 ## [1.1.92] - 2027-01-01
 
 ### Added
