@@ -5499,4 +5499,128 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("requestId({ generator: (c) => ... }) fuses to Zero-Context and matches Hono v5", async () => {
+    const dir = mkdtempSync(new URL("./dist/reqid-gen-", import.meta.url).pathname);
+    try {
+      const entry = `${dir}/app.ts`;
+      const out = `${dir}/app.pyris.js`;
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { requestId } from "hono/request-id";
+import { except } from "hono/combine";
+
+type Env = { Variables: { requestId: string; org: string } };
+const app = new Hono<Env>();
+
+// 1. Arrow-expression generator with c.req.header + c.req.method (including 404)
+app.use(
+  "/r1/*",
+  requestId({
+    generator: (c) => "req-" + (c.req.header("x-tenant") ?? "anon") + "-" + c.req.method,
+  }),
+);
+app.get("/r1/data", (c) => c.json({ id: c.get("requestId") }));
+
+// 2. Block-body generator with custom headerName + limitLength + c.req.query
+app.use(
+  "/r2/*",
+  requestId({
+    headerName: "X-Trace-Id",
+    limitLength: 8,
+    generator: (c) => {
+      const p = c.req.query("p") ?? "def";
+      return \`tr-\${p}\`;
+    },
+  }),
+);
+app.get("/r2/data", (c) => c.json({ id: c.get("requestId") }));
+
+// 3. Empty headerName + 0-arg generator (sets variable, omits response header)
+app.use(
+  "/r3/*",
+  requestId({
+    headerName: "",
+    generator: () => "no-hdr-id",
+  }),
+);
+app.get("/r3/data", (c) => c.json({ id: c.get("requestId") }));
+
+// 4. Generator reading outer c.set("org") + route c.req.param("id")
+app.use("/r4/*", async (c, next) => {
+  c.set("org", c.req.header("x-org") ?? "pub");
+  await next();
+});
+app.use(
+  "/r4/*",
+  requestId({
+    generator: (c) => \`\${c.get("org")}-\${c.req.param("id") ?? "none"}\`,
+  }),
+);
+app.get("/r4/items/:id", (c) => c.json({ id: c.get("requestId"), org: c.get("org") }));
+
+// 5. hono/combine except() + requestId({ generator })
+app.use(
+  "/r5/*",
+  except(
+    (c) => c.req.header("x-skip") === "1",
+    requestId({
+      generator: (c) => "ex-" + c.req.path.replaceAll("/", "_"),
+    }),
+  ),
+);
+app.get("/r5/data", (c) => c.json({ id: c.get("requestId") ?? null }));
+
+export default app;
+`,
+      );
+      const bin = `${import.meta.dir}/../../target/debug/pyris`;
+      const res = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("hono/request-id");
+      expect(code).not.toContain("hono/combine");
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const cases: Array<[string, Request]> = [
+        ["r1 missing header", new Request("http://localhost/r1/data", { headers: { "x-tenant": "acme" } })],
+        ["r1 default tenant", new Request("http://localhost/r1/data")],
+        ["r1 valid incoming header", new Request("http://localhost/r1/data", { headers: { "X-Request-Id": "client-123", "x-tenant": "acme" } })],
+        ["r1 invalid incoming header", new Request("http://localhost/r1/data", { headers: { "X-Request-Id": "bad id!", "x-tenant": "acme" } })],
+        ["r1 404", new Request("http://localhost/r1/missing", { headers: { "x-tenant": "nf" } })],
+        ["r2 missing header with query", new Request("http://localhost/r2/data?p=alpha")],
+        ["r2 valid short header", new Request("http://localhost/r2/data?p=alpha", { headers: { "X-Trace-Id": "ok-123" } })],
+        ["r2 over limitLength", new Request("http://localhost/r2/data?p=beta", { headers: { "X-Trace-Id": "too-long-99" } })],
+        ["r3 empty headerName", new Request("http://localhost/r3/data", { headers: { "X-Request-Id": "ignored" } })],
+        ["r4 outer c.get + param", new Request("http://localhost/r4/items/42", { headers: { "x-org": "eng" } })],
+        ["r4 incoming overrides generator", new Request("http://localhost/r4/items/42", { headers: { "x-org": "eng", "X-Request-Id": "fixed-9" } })],
+        ["r5 except not skipped", new Request("http://localhost/r5/data")],
+        ["r5 except skipped", new Request("http://localhost/r5/data", { headers: { "x-skip": "1" } })],
+      ];
+
+      const normHeaders = (h: Headers) => {
+        const obj = Object.fromEntries(h.entries());
+        if (obj["content-type"] === "application/json; charset=UTF-8") {
+          obj["content-type"] = "application/json";
+        }
+        return obj;
+      };
+      for (const [label, req] of cases) {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+        expect(normHeaders(pRes.headers), `${label} headers`).toEqual(normHeaders(hRes.headers));
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

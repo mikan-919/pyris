@@ -275,6 +275,27 @@ pub(super) fn rewrite_mw_callback_fn<'a>(
     official_mw: Option<&OfficialMwBindings>,
     wrapped: &str,
 ) -> Option<MwCallbackExpr> {
+    rewrite_mw_callback_fn_impl(fn_expr, val_placeholders, official_mw, wrapped, false)
+}
+
+/// Synchronous-only variant of `rewrite_mw_callback_fn` for official middleware callbacks
+/// that Hono invokes without `await` (e.g. `requestId({ generator: (c) => ... })`).
+pub(super) fn rewrite_sync_mw_callback_fn<'a>(
+    fn_expr: &'a oxc_ast::ast::Expression<'a>,
+    val_placeholders: &[&str],
+    official_mw: Option<&OfficialMwBindings>,
+    wrapped: &str,
+) -> Option<MwCallbackExpr> {
+    rewrite_mw_callback_fn_impl(fn_expr, val_placeholders, official_mw, wrapped, true)
+}
+
+fn rewrite_mw_callback_fn_impl<'a>(
+    fn_expr: &'a oxc_ast::ast::Expression<'a>,
+    val_placeholders: &[&str],
+    official_mw: Option<&OfficialMwBindings>,
+    wrapped: &str,
+    sync_only: bool,
+) -> Option<MwCallbackExpr> {
     use oxc_ast::ast::{ArrowFunctionBody, BindingPattern, Expression};
     let expr = fn_expr.without_parentheses();
     let (is_async_fn, params, arrow_expr_opt, func_body_opt) = match expr {
@@ -293,6 +314,9 @@ pub(super) fn rewrite_mw_callback_fn<'a>(
         }
         _ => return None,
     };
+    if sync_only && is_async_fn {
+        return None;
+    }
 
     if params.rest.is_some() || params.items.len() > val_placeholders.len() + 1 {
         return None;
@@ -328,13 +352,20 @@ pub(super) fn rewrite_mw_callback_fn<'a>(
                 body_expr,
                 c_name,
                 &local_renames,
-                is_async_fn,
+                !sync_only && is_async_fn,
                 official_mw,
                 wrapped,
             )?;
-            let needs_await = is_async_fn
-                || used_await
-                || !is_provably_sync_callback_expr(body_expr, c_name, official_mw);
+            let needs_await = if sync_only {
+                if used_await {
+                    return None;
+                }
+                false
+            } else {
+                is_async_fn
+                    || used_await
+                    || !is_provably_sync_callback_expr(body_expr, c_name, official_mw)
+            };
             let expr_js = if needs_await && !rewritten.trim_start().starts_with("await ") {
                 format!("(await ({rewritten}))")
             } else {
@@ -352,7 +383,7 @@ pub(super) fn rewrite_mw_callback_fn<'a>(
     let ctx = InlineCtx {
         c_name,
         params: &[],
-        allow_await: is_async_fn,
+        allow_await: !sync_only && is_async_fn,
         valid_targets: &[],
         promoted_vars: &[],
         known_string_vars: &[],
@@ -405,11 +436,15 @@ pub(super) fn rewrite_mw_callback_fn<'a>(
         body.span,
         body_reps,
     )?));
-    let needs_await = is_async_fn
-        || body
-            .statements
-            .iter()
-            .any(|s| stmt_has_await_or_unproven_return(s, c_name, official_mw));
+    let needs_await = if sync_only {
+        false
+    } else {
+        is_async_fn
+            || body
+                .statements
+                .iter()
+                .any(|s| stmt_has_await_or_unproven_return(s, c_name, official_mw))
+    };
     let call_args = val_placeholders[..val_param_count].join(", ");
     let params_sig = param_strs.join(", ");
     let expr_js = if needs_await {

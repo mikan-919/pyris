@@ -321,6 +321,7 @@ pub(super) fn analyze_runtime_features(
                         || m.csrf_guards
                             .iter()
                             .any(|cg| cg.has_user_call() && !cg.is_async())
+                        || m.request_ids.iter().any(|rid| rid.has_user_call())
                     {
                         has_user_call = true;
                     }
@@ -392,6 +393,10 @@ pub(super) fn analyze_runtime_features(
                         }
                     }
                     for rid in &m.request_ids {
+                        if let Some(cb) = &rid.generator_cb {
+                            mw_404_expr.push(' ');
+                            mw_404_expr.push_str(&cb.expr_js);
+                        }
                         if let Some(cond) = &rid.skip_cond {
                             mw_404_expr.push(' ');
                             mw_404_expr.push_str(cond);
@@ -509,7 +514,8 @@ pub(super) fn analyze_runtime_features(
                                     .as_ref()
                                     .is_some_and(|cb| cb.has_user_call)
                         })
-                        || mw.csrf_guards.iter().any(|cg| cg.has_user_call()))
+                        || mw.csrf_guards.iter().any(|cg| cg.has_user_call())
+                        || mw.request_ids.iter().any(|rid| rid.has_user_call()))
                         && !inlined.is_async
                     {
                         has_user_call = true;
@@ -538,6 +544,16 @@ pub(super) fn analyze_runtime_features(
                         if let Some(cb) = &cg.sec_fetch_site_cb {
                             all_expr.push(' ');
                             all_expr.push_str(&cb.expr_js);
+                        }
+                    }
+                    for rid in &mw.request_ids {
+                        if let Some(cb) = &rid.generator_cb {
+                            all_expr.push(' ');
+                            all_expr.push_str(&cb.expr_js);
+                        }
+                        if let Some(cond) = &rid.skip_cond {
+                            all_expr.push(' ');
+                            all_expr.push_str(cond);
                         }
                     }
                     for cps in &mw.custom_post_steps {

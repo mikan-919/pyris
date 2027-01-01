@@ -32,6 +32,7 @@ pub(super) use super::inliner_placeholder::{
 };
 pub(super) use super::inliner_mw::{
     MwCallbackExpr, rewrite_mw_callback_fn, rewrite_safe_ctx_expr, rewrite_safe_post_ctx_expr,
+    rewrite_sync_mw_callback_fn,
 };
 
 pub(super) use super::inliner_resp::{

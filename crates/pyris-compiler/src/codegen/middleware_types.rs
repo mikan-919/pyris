@@ -50,6 +50,7 @@ impl CsrfGuard {
 pub(super) struct RequestIdMw {
     pub(super) limit_length: usize,
     pub(super) header_name: Option<String>,
+    pub(super) generator_cb: Option<super::inliner::MwCallbackExpr>,
     pub(super) skip_cond: Option<String>,
 }
 
@@ -60,6 +61,20 @@ impl RequestIdMw {
         } else {
             "__pyris_req_id"
         }
+    }
+
+    pub(super) fn has_user_call(&self) -> bool {
+        self.generator_cb.as_ref().is_some_and(|cb| cb.has_user_call)
+    }
+
+    pub(super) fn generator_uses_placeholders(&self) -> bool {
+        self.generator_cb.as_ref().is_some_and(|cb| {
+            super::inliner_placeholder::contains_unresolved_mw_route_placeholder(&cb.expr_js)
+                || cb.expr_js.contains("__PYRIS_MW_GET_")
+                || cb.expr_js.contains("__PYRIS_MW_PARAM_")
+                || cb.expr_js.contains("__PYRIS_MW_ALL_PARAMS__")
+                || cb.expr_js.contains("__PYRIS_MW_VALID_")
+        })
     }
 }
 
@@ -1535,6 +1550,13 @@ impl StaticHeaderMw {
         }) {
             return true;
         }
+        if self.request_ids.iter().any(|rid| {
+            rid.generator_cb
+                .as_ref()
+                .is_some_and(|cb| has_any_ph(&cb.expr_js))
+        }) {
+            return true;
+        }
         if self
             .custom_steps_skip_cond
             .as_deref()
@@ -1618,7 +1640,10 @@ impl StaticHeaderMw {
             || self
                 .request_ids
                 .iter()
-                .any(|x| x.skip_cond.as_deref().is_some_and(has_rp))
+                .any(|x| {
+                    x.skip_cond.as_deref().is_some_and(has_rp)
+                        || x.generator_cb.as_ref().is_some_and(|cb| has_rp(&cb.expr_js))
+                })
             || self
                 .trailing_slashes
                 .iter()

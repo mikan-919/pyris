@@ -215,7 +215,10 @@ pub(super) fn can_fuse_404_middlewares(
                 }
                 if !m.request_ids.is_empty() {
                     total_request_ids += m.request_ids.len();
-                    if total_request_ids > 1 || !super::dispatch::is_simple_static_mw_path(&mw.path.raw) {
+                    if total_request_ids > 1
+                        || !super::dispatch::is_simple_static_mw_path(&mw.path.raw)
+                        || m.request_ids.iter().any(|r| r.generator_uses_placeholders())
+                    {
                         return false;
                     }
                     if !is_global {
@@ -652,7 +655,10 @@ pub(super) fn find_disjoint_fusable_404_mws(
                 has_cors = true;
             }
             if !m.request_ids.is_empty() {
-                if has_rid || m.request_ids.len() > 1 {
+                if has_rid
+                    || m.request_ids.len() > 1
+                    || m.request_ids.iter().any(|r| r.generator_uses_placeholders())
+                {
                     return false;
                 }
                 has_rid = true;

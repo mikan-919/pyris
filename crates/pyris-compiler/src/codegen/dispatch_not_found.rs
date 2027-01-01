@@ -330,7 +330,10 @@ fn prepare_mws_for_404(
             &mut promoted_vars,
             mw_route_metas.get(mw_idx).and_then(|m| m.as_ref()),
         );
-        for rid in &mw.request_ids {
+        for rid in &mut mw.request_ids {
+            if let Some(cb) = &mut rid.generator_cb {
+                cb.expr_js = resolve_mw_var_placeholders(&cb.expr_js, &promoted_vars, &[]);
+            }
             request_id_count += 1;
             promoted_vars.push(("requestId".to_string(), rid.var_name().to_string()));
         }

@@ -14,15 +14,20 @@ use super::middleware_fusion::{
 };
 
 pub(super) fn emit_request_id_stmt(rid: &RequestIdMw) -> String {
+    let gen_expr = rid
+        .generator_cb
+        .as_ref()
+        .map(|cb| cb.expr_js.as_str())
+        .unwrap_or("crypto.randomUUID()");
     if let Some(cond) = &rid.skip_cond {
         let body = if let Some(hname) = &rid.header_name {
             let hname_lower = hname.to_ascii_lowercase();
             let limit = rid.limit_length;
             format!(
-                "__pyris_req_id_opt = request.headers.get({hname_lower:?}); if (!__pyris_req_id_opt || __pyris_req_id_opt.length > {limit} || __REQ_ID_RE.test(__pyris_req_id_opt)) __pyris_req_id_opt = crypto.randomUUID();"
+                "__pyris_req_id_opt = request.headers.get({hname_lower:?}); if (!__pyris_req_id_opt || __pyris_req_id_opt.length > {limit} || __REQ_ID_RE.test(__pyris_req_id_opt)) __pyris_req_id_opt = {gen_expr};"
             )
         } else {
-            "__pyris_req_id_opt = crypto.randomUUID();".to_string()
+            format!("__pyris_req_id_opt = {gen_expr};")
         };
         return format!("let __pyris_req_id_opt; if (!(({cond}) === true)) {{ {body} }}");
     }
@@ -30,10 +35,10 @@ pub(super) fn emit_request_id_stmt(rid: &RequestIdMw) -> String {
         let hname_lower = hname.to_ascii_lowercase();
         let limit = rid.limit_length;
         format!(
-            "let __pyris_req_id = request.headers.get({hname_lower:?}); if (!__pyris_req_id || __pyris_req_id.length > {limit} || __REQ_ID_RE.test(__pyris_req_id)) __pyris_req_id = crypto.randomUUID();"
+            "let __pyris_req_id = request.headers.get({hname_lower:?}); if (!__pyris_req_id || __pyris_req_id.length > {limit} || __REQ_ID_RE.test(__pyris_req_id)) __pyris_req_id = {gen_expr};"
         )
     } else {
-        "const __pyris_req_id = crypto.randomUUID();".to_string()
+        format!("const __pyris_req_id = {gen_expr};")
     }
 }
 

@@ -548,6 +548,7 @@ pub(super) fn extract_official_middleware_call(
             } else if official.request_id.contains(name) && call.arguments.len() <= 1 {
                 let mut limit_length: usize = 255;
                 let mut header_name: Option<String> = Some("X-Request-Id".to_string());
+                let mut generator_cb = None;
                 if call.arguments.len() == 1 {
                     let Some(Expression::ObjectExpression(obj)) =
                         call.arguments[0].as_expression()
@@ -578,7 +579,20 @@ pub(super) fn extract_official_middleware_call(
                                     Some(v.to_string())
                                 };
                             }
-                            // `generator` or unknown options fall back to runtime requestId()
+                            "generator" => {
+                                if matches!(&p.value, Expression::Identifier(id) if id.name == "undefined")
+                                {
+                                    generator_cb = None;
+                                } else {
+                                    let cb = super::inliner::rewrite_sync_mw_callback_fn(
+                                        &p.value,
+                                        &[],
+                                        Some(official),
+                                        wrapped,
+                                    )?;
+                                    generator_cb = Some(cb);
+                                }
+                            }
                             _ => return None,
                         }
                     }
@@ -587,6 +601,7 @@ pub(super) fn extract_official_middleware_call(
                     request_ids: vec![RequestIdMw {
                         limit_length,
                         header_name,
+                        generator_cb,
                         skip_cond: None,
                     }],
                     ..Default::default()
