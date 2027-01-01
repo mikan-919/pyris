@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.102] - 2027-01-01
+
+### Testing & Quality
+- **Cycle 101–103 callback fusion mutation-resistance hardening & module hygiene audit (`crates/pyris-compiler/tests/yusaburi_c104_callbacks.rs`, `crates/pyris-compiler/src/codegen/middleware_types.rs`)**:
+  - Audited Cycle 101–103 (`requestId({ generator })`, `cache({ keyGenerator, cacheName })`, `bodyLimit({ onError })`) codegen diffs via `@yusaburi` micro-mutation testing (`--diff 8d79dca`), raising raw kill rate from **19.0% (`4/21`)** to **85.7% (`18/21`)** with **100.0% effective kill score** (`415/415` strong tests, `0` weak, `0` hollow, `3` line-grounded equivalent-mutant witnesses verified via `yusaburi verify --require-shake --fail-on-weak --min-score 80.0`).
+  - Added boundary regression tests covering `bodyLimit({ onError })` arity/block/async/`undefined`/identifier/`__JSON_200` guards, `requestId({ generator })` `undefined`/identifier/zero-route global `try/catch`/param-path 404 boundaries, `cache({ keyGenerator, cacheName })` async-literal `await`/zero-route global `try/catch`/single-vs-dual disjoint 404 boundaries, and `RequestIdMw`/`CacheMw` `__PYRIS_MW_GET_` placeholder detection unit tests.
+  - Confirmed zero dead symbols and zero structural clones via `@karikomi` (`84 modules, 68,251 SLOC | dead=0, clones=0`) and verified all compiler `.rs` files remain under the 2,500-line hygiene ceiling via `@mitori` (largest: `inliner.rs` at 2,185 lines).
+
 ## [1.1.101] - 2027-01-01
 
 ### Added
