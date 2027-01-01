@@ -216,6 +216,7 @@ pub(super) fn extract_official_middleware_call(
             if official.cors.contains(name) && call.arguments.len() <= 1 {
                 let mut origin = CorsOrigin::Any;
                 let mut allow_methods = "GET,HEAD,PUT,POST,DELETE,PATCH,QUERY".to_string();
+                let mut allow_methods_cb = None;
                 let mut allow_headers: Option<String> = None;
                 let mut expose_headers: Option<String> = None;
                 let mut credentials = false;
@@ -264,6 +265,15 @@ pub(super) fn extract_official_middleware_call(
                                 "allowMethods" => {
                                     if let Some(list) = official.resolve_const_str_array(&p.value) {
                                         allow_methods = list.join(",");
+                                        allow_methods_cb = None;
+                                    } else if let Some(cb) = super::inliner::rewrite_mw_callback_fn(
+                                        &p.value,
+                                        &["__PYRIS_CORS_ORIGIN__"],
+                                        Some(official),
+                                        &wrapped,
+                                    ) {
+                                        allow_methods.clear();
+                                        allow_methods_cb = Some(cb);
                                     } else {
                                         valid = false;
                                         break;
@@ -329,6 +339,7 @@ pub(super) fn extract_official_middleware_call(
                         cors: Some(CorsMw {
                             origin,
                             allow_methods,
+                            allow_methods_cb,
                             allow_headers,
                             expose_headers,
                             credentials,

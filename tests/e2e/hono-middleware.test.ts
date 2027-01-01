@@ -5386,4 +5386,117 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("cors({ allowMethods: (origin, c) => ... }) sync/async callbacks, empty array, dynamic origin, outer Vary append, and except() fuse to Zero-Context and match Hono v5", async () => {
+    const dir = mkdtempSync(new URL("./dist/cors-allow-methods-fn-", import.meta.url).pathname);
+    try {
+      const entry = `${dir}/app.ts`;
+      const out = `${dir}/app.out.js`;
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { cors } from "hono/cors";
+import { except } from "hono/combine";
+
+async function lookupMethods(role: string): Promise<string[]> {
+  return role === "admin" ? ["GET", "POST", "DELETE"] : ["GET"];
+}
+
+const app = new Hono();
+
+// 1. Sync allowMethods callback + single origin (including empty array [] branch)
+app.use("/m1/*", cors({
+  origin: "https://app.example.com",
+  allowMethods: (origin) => {
+    if (origin === "https://app.example.com") return ["GET", "POST", "PATCH"];
+    if (origin === "https://none.example.com") return [];
+    return ["GET"];
+  },
+}));
+app.get("/m1/data", (c) => c.json({ ok: "m1" }));
+
+// 2. Async allowMethods callback reading c.req.header + outer pre-next Vary append
+app.use("/m2/*", async (c, next) => {
+  c.header("Vary", "Accept-Language", { append: true });
+  await next();
+});
+app.use("/m2/*", cors({
+  origin: ["https://a.test", "https://b.test"],
+  allowMethods: async (_origin, c) => await lookupMethods(c.req.header("x-role") || "guest"),
+}));
+app.get("/m2/data", (c) => c.json({ ok: "m2" }));
+
+// 3. Dynamic origin + dynamic allowMethods + explicit allowHeaders
+app.use("/m3/*", cors({
+  origin: (origin) => (origin.endsWith(".example.com") ? origin : ""),
+  allowMethods: (origin) => (origin.startsWith("https://admin.") ? ["GET", "POST", "DELETE"] : ["GET"]),
+  allowHeaders: ["X-Api-Key"],
+}));
+app.get("/m3/data", (c) => c.json({ ok: "m3" }));
+
+// 4. hono/combine except() + cors({ allowMethods: fn })
+app.use("/m4/*", except(
+  (c) => c.req.header("x-skip") === "1",
+  cors({
+    origin: "https://app.example.com",
+    allowMethods: (origin) => (origin === "https://app.example.com" ? ["GET", "PUT"] : ["GET"]),
+  }),
+));
+app.get("/m4/data", (c) => c.json({ ok: "m4" }));
+
+export default app;
+`,
+      );
+      const bin = `${import.meta.dir}/../../target/debug/pyris`;
+      const res = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("hono/cors");
+      expect(code).not.toContain("hono/combine");
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const cases: Array<[string, Request]> = [
+        ["m1 GET allowed", new Request("http://localhost/m1/data", { headers: { Origin: "https://app.example.com" } })],
+        ["m1 OPTIONS allowed", new Request("http://localhost/m1/data", { method: "OPTIONS", headers: { Origin: "https://app.example.com" } })],
+        ["m1 OPTIONS allowed rh", new Request("http://localhost/m1/data", { method: "OPTIONS", headers: { Origin: "https://app.example.com", "Access-Control-Request-Headers": "X-Custom" } })],
+        ["m1 OPTIONS empty methods", new Request("http://localhost/m1/data", { method: "OPTIONS", headers: { Origin: "https://none.example.com" } })],
+        ["m1 OPTIONS fallback", new Request("http://localhost/m1/data", { method: "OPTIONS", headers: { Origin: "https://other.test" } })],
+        ["m1 OPTIONS no origin", new Request("http://localhost/m1/data", { method: "OPTIONS" })],
+        ["m1 404", new Request("http://localhost/m1/missing", { headers: { Origin: "https://app.example.com" } })],
+        ["m2 GET", new Request("http://localhost/m2/data", { headers: { Origin: "https://a.test", "x-role": "admin" } })],
+        ["m2 OPTIONS admin", new Request("http://localhost/m2/data", { method: "OPTIONS", headers: { Origin: "https://a.test", "x-role": "admin" } })],
+        ["m2 OPTIONS guest rh", new Request("http://localhost/m2/data", { method: "OPTIONS", headers: { Origin: "https://b.test", "Access-Control-Request-Headers": "X-Trace" } })],
+        ["m3 GET admin", new Request("http://localhost/m3/data", { headers: { Origin: "https://admin.example.com" } })],
+        ["m3 OPTIONS admin", new Request("http://localhost/m3/data", { method: "OPTIONS", headers: { Origin: "https://admin.example.com" } })],
+        ["m3 OPTIONS user", new Request("http://localhost/m3/data", { method: "OPTIONS", headers: { Origin: "https://user.example.com" } })],
+        ["m3 OPTIONS denied", new Request("http://localhost/m3/data", { method: "OPTIONS", headers: { Origin: "https://evil.org" } })],
+        ["m4 OPTIONS normal", new Request("http://localhost/m4/data", { method: "OPTIONS", headers: { Origin: "https://app.example.com" } })],
+        ["m4 OPTIONS skipped", new Request("http://localhost/m4/data", { method: "OPTIONS", headers: { Origin: "https://app.example.com", "x-skip": "1" } })],
+        ["m4 GET normal", new Request("http://localhost/m4/data", { headers: { Origin: "https://app.example.com" } })],
+      ];
+
+      const normHeaders = (h: Headers) => {
+        const obj = Object.fromEntries(h.entries());
+        if (obj["content-type"] === "application/json; charset=UTF-8") {
+          obj["content-type"] = "application/json";
+        }
+        return obj;
+      };
+      for (const [label, req] of cases) {
+        const hRes = await honoApp.fetch(req.clone());
+        const pRes = await pyrisApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+        expect(normHeaders(pRes.headers), `${label} headers`).toEqual(normHeaders(hRes.headers));
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

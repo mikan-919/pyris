@@ -312,9 +312,12 @@ pub(super) fn analyze_runtime_features(
                     if (m.custom_steps_has_user_call && !m.custom_steps_is_async)
                         || (m.has_some_guard_user_call() && !m.has_async_some_guard())
                         || (m.custom_post_has_user_call && !m.custom_post_is_async)
-                        || m.cors
-                            .as_ref()
-                            .is_some_and(|c| c.origin.has_user_call() && !c.origin.is_async())
+                        || m.cors.as_ref().is_some_and(|c| {
+                            (c.origin.has_user_call() && !c.origin.is_async())
+                                || c.allow_methods_cb
+                                    .as_ref()
+                                    .is_some_and(|cb| cb.has_user_call && !cb.is_async)
+                        })
                         || m.csrf_guards
                             .iter()
                             .any(|cg| cg.has_user_call() && !cg.is_async())
@@ -328,6 +331,10 @@ pub(super) fn analyze_runtime_features(
                         {
                             mw_404_expr.push(' ');
                             mw_404_expr.push_str(expr_js);
+                        }
+                        if let Some(cb) = &cm.allow_methods_cb {
+                            mw_404_expr.push(' ');
+                            mw_404_expr.push_str(&cb.expr_js);
                         }
                         if let Some(cond) = &cm.skip_cond {
                             mw_404_expr.push(' ');
@@ -496,7 +503,12 @@ pub(super) fn analyze_runtime_features(
                         || mw.has_some_guard_user_call()
                         || mw.custom_post_has_user_call
                         || !mw.loggers.is_empty()
-                        || mw.cors.as_ref().is_some_and(|c| c.origin.has_user_call())
+                        || mw.cors.as_ref().is_some_and(|c| {
+                            c.origin.has_user_call()
+                                || c.allow_methods_cb
+                                    .as_ref()
+                                    .is_some_and(|cb| cb.has_user_call)
+                        })
                         || mw.csrf_guards.iter().any(|cg| cg.has_user_call()))
                         && !inlined.is_async
                     {
@@ -508,6 +520,10 @@ pub(super) fn analyze_runtime_features(
                         {
                             all_expr.push(' ');
                             all_expr.push_str(expr_js);
+                        }
+                        if let Some(cb) = &cm.allow_methods_cb {
+                            all_expr.push(' ');
+                            all_expr.push_str(&cb.expr_js);
                         }
                         if let Some(cond) = &cm.skip_cond {
                             all_expr.push(' ');

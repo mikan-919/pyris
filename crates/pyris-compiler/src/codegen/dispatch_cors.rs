@@ -124,13 +124,32 @@ pub(super) fn emit_cors_preflight_return_ex(
         })
         .unwrap_or_default();
 
+    let (am_setup, am_set_js, am_is_async) = if let Some(am_cb) = &cm.allow_methods_cb {
+        let am_eval = am_cb.expr_js.replace("__PYRIS_CORS_ORIGIN__", "__co_in");
+        let am_await = if am_cb.is_async { "await " } else { "" };
+        (
+            format!(
+                "const __am_raw = {am_await}({am_eval}); const __am = Array.isArray(__am_raw) ? __am_raw.join(\",\") : \"\"; "
+            ),
+            "if (__am) __r.headers.set(\"access-control-allow-methods\", __am); ",
+            am_cb.is_async,
+        )
+    } else {
+        (String::new(), "", false)
+    };
+
     if let CorsOrigin::Dynamic {
         expr_js, is_async, ..
     } = &cm.origin
     {
         let hdr_no = header_pool.intern(204, base.clone());
         let (co_setup, ao_var) = if precomputed_dyn_co {
-            (String::new(), "__pyris_co")
+            let co_in = if cm.allow_methods_cb.is_some() {
+                "const __co_in = request.headers.get(\"origin\") || \"\"; ".to_string()
+            } else {
+                String::new()
+            };
+            (co_in, "__pyris_co")
         } else {
             let eval = expr_js.replace("__PYRIS_CORS_ORIGIN__", "__co_in");
             (
@@ -142,7 +161,7 @@ pub(super) fn emit_cors_preflight_return_ex(
         };
         let core_body = if cm.allow_headers.is_some() {
             format!(
-                "{co_setup}const __r = new Response(null, {hdr_no}); {rid_set_js}{pre_dyn_js}if ({ao_var}) __r.headers.set(\"access-control-allow-origin\", {ao_var}); return __r;"
+                "{co_setup}{am_setup}const __r = new Response(null, {hdr_no}); {rid_set_js}{pre_dyn_js}{am_set_js}if ({ao_var}) __r.headers.set(\"access-control-allow-origin\", {ao_var}); return __r;"
             )
         } else {
             let (hdr_rh, rh_vary_js) = if defer_vary {
@@ -157,10 +176,11 @@ pub(super) fn emit_cors_preflight_return_ex(
             };
             let rh_val_expr = "__rh.split(\",\").map((h) => h.trim()).join(\",\")";
             format!(
-                "{co_setup}const __rh = request.headers.get(\"access-control-request-headers\"); if (!__rh) {{ const __r = new Response(null, {hdr_no}); {rid_set_js}{pre_dyn_js}if ({ao_var}) __r.headers.set(\"access-control-allow-origin\", {ao_var}); return __r; }} const __r = new Response(null, {hdr_rh}); {rid_set_js}{pre_dyn_js}{rh_vary_js}if ({ao_var}) __r.headers.set(\"access-control-allow-origin\", {ao_var}); __r.headers.set(\"access-control-allow-headers\", {rh_val_expr}); return __r;"
+                "{co_setup}{am_setup}const __rh = request.headers.get(\"access-control-request-headers\"); if (!__rh) {{ const __r = new Response(null, {hdr_no}); {rid_set_js}{pre_dyn_js}{am_set_js}if ({ao_var}) __r.headers.set(\"access-control-allow-origin\", {ao_var}); return __r; }} const __r = new Response(null, {hdr_rh}); {rid_set_js}{pre_dyn_js}{am_set_js}{rh_vary_js}if ({ao_var}) __r.headers.set(\"access-control-allow-origin\", {ao_var}); __r.headers.set(\"access-control-allow-headers\", {rh_val_expr}); return __r;"
             )
         };
-        if *is_async && !precomputed_dyn_co {
+        if (*is_async && !precomputed_dyn_co) || (am_is_async && !(precomputed_dyn_co && *is_async))
+        {
             let catch_js = async_catch.unwrap_or("return __pyris_err(err);");
             return format!(
                 "return (async () => {{ try {{ {core_body} }} catch (err) {{ {catch_js} }} }})();"
@@ -169,8 +189,13 @@ pub(super) fn emit_cors_preflight_return_ex(
         return format!("{{ {core_body} }}");
     }
 
-    if !outer_pre_dyn.is_empty() {
+    if !outer_pre_dyn.is_empty() || cm.allow_methods_cb.is_some() {
         let hdr_no = header_pool.intern(204, base.clone());
+        let co_in_js = if cm.allow_methods_cb.is_some() {
+            "const __co_in = request.headers.get(\"origin\") || \"\"; "
+        } else {
+            ""
+        };
         let ao_js = match &cm.origin {
             CorsOrigin::Any => {
                 "__r.headers.set(\"access-control-allow-origin\", \"*\"); ".to_string()
@@ -191,25 +216,33 @@ pub(super) fn emit_cors_preflight_return_ex(
             CorsOrigin::List(_) => String::new(),
             CorsOrigin::Dynamic { .. } => unreachable!(),
         };
-        if cm.allow_headers.is_some() {
-            return format!(
-                "{{ const __r = new Response(null, {hdr_no}); {rid_set_js}{pre_dyn_js}{ao_js}return __r; }}"
-            );
-        }
-        let rh_val_expr = "__rh.split(\",\").map((h) => h.trim()).join(\",\")";
-        let (hdr_rh, rh_vary_js) = if defer_vary {
-            (
-                hdr_no.clone(),
-                "__r.headers.append(\"vary\", \"Access-Control-Request-Headers\"); ",
+        let core_body = if cm.allow_headers.is_some() {
+            format!(
+                "{co_in_js}{am_setup}const __r = new Response(null, {hdr_no}); {rid_set_js}{pre_dyn_js}{am_set_js}{ao_js}return __r;"
             )
         } else {
-            let mut with_rh = base;
-            append_vary_header(&mut with_rh, "Access-Control-Request-Headers");
-            (header_pool.intern(204, with_rh), "")
+            let rh_val_expr = "__rh.split(\",\").map((h) => h.trim()).join(\",\")";
+            let (hdr_rh, rh_vary_js) = if defer_vary {
+                (
+                    hdr_no.clone(),
+                    "__r.headers.append(\"vary\", \"Access-Control-Request-Headers\"); ",
+                )
+            } else {
+                let mut with_rh = base;
+                append_vary_header(&mut with_rh, "Access-Control-Request-Headers");
+                (header_pool.intern(204, with_rh), "")
+            };
+            format!(
+                "{co_in_js}{am_setup}const __rh = request.headers.get(\"access-control-request-headers\"); const __r = new Response(null, __rh ? {hdr_rh} : {hdr_no}); {rid_set_js}{pre_dyn_js}{am_set_js}{ao_js}if (__rh) {{ {rh_vary_js}__r.headers.set(\"access-control-allow-headers\", {rh_val_expr}); }} return __r;"
+            )
         };
-        return format!(
-            "{{ const __rh = request.headers.get(\"access-control-request-headers\"); const __r = new Response(null, __rh ? {hdr_rh} : {hdr_no}); {rid_set_js}{pre_dyn_js}{ao_js}if (__rh) {{ {rh_vary_js}__r.headers.set(\"access-control-allow-headers\", {rh_val_expr}); }} return __r; }}"
-        );
+        if am_is_async {
+            let catch_js = async_catch.unwrap_or("return __pyris_err(err);");
+            return format!(
+                "return (async () => {{ try {{ {core_body} }} catch (err) {{ {catch_js} }} }})();"
+            );
+        }
+        return format!("{{ {core_body} }}");
     }
 
     let build_no_req_hdrs_expr = |pool: &mut FusedHeaderPool| -> String {
@@ -516,6 +549,7 @@ pub(super) fn emit_options_preflight_fast_path(
                         && m.custom_post_steps.is_empty()
                         && cm.skip_cond.is_none()
                         && !cm.origin.expr_uses_placeholders()
+                        && !cm.allow_methods_uses_placeholders()
                     {
                         cors_found = Some((h_pos, cm, local_outers));
                     }

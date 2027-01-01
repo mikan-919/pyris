@@ -1108,12 +1108,23 @@ impl CorsOrigin {
 pub(super) struct CorsMw {
     pub(super) origin: CorsOrigin,
     pub(super) allow_methods: String,
+    pub(super) allow_methods_cb: Option<super::inliner::MwCallbackExpr>,
     pub(super) allow_headers: Option<String>,
     pub(super) expose_headers: Option<String>,
     pub(super) credentials: bool,
     pub(super) max_age: Option<i64>,
     pub(super) skip_cond: Option<String>,
     pub(super) omit_vary: bool,
+}
+
+impl CorsMw {
+    pub(super) fn allow_methods_uses_placeholders(&self) -> bool {
+        self.allow_methods_cb.as_ref().is_some_and(|cb| {
+            cb.expr_js.contains("__PYRIS_MW_GET_")
+                || cb.expr_js.contains("__PYRIS_MW_PARAM_")
+                || cb.expr_js.contains("__PYRIS_MW_ALL_PARAMS__")
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -1501,8 +1512,17 @@ impl StaticHeaderMw {
                 || s.contains("__PYRIS_MW_ALL_PARAMS__")
                 || super::inliner_placeholder::contains_unresolved_mw_route_placeholder(s)
         };
-        if let Some(CorsOrigin::Dynamic { expr_js, .. }) = self.cors.as_ref().map(|c| &c.origin) {
-            if has_any_ph(expr_js) {
+        if let Some(cm) = self.cors.as_ref() {
+            if let CorsOrigin::Dynamic { expr_js, .. } = &cm.origin {
+                if has_any_ph(expr_js) {
+                    return true;
+                }
+            }
+            if cm
+                .allow_methods_cb
+                .as_ref()
+                .is_some_and(|cb| has_any_ph(&cb.expr_js))
+            {
                 return true;
             }
         }
@@ -1539,8 +1559,17 @@ impl StaticHeaderMw {
             contains_unresolved_mw_route_placeholder as has_rp,
             inline_response_has_unresolved_mw_route_placeholder as res_has_rp,
         };
-        if let Some(CorsOrigin::Dynamic { expr_js, .. }) = self.cors.as_ref().map(|c| &c.origin) {
-            if has_rp(expr_js) {
+        if let Some(cm) = self.cors.as_ref() {
+            if let CorsOrigin::Dynamic { expr_js, .. } = &cm.origin {
+                if has_rp(expr_js) {
+                    return true;
+                }
+            }
+            if cm
+                .allow_methods_cb
+                .as_ref()
+                .is_some_and(|cb| has_rp(&cb.expr_js))
+            {
                 return true;
             }
         }

@@ -377,8 +377,13 @@ fn prepare_mws_for_404(
         let mw_prefix = format!("__pyris_m{mw_idx}_");
         let mut mw_const_strings: HashMap<String, String> = HashMap::new();
         let mut mw_local_consts: HashSet<String> = HashSet::new();
-        if let Some(CorsOrigin::Dynamic { expr_js, .. }) = mw.cors.as_mut().map(|c| &mut c.origin) {
-            *expr_js = resolve_mw_var_placeholders(expr_js, &promoted_vars, &[]);
+        if let Some(cm) = mw.cors.as_mut() {
+            if let CorsOrigin::Dynamic { expr_js, .. } = &mut cm.origin {
+                *expr_js = resolve_mw_var_placeholders(expr_js, &promoted_vars, &[]);
+            }
+            if let Some(cb) = &mut cm.allow_methods_cb {
+                cb.expr_js = resolve_mw_var_placeholders(&cb.expr_js, &promoted_vars, &[]);
+            }
         }
         for cg in &mut mw.csrf_guards {
             if let Some(cb) = &mut cg.origin_cb {
