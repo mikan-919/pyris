@@ -2997,7 +2997,7 @@ export default app;
     const dir = new URL("./dist/combine-except-pre-hdr-guard", import.meta.url).pathname;
     const entry = `${dir}/app.ts`;
     const out = `${dir}/app.out.js`;
-    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
     mkdirSync(dir, { recursive: true });
     try {
       writeFileSync(

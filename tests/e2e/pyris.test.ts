@@ -100,4 +100,18 @@ describe("Pyris AOT compiled Hono compatibility (Phase 1)", () => {
     expect(await res.json()).toEqual({ error: "not_found", path: "/does-not-exist" });
     expect(res.headers.get("x-powered-by")).toBe("Pyris");
   });
+
+  test("all E2E test suites target the freshly built debug pyris binary (never stale/missing release binary)", async () => {
+    const { readdirSync, readFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const dir = import.meta.dir;
+    const forbidden = "target/" + "release/pyris";
+    const offenders: string[] = [];
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith(".test.ts")) continue;
+      const src = readFileSync(join(dir, name), "utf8");
+      if (src.includes(forbidden)) offenders.push(name);
+    }
+    expect(offenders).toEqual([]);
+  });
 });

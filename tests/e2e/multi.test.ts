@@ -150,7 +150,7 @@ describe("Pyris Phase 2: cross-file route() & extended Hono semantics", () => {
   test("fuses cross-file relative-imported plain export const/function/default handlers, middlewares & barrel re-exports into Zero-Context AOT", async () => {
     const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
     const dir = new URL("./.tmp-cross-file-handlers", import.meta.url).pathname;
-    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
     mkdirSync(dir, { recursive: true });
     try {
       writeFileSync(
@@ -263,7 +263,7 @@ export default app;
   test("fuses cross-file relative-imported official middleware factory & hono/combine bindings into Zero-Context AOT", async () => {
     const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
     const dir = new URL("./.tmp-cross-official-mw", import.meta.url).pathname;
-    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
     mkdirSync(dir, { recursive: true });
     try {
       writeFileSync(
@@ -379,7 +379,7 @@ export default app;
   test("cross-file export const config constants fold into Zero-Context official middlewares and prune unused imports", async () => {
     const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
     const dir = new URL("./.tmp-cross-const", import.meta.url).pathname;
-    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
     mkdirSync(dir, { recursive: true });
     try {
       writeFileSync(
@@ -521,7 +521,7 @@ export default app;
   test("cross-file mw module fuses official factories & hono/combine using local and imported config consts into Zero-Context AOT", async () => {
     const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
     const dir = new URL("./.tmp-cross-mw-const", import.meta.url).pathname;
-    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
     mkdirSync(dir, { recursive: true });
     try {
       writeFileSync(

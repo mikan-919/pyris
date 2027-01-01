@@ -3095,7 +3095,7 @@ export default app;
     mkdirSync(dir, { recursive: true });
     const entry = `${dir}/app.ts`;
     const out = `${dir}/app.out.js`;
-    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
     try {
       writeFileSync(
         entry,
@@ -3230,7 +3230,7 @@ export default app;
     mkdirSync(dir, { recursive: true });
     const entry = `${dir}/app.ts`;
     const out = `${dir}/app.compiled.js`;
-    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
     try {
       writeFileSync(
         entry,
@@ -3317,7 +3317,7 @@ export default app;
     mkdirSync(dir, { recursive: true });
     const entry = `${dir}/app.ts`;
     const out = `${dir}/app.compiled.js`;
-    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
     try {
       writeFileSync(
         entry,
@@ -3422,7 +3422,7 @@ export default app;
     mkdirSync(dir, { recursive: true });
     const entry = `${dir}/app.ts`;
     const out = `${dir}/app.compiled.js`;
-    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
     try {
       writeFileSync(
         entry,
@@ -3637,7 +3637,7 @@ export default app;
     const dir = new URL("./dist/custom-nf-mw-parity", import.meta.url).pathname;
     const entry = `${dir}/app.ts`;
     const out = `${dir}/app.out.js`;
-    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
     mkdirSync(dir, { recursive: true });
 
     try {
@@ -3750,7 +3750,7 @@ export default app;
     const dir = new URL("./dist/hono-route-mw-parity", import.meta.url).pathname;
     const entry = `${dir}/app.ts`;
     const out = `${dir}/app.out.js`;
-    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
     mkdirSync(dir, { recursive: true });
     try {
       writeFileSync(
@@ -3864,7 +3864,7 @@ export default app;
     const dir = new URL("./dist/mw-valid-parity", import.meta.url).pathname;
     const entry = `${dir}/app.ts`;
     const out = `${dir}/app.out.js`;
-    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
     mkdirSync(dir, { recursive: true });
     try {
       writeFileSync(
@@ -3999,7 +3999,7 @@ export default app;
     const zcOut = `${dir}/zc.out.js`;
     const fbEntry = `${dir}/fb.ts`;
     const fbOut = `${dir}/fb.out.js`;
-    const PYRIS_BIN = new URL("../../target/release/pyris", import.meta.url).pathname;
+    const PYRIS_BIN = new URL("../../target/debug/pyris", import.meta.url).pathname;
     mkdirSync(dir, { recursive: true });
     try {
       writeFileSync(
@@ -4195,7 +4195,7 @@ export default app;
     const dir = new URL("./dist/http-exc-res-fusion", import.meta.url).pathname;
     const entry = `${dir}/app.ts`;
     const out = `${dir}/app.out.js`;
-    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
     mkdirSync(dir, { recursive: true });
     try {
       writeFileSync(
@@ -4332,7 +4332,7 @@ export default app;
     const dir = new URL("./dist/http-exc-dyn-fusion", import.meta.url).pathname;
     const entry = `${dir}/app.ts`;
     const out = `${dir}/app.out.js`;
-    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
     mkdirSync(dir, { recursive: true });
     try {
       writeFileSync(
@@ -4454,7 +4454,7 @@ export default app;
     const dir = new URL("./dist/headers-init-fusion", import.meta.url).pathname;
     const entry = `${dir}/app.ts`;
     const out = `${dir}/app.out.js`;
-    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
     mkdirSync(dir, { recursive: true });
     try {
       writeFileSync(
@@ -4584,7 +4584,7 @@ export default app;
     const dir = new URL("./dist/header-record-array", import.meta.url).pathname;
     const entry = `${dir}/app.ts`;
     const out = `${dir}/app.out.js`;
-    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
     mkdirSync(dir, { recursive: true });
     try {
       writeFileSync(
@@ -4696,7 +4696,7 @@ export default app;
     const dir = new URL("./dist/redirect-dyn-fusion", import.meta.url).pathname;
     const entry = `${dir}/app.ts`;
     const out = `${dir}/app.out.js`;
-    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
     mkdirSync(dir, { recursive: true });
     try {
       writeFileSync(
@@ -4828,7 +4828,7 @@ export default app;
     const dir = new URL("./dist/pre-header-append-c87", import.meta.url).pathname;
     const entry = `${dir}/app.ts`;
     const out = `${dir}/app.out.js`;
-    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
     mkdirSync(dir, { recursive: true });
     try {
       writeFileSync(
@@ -4955,7 +4955,7 @@ export default app;
     const dir = new URL("./.tmp-named-bindings", import.meta.url).pathname;
     const entry = `${dir}/app.ts`;
     const out = `${dir}/app.out.js`;
-    const bin = new URL("../../target/release/pyris", import.meta.url).pathname;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
     mkdirSync(dir, { recursive: true });
     try {
       writeFileSync(
