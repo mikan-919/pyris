@@ -43,6 +43,7 @@ mod middleware_custom_ctrl;
 mod middleware_fusion;
 mod middleware_official;
 mod middleware_patterns;
+mod middleware_steps;
 mod middleware_types;
 mod runtime;
 mod runtime_mw;

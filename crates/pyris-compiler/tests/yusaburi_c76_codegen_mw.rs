@@ -310,3 +310,120 @@ export default app;
     );
     assert_eq!(out.report.fused_middlewares, 0);
 }
+
+#[test]
+fn yusaburi_c116_kill_c113_c115_boundary_mutants() {
+    // 1. Kills mut-001 (dispatch_chain.rs:339) & mut-004 (dispatch_not_found.rs:363):
+    //    Single jwt_auths guard must promote jwtPayload to `__pyris_jwt_0` (NOT `__pyris_jwt_0_0`)
+    //    on both matched routes and laminar unified 404 middleware chains.
+    let src_jwt_var = r#"
+import { Hono } from "hono";
+import { jwk } from "hono/jwk";
+const app = new Hono();
+app.use("*", jwk({ keys: (c) => [], alg: ["ES256"] }));
+app.use("/api/*", async (c, next) => {
+  c.header("x-sub", String((c.get("jwtPayload") as any)?.sub ?? ""));
+  await next();
+});
+app.get("/api/ok", (c) => c.json({ p: c.get("jwtPayload") }));
+export default app;
+"#;
+    let out_jwt = compile_source(src_jwt_var, "c116_jwt_var.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out_jwt.report.context_eliminated,
+        "laminar jwk + c.get(jwtPayload) must stay Zero-Context:\n{}",
+        out_jwt.code
+    );
+    assert!(
+        out_jwt.code.contains("__pyris_jwt_0"),
+        "matched route & 404 chain must reference __pyris_jwt_0:\n{}",
+        out_jwt.code
+    );
+    assert!(
+        !out_jwt.code.contains("__pyris_jwt_0_0"),
+        "single jwt_auths guard must not emit __pyris_jwt_0_0:\n{}",
+        out_jwt.code
+    );
+
+    // 2. Kills mut-006 (middleware_auth.rs:845 getter method),
+    //    mut-007 (middleware_auth.rs:901 keys: loadKeys + jwks_uri),
+    //    mut-011 (middleware_auth.rs:1065 missing keys & jwks_uri with alg).
+    let src_jwk_reject = r#"
+import { Hono } from "hono";
+import { jwk } from "hono/jwk";
+function loadKeys(c: any) { return [c.req.url]; }
+const app = new Hono();
+app.use("/getter/*", jwk({ get keys() { return []; }, alg: ["ES256"] } as any));
+app.get("/getter/hi", (c) => c.text("ok"));
+app.use("/ident-uri/*", jwk({ keys: loadKeys, jwks_uri: "https://example.com/jwks", alg: ["ES256"] } as any));
+app.get("/ident-uri/hi", (c) => c.text("ok"));
+app.use("/no-keys/*", jwk({ alg: ["ES256"] } as any));
+app.get("/no-keys/hi", (c) => c.text("ok"));
+export default app;
+"#;
+    let out_jwk_rej = compile_source(src_jwk_reject, "c116_jwk_rej.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert_eq!(
+        out_jwk_rej.report.fused_middlewares, 0,
+        "getter keys, named keys+jwks_uri, and alg-only jwk must all fall back safely:\n{}",
+        out_jwk_rej.code
+    );
+
+    // 3. Kills mut-019 (middleware_official.rs:52 undefined & void 0) and
+    //    mut-020 (middleware_official.rs:60 async fn expr in etag & sync fn expr in languageDetector).
+    let src_cb_ok = r#"
+import { Hono } from "hono";
+import { etag } from "hono/etag";
+import { languageDetector } from "hono/language";
+const app = new Hono();
+app.use("/u1/*", etag({ generateDigest: undefined }));
+app.get("/u1/hi", (c) => c.text("ok"));
+app.use("/u2/*", etag({ generateDigest: void 0 }));
+app.get("/u2/hi", (c) => c.text("ok"));
+app.use("/efn/*", etag({ generateDigest: async function(b) { return b; } }));
+app.get("/efn/hi", (c) => c.text("ok"));
+app.use("/lfn/*", languageDetector({
+  supportedLanguages: ["en", "ja"],
+  fallbackLanguage: "en",
+  convertDetectedLanguage: function(l) { return l.toLowerCase(); },
+}));
+app.get("/lfn/hi", (c) => c.text(c.get("language")));
+export default app;
+"#;
+    let out_cb_ok = compile_source(src_cb_ok, "c116_cb_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out_cb_ok.report.context_eliminated,
+        "undefined, void 0, async function etag, and sync function languageDetector must fuse:\n{}",
+        out_cb_ok.code
+    );
+    assert_eq!(out_cb_ok.report.fused_middlewares, 4);
+
+    // 4. Kills mut-018 (middleware_official.rs:52 non-void unary expr) and
+    //    mut-021 (middleware_official.rs:60 generator fn expr in etag & async fn expr in languageDetector).
+    let src_cb_rej = r#"
+import { Hono } from "hono";
+import { etag } from "hono/etag";
+import { languageDetector } from "hono/language";
+const app = new Hono();
+app.use("/unary/*", etag({ generateDigest: !0 } as any));
+app.get("/unary/hi", (c) => c.text("ok"));
+app.use("/gen/*", etag({ generateDigest: function*(b) { yield b; } } as any));
+app.get("/gen/hi", (c) => c.text("ok"));
+app.use("/lasync/*", languageDetector({
+  supportedLanguages: ["en", "ja"],
+  fallbackLanguage: "en",
+  convertDetectedLanguage: async function(l) { return l; },
+} as any));
+app.get("/lasync/hi", (c) => c.text(c.get("language")));
+export default app;
+"#;
+    let out_cb_rej = compile_source(src_cb_rej, "c116_cb_rej.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert_eq!(
+        out_cb_rej.report.fused_middlewares, 0,
+        "non-void unary, generator fn expr, and async fn expr in languageDetector must fall back:\n{}",
+        out_cb_rej.code
+    );
+}
