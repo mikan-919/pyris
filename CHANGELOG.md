@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.112] - 2027-01-02
+
+### Added
+- **Zero-Context AOT fusion for `languageDetector({ convertDetectedLanguage })` & `const` options (`crates/pyris-compiler/src/codegen/middleware_types.rs`, `middleware_official.rs`, `analysis.rs`, `dispatch_return.rs`, `runtime_mw.rs`)**:
+  - Extended `LanguageDetectorMw` (`convert_detected_language_expr: Option<String>`) and extracted shared `extract_method_callback_expr` / `extract_value_callback_expr` helpers in `middleware_official.rs` (shared with `etag({ generateDigest })`, keeping `@karikomi` structural clones at `0`) to fuse synchronous `convertDetectedLanguage` callbacks — arrow functions, function expressions, object method shorthands (`convertDetectedLanguage(lang) { ... }`), named function identifiers, static member expressions, and explicit `undefined` / `void 0` — while safely falling back on `async` callbacks, call expressions, or generator methods.
+  - Upgraded `supportedLanguages`, `order`, `fallbackLanguage`, `lookupQueryString`, `lookupCookie`, and `lookupFromHeaderKey` in `languageDetector` to fold top-level `const` string / string-array bindings at compile time.
+  - Extended `__pyris_norm_lang`, `__pyris_accept_lang`, and `__pyris_detect_lang` with optional `conv` parameter (0 extra emitted bytes when omitted) and `try/catch` throw-recovery matching `hono/language` (`language.js:32-55`) identically, plus helper retention across tree-shaking in both route and 404 loops (`analysis.rs`) and `hono/combine` `except()` skip-guard compatibility.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 43 assertions across inline arrow + `const` options + cookie cache, named helper with throw recovery + path/query/header order, method shorthand + `ignoreCase: false` + `except()`, and explicit `undefined`) in `tests/e2e/hono-middleware.test.ts` plus compiler integration tests in `crates/pyris-compiler/tests/yusaburi_c76_codegen_mw.rs`.
+
 ## [1.1.111] - 2027-01-02
 
 ### Added
