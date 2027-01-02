@@ -2,6 +2,20 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.110] - 2027-01-02
+
+### Fixed
+- **Disjoint 404 middleware fusion safety for global guards and dynamic pre-headers (`crates/pyris-compiler/src/codegen/analysis_404.rs`)**:
+  - Fixed a P0 bug in `find_disjoint_fusable_404_mws` where `globals_pure_static` did not reject global middlewares containing `pre_dyn`, `ip_restrictions`, `some_guards`, `method_overrides`, `has_method_not_allowed`, `timeouts`, or cookie-caching `language_detectors`, which could silently omit global security guards (such as `app.use("*", ipRestriction(...))`) or dynamic CSP `NONCE` headers on 404 paths when paired with a scoped 404 middleware like `app.use("/api/*", logger())`.
+  - Excluded async and user-call `ipRestriction` callbacks from sync-only disjoint 404 candidates in `find_disjoint_fusable_404_mws`.
+  - Added Differential E2E regression test in `tests/e2e/hono-middleware.test.ts` verifying 100% parity with live `hono@5.0.0`.
+
+### Quality & Testing
+- **`@yusaburi` surgical micro-mutation hardening for Cycles 109–111 (`crates/pyris-compiler/tests/yusaburi_c112_callbacks.rs`, `crates/pyris-compiler/src/codegen/middleware_types.rs`)**:
+  - Added targeted compiler integration and unit tests covering `ipRestriction` 2-arg/3-arg `onError` arity, `some()` allow/deny-list boundaries, `except()`, zero-route sync/async 404, custom `app.notFound`, placeholder propagation, block-body `bodyLimit` `onError`, and `secureHeaders` dynamic CSP directive formatting.
+  - Raised `@yusaburi` surgical micro-mutation kill rate on `v1.1.106..HEAD` from `7/24` (`29.2%`) to `20/24` (`83.3%` raw / `100.0%` effective with 4 line-grounded equivalent mutants; `430` strong tests, `0` weak, `0` hollow; `yusaburi verify --require-shake --fail-on-weak --min-score 80.0` exit `0`).
+  - Verified zero dead symbols and zero structural clones via `@karikomi` (`86 modules, 70,482 SLOC | dead=0, clones=0`) and all non-`lib.rs` `src/` modules under 2,500 lines (max: `middleware_types.rs` at `2,429` lines).
+
 ## [1.1.109] - 2027-01-02
 
 ### Added
