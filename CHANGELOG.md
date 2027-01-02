@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.111] - 2027-01-02
+
+### Added
+- **Zero-Context AOT fusion for `etag({ generateDigest })` custom digest callbacks & `const` `retainedHeaders` (`crates/pyris-compiler/src/codegen/middleware_types.rs`, `middleware_official.rs`, `analysis.rs`, `dispatch_inlined.rs`, `runtime_mw.rs`)**:
+  - Extended `EtagMw` (`generate_digest_expr: Option<String>`) and `hono/etag` option extraction to fuse custom `generateDigest` callbacks — including sync/async arrow functions, function expressions, object method shorthands (`generateDigest(body) { ... }` / `async generateDigest(body) { ... }`), named function identifiers, static member expressions, and explicit `undefined` / `void 0` (falling back to default SHA-1) — while safely falling back on call expressions or generator methods.
+  - Upgraded `etag({ retainedHeaders })` to `resolve_const_str_array` so top-level `const` string arrays (e.g. `const RETAINED = ["ETag", "X-Custom"] as const`) fold at compile time into lowercase header sets.
+  - Extended `__pyris_etag(res, req, weak, retained, gen)` with optional 5th `gen` parameter (zero extra emitted bytes when omitted), 262,144-byte chunked `Uint8Array` merging matching `hono/etag/digest.js`, null/falsy digest omission of `ETag`, helper retention across tree-shaking in both route and 404 loops, compile-time SHA-1 fast-path bypass when custom `generateDigest` is active, and `hono/combine` `except()` skip-guard compatibility.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 65 assertions across SHA-256 async arrow, named sync FNV-1a + `weak` + `retainedHeaders` + `304`/`HEAD`, method shorthand + `except()`, explicit `undefined`, and null-returning generator) in `tests/e2e/hono-middleware.test.ts` plus compiler integration tests in `crates/pyris-compiler/tests/yusaburi_c76_codegen_mw.rs`.
+
 ## [1.1.110] - 2027-01-02
 
 ### Fixed
