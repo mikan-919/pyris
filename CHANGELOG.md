@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.109] - 2027-01-02
+
+### Added
+- **Zero-Context AOT fusion for `secureHeaders` dynamic CSP directive callbacks `(c, directive) => string` (`crates/pyris-compiler/src/codegen/inliner_mw.rs`, `middleware_bindings.rs`, `middleware_official.rs`)**:
+  - Extended `rewrite_mw_callback_fn_impl` with `ctx_first` support (`rewrite_sync_mw_callback_fn_ctx_first`) and `parse_csp_object` (`push_csp_item`, `CspValue::Dynamic { expr, uses_nonce, has_user_call }`) to fuse synchronous CSP directive callbacks — including `(c) => ...`, `(c, directive) => ...`, 0-arg `() => ...`, block-body arrows, and `function(c, d) { ... }` — in both `contentSecurityPolicy` and `contentSecurityPolicyReportOnly` (scalar or array directives, including mixed `NONCE` + custom callbacks), eliminating `__PyrisContext` and pruning `hono/secure-headers` and `hono/combine` imports.
+  - Preserved exact `hono@5.0.0` evaluation timing and semantics: callbacks evaluate pre-`next()` into `CustomMwStep::LocalConst` (`__PYRIS_MW_csp` / `__PYRIS_MW_csp_ro`) with `directive` folded to the exact camelCase key, `null`/`undefined` coerced via `?? ""` to match `Array.prototype.join("")`, outer `c.set()` and route `c.req.param()` placeholder resolution, `custom_steps_has_user_call` propagation, `hono/combine` `except()` skip guards, 404 fusion, and safe fallback for `async` callbacks while keeping `__pyris_nonce()` tree-shaken to 0 bytes when `NONCE` is unused.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 34 assertions across `(c, directive)` callbacks, outer `c.set()`/`param`/`query`/`header`, `undefined` coercion, `contentSecurityPolicyReportOnly`, `NONCE` + block-body + 0-arg mix, `hono/combine` `except()`, and 404) in `tests/e2e/hono-middleware.test.ts` plus unit test `secure_headers_csp_dynamic_callback_fuses_and_rejects_async` in `middleware_bindings.rs`.
+
 ## [1.1.108] - 2027-01-02
 
 ### Added
