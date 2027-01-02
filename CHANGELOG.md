@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.116] - 2027-01-02
+
+### Added
+- **Zero-Context AOT fusion for `hono/cache` `cache({ onCacheNotAvailable })` callbacks and top-level `const` `cacheControl`/`vary` folding (`crates/pyris-compiler/src/codegen/middleware_types.rs`, `middleware_official.rs`, `analysis.rs`, `mod.rs`)**:
+  - Extended `CacheMw` (`on_cache_not_available_expr: Option<String>`) and `hono/cache` extraction to fuse synchronous `onCacheNotAvailable(reason)` callbacks — including arrow functions, function expressions, object method shorthands (`onCacheNotAvailable(reason) { ... }`), named function identifiers, static member expressions (`reporter.warn`), and explicit `false` / `undefined` / `void 0` — while safely falling back on `async` callbacks, call expressions, generator methods, or `true`.
+  - Upgraded `cacheControl` to `resolve_const_str` and `vary` to `resolve_const_str` / `resolve_const_str_array` so immutable top-level `const` strings and string arrays fold directly into Zero-Context cache directives.
+  - Emitted module-init `onCacheNotAvailable` checks once per fused `cache(...)` registration in exact registration order right after handler/helper declarations (matching `hono@5.0.0` `globalThis.caches` / `globalThis.crypto?.subtle` semantics), wired helper retention in both route and 404 analysis loops plus external-const import pruning safety net, and preserved `hono/combine` `except()` compatibility and `hono/cache` / `hono/combine` import pruning.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 31 assertions covering `caches === undefined` init-time callback registration order and `caches` defined runtime caching with `const` `cacheControl`/`vary` and `except()`) in `tests/e2e/cloudflare-workers.test.ts` plus compiler integration test `cache_on_cache_not_available_fuses_and_rejects_unsafe` in `crates/pyris-compiler/tests/yusaburi_c76_codegen_mw.rs`.
+
 ## [1.1.115] - 2027-01-02
 
 ### Added
