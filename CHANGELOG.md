@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.113] - 2027-01-02
+
+### Added
+- **Zero-Context AOT fusion for `hono/jwk` dynamic `keys(c)` & `jwks_uri(c)` callbacks (`crates/pyris-compiler/src/codegen/middleware_types.rs`, `middleware_auth.rs`, `inliner_mw.rs`, `dispatch_guards.rs`, `dispatch_chain.rs`, `dispatch_not_found.rs`, `analysis.rs`)**:
+  - Extended `JwtAuthKind::Jwk` (`keys_cb`, `jwks_uri_cb`) and `extract_jwt_or_jwk_mw` with `rewrite_mw_callback_fn` + `rewrite_mw_callback_function` to fuse sync/async arrow functions, function expressions, and object method shorthands (`keys(c) { ... }`, `async jwks_uri(c) { ... }`) for `jwk({ keys, jwks_uri })` — supporting `c.req.header(...)`, `c.get(...)`, `c.var.*`, `c.env.*`, `allow_anon: true`, and `hono/combine` `some()` — while safely falling back on named function identifiers, generator methods, or unsupported Context APIs (`c.res.*`).
+  - Added Hono v5-exact `try / catch` error parity around dynamic `keys` / `jwks_uri` evaluation + `__pyris_jwk_verify` (rethrowing plain `Error` instances with `e instanceof Error && e.constructor === Error` while converting non-`Error` / subclass throws such as `TypeError` into `401 Unauthorized` with `WWW-Authenticate`), with zero extra emitted bytes for static `jwk()` configurations.
+  - Wired `JwtAuthGuard::resolve_placeholders` and `JwtAuthGuard::push_all_exprs` across route chains, 404 fallback paths, `some()` guard branches, and tree-shaking expression scanners so promoted middleware variables (`c.get`) and module-scope key-loader helpers are preserved without `__PyrisContext`.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0` + real ES256 WebCrypto signatures & local `Bun.serve` JWKS endpoint, 49 assertions) in `tests/e2e/hono-middleware.test.ts` plus compiler integration tests in `crates/pyris-compiler/tests/yusaburi_c76_codegen_mw.rs`.
+
 ## [1.1.112] - 2027-01-02
 
 ### Added
