@@ -2,6 +2,15 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.108] - 2027-01-02
+
+### Added
+- **Zero-Context AOT fusion for `secureHeaders` CSP `NONCE` directives (`crates/pyris-compiler/src/codegen/analysis.rs`, `middleware_bindings.rs`, `middleware_official.rs`, `mod.rs`, `runtime_mw.rs`)**:
+  - Extended `OfficialMwBindings` and `parse_csp_object` (`CspValue::{Static, DynamicWithNonce}`, `is_nonce_ident`) to fuse `NONCE` symbols inside `contentSecurityPolicy` and `contentSecurityPolicyReportOnly` (both scalar values and directive arrays, with aliased or default imports from `hono/secure-headers`), eliminating `__PyrisContext` and pruning `hono/secure-headers` and `hono/combine` imports.
+  - Lowered `NONCE`-bearing CSP directives into `CustomMwStep::LocalConst` (`__PYRIS_MW_nonce = (<outer_nonce_ph> || __pyris_nonce())`), `CustomMwStep::SetVar("secureHeadersNonce")`, and `CustomPostStep::SetHeader`, preserving exact `hono@5.0.0` outer preset `c.set("secureHeadersNonce", ...)` reuse, `c.get("secureHeadersNonce")` propagation, and `hono/combine` `except()` skip guards.
+  - Added on-demand Web Standards `__pyris_nonce()` runtime helper (`crypto.getRandomValues` + base64url, tree-shaken to 0 bytes when unused) and verified zero dead symbols / zero clones via `@karikomi` (`85 modules, 69,776 SLOC | dead=0, clones=0`).
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, covering `contentSecurityPolicy` + `contentSecurityPolicyReportOnly`, outer preset `secureHeadersNonce` reuse, `hono/combine` `except()`, and import/`__PyrisContext` pruning) in `tests/e2e/hono-middleware.test.ts` plus unit test `secure_headers_csp_nonce_fuses_zero_context_and_tree_shakes_helper` in `middleware_bindings.rs`.
+
 ## [1.1.107] - 2027-01-02
 
 ### Added
