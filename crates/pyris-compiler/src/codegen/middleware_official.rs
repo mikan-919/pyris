@@ -953,11 +953,37 @@ pub(super) fn extract_official_middleware_call(
                 }
                 let mut weak = false;
                 let mut retained_headers: Option<Vec<String>> = None;
+                let mut generate_digest_expr: Option<String> = None;
                 if let Some(arg) = call.arguments.first() {
                     let Expression::ObjectExpression(obj) = arg.as_expression()? else {
                         return None;
                     };
                     for prop in &obj.properties {
+                        if let ObjectPropertyKind::MethodProperty(m) = prop {
+                            if m.kind != oxc_ast::ast::ObjectMethodKind::Method
+                                || m.value.generator
+                            {
+                                return None;
+                            }
+                            let key = match &m.key {
+                                PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                                PropertyKey::StaticStringLiteral(s)
+                                | PropertyKey::StringLiteral(s) => s.value.as_str()?,
+                                _ => return None,
+                            };
+                            if key != "generateDigest" {
+                                return None;
+                            }
+                            let sp = m.value.span;
+                            let raw = wrapped[sp.start as usize..sp.end as usize].trim();
+                            let expr = if m.value.r#async {
+                                format!("async function{raw}")
+                            } else {
+                                format!("function{raw}")
+                            };
+                            generate_digest_expr = Some(expr);
+                            continue;
+                        }
                         let ObjectPropertyKind::ObjectProperty(p) = prop else {
                             return None;
                         };
@@ -974,17 +1000,41 @@ pub(super) fn extract_official_middleware_call(
                                 weak = b.value;
                             }
                             "retainedHeaders" => {
-                                let Expression::ArrayExpression(arr) = &p.value else {
-                                    return None;
-                                };
-                                let mut list = Vec::with_capacity(arr.elements.len());
-                                for el in &arr.elements {
-                                    let Expression::StringLiteral(s) = el.as_expression()? else {
-                                        return None;
+                                let list = official.resolve_const_str_array(&p.value)?;
+                                retained_headers =
+                                    Some(list.into_iter().map(|s| s.to_ascii_lowercase()).collect());
+                            }
+                            "generateDigest" => {
+                                let inner = p.value.get_inner_expression();
+                                if matches!(inner, Expression::Identifier(id) if id.name.as_str() == "undefined")
+                                    || matches!(inner, Expression::UnaryExpression(u) if u.operator == oxc_ast::ast::UnaryOperator::Void)
+                                {
+                                    generate_digest_expr = None;
+                                } else {
+                                    let sp = inner.span();
+                                    let raw = wrapped[sp.start as usize..sp.end as usize].trim();
+                                    let expr = match inner {
+                                        Expression::FunctionExpression(fn_ex) => {
+                                            if fn_ex.generator {
+                                                return None;
+                                            }
+                                            if raw.starts_with('(') {
+                                                if fn_ex.r#async {
+                                                    format!("async function{raw}")
+                                                } else {
+                                                    format!("function{raw}")
+                                                }
+                                            } else {
+                                                raw.to_string()
+                                            }
+                                        }
+                                        Expression::ArrowFunctionExpression(_)
+                                        | Expression::Identifier(_)
+                                        | Expression::StaticMemberExpression(_) => raw.to_string(),
+                                        _ => return None,
                                     };
-                                    list.push(s.value.as_str()?.to_ascii_lowercase());
+                                    generate_digest_expr = Some(expr);
                                 }
-                                retained_headers = Some(list);
                             }
                             _ => return None,
                         }
@@ -994,6 +1044,7 @@ pub(super) fn extract_official_middleware_call(
                     etags: vec![EtagMw {
                         weak,
                         retained_headers,
+                        generate_digest_expr,
                         skip_cond: None,
                     }],
                     ..Default::default()

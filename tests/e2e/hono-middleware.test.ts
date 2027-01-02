@@ -7047,4 +7047,145 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("etag({ generateDigest }) custom sync/async/named/method/undefined callbacks + weak + retainedHeaders + combine except() fuse Zero-Context with Hono v5 parity", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const dir = `${import.meta.dir}/dist/c113-etag-generate-digest`;
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true });
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.compiled.js`;
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { etag } from "hono/etag";
+import { except } from "hono/combine";
+
+function fnv1aDigest(body: Uint8Array): ArrayBuffer {
+  let h = 2166136261;
+  for (let i = 0; i < body.length; i++) {
+    h ^= body[i];
+    h = Math.imul(h, 16777619);
+  }
+  const out = new Uint8Array(4);
+  new DataView(out.buffer).setUint32(0, h >>> 0, false);
+  return out.buffer;
+}
+
+const app = new Hono();
+
+// 1. Async Web Crypto SHA-256 arrow
+app.use(
+  "/sha256/*",
+  etag({
+    generateDigest: (body) => crypto.subtle.digest("SHA-256", body),
+  }),
+);
+app.get("/sha256/hello", (c) => c.text("hello-sha256"));
+app.post("/sha256/hello", (c) => c.text("posted"));
+
+// 2. Named sync function + weak + retainedHeaders
+app.use(
+  "/fnv/*",
+  etag({
+    weak: true,
+    retainedHeaders: ["etag", "x-custom"],
+    generateDigest: fnv1aDigest,
+  }),
+);
+app.get("/fnv/data", (c) => {
+  c.header("x-custom", "keep-me");
+  c.header("x-drop", "drop-me");
+  return c.json({ ok: true, n: 42 });
+});
+
+// 3. Method shorthand + hono/combine except()
+app.use(
+  "/cond/*",
+  except(
+    (c) => c.req.header("x-no-etag") === "1",
+    etag({
+      generateDigest(body) {
+        return fnv1aDigest(body);
+      },
+    }),
+  ),
+);
+app.get("/cond/item", (c) => c.text("conditional-body"));
+
+// 4. Explicit undefined -> default SHA-1
+app.use("/def/*", etag({ generateDigest: undefined }));
+app.get("/def/ok", (c) => c.text("default-sha1"));
+
+// 5. Null-returning generator -> omits ETag
+app.use("/null/*", etag({ generateDigest: () => null as unknown as ArrayBuffer }));
+app.get("/null/ok", (c) => c.text("no-etag-body"));
+
+export default app;
+`,
+      );
+
+      const bin = `${import.meta.dir}/../../target/debug/pyris`;
+      const build = Bun.spawnSync(
+        [bin, "build", entry, "-o", out, "--fail-on-fallback"],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      expect(build.exitCode, build.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("hono/etag");
+      expect(code).not.toContain("hono/combine");
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+        expect(pRes.headers.get("etag"), `${label} etag`).toBe(hRes.headers.get("etag"));
+        expect(pRes.headers.get("x-custom"), `${label} x-custom`).toBe(hRes.headers.get("x-custom"));
+        expect(pRes.headers.get("x-drop"), `${label} x-drop`).toBe(hRes.headers.get("x-drop"));
+        return pRes.headers.get("etag");
+      };
+
+      const shaTag = await check("sha256 GET", new Request("http://localhost/sha256/hello"));
+      expect(shaTag).toBeTruthy();
+      expect(shaTag!.length).toBe(66); // 64 hex chars + quotes
+      await check(
+        "sha256 304 match",
+        new Request("http://localhost/sha256/hello", { headers: { "if-none-match": shaTag! } }),
+      );
+      await check(
+        "sha256 200 mismatch",
+        new Request("http://localhost/sha256/hello", { headers: { "if-none-match": "\"wrong\"" } }),
+      );
+      await check("sha256 HEAD", new Request("http://localhost/sha256/hello", { method: "HEAD" }));
+      await check("sha256 POST", new Request("http://localhost/sha256/hello", { method: "POST" }));
+
+      const fnvTag = await check("fnv weak GET", new Request("http://localhost/fnv/data"));
+      expect(fnvTag?.startsWith("W/\"")).toBe(true);
+      await check(
+        "fnv weak 304 retains x-custom",
+        new Request("http://localhost/fnv/data", { headers: { "if-none-match": fnvTag! } }),
+      );
+
+      await check(
+        "cond except skipped",
+        new Request("http://localhost/cond/item", { headers: { "x-no-etag": "1" } }),
+      );
+      const condTag = await check("cond except enforced", new Request("http://localhost/cond/item"));
+      expect(condTag).toBeTruthy();
+
+      const defTag = await check("def undefined -> sha1", new Request("http://localhost/def/ok"));
+      expect(defTag?.length).toBe(42); // 40 hex chars + quotes
+
+      const nullTag = await check("null generator omits etag", new Request("http://localhost/null/ok"));
+      expect(nullTag).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

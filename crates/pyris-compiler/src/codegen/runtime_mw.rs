@@ -17,38 +17,42 @@ function __pyris_etag_match(inm, expected) {
         out.push_str(
             r#"
 const __PYRIS_ETAG_RETAIN = new Set(["cache-control", "content-location", "date", "etag", "expires", "vary"]);
-async function __pyris_etag(res, req, weak, retained) {
+async function __pyris_etag(res, req, weak, retained, gen) {
   const m = req.method;
   if ((m !== "GET" && m !== "HEAD" && m !== "QUERY") || !res.ok) {
     return m === "HEAD" ? new Response(null, { status: res.status, statusText: res.statusText, headers: res.headers }) : res;
   }
   let tag = res.headers.get("etag");
   if (!tag) {
-    if (!globalThis.crypto?.subtle || !res.body) {
+    const g = gen || (globalThis.crypto?.subtle ? (b) => crypto.subtle.digest("SHA-1", b) : null);
+    if (!g || !res.body) {
       return m === "HEAD" ? new Response(null, { status: res.status, statusText: res.statusText, headers: res.headers }) : res;
     }
     const ab = await res.clone().arrayBuffer();
     if (ab.byteLength === 0) {
       return m === "HEAD" ? new Response(null, { status: res.status, statusText: res.statusText, headers: res.headers }) : res;
     }
+    const u8 = new Uint8Array(ab);
     let dig;
-    if (ab.byteLength <= 262144) {
-      dig = await crypto.subtle.digest("SHA-1", ab);
+    if (u8.byteLength <= 262144) {
+      dig = await g(u8);
     } else {
-      const u8 = new Uint8Array(ab);
       let prev;
       for (let o = 0; o < u8.byteLength; o += 262144) {
         const part = u8.subarray(o, Math.min(o + 262144, u8.byteLength));
         if (!prev) {
-          prev = await crypto.subtle.digest("SHA-1", part);
+          prev = await g(part);
         } else {
           const merged = new Uint8Array(prev.byteLength + part.byteLength);
           merged.set(new Uint8Array(prev), 0);
           merged.set(part, prev.byteLength);
-          prev = await crypto.subtle.digest("SHA-1", merged);
+          prev = await g(merged);
         }
       }
       dig = prev;
+    }
+    if (!dig) {
+      return m === "HEAD" ? new Response(null, { status: res.status, statusText: res.statusText, headers: res.headers }) : res;
     }
     const hex = Array.prototype.map.call(new Uint8Array(dig), (x) => x.toString(16).padStart(2, "0")).join("");
     tag = weak ? `W/"${hex}"` : `"${hex}"`;

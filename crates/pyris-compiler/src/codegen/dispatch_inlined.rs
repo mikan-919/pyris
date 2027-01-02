@@ -1081,6 +1081,7 @@ pub(super) fn emit_inlined_response_with_mws(
     if let Some((et_idx, et_split, et)) = etag_info {
         if !inlined.is_async
             && et.skip_cond.is_none()
+            && et.generate_digest_expr.is_none()
             && logger_info.is_none()
             && timing_info.is_none()
             && compress_info.is_none()
@@ -1262,7 +1263,7 @@ pub(super) fn emit_inlined_response_with_mws(
 
     let etag_call_args = etag_info.map(|(_, _, et)| {
         let weak_s = if et.weak { "true" } else { "false" };
-        let ret_s = match &et.retained_headers {
+        let mut ret_s = match &et.retained_headers {
             Some(list) => format!(
                 "[{}]",
                 list.iter()
@@ -1272,6 +1273,10 @@ pub(super) fn emit_inlined_response_with_mws(
             ),
             None => "null".to_string(),
         };
+        if let Some(digest_fn) = &et.generate_digest_expr {
+            ret_s.push_str(", ");
+            ret_s.push_str(digest_fn);
+        }
         (weak_s, ret_s)
     });
     let compress_call_args = compress_info.map(|(_, _, cp)| {

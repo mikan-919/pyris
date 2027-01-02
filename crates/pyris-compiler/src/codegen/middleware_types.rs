@@ -287,6 +287,7 @@ impl TimingMw {
 pub(super) struct EtagMw {
     pub(super) weak: bool,
     pub(super) retained_headers: Option<Vec<String>>,
+    pub(super) generate_digest_expr: Option<String>,
     pub(super) skip_cond: Option<String>,
 }
 

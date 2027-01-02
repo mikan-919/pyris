@@ -95,3 +95,72 @@ export default app;
         out.code
     );
 }
+
+#[test]
+fn etag_generate_digest_and_const_retained_headers_fuse_zero_context() {
+    let src = r#"
+import { Hono } from "hono";
+import { etag } from "hono/etag";
+const RETAINED = ["ETag", "X-Custom"] as const;
+function myHash(body: Uint8Array) { return body.buffer; }
+const app = new Hono();
+app.use("/arrow/*", etag({ generateDigest: (body) => crypto.subtle.digest("SHA-256", body) }));
+app.get("/arrow/a", (c) => c.text("static-body"));
+app.use("/method/*", etag({
+  weak: true,
+  retainedHeaders: RETAINED,
+  async generateDigest(body) { return crypto.subtle.digest("SHA-256", body); },
+}));
+app.get("/method/a", (c) => c.text("method-body"));
+app.use("/named/*", etag({ generateDigest: myHash }));
+app.get("/named/a", (c) => c.text("named-body"));
+export default app;
+"#;
+    let out = compile_source(src, "c113_etag_generate_digest.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "etag({{ generateDigest }}) routes must stay Zero-Context:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("hono/etag"),
+        "hono/etag import should be pruned:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("__pyris_etag(")
+            && out.code.contains("async function(body)")
+            && out.code.contains(r#"["etag", "x-custom"]"#)
+            && out.code.contains("function myHash("),
+        "expected custom digest callback, async method shorthand, folded retainedHeaders, and kept helper:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("__pyris_etag_match("),
+        "compile-time SHA-1 fast path must be bypassed when generateDigest is custom:\n{}",
+        out.code
+    );
+}
+
+#[test]
+fn etag_generate_digest_rejects_call_expression_and_generator_method_safely() {
+    let src = r#"
+import { Hono } from "hono";
+import { etag } from "hono/etag";
+function makeDigest() { return (b: Uint8Array) => b.buffer; }
+const app = new Hono();
+app.use("/call/*", etag({ generateDigest: makeDigest() }));
+app.get("/call/a", (c) => c.text("a"));
+app.use("/gen/*", etag({ *generateDigest(b: Uint8Array) { yield b; } } as any));
+app.get("/gen/a", (c) => c.text("b"));
+export default app;
+"#;
+    let out = compile_source(src, "c113_etag_reject.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        !out.report.context_eliminated,
+        "call expression and generator method generateDigest must fall back safely"
+    );
+    assert_eq!(out.report.fused_middlewares, 0);
+}
