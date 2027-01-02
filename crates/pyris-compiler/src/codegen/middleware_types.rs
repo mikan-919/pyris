@@ -871,6 +871,7 @@ pub(super) struct CacheMw {
     pub(super) vary: Vec<String>,
     pub(super) cacheable_status_codes: Vec<u16>,
     pub(super) log_not_available: bool,
+    pub(super) on_cache_not_available_expr: Option<String>,
     pub(super) skip_cond: Option<String>,
 }
 
@@ -1315,6 +1316,7 @@ mod tests {
             vary: Vec::new(),
             cacheable_status_codes: vec![200],
             log_not_available: true,
+            on_cache_not_available_expr: None,
             skip_cond: None,
         };
         assert!(!static_cache.has_user_call());
@@ -1337,6 +1339,7 @@ mod tests {
             vary: Vec::new(),
             cacheable_status_codes: vec![200, 201],
             log_not_available: true,
+            on_cache_not_available_expr: None,
             skip_cond: None,
         };
         assert!(with_cbs.has_user_call());
@@ -1460,6 +1463,7 @@ mod tests {
             key_generator_cb: None,
             cacheable_status_codes: Vec::new(),
             log_not_available: false,
+            on_cache_not_available_expr: None,
             skip_cond: None,
         };
         assert!(with_get_only.callbacks_use_placeholders());

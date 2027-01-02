@@ -481,3 +481,74 @@ export default app;
         out_rej.code
     );
 }
+
+#[test]
+fn cache_on_cache_not_available_fuses_and_rejects_unsafe() {
+    let src_ok = r#"
+import { Hono } from "hono";
+import { cache } from "hono/cache";
+const CC = "public, max-age=120";
+const VARY_ARR = ["Accept-Encoding", "Accept-Language"];
+const VARY_STR = "Accept";
+const logReason = (reason: string) => { console.log(reason); };
+const reporter = { warn: (reason: string) => { console.warn(reason); } };
+const app = new Hono();
+app.use("/a/*", cache({ cacheName: "a", cacheControl: CC, vary: VARY_ARR, onCacheNotAvailable: (r) => { console.log(r); } }));
+app.get("/a/1", (c) => c.text("a"));
+app.use("/b/*", cache({ cacheName: "b", vary: VARY_STR, onCacheNotAvailable: function(r) { console.log(r); } }));
+app.get("/b/1", (c) => c.text("b"));
+app.use("/c/*", cache({ cacheName: "c", onCacheNotAvailable(r) { console.log(r); } }));
+app.get("/c/1", (c) => c.text("c"));
+app.use("/d/*", cache({ cacheName: "d", onCacheNotAvailable: logReason }));
+app.get("/d/1", (c) => c.text("d"));
+app.use("/e/*", cache({ cacheName: "e", onCacheNotAvailable: reporter.warn }));
+app.get("/e/1", (c) => c.text("e"));
+app.use("/f/*", cache({ cacheName: "f", onCacheNotAvailable: false }));
+app.get("/f/1", (c) => c.text("f"));
+app.use("/g/*", cache({ cacheName: "g", onCacheNotAvailable: undefined }));
+app.get("/g/1", (c) => c.text("g"));
+app.use("/h/*", cache({ cacheName: "h", onCacheNotAvailable: void 0 }));
+app.get("/h/1", (c) => c.text("h"));
+export default app;
+"#;
+    let out_ok = compile_source(src_ok, "c118_cache_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert_eq!(out_ok.report.fused_middlewares, 8);
+    assert!(out_ok.report.context_eliminated);
+    assert!(!out_ok.code.contains("\"hono/cache\""));
+    assert!(
+        out_ok.code.contains("reporter.warn") && out_ok.code.contains("logReason"),
+        "onCacheNotAvailable helpers must be retained:\n{}",
+        out_ok.code
+    );
+    assert!(
+        out_ok.code.contains("public, max-age=120") && out_ok.code.contains("Accept-Language"),
+        "const cacheControl and vary array must be folded:\n{}",
+        out_ok.code
+    );
+
+    let src_rej = r#"
+import { Hono } from "hono";
+import { cache } from "hono/cache";
+const makeWarn = () => (r: string) => console.log(r);
+const app = new Hono();
+app.use("/async/*", cache({ cacheName: "a", onCacheNotAvailable: async (r) => { console.log(r); } } as any));
+app.get("/async/1", (c) => c.text("a"));
+app.use("/call/*", cache({ cacheName: "b", onCacheNotAvailable: makeWarn() }));
+app.get("/call/1", (c) => c.text("b"));
+app.use("/gen/*", cache({ cacheName: "c", *onCacheNotAvailable(r: string) { yield r; } } as any));
+app.get("/gen/1", (c) => c.text("c"));
+app.use("/true/*", cache({ cacheName: "d", onCacheNotAvailable: true } as any));
+app.get("/true/1", (c) => c.text("d"));
+app.use("/star/*", cache({ cacheName: "e", vary: "*" }));
+app.get("/star/1", (c) => c.text("e"));
+export default app;
+"#;
+    let out_rej = compile_source(src_rej, "c118_cache_rej.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert_eq!(
+        out_rej.report.fused_middlewares, 0,
+        "async/call/generator/true onCacheNotAvailable and vary='*' must fall back:\n{}",
+        out_rej.code
+    );
+}

@@ -1160,7 +1160,19 @@ pub(super) fn extract_official_middleware_call(
                 let mut vary: Vec<String> = Vec::new();
                 let mut cacheable_status_codes: Vec<u16> = vec![200];
                 let mut log_not_available = true;
+                let mut on_cache_not_available_expr: Option<String> = None;
                 for prop in &obj.properties {
+                    if matches!(prop, ObjectPropertyKind::MethodProperty(_)) {
+                        let cb = extract_method_callback_expr(
+                            prop,
+                            "onCacheNotAvailable",
+                            &wrapped,
+                            false,
+                        )?;
+                        log_not_available = false;
+                        on_cache_not_available_expr = Some(cb);
+                        continue;
+                    }
                     let ObjectPropertyKind::ObjectProperty(p) = prop else {
                         return None;
                     };
@@ -1204,9 +1216,8 @@ pub(super) fn extract_official_middleware_call(
                             Expression::Identifier(id) if id.name == "undefined" => wait = false,
                             _ => return None,
                         },
-                        "cacheControl" => match &p.value {
-                            Expression::StringLiteral(s) => {
-                                let raw = s.value.as_str()?;
+                        "cacheControl" => {
+                            if let Some(raw) = official.resolve_const_str(&p.value) {
                                 if !raw.is_empty() {
                                     cache_control.clear();
                                     for d in raw.split(',') {
@@ -1220,14 +1231,16 @@ pub(super) fn extract_official_middleware_call(
                                         cache_control.push((dn, dv));
                                     }
                                 }
+                            } else if !matches!(p.value.get_inner_expression(), Expression::Identifier(id) if id.name == "undefined")
+                                && !matches!(p.value.get_inner_expression(), Expression::UnaryExpression(u) if u.operator == oxc_ast::ast::UnaryOperator::Void)
+                            {
+                                return None;
                             }
-                            Expression::Identifier(id) if id.name == "undefined" => {}
-                            _ => return None,
-                        },
-                        "vary" => match &p.value {
-                            Expression::StringLiteral(s) => {
+                        }
+                        "vary" => {
+                            if let Some(s) = official.resolve_const_str(&p.value) {
                                 vary.clear();
-                                for d in s.value.as_str()?.split(',') {
+                                for d in s.split(',') {
                                     let norm = d.trim().to_ascii_lowercase();
                                     if norm == "*" {
                                         return None;
@@ -1236,14 +1249,10 @@ pub(super) fn extract_official_middleware_call(
                                         vary.push(norm);
                                     }
                                 }
-                            }
-                            Expression::ArrayExpression(arr) => {
+                            } else if let Some(list) = official.resolve_const_str_array(&p.value) {
                                 vary.clear();
-                                for el in &arr.elements {
-                                    let Expression::StringLiteral(s) = el.as_expression()? else {
-                                        return None;
-                                    };
-                                    let norm = s.value.as_str()?.trim().to_ascii_lowercase();
+                                for s in list {
+                                    let norm = s.trim().to_ascii_lowercase();
                                     if norm == "*" {
                                         return None;
                                     }
@@ -1251,11 +1260,13 @@ pub(super) fn extract_official_middleware_call(
                                         vary.push(norm);
                                     }
                                 }
+                            } else if !matches!(p.value.get_inner_expression(), Expression::Identifier(id) if id.name == "undefined")
+                                && !matches!(p.value.get_inner_expression(), Expression::UnaryExpression(u) if u.operator == oxc_ast::ast::UnaryOperator::Void)
+                                && !matches!(p.value.get_inner_expression(), Expression::NullLiteral(_))
+                            {
+                                return None;
                             }
-                            Expression::Identifier(id) if id.name == "undefined" => {}
-                            Expression::NullLiteral(_) => {}
-                            _ => return None,
-                        },
+                        }
                         "cacheableStatusCodes" => match &p.value {
                             Expression::ArrayExpression(arr) => {
                                 let mut codes = Vec::with_capacity(arr.elements.len());
@@ -1274,14 +1285,23 @@ pub(super) fn extract_official_middleware_call(
                             Expression::Identifier(id) if id.name == "undefined" => {}
                             _ => return None,
                         },
-                        "onCacheNotAvailable" => match &p.value {
+                        "onCacheNotAvailable" => match p.value.get_inner_expression() {
                             Expression::BooleanLiteral(b) if !b.value => {
                                 log_not_available = false;
+                                on_cache_not_available_expr = None;
                             }
-                            Expression::Identifier(id) if id.name == "undefined" => {
-                                log_not_available = true;
+                            _ => {
+                                match extract_value_callback_expr(&p.value, &wrapped, false)? {
+                                    Some(cb) => {
+                                        log_not_available = false;
+                                        on_cache_not_available_expr = Some(cb);
+                                    }
+                                    None => {
+                                        log_not_available = true;
+                                        on_cache_not_available_expr = None;
+                                    }
+                                }
                             }
-                            _ => return None,
                         },
                         "maxQueryBodySize" => {
                             let _ = official.resolve_const_u64(&p.value)?;
@@ -1302,6 +1322,7 @@ pub(super) fn extract_official_middleware_call(
                         vary,
                         cacheable_status_codes,
                         log_not_available,
+                        on_cache_not_available_expr,
                         skip_cond: None,
                     }],
                     ..Default::default()

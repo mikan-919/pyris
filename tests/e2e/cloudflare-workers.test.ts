@@ -775,4 +775,193 @@ export default app;
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("cache({ onCacheNotAvailable }) callbacks & const cacheControl/vary match live Hono v5 with --fail-on-fallback", async () => {
+    const tmpDir = mkdtempSync(join(import.meta.dir, ".tmp-cache-not-avail-"));
+    const srcPath = join(tmpDir, "app.ts");
+    const outPath = join(tmpDir, "app.out.js");
+    const pyrisBin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+    const prevCaches = (globalThis as Record<string, unknown>).caches;
+    const prevLog = (globalThis as Record<string, unknown>).__PYRIS_TEST_CACHE_LOGS;
+    try {
+      writeFileSync(
+        srcPath,
+        `import { Hono } from "hono";
+import { cache } from "hono/cache";
+import { except } from "hono/combine";
+
+const CACHE_CTRL = "public, max-age=120";
+const VARY_ARR = ["Accept-Language", "X-Region"] as const;
+const VARY_STR = "Accept-Encoding";
+
+function pushLog(tag: string, reason: string) {
+  const arr = (globalThis as any).__PYRIS_TEST_CACHE_LOGS;
+  if (arr) arr.push(tag + ":" + reason);
+}
+function recordNamed(reason: string) {
+  pushLog("named", reason);
+}
+const reporter = {
+  warn(reason: string) {
+    pushLog("member", reason);
+  },
+};
+
+const app = new Hono();
+let hits = 0;
+
+app.use(
+  "/arrow/*",
+  cache({
+    cacheName: "c-arrow",
+    wait: true,
+    cacheControl: CACHE_CTRL,
+    vary: VARY_ARR as unknown as string[],
+    onCacheNotAvailable: (reason) => pushLog("arrow", reason),
+  }),
+);
+app.get("/arrow/item", (c) => c.json({ ok: "arrow", hits: ++hits }));
+
+app.use(
+  "/named/*",
+  cache({
+    cacheName: "c-named",
+    wait: true,
+    vary: VARY_STR,
+    onCacheNotAvailable: recordNamed,
+  }),
+);
+app.get("/named/item", (c) => c.json({ ok: "named", hits: ++hits }));
+
+app.use(
+  "/method/*",
+  cache({
+    cacheName: "c-method",
+    wait: true,
+    onCacheNotAvailable(reason) {
+      pushLog("method", reason);
+    },
+  }),
+);
+app.get("/method/item", (c) => c.json({ ok: "method", hits: ++hits }));
+
+app.use(
+  "/member/*",
+  except(
+    (c) => c.req.header("x-bypass") === "1",
+    cache({
+      cacheName: "c-member",
+      wait: true,
+      onCacheNotAvailable: reporter.warn,
+    }),
+  ),
+);
+app.get("/member/item", (c) => c.json({ ok: "member", hits: ++hits }));
+
+export default app;
+`,
+      );
+
+      const buildRes = Bun.spawnSync(
+        [pyrisBin, "build", srcPath, "-o", outPath, "--fail-on-fallback"],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      if (buildRes.exitCode !== 0) {
+        throw new Error(
+          `pyris build --fail-on-fallback failed:\n${buildRes.stdout.toString()}\n${buildRes.stderr.toString()}`,
+        );
+      }
+
+      const code = await Bun.file(outPath).text();
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain('"hono/cache"');
+      expect(code).not.toContain('"hono/combine"');
+
+      // Phase 1: caches is undefined -> callbacks fire once at module init in exact registration order
+      delete (globalThis as Record<string, unknown>).caches;
+      const pyrisLogs: string[] = [];
+      (globalThis as Record<string, unknown>).__PYRIS_TEST_CACHE_LOGS = pyrisLogs;
+      const { default: pyrisNoCache } = await import(`${outPath}?nocache=${Date.now()}`);
+
+      const honoLogs: string[] = [];
+      (globalThis as Record<string, unknown>).__PYRIS_TEST_CACHE_LOGS = honoLogs;
+      const { default: honoNoCache } = await import(`${srcPath}?nocache=${Date.now()}`);
+
+      expect(pyrisLogs).toEqual(honoLogs);
+      expect(pyrisLogs).toEqual([
+        "arrow:Cache Middleware is not enabled because caches is not defined.",
+        "named:Cache Middleware is not enabled because caches is not defined.",
+        "method:Cache Middleware is not enabled because caches is not defined.",
+        "member:Cache Middleware is not enabled because caches is not defined.",
+      ]);
+
+      // Requests still pass through cleanly without caches
+      const pNo1 = await pyrisNoCache.fetch(new Request("https://worker.example/arrow/item"));
+      const hNo1 = await honoNoCache.fetch(new Request("https://worker.example/arrow/item"));
+      expect(pNo1.status).toBe(hNo1.status);
+      expect(await pNo1.json()).toEqual(await hNo1.json());
+
+      // Phase 2: caches IS defined -> no onCacheNotAvailable callbacks fire, const cacheControl/vary work identically
+      const pyrisCacheMock = createWorkersCacheStorageMock();
+      const honoCacheMock = createWorkersCacheStorageMock();
+
+      const pyrisLogs2: string[] = [];
+      (globalThis as Record<string, unknown>).__PYRIS_TEST_CACHE_LOGS = pyrisLogs2;
+      (globalThis as Record<string, unknown>).caches = pyrisCacheMock.caches;
+      const { default: pyrisWithCache } = await import(`${outPath}?withcache=${Date.now()}`);
+
+      const honoLogs2: string[] = [];
+      (globalThis as Record<string, unknown>).__PYRIS_TEST_CACHE_LOGS = honoLogs2;
+      (globalThis as Record<string, unknown>).caches = honoCacheMock.caches;
+      const { default: honoWithCache } = await import(`${srcPath}?withcache=${Date.now()}`);
+
+      expect(pyrisLogs2).toEqual([]);
+      expect(honoLogs2).toEqual([]);
+
+      const callBoth = async (url: string, init?: RequestInit) => {
+        (globalThis as Record<string, unknown>).caches = pyrisCacheMock.caches;
+        const pRes = await pyrisWithCache.fetch(new Request(url, init));
+        const pBody = await pRes.json();
+        (globalThis as Record<string, unknown>).caches = honoCacheMock.caches;
+        const hRes = await honoWithCache.fetch(new Request(url, init));
+        const hBody = await hRes.json();
+        expect(pRes.status).toBe(hRes.status);
+        expect(pRes.headers.get("cache-control")).toBe(hRes.headers.get("cache-control"));
+        expect(pBody).toEqual(hBody);
+        return pBody;
+      };
+
+      const r1 = await callBoth("https://worker.example/arrow/item", {
+        headers: { "Accept-Language": "ja", "X-Region": "jp" },
+      });
+      const r2 = await callBoth("https://worker.example/arrow/item", {
+        headers: { "Accept-Language": "ja", "X-Region": "jp" },
+      });
+      expect(r2).toEqual(r1);
+      const r3 = await callBoth("https://worker.example/arrow/item", {
+        headers: { "Accept-Language": "en", "X-Region": "us" },
+      });
+      expect(r3.hits).toBe(2);
+
+      const m1 = await callBoth("https://worker.example/member/item");
+      const m2 = await callBoth("https://worker.example/member/item");
+      expect(m2).toEqual(m1);
+      const mBypass = await callBoth("https://worker.example/member/item", {
+        headers: { "x-bypass": "1" },
+      });
+      expect(mBypass.hits).toBe(m1.hits + 1);
+    } finally {
+      if (prevCaches === undefined) {
+        delete (globalThis as Record<string, unknown>).caches;
+      } else {
+        (globalThis as Record<string, unknown>).caches = prevCaches;
+      }
+      if (prevLog === undefined) {
+        delete (globalThis as Record<string, unknown>).__PYRIS_TEST_CACHE_LOGS;
+      } else {
+        (globalThis as Record<string, unknown>).__PYRIS_TEST_CACHE_LOGS = prevLog;
+      }
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

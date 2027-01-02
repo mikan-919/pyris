@@ -183,16 +183,50 @@ pub fn generate_esm_with_report(app: &AppIR) -> (String, crate::OptimizationRepo
             &prune.kept_imports,
         );
     }
+    // Collect module-init `onCacheNotAvailable` callbacks from fused `hono/cache` middlewares
+    // so they execute once at module load in exact registration order, matching `hono/cache`.
+    let mut cache_init_buf = String::new();
+    if app.middlewares.iter().any(|mw| {
+        mw.handlers.iter().any(|h| {
+            inlined_only.contains(&h.id) && h.js_code.contains("onCacheNotAvailable")
+        })
+    }) {
+        let official_mw = middleware_fusion::collect_official_mw_bindings(app);
+        for mw in &app.middlewares {
+            for h in &mw.handlers {
+                if !inlined_only.contains(&h.id) || !h.js_code.contains("onCacheNotAvailable") {
+                    continue;
+                }
+                if let Some(parsed) =
+                    middleware_fusion::extract_static_header_middleware(&h.js_code, &official_mw)
+                {
+                    for ca in &parsed.caches {
+                        if let Some(cb) = &ca.on_cache_not_available_expr {
+                            cache_init_buf.push_str(&format!(
+                                "if (!globalThis.caches) ({cb})?.(\"Cache Middleware is not enabled because caches is not defined.\"); else if (!globalThis.crypto?.subtle) ({cb})?.(\"Cache Middleware cannot cache QUERY requests because Web Crypto is not available.\");\n"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Safety net: never prune a relative external-const import if any of its bindings
     // ended up referenced inside the generated `fetch_buf` (e.g. inside an inlined handler).
     if !app.external_consts.is_empty() && !prune.skipped_import_indices.is_empty() {
+        let scan_ref: std::borrow::Cow<'_, str> = if cache_init_buf.is_empty() {
+            std::borrow::Cow::Borrowed(fetch_buf.as_str())
+        } else {
+            std::borrow::Cow::Owned(format!("{fetch_buf}\n{cache_init_buf}"))
+        };
         prune.skipped_import_indices.retain(|&idx| {
             let imp = &app.passthrough_imports[idx];
             !analysis_prune::is_prunable_imported_const_import(imp, &app.external_consts, "")
                 || analysis_prune::is_prunable_imported_const_import(
                     imp,
                     &app.external_consts,
-                    &fetch_buf,
+                    scan_ref.as_ref(),
                 )
         });
     }
@@ -559,6 +593,9 @@ pub fn generate_esm_with_report(app: &AppIR) -> (String, crate::OptimizationRepo
         out.push_str(&format!("const __pyris_err = (err) => {expr};\n"));
     }
     chain_pool.emit_decls(&mut out);
+    if !cache_init_buf.is_empty() {
+        out.push_str(&cache_init_buf);
+    }
     out.push_str(&fetch_buf);
 
     // 8. Exported app object with `fetch` and `request`

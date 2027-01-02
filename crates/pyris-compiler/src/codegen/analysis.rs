@@ -456,6 +456,10 @@ pub(super) fn analyze_runtime_features(
                             mw_404_expr.push(' ');
                             mw_404_expr.push_str(&cb.expr_js);
                         }
+                        if let Some(cb) = &ca.on_cache_not_available_expr {
+                            mw_404_expr.push(' ');
+                            mw_404_expr.push_str(cb);
+                        }
                         if let Some(cond) = &ca.skip_cond {
                             mw_404_expr.push(' ');
                             mw_404_expr.push_str(cond);
@@ -642,6 +646,10 @@ pub(super) fn analyze_runtime_features(
                         if let Some(cb) = &ca.key_generator_cb {
                             all_expr.push(' ');
                             all_expr.push_str(&cb.expr_js);
+                        }
+                        if let Some(cb) = &ca.on_cache_not_available_expr {
+                            all_expr.push(' ');
+                            all_expr.push_str(cb);
                         }
                         if let Some(cond) = &ca.skip_cond {
                             all_expr.push(' ');
