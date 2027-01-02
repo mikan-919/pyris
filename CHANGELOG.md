@@ -2,6 +2,17 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.114] - 2027-01-02
+
+### Quality & Testing
+- **`@yusaburi` surgical micro-mutation hardening for Cycles 113–115 (`crates/pyris-compiler/tests/yusaburi_c76_codegen_mw.rs`)**:
+  - Added `yusaburi_c116_kill_c113_c115_boundary_mutants` covering laminar overlapping 404 + route-chain `jwk({ keys(c) })` placeholder resolution, `jwk` `allow_anon` / empty-object bailout / callback validation boundaries, and `etag({ generateDigest })` / `languageDetector({ convertDetectedLanguage })` callback extraction edge cases (rejecting `async` `convertDetectedLanguage`, call expressions, and generator methods while fusing sync/async `generateDigest` and explicit `undefined`).
+  - Raised `@yusaburi` surgical micro-mutation kill rate on `v1.1.110..HEAD` from `13/22` (`59.1%`) to **`22/22` (`100.0%` raw, `0` survived, `0` equivalent waivers)** with `438/438` strong test oracles (`0` weak, `0` hollow; `yusaburi verify --require-shake --fail-on-weak --min-score 80.0` exit `0`).
+
+### Refactored
+- **Proactive modularization of `middleware_types.rs` (`crates/pyris-compiler/src/codegen/middleware_steps.rs`, `middleware_types.rs`, `mod.rs`)**:
+  - Extracted `CustomMwStep` and `CustomPostStep` (863 lines) into `crates/pyris-compiler/src/codegen/middleware_steps.rs` and re-exported them from `middleware_types.rs`, reducing `middleware_types.rs` from `2,482` lines to `1,621` lines (`-861` lines; largest non-`lib.rs` `src/` module is now `inliner.rs` at `2,185` lines, comfortably below the `2,500`-line threshold) while maintaining `@karikomi` `dead=0` symbols and `clones=0` groups across `87` modules (`71,091` SLOC).
+
 ## [1.1.113] - 2027-01-02
 
 ### Added
