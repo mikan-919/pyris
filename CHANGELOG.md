@@ -2,6 +2,14 @@
 
 All notable changes to **Pyris** are documented in this file.
 
+## [1.1.115] - 2027-01-02
+
+### Added
+- **Zero-Context AOT fusion for `appendTrailingSlash({ skip })` callbacks (`crates/pyris-compiler/src/codegen/middleware_types.rs`, `middleware_official.rs`, `dispatch_guards.rs`, `analysis.rs`)**:
+  - Extended `TrailingSlashMw` (`skip_fn_expr: Option<String>`) and `hono/trailing-slash` extraction to fuse synchronous `skip(path)` callbacks on `appendTrailingSlash` — including arrow functions, function expressions, object method shorthands (`skip(path) { ... }`), named function identifiers, static member expressions, and explicit `undefined` / `void 0` (including `alwaysRedirect: undefined | void 0`) — while safely falling back on `async` callbacks, call expressions, generator methods, or `skip` passed to `trimTrailingSlash`.
+  - Emitted `&& !(<skip_expr>)?.(pathname)` after the `GET`/`HEAD` and trailing-slash checks in `emit_trailing_slash_guard_js` (preserving Hono v5's exact short-circuit evaluation order and zero extra bytes when `skip` is omitted), wired helper retention across tree-shaking in both route and 404 loops (`analysis.rs`), propagated `has_user_call` so synchronous `skip` exceptions route cleanly to `app.onError`, and preserved `hono/combine` `except()` compatibility and `hono/trailing-slash` / `hono/combine` import pruning.
+  - Added Differential E2E parity test (`--fail-on-fallback` + live `hono@5.0.0`, 51 assertions across arrow skip, named fn + `alwaysRedirect: true` + `app.onError`, method shorthand + `except()`, and explicit `undefined`) in `tests/e2e/hono-middleware.test.ts` plus compiler integration test `append_trailing_slash_skip_fuses_and_rejects_unsafe` in `crates/pyris-compiler/tests/yusaburi_c76_codegen_mw.rs`.
+
 ## [1.1.114] - 2027-01-02
 
 ### Quality & Testing
