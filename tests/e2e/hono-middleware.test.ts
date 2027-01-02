@@ -6651,4 +6651,182 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("official secureHeaders() with CSP NONCE + report-only + outer preset + combine except() Zero-Context AOT matches Hono 100%", async () => {
+    const dir = mkdtempSync(new URL("./dist/csp-nonce-", import.meta.url).pathname);
+    try {
+      const entry = `${dir}/app.ts`;
+      const out = `${dir}/app.pyris.js`;
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { secureHeaders, NONCE, NONCE as myNonce } from "hono/secure-headers";
+import { except } from "hono/combine";
+
+const app = new Hono();
+
+// 1. Standard CSP with NONCE in multiple directives (scriptSrc + styleSrc)
+app.use(
+  "/s1/*",
+  secureHeaders({
+    contentSecurityPolicy: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'", NONCE],
+      styleSrc: [NONCE, "https://fonts.googleapis.com"],
+      upgradeInsecureRequests: [],
+    },
+  }),
+);
+app.get("/s1/page", (c) => {
+  const n = c.get("secureHeadersNonce");
+  return c.html(\`<script nonce="\${n}">ok()</script>\`);
+});
+
+// 2. Both contentSecurityPolicy and contentSecurityPolicyReportOnly with aliased NONCE sharing the same per-request nonce
+app.use(
+  "/s2/*",
+  secureHeaders({
+    contentSecurityPolicy: {
+      scriptSrc: [NONCE],
+    },
+    contentSecurityPolicyReportOnly: {
+      styleSrc: ["'self'", myNonce],
+      defaultSrc: "'self'",
+    },
+    xFrameOptions: "DENY",
+    removePoweredBy: false,
+  }),
+);
+app.get("/s2/dual", (c) => c.json({ nonce: c.get("secureHeadersNonce") }));
+
+// 3. Outer middleware pre-sets secureHeadersNonce -> reused verbatim in CSP header & handler
+app.use("/s3/*", async (c, next) => {
+  c.set("secureHeadersNonce", "preset-nonce-123");
+  await next();
+});
+app.use(
+  "/s3/*",
+  secureHeaders({
+    contentSecurityPolicy: {
+      scriptSrc: ["'self'", NONCE],
+    },
+  }),
+);
+app.get("/s3/preset", (c) => c.text(\`n=\${c.get("secureHeadersNonce")}\`));
+
+// 4. hono/combine except() wrapping secureHeaders with NONCE
+app.use(
+  "/s4/*",
+  except(
+    (c) => c.req.header("x-no-csp") === "1",
+    secureHeaders({
+      contentSecurityPolicy: {
+        scriptSrc: [NONCE],
+      },
+    }),
+  ),
+);
+app.get("/s4/cond", (c) => c.json({ nonce: c.get("secureHeadersNonce") ?? null }));
+
+export default app;
+`,
+      );
+
+      const bin = `${import.meta.dir}/../../target/debug/pyris`;
+      const res = Bun.spawnSync([bin, "build", entry, "--fail-on-fallback", "-o", out], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain('"hono/secure-headers"');
+      expect(code).not.toContain('"hono/combine"');
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const nonceRe = /^[A-Za-z0-9+/]{22}==$/;
+
+      // 1. /s1/page: random 16-byte base64 nonce, shared across script-src, style-src, and body, unique per request
+      const s1a = await pyrisApp.fetch(new Request("http://localhost/s1/page"));
+      const s1b = await pyrisApp.fetch(new Request("http://localhost/s1/page"));
+      const h1 = await honoApp.fetch(new Request("http://localhost/s1/page"));
+      expect(s1a.status).toBe(200);
+      const bodyA = await s1a.text();
+      const bodyB = await s1b.text();
+      const mA = bodyA.match(/nonce="([^"]+)"/);
+      const mB = bodyB.match(/nonce="([^"]+)"/);
+      expect(mA).not.toBeNull();
+      expect(mB).not.toBeNull();
+      const nA = mA![1];
+      const nB = mB![1];
+      expect(nA).toMatch(nonceRe);
+      expect(nB).toMatch(nonceRe);
+      expect(nA).not.toBe(nB);
+      expect(s1a.headers.get("content-security-policy")).toBe(
+        `default-src 'self'; script-src 'self' 'nonce-${nA}'; style-src 'nonce-${nA}' https://fonts.googleapis.com; upgrade-insecure-requests`,
+      );
+      expect(s1a.headers.get("x-content-type-options")).toBe(h1.headers.get("x-content-type-options"));
+      expect(s1a.headers.get("x-frame-options")).toBe(h1.headers.get("x-frame-options"));
+
+      // 1b. HEAD /s1/page: empty body + CSP header with valid nonce
+      const s1Head = await pyrisApp.fetch(new Request("http://localhost/s1/page", { method: "HEAD" }));
+      expect(s1Head.status).toBe(200);
+      expect(await s1Head.text()).toBe("");
+      expect(s1Head.headers.get("content-security-policy")).toMatch(
+        /^default-src 'self'; script-src 'self' 'nonce-[A-Za-z0-9+/]{22}=='; style-src 'nonce-[A-Za-z0-9+/]{22}==' https:\/\/fonts\.googleapis\.com; upgrade-insecure-requests$/,
+      );
+
+      // 1c. 404 under /s1/missing: 404 + CSP header with valid nonce
+      const s1Nf = await pyrisApp.fetch(new Request("http://localhost/s1/missing"));
+      const h1Nf = await honoApp.fetch(new Request("http://localhost/s1/missing"));
+      expect(s1Nf.status).toBe(h1Nf.status);
+      expect(await s1Nf.text()).toBe(await h1Nf.text());
+      expect(s1Nf.headers.get("content-security-policy")).toMatch(
+        /^default-src 'self'; script-src 'self' 'nonce-[A-Za-z0-9+/]{22}=='; style-src 'nonce-[A-Za-z0-9+/]{22}==' https:\/\/fonts\.googleapis\.com; upgrade-insecure-requests$/,
+      );
+
+      // 2. /s2/dual: CSP and CSP-Report-Only share the exact same nonce as JSON body
+      const s2 = await pyrisApp.fetch(new Request("http://localhost/s2/dual"));
+      const h2 = await honoApp.fetch(new Request("http://localhost/s2/dual"));
+      expect(s2.status).toBe(200);
+      const { nonce: n2 } = (await s2.json()) as { nonce: string };
+      expect(n2).toMatch(nonceRe);
+      expect(s2.headers.get("content-security-policy")).toBe(`script-src 'nonce-${n2}'`);
+      expect(s2.headers.get("content-security-policy-report-only")).toBe(
+        `style-src 'self' 'nonce-${n2}'; default-src 'self'`,
+      );
+      expect(s2.headers.get("x-frame-options")).toBe(h2.headers.get("x-frame-options"));
+
+      // 3. /s3/preset: deterministic 100% differential parity with Hono!
+      const s3 = await pyrisApp.fetch(new Request("http://localhost/s3/preset"));
+      const h3 = await honoApp.fetch(new Request("http://localhost/s3/preset"));
+      expect(s3.status).toBe(h3.status);
+      expect(await s3.text()).toBe(await h3.text());
+      expect(s3.headers.get("content-security-policy")).toBe(h3.headers.get("content-security-policy"));
+      expect(s3.headers.get("content-security-policy")).toBe("script-src 'self' 'nonce-preset-nonce-123'");
+
+      // 4. /s4/cond: except() bypassed vs enforced
+      const s4Skip = await pyrisApp.fetch(
+        new Request("http://localhost/s4/cond", { headers: { "x-no-csp": "1" } }),
+      );
+      const h4Skip = await honoApp.fetch(
+        new Request("http://localhost/s4/cond", { headers: { "x-no-csp": "1" } }),
+      );
+      expect(s4Skip.status).toBe(h4Skip.status);
+      expect(await s4Skip.text()).toBe(await h4Skip.text());
+      expect(s4Skip.headers.get("content-security-policy")).toBeNull();
+      expect(s4Skip.headers.get("x-frame-options")).toBeNull();
+
+      const s4Run = await pyrisApp.fetch(new Request("http://localhost/s4/cond"));
+      expect(s4Run.status).toBe(200);
+      const { nonce: n4 } = (await s4Run.json()) as { nonce: string };
+      expect(n4).toMatch(nonceRe);
+      expect(s4Run.headers.get("content-security-policy")).toBe(`script-src 'nonce-${n4}'`);
+      expect(s4Run.headers.get("x-frame-options")).toBe("SAMEORIGIN");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

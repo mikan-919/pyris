@@ -14,6 +14,7 @@ use crate::jsx_aot;
 pub(super) struct OfficialMwBindings {
     pub(super) powered_by: HashSet<String>,
     pub(super) secure_headers: HashSet<String>,
+    pub(super) secure_headers_nonce: HashSet<String>,
     pub(super) cors: HashSet<String>,
     pub(super) bearer_auth: HashSet<String>,
     pub(super) basic_auth: HashSet<String>,
@@ -338,10 +339,42 @@ fn camel_to_kebab_csp(directive: &str) -> String {
     out
 }
 
-pub(super) fn parse_static_csp_object(obj: &oxc_ast::ast::ObjectExpression<'_>) -> Option<String> {
+pub(super) enum CspValue {
+    Static(String),
+    DynamicWithNonce(String),
+}
+
+fn push_csp_chunk(chunks: &mut Vec<String>, pending: &mut String) {
+    if !pending.is_empty() {
+        chunks.push(format!("{pending:?}"));
+        pending.clear();
+    }
+}
+
+fn is_nonce_ident(
+    expr: &oxc_ast::ast::Expression<'_>,
+    official: &OfficialMwBindings,
+) -> bool {
+    use oxc_ast::ast::Expression;
+    match expr {
+        Expression::Identifier(id) => official.secure_headers_nonce.contains(id.name.as_str()),
+        Expression::ParenthesizedExpression(p) => is_nonce_ident(&p.expression, official),
+        Expression::TSAsExpression(t) => is_nonce_ident(&t.expression, official),
+        Expression::TSSatisfiesExpression(t) => is_nonce_ident(&t.expression, official),
+        _ => false,
+    }
+}
+
+pub(super) fn parse_csp_object(
+    obj: &oxc_ast::ast::ObjectExpression<'_>,
+    official: &OfficialMwBindings,
+    nonce_var_expr: &str,
+) -> Option<CspValue> {
     use oxc_ast::ast::{ArrayExpressionElement, Expression, ObjectPropertyKind, PropertyKey};
-    let mut parts: Vec<String> = Vec::new();
-    for prop in &obj.properties {
+    let mut chunks: Vec<String> = Vec::new();
+    let mut pending = String::new();
+    let mut has_nonce = false;
+    for (idx, prop) in obj.properties.iter().enumerate() {
         let ObjectPropertyKind::ObjectProperty(p) = prop else {
             return None;
         };
@@ -352,27 +385,50 @@ pub(super) fn parse_static_csp_object(obj: &oxc_ast::ast::ObjectExpression<'_>) 
             }
             _ => return None,
         };
-        let dir_name = camel_to_kebab_csp(key);
-        let mut dir_val = dir_name;
-        match &p.value {
-            Expression::StringLiteral(s) => {
-                dir_val.push(' ');
-                dir_val.push_str(s.value.as_str()?);
-            }
-            Expression::ArrayExpression(arr) => {
-                for el in &arr.elements {
-                    let ArrayExpressionElement::StringLiteral(s) = el else {
+        if idx > 0 {
+            pending.push_str("; ");
+        }
+        pending.push_str(&camel_to_kebab_csp(key));
+        if is_nonce_ident(&p.value, official) {
+            has_nonce = true;
+            pending.push_str(" 'nonce-");
+            push_csp_chunk(&mut chunks, &mut pending);
+            chunks.push(nonce_var_expr.to_string());
+            pending.push('\'');
+        } else if let Some(s) = official.resolve_const_str(&p.value) {
+            pending.push(' ');
+            pending.push_str(s);
+        } else if let Expression::ArrayExpression(arr) = &p.value {
+            for el in &arr.elements {
+                let expr = match el {
+                    ArrayExpressionElement::SpreadElement(_) | ArrayExpressionElement::Elision(_) => {
                         return None;
-                    };
-                    dir_val.push(' ');
-                    dir_val.push_str(s.value.as_str()?);
+                    }
+                    other => other.as_expression()?,
+                };
+                if is_nonce_ident(expr, official) {
+                    has_nonce = true;
+                    pending.push_str(" 'nonce-");
+                    push_csp_chunk(&mut chunks, &mut pending);
+                    chunks.push(nonce_var_expr.to_string());
+                    pending.push('\'');
+                } else if let Some(s) = official.resolve_const_str(expr) {
+                    pending.push(' ');
+                    pending.push_str(s);
+                } else {
+                    return None;
                 }
             }
-            _ => return None,
+        } else {
+            return None;
         }
-        parts.push(dir_val);
     }
-    Some(parts.join("; "))
+    if !has_nonce {
+        Some(CspValue::Static(pending))
+    } else {
+        push_csp_chunk(&mut chunks, &mut pending);
+        Some(CspValue::DynamicWithNonce(chunks.join(" + ")))
+    }
 }
 
 pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
@@ -411,8 +467,12 @@ pub(super) fn collect_official_mw_bindings(app: &AppIR) -> OfficialMwBindings {
                 let local = named.local.name.as_str().to_string();
                 if src == "hono/powered-by" && imported == "poweredBy" {
                     out.powered_by.insert(local);
-                } else if src == "hono/secure-headers" && imported == "secureHeaders" {
-                    out.secure_headers.insert(local);
+                } else if src == "hono/secure-headers" {
+                    if imported == "secureHeaders" {
+                        out.secure_headers.insert(local);
+                    } else if imported == "NONCE" {
+                        out.secure_headers_nonce.insert(local);
+                    }
                 } else if src == "hono/cors" && imported == "cors" {
                     out.cors.insert(local);
                 } else if src == "hono/bearer-auth" && imported == "bearerAuth" {
@@ -780,5 +840,38 @@ mod tests {
             "import { broken from 'hono/powered-by';",
             ""
         ));
+    }
+
+    #[test]
+    fn secure_headers_csp_nonce_fuses_zero_context_and_tree_shakes_helper() {
+        let static_src = r#"
+import { Hono } from "hono";
+import { secureHeaders } from "hono/secure-headers";
+const app = new Hono();
+app.use("*", secureHeaders({ contentSecurityPolicy: { defaultSrc: ["'self'"] } }));
+app.get("/", (c) => c.text("ok"));
+export default app;
+"#;
+        let static_out =
+            crate::compile_source(static_src, "app.ts", &crate::CompileOptions::default())
+                .expect("static csp compile");
+        assert!(!static_out.code.contains("__PyrisContext"));
+        assert!(!static_out.code.contains("__pyris_nonce"));
+        assert!(!static_out.code.contains("hono/secure-headers"));
+
+        let nonce_src = r#"
+import { Hono } from "hono";
+import { secureHeaders, NONCE } from "hono/secure-headers";
+const app = new Hono();
+app.use("*", secureHeaders({ contentSecurityPolicy: { scriptSrc: NONCE, styleSrc: ["'self'", NONCE] } }));
+app.get("/", (c) => c.text(c.get("secureHeadersNonce")));
+export default app;
+"#;
+        let nonce_out =
+            crate::compile_source(nonce_src, "app.ts", &crate::CompileOptions::default())
+                .expect("nonce csp compile");
+        assert!(!nonce_out.code.contains("__PyrisContext"));
+        assert!(nonce_out.code.contains("function __pyris_nonce()"));
+        assert!(!nonce_out.code.contains("hono/secure-headers"));
     }
 }

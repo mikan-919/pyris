@@ -3,7 +3,7 @@
 use oxc_span::GetSpan;
 
 use super::middleware_bindings::{
-    OfficialMwBindings, encode_base64, parse_static_csp_object,
+    CspValue, OfficialMwBindings, encode_base64, parse_csp_object,
 };
 use super::middleware_custom::parse_hono_validator_fn;
 use super::middleware_types::*;
@@ -96,8 +96,8 @@ pub(super) fn extract_official_middleware_call(
                     })
                     .collect();
                 let mut remove_powered_by = true;
-                let mut csp: Option<String> = None;
-                let mut csp_ro: Option<String> = None;
+                let mut csp: Option<CspValue> = None;
+                let mut csp_ro: Option<CspValue> = None;
                 let mut valid = true;
 
                 if call.arguments.len() == 1 {
@@ -156,7 +156,9 @@ pub(super) fn extract_official_middleware_call(
                                 }
                             } else if key == "contentSecurityPolicy" {
                                 if let Expression::ObjectExpression(csp_obj) = &p.value {
-                                    if let Some(val) = parse_static_csp_object(csp_obj) {
+                                    if let Some(val) =
+                                        parse_csp_object(csp_obj, official, "__PYRIS_MW_nonce")
+                                    {
                                         csp = Some(val);
                                     } else {
                                         valid = false;
@@ -168,7 +170,9 @@ pub(super) fn extract_official_middleware_call(
                                 }
                             } else if key == "contentSecurityPolicyReportOnly" {
                                 if let Expression::ObjectExpression(csp_obj) = &p.value {
-                                    if let Some(val) = parse_static_csp_object(csp_obj) {
+                                    if let Some(val) =
+                                        parse_csp_object(csp_obj, official, "__PYRIS_MW_nonce")
+                                    {
                                         csp_ro = Some(val);
                                     } else {
                                         valid = false;
@@ -194,11 +198,51 @@ pub(super) fn extract_official_middleware_call(
                             post.push((HEADERS_SPEC[idx].1.to_string(), v));
                         }
                     }
+                    let mut custom_steps = Vec::new();
+                    let mut custom_post_steps = Vec::new();
+                    let uses_nonce = matches!(csp, Some(CspValue::DynamicWithNonce(_)))
+                        || matches!(csp_ro, Some(CspValue::DynamicWithNonce(_)));
+                    if uses_nonce {
+                        let outer_nonce_ph =
+                            super::inliner_placeholder::encode_mw_var_placeholder(
+                                "secureHeadersNonce",
+                            );
+                        custom_steps.push(CustomMwStep::LocalConst {
+                            ident: "__PYRIS_MW_nonce".to_string(),
+                            expr: format!("({outer_nonce_ph} || __pyris_nonce())"),
+                        });
+                        custom_steps.push(CustomMwStep::SetVar {
+                            key: "secureHeadersNonce".to_string(),
+                            expr: "__PYRIS_MW_nonce".to_string(),
+                        });
+                    }
                     if let Some(v) = csp {
-                        post.push(("content-security-policy".to_string(), v));
+                        match v {
+                            CspValue::Static(s) => {
+                                post.push(("content-security-policy".to_string(), s));
+                            }
+                            CspValue::DynamicWithNonce(val_expr) => {
+                                custom_post_steps.push(CustomPostStep::SetHeader {
+                                    key_expr: "\"content-security-policy\"".to_string(),
+                                    val_expr,
+                                    append: false,
+                                });
+                            }
+                        }
                     }
                     if let Some(v) = csp_ro {
-                        post.push(("content-security-policy-report-only".to_string(), v));
+                        match v {
+                            CspValue::Static(s) => {
+                                post.push(("content-security-policy-report-only".to_string(), s));
+                            }
+                            CspValue::DynamicWithNonce(val_expr) => {
+                                custom_post_steps.push(CustomPostStep::SetHeader {
+                                    key_expr: "\"content-security-policy-report-only\"".to_string(),
+                                    val_expr,
+                                    append: false,
+                                });
+                            }
+                        }
                     }
                     return Some(StaticHeaderMw {
                         post,
@@ -207,6 +251,8 @@ pub(super) fn extract_official_middleware_call(
                         } else {
                             Vec::new()
                         },
+                        custom_steps,
+                        custom_post_steps,
                         ..Default::default()
                     });
                 }

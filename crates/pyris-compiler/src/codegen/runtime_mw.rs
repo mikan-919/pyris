@@ -508,6 +508,19 @@ function __pyris_ip4(s) {
 "#,
         );
     }
+    if f.needs_nonce_helper {
+        out.push_str(
+            r#"
+function __pyris_nonce() {
+  const b = new Uint8Array(16);
+  crypto.getRandomValues(b);
+  let s = "";
+  for (let i = 0; i < 16; i++) s += String.fromCharCode(b[i]);
+  return btoa(s);
+}
+"#,
+        );
+    }
     if f.needs_language_helper {
         out.push_str(
             r#"
