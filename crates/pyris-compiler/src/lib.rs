@@ -4305,7 +4305,7 @@ export default app;
             out.code
         );
 
-        // 2. Unsupported convertDetectedLanguage callback bails out safely to runtime hono/language
+        // 2. Unsupported debug: true option bails out safely to runtime hono/language
         let src_bail = r#"
 import { Hono } from "hono";
 import { languageDetector } from "hono/language";
@@ -4314,7 +4314,7 @@ const app = new Hono();
 app.use("/dyn/*", languageDetector({
   supportedLanguages: ["en", "ja"],
   fallbackLanguage: "en",
-  convertDetectedLanguage: (l) => l.slice(0, 2),
+  debug: true,
 }));
 app.get("/dyn/hi", (c) => c.json({ lang: c.get("language") }));
 
@@ -4324,7 +4324,7 @@ export default app;
         assert!(
             out_bail.code.contains("hono/language")
                 && !out_bail.code.contains("function __pyris_detect_lang("),
-            "expected convertDetectedLanguage languageDetector() to bail out cleanly:\n{}",
+            "expected debug: true languageDetector() to bail out cleanly:\n{}",
             out_bail.code
         );
     }

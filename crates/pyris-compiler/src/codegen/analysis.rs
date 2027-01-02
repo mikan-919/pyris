@@ -435,6 +435,10 @@ pub(super) fn analyze_runtime_features(
                             mw_404_expr.push(' ');
                             mw_404_expr.push_str(cond);
                         }
+                        if let Some(conv) = &ld.convert_detected_language_expr {
+                            mw_404_expr.push(' ');
+                            mw_404_expr.push_str(conv);
+                        }
                     }
                     for ca in &m.caches {
                         if let Some(cb) = &ca.cache_name_cb {
@@ -699,6 +703,16 @@ pub(super) fn analyze_runtime_features(
                         if let Some(digest_fn) = &et.generate_digest_expr {
                             all_expr.push(' ');
                             all_expr.push_str(digest_fn);
+                        }
+                    }
+                    for ld in &mw.language_detectors {
+                        if let Some(cond) = &ld.skip_cond {
+                            all_expr.push(' ');
+                            all_expr.push_str(cond);
+                        }
+                        if let Some(conv) = &ld.convert_detected_language_expr {
+                            all_expr.push(' ');
+                            all_expr.push_str(conv);
                         }
                     }
                     for cps in &mw.custom_post_steps {

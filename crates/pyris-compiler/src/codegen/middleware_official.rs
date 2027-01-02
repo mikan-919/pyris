@@ -8,6 +8,80 @@ use super::middleware_bindings::{
 use super::middleware_custom::parse_hono_validator_fn;
 use super::middleware_types::*;
 
+fn extract_method_callback_expr(
+    prop: &oxc_ast::ast::ObjectPropertyKind<'_>,
+    expected_key: &str,
+    wrapped: &str,
+    allow_async: bool,
+) -> Option<String> {
+    use oxc_ast::ast::{ObjectMethodKind, ObjectPropertyKind, PropertyKey};
+    let ObjectPropertyKind::MethodProperty(m) = prop else {
+        return None;
+    };
+    if m.kind != ObjectMethodKind::Method
+        || m.value.generator
+        || (!allow_async && m.value.r#async)
+    {
+        return None;
+    }
+    let key = match &m.key {
+        PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => s.value.as_str()?,
+        _ => return None,
+    };
+    if key != expected_key {
+        return None;
+    }
+    let sp = m.value.span;
+    let raw = wrapped[sp.start as usize..sp.end as usize].trim();
+    Some(if m.value.r#async {
+        format!("async function{raw}")
+    } else {
+        format!("function{raw}")
+    })
+}
+
+fn extract_value_callback_expr(
+    value: &oxc_ast::ast::Expression<'_>,
+    wrapped: &str,
+    allow_async: bool,
+) -> Option<Option<String>> {
+    use oxc_ast::ast::{Expression, UnaryOperator};
+    let inner = value.get_inner_expression();
+    if matches!(inner, Expression::Identifier(id) if id.name.as_str() == "undefined")
+        || matches!(inner, Expression::UnaryExpression(u) if u.operator == UnaryOperator::Void)
+    {
+        return Some(None);
+    }
+    let sp = inner.span();
+    let raw = wrapped[sp.start as usize..sp.end as usize].trim();
+    let expr = match inner {
+        Expression::FunctionExpression(fn_ex) => {
+            if fn_ex.generator || (!allow_async && fn_ex.r#async) {
+                return None;
+            }
+            if raw.starts_with('(') {
+                if fn_ex.r#async {
+                    format!("async function{raw}")
+                } else {
+                    format!("function{raw}")
+                }
+            } else {
+                raw.to_string()
+            }
+        }
+        Expression::ArrowFunctionExpression(arrow) => {
+            if !allow_async && arrow.r#async {
+                return None;
+            }
+            raw.to_string()
+        }
+        Expression::Identifier(_) | Expression::StaticMemberExpression(_) => raw.to_string(),
+        _ => return None,
+    };
+    Some(Some(expr))
+}
+
 pub(super) fn extract_official_middleware_call(
     call: &oxc_ast::ast::CallExpression<'_>,
     wrapped: &str,
@@ -959,29 +1033,13 @@ pub(super) fn extract_official_middleware_call(
                         return None;
                     };
                     for prop in &obj.properties {
-                        if let ObjectPropertyKind::MethodProperty(m) = prop {
-                            if m.kind != oxc_ast::ast::ObjectMethodKind::Method
-                                || m.value.generator
-                            {
-                                return None;
-                            }
-                            let key = match &m.key {
-                                PropertyKey::StaticIdentifier(id) => id.name.as_str(),
-                                PropertyKey::StaticStringLiteral(s)
-                                | PropertyKey::StringLiteral(s) => s.value.as_str()?,
-                                _ => return None,
-                            };
-                            if key != "generateDigest" {
-                                return None;
-                            }
-                            let sp = m.value.span;
-                            let raw = wrapped[sp.start as usize..sp.end as usize].trim();
-                            let expr = if m.value.r#async {
-                                format!("async function{raw}")
-                            } else {
-                                format!("function{raw}")
-                            };
-                            generate_digest_expr = Some(expr);
+                        if matches!(prop, ObjectPropertyKind::MethodProperty(_)) {
+                            generate_digest_expr = Some(extract_method_callback_expr(
+                                prop,
+                                "generateDigest",
+                                &wrapped,
+                                true,
+                            )?);
                             continue;
                         }
                         let ObjectPropertyKind::ObjectProperty(p) = prop else {
@@ -1005,36 +1063,8 @@ pub(super) fn extract_official_middleware_call(
                                     Some(list.into_iter().map(|s| s.to_ascii_lowercase()).collect());
                             }
                             "generateDigest" => {
-                                let inner = p.value.get_inner_expression();
-                                if matches!(inner, Expression::Identifier(id) if id.name.as_str() == "undefined")
-                                    || matches!(inner, Expression::UnaryExpression(u) if u.operator == oxc_ast::ast::UnaryOperator::Void)
-                                {
-                                    generate_digest_expr = None;
-                                } else {
-                                    let sp = inner.span();
-                                    let raw = wrapped[sp.start as usize..sp.end as usize].trim();
-                                    let expr = match inner {
-                                        Expression::FunctionExpression(fn_ex) => {
-                                            if fn_ex.generator {
-                                                return None;
-                                            }
-                                            if raw.starts_with('(') {
-                                                if fn_ex.r#async {
-                                                    format!("async function{raw}")
-                                                } else {
-                                                    format!("function{raw}")
-                                                }
-                                            } else {
-                                                raw.to_string()
-                                            }
-                                        }
-                                        Expression::ArrowFunctionExpression(_)
-                                        | Expression::Identifier(_)
-                                        | Expression::StaticMemberExpression(_) => raw.to_string(),
-                                        _ => return None,
-                                    };
-                                    generate_digest_expr = Some(expr);
-                                }
+                                generate_digest_expr =
+                                    extract_value_callback_expr(&p.value, &wrapped, true)?;
                             }
                             _ => return None,
                         }
@@ -1395,12 +1425,22 @@ pub(super) fn extract_official_middleware_call(
                 let mut c_priority: Option<String> = None;
                 let mut c_partitioned = false;
                 let mut c_prefix: Option<String> = None;
+                let mut convert_detected_language_expr: Option<String> = None;
 
                 if let Some(arg) = call.arguments.first() {
                     let Expression::ObjectExpression(obj) = arg.as_expression()? else {
                         return None;
                     };
                     for prop in &obj.properties {
+                        if matches!(prop, ObjectPropertyKind::MethodProperty(_)) {
+                            convert_detected_language_expr = Some(extract_method_callback_expr(
+                                prop,
+                                "convertDetectedLanguage",
+                                &wrapped,
+                                false,
+                            )?);
+                            continue;
+                        }
                         let ObjectPropertyKind::ObjectProperty(p) = prop else {
                             return None;
                         };
@@ -1411,34 +1451,16 @@ pub(super) fn extract_official_middleware_call(
                         };
                         match key {
                             "supportedLanguages" => {
-                                let Expression::ArrayExpression(arr) = &p.value else {
-                                    return None;
-                                };
-                                let mut list = Vec::with_capacity(arr.elements.len());
-                                for el in &arr.elements {
-                                    let Expression::StringLiteral(s) = el.as_expression()? else {
-                                        return None;
-                                    };
-                                    list.push(s.value.as_str()?.to_string());
-                                }
-                                supported = list;
+                                supported = official.resolve_const_str_array(&p.value)?;
                             }
                             "fallbackLanguage" => {
-                                let Expression::StringLiteral(s) = &p.value else {
-                                    return None;
-                                };
-                                fallback = s.value.as_str()?.to_string();
+                                fallback = official.resolve_const_str(&p.value)?.to_string();
                             }
                             "order" => {
-                                let Expression::ArrayExpression(arr) = &p.value else {
-                                    return None;
-                                };
-                                let mut ord = String::with_capacity(arr.elements.len());
-                                for el in &arr.elements {
-                                    let Expression::StringLiteral(s) = el.as_expression()? else {
-                                        return None;
-                                    };
-                                    let ch = match s.value.as_str()? {
+                                let list = official.resolve_const_str_array(&p.value)?;
+                                let mut ord = String::with_capacity(list.len());
+                                for item in &list {
+                                    let ch = match item.as_str() {
                                         "querystring" => 'q',
                                         "cookie" => 'c',
                                         "header" => 'h',
@@ -1450,22 +1472,17 @@ pub(super) fn extract_official_middleware_call(
                                 order = ord;
                             }
                             "lookupQueryString" => {
-                                let Expression::StringLiteral(s) = &p.value else {
-                                    return None;
-                                };
-                                lookup_query = s.value.as_str()?.to_string();
+                                lookup_query = official.resolve_const_str(&p.value)?.to_string();
                             }
                             "lookupCookie" => {
-                                let Expression::StringLiteral(s) = &p.value else {
-                                    return None;
-                                };
-                                lookup_cookie = s.value.as_str()?.to_string();
+                                lookup_cookie = official.resolve_const_str(&p.value)?.to_string();
                             }
                             "lookupFromHeaderKey" => {
-                                let Expression::StringLiteral(s) = &p.value else {
-                                    return None;
-                                };
-                                lookup_header = s.value.as_str()?.to_string();
+                                lookup_header = official.resolve_const_str(&p.value)?.to_string();
+                            }
+                            "convertDetectedLanguage" => {
+                                convert_detected_language_expr =
+                                    extract_value_callback_expr(&p.value, &wrapped, false)?;
                             }
                             "lookupFromPathIndex" => {
                                 let v = official.resolve_const_u64(&p.value)?;
@@ -1697,6 +1714,7 @@ pub(super) fn extract_official_middleware_call(
                         lookup_path_index,
                         ignore_case,
                         cache_cookie,
+                        convert_detected_language_expr,
                         skip_cond: None,
                     }],
                     ..Default::default()

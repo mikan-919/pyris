@@ -528,27 +528,32 @@ function __pyris_nonce() {
     if f.needs_language_helper {
         out.push_str(
             r#"
-function __pyris_norm_lang(raw, sup, comp, ic) {
+function __pyris_norm_lang(raw, sup, comp, ic, conv) {
   if (!raw) return;
-  const t = raw.trim();
-  if (!t) return;
-  const c = ic ? t.toLowerCase() : t;
-  const cs = comp || sup;
-  const ei = cs.indexOf(c);
-  if (ei !== -1) return sup[ei];
-  let bi = -1, bl = -1;
-  for (let i = 0; i < cs.length; i++) {
-    const cand = cs[i];
-    if (cand.length < c.length && cand.length > bl && c.startsWith(cand) && c.charCodeAt(cand.length) === 45) {
-      bi = i;
-      bl = cand.length;
+  try {
+    let t = raw.trim();
+    if (conv) t = conv(t);
+    if (!t) return;
+    const c = ic ? t.toLowerCase() : t;
+    const cs = comp || sup;
+    const ei = cs.indexOf(c);
+    if (ei !== -1) return sup[ei];
+    let bi = -1, bl = -1;
+    for (let i = 0; i < cs.length; i++) {
+      const cand = cs[i];
+      if (cand.length < c.length && cand.length > bl && c.startsWith(cand) && c.charCodeAt(cand.length) === 45) {
+        bi = i;
+        bl = cand.length;
+      }
     }
+    return bi !== -1 ? sup[bi] : undefined;
+  } catch {
+    return;
   }
-  return bi !== -1 ? sup[bi] : undefined;
 }
-function __pyris_accept_lang(hdr, sup, comp, ic) {
+function __pyris_accept_lang(hdr, sup, comp, ic, conv) {
   if (!hdr) return;
-  if (hdr.indexOf(",") === -1 && hdr.indexOf(";") === -1) return __pyris_norm_lang(hdr, sup, comp, ic);
+  if (hdr.indexOf(",") === -1 && hdr.indexOf(";") === -1) return __pyris_norm_lang(hdr, sup, comp, ic, conv);
   const parts = hdr.split(",");
   const items = [];
   for (let i = 0; i < parts.length; i++) {
@@ -568,7 +573,7 @@ function __pyris_accept_lang(hdr, sup, comp, ic) {
   }
   items.sort((a, b) => b[1] - a[1]);
   for (let i = 0; i < items.length; i++) {
-    const r = __pyris_norm_lang(items[i][0], sup, comp, ic);
+    const r = __pyris_norm_lang(items[i][0], sup, comp, ic, conv);
     if (r) return r;
   }
 }
@@ -584,14 +589,14 @@ function __pyris_path_seg(pathname, idx) {
     i = end + 1;
   }
 }
-function __pyris_detect_lang(req, url, qs, pathname, ord, sup, comp, ic, qk, ck, hk, pi) {
+function __pyris_detect_lang(req, url, qs, pathname, ord, sup, comp, ic, qk, ck, hk, pi, conv) {
   for (let i = 0; i < ord.length; i++) {
     const ch = ord.charCodeAt(i);
     let r;
-    if (ch === 113) r = qs > 0 ? __pyris_norm_lang(__pyris_query(url, qs, qk), sup, comp, ic) : undefined;
-    else if (ch === 99) r = __pyris_norm_lang(__pyris_get_cookie(req, ck), sup, comp, ic);
-    else if (ch === 104) r = __pyris_accept_lang(req.headers.get(hk), sup, comp, ic);
-    else if (ch === 112) r = __pyris_norm_lang(__pyris_path_seg(pathname, pi), sup, comp, ic);
+    if (ch === 113) r = qs > 0 ? __pyris_norm_lang(__pyris_query(url, qs, qk), sup, comp, ic, conv) : undefined;
+    else if (ch === 99) r = __pyris_norm_lang(__pyris_get_cookie(req, ck), sup, comp, ic, conv);
+    else if (ch === 104) r = __pyris_accept_lang(req.headers.get(hk), sup, comp, ic, conv);
+    else if (ch === 112) r = __pyris_norm_lang(__pyris_path_seg(pathname, pi), sup, comp, ic, conv);
     if (r) return r;
   }
 }

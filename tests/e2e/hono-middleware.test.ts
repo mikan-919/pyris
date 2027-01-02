@@ -7188,4 +7188,135 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("languageDetector({ convertDetectedLanguage }) custom arrow/named/method/undefined callbacks + const options + throw recovery + combine except() fuse Zero-Context with Hono v5 parity", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const dir = `${import.meta.dir}/dist/c114-lang-convert`;
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true });
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.compiled.js`;
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { languageDetector } from "hono/language";
+import { except } from "hono/combine";
+
+const SUPPORTED = ["en", "ja", "fr"] as const;
+const FALLBACK = "en";
+const ORDER = ["path", "querystring", "header"] as const;
+
+function mapAlias(lang: string): string {
+  if (lang === "boom") throw new Error("bad locale");
+  if (lang === "jp") return "ja";
+  if (lang === "us") return "en";
+  return lang.replace("_", "-");
+}
+
+const app = new Hono();
+
+// 1. Inline arrow + const supportedLanguages/fallbackLanguage + default cookie cache
+app.use(
+  "/arrow/*",
+  languageDetector({
+    supportedLanguages: SUPPORTED as unknown as string[],
+    fallbackLanguage: FALLBACK,
+    convertDetectedLanguage: (lang) => lang.replace("_", "-"),
+  }),
+);
+app.get("/arrow/hi", (c) => c.json({ lang: c.get("language") }));
+
+// 2. Named helper (with throw recovery) + path/query/header order + caches: false
+app.use(
+  "/named/*",
+  languageDetector({
+    supportedLanguages: ["en", "ja", "fr"],
+    fallbackLanguage: "en",
+    order: ORDER as unknown as ("path" | "querystring" | "header")[],
+    lookupFromPathIndex: 1,
+    caches: false,
+    convertDetectedLanguage: mapAlias,
+  }),
+);
+app.get("/named/:seg/hi", (c) => c.json({ lang: c.get("language") }));
+
+// 3. Method shorthand + ignoreCase: false + combine except()
+app.use(
+  "/method/*",
+  except(
+    (c) => c.req.header("x-skip-lang") === "1",
+    languageDetector({
+      supportedLanguages: ["en", "ja", "fr"],
+      fallbackLanguage: "en",
+      ignoreCase: false,
+      caches: false,
+      convertDetectedLanguage(lang) {
+        return mapAlias(lang);
+      },
+    }),
+  ),
+);
+app.get("/method/hi", (c) => c.json({ lang: c.get("language") ?? null }));
+
+// 4. Explicit undefined -> default normalization
+app.use(
+  "/undef/*",
+  languageDetector({
+    supportedLanguages: ["en", "ja"],
+    fallbackLanguage: "en",
+    caches: false,
+    convertDetectedLanguage: undefined,
+  }),
+);
+app.get("/undef/hi", (c) => c.json({ lang: c.get("language") }));
+
+export default app;
+`,
+      );
+
+      const bin = `${import.meta.dir}/../../target/debug/pyris`;
+      const build = Bun.spawnSync(
+        [bin, "build", entry, "-o", out, "--fail-on-fallback"],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      expect(build.exitCode, build.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("hono/language");
+      expect(code).not.toContain("hono/combine");
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+        expect(pRes.headers.get("set-cookie"), `${label} set-cookie`).toBe(
+          hRes.headers.get("set-cookie"),
+        );
+      };
+
+      await check("arrow query ja_JP -> ja + cookie", new Request("http://localhost/arrow/hi?lang=ja_JP"));
+      await check("arrow header fr_CA -> fr + cookie", new Request("http://localhost/arrow/hi", { headers: { "accept-language": "fr_CA,en;q=0.5" } }));
+      await check("arrow cookie ja_JP -> ja", new Request("http://localhost/arrow/hi", { headers: { cookie: "language=ja_JP" } }));
+      await check("arrow unsupported fallback en (no cookie)", new Request("http://localhost/arrow/hi?lang=de_DE"));
+
+      await check("named path jp -> ja", new Request("http://localhost/named/jp/hi"));
+      await check("named path boom throws -> falls through to query us -> en", new Request("http://localhost/named/boom/hi?lang=us"));
+      await check("named path boom + header fr_CA -> fr", new Request("http://localhost/named/boom/hi", { headers: { "accept-language": "fr_CA" } }));
+      await check("named all fail -> fallback en", new Request("http://localhost/named/boom/hi?lang=boom"));
+
+      await check("method except skipped -> null", new Request("http://localhost/method/hi?lang=jp", { headers: { "x-skip-lang": "1" } }));
+      await check("method enforced jp -> ja", new Request("http://localhost/method/hi?lang=jp"));
+      await check("method ignoreCase false JP != ja -> fallback en", new Request("http://localhost/method/hi?lang=JA"));
+
+      await check("undef ja-JP -> ja", new Request("http://localhost/undef/hi?lang=ja-JP"));
+      await check("undef ja_JP not converted -> en", new Request("http://localhost/undef/hi?lang=ja_JP"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

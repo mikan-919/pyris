@@ -46,8 +46,12 @@ pub(super) fn emit_language_detect_call(ld: &LanguageDetectorMw) -> String {
     } else {
         "null".to_string()
     };
+    let conv_suffix = match &ld.convert_detected_language_expr {
+        Some(conv) => format!(", {conv}"),
+        None => String::new(),
+    };
     format!(
-        "__pyris_detect_lang(request, __url, __queryStart, pathname, {:?}, {sup_js}, {comp_js}, {}, {:?}, {:?}, {:?}, {})",
+        "__pyris_detect_lang(request, __url, __queryStart, pathname, {:?}, {sup_js}, {comp_js}, {}, {:?}, {:?}, {:?}, {}{conv_suffix})",
         ld.order,
         ld.ignore_case,
         ld.lookup_query,

@@ -164,3 +164,79 @@ export default app;
     );
     assert_eq!(out.report.fused_middlewares, 0);
 }
+
+#[test]
+fn language_detector_convert_detected_language_and_const_options_fuse_zero_context() {
+    let src = r#"
+import { Hono } from "hono";
+import { languageDetector } from "hono/language";
+const SUPPORTED = ["en", "ja"] as const;
+const FALLBACK = "en";
+function mapLocale(l: string) { return l.replace("_", "-"); }
+const app = new Hono();
+app.use("/a/*", languageDetector({
+  supportedLanguages: SUPPORTED as unknown as string[],
+  fallbackLanguage: FALLBACK,
+  caches: false,
+  convertDetectedLanguage: (l) => l.replace("_", "-"),
+}));
+app.get("/a/hi", (c) => c.text(c.get("language")));
+app.use("/b/*", languageDetector({
+  supportedLanguages: ["en", "ja"],
+  fallbackLanguage: "en",
+  caches: false,
+  convertDetectedLanguage(l) { return mapLocale(l); },
+}));
+app.get("/b/hi", (c) => c.text(c.get("language")));
+export default app;
+"#;
+    let out = compile_source(src, "c114_lang_convert.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "languageDetector({{ convertDetectedLanguage }}) must stay Zero-Context:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("hono/language"),
+        "hono/language import should be pruned:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("__pyris_detect_lang(")
+            && out.code.contains("function(l)")
+            && out.code.contains("function mapLocale("),
+        "expected custom converter, method shorthand, and kept helper:\n{}",
+        out.code
+    );
+}
+
+#[test]
+fn language_detector_convert_detected_language_rejects_async_and_call_safely() {
+    let src = r#"
+import { Hono } from "hono";
+import { languageDetector } from "hono/language";
+function makeConv() { return (l: string) => l; }
+const app = new Hono();
+app.use("/async/*", languageDetector({
+  supportedLanguages: ["en", "ja"],
+  fallbackLanguage: "en",
+  convertDetectedLanguage: async (l) => l,
+} as any));
+app.get("/async/hi", (c) => c.text(c.get("language")));
+app.use("/call/*", languageDetector({
+  supportedLanguages: ["en", "ja"],
+  fallbackLanguage: "en",
+  convertDetectedLanguage: makeConv(),
+}));
+app.get("/call/hi", (c) => c.text(c.get("language")));
+export default app;
+"#;
+    let out = compile_source(src, "c114_lang_reject.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        !out.report.context_eliminated,
+        "async and call-expression convertDetectedLanguage must fall back safely"
+    );
+    assert_eq!(out.report.fused_middlewares, 0);
+}

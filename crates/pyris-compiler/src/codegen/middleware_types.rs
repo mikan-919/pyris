@@ -1321,6 +1321,7 @@ pub(super) struct LanguageDetectorMw {
     pub(super) ignore_case: bool,
     /// If Some((prefix, suffix, needs_encode)), appends Set-Cookie when a language is detected.
     pub(super) cache_cookie: Option<(String, String, bool)>,
+    pub(super) convert_detected_language_expr: Option<String>,
     pub(super) skip_cond: Option<String>,
 }
 
