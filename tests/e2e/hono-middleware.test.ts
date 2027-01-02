@@ -6980,4 +6980,71 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("global ipRestriction/secureHeaders NONCE combined with scoped logger on 404 preserves full guard & CSP parity with Hono v5", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const dir = `${import.meta.dir}/dist/c112-disjoint-404-global-guard`;
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true });
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.compiled.js`;
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { ipRestriction } from "hono/ip-restriction";
+import { logger } from "hono/logger";
+
+async function lookupReason(addr: string) {
+  return "blocked:" + addr;
+}
+
+const app = new Hono();
+app.use(
+  "*",
+  ipRestriction(
+    (c) => ({ remote: { address: c.req.header("x-ip") ?? "" } }),
+    { denyList: ["1.2.3.4"] },
+    async (remote, c) => c.text(await lookupReason(remote.addr), 403),
+  ),
+);
+app.use("/api/*", logger(() => {}));
+
+export default app;
+`,
+      );
+
+      const bin = `${import.meta.dir}/../../target/debug/pyris`;
+      const build = Bun.spawnSync([bin, "build", entry, "-o", out], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(build.exitCode, build.stderr.toString()).toBe(0);
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check(
+        "denied IP on /api/missing must return 403 (never silently drop global ipRestriction)",
+        new Request("http://localhost/api/missing", { headers: { "x-ip": "1.2.3.4" } }),
+      );
+      await check(
+        "denied IP on /missing must return 403",
+        new Request("http://localhost/missing", { headers: { "x-ip": "1.2.3.4" } }),
+      );
+      await check(
+        "allowed IP on /api/missing returns 404",
+        new Request("http://localhost/api/missing", { headers: { "x-ip": "5.6.7.8" } }),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

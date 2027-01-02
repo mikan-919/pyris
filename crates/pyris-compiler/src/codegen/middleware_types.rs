@@ -2373,4 +2373,57 @@ mod tests {
         };
         assert!(to_unresolved.has_unresolved_route_placeholders());
     }
+
+    #[test]
+    fn ip_restriction_on_error_placeholder_flags_propagate_through_static_header_mw() {
+        let mut mw_var = StaticHeaderMw::default();
+        mw_var.ip_restrictions.push(IpRestrictionGuard {
+            get_ip_expr: "request.headers.get(\"x-ip\") ?? \"\"".to_string(),
+            deny_rules: Vec::new(),
+            allow_rules: Vec::new(),
+            has_allow_list: false,
+            on_error: Some(BodyLimitOnError {
+                res: crate::codegen::inliner::InlineResponse {
+                    kind: crate::codegen::inliner_types::InlineKind::Text,
+                    body_expr: crate::codegen::inliner_placeholder::encode_mw_var_placeholder("tenant"),
+                    status: 403,
+                    status_expr: None,
+                    extra_headers: Vec::new(),
+                    dyn_headers: Vec::new(),
+                    preamble: Vec::new(),
+                    steps: Vec::new(),
+                    has_user_call: false,
+                    is_async: false,
+                },
+                has_user_call: false,
+                is_throw: false,
+            }),
+        });
+        assert!(mw_var.custom_steps_use_var_placeholders());
+
+        let mut mw_route = StaticHeaderMw::default();
+        mw_route.ip_restrictions.push(IpRestrictionGuard {
+            get_ip_expr: "request.headers.get(\"x-ip\") ?? \"\"".to_string(),
+            deny_rules: Vec::new(),
+            allow_rules: Vec::new(),
+            has_allow_list: false,
+            on_error: Some(BodyLimitOnError {
+                res: crate::codegen::inliner::InlineResponse {
+                    kind: crate::codegen::inliner_types::InlineKind::Text,
+                    body_expr: crate::codegen::inliner_placeholder::MW_ROUTE_PATH_PLACEHOLDER.to_string(),
+                    status: 403,
+                    status_expr: None,
+                    extra_headers: Vec::new(),
+                    dyn_headers: Vec::new(),
+                    preamble: Vec::new(),
+                    steps: Vec::new(),
+                    has_user_call: false,
+                    is_async: false,
+                },
+                has_user_call: false,
+                is_throw: false,
+            }),
+        });
+        assert!(mw_route.has_unresolved_route_placeholders());
+    }
 }

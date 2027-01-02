@@ -547,7 +547,8 @@ pub(super) fn find_disjoint_fusable_404_mws(
                 && mw.handlers.iter().all(|h| {
                     handler_code_map.get(&h.id).is_some_and(|mc| {
                         extract_static_header_middleware(mc, official_mw).is_some_and(|m| {
-                            m.cors.is_none()
+                            m.pre_dyn.is_empty()
+                                && m.cors.is_none()
                                 && m.bearer_tokens.is_empty()
                                 && m.basic_auths.is_empty()
                                 && m.z_validators.is_empty()
@@ -556,12 +557,17 @@ pub(super) fn find_disjoint_fusable_404_mws(
                                 && m.trailing_slashes.is_empty()
                                 && m.body_limits.is_empty()
                                 && m.loggers.is_empty()
+                                && m.timeouts.is_empty()
                                 && m.timings.is_empty()
                                 && m.compresses.is_empty()
                                 && m.caches.is_empty()
                                 && m.mounts.is_empty()
                                 && m.jwt_auths.is_empty()
-                                && !m.has_async_some_guard()
+                                && m.ip_restrictions.is_empty()
+                                && m.some_guards.is_empty()
+                                && m.method_overrides.is_empty()
+                                && !m.has_method_not_allowed
+                                && m.language_detectors.iter().all(|ld| ld.cache_cookie.is_none())
                                 && m.request_ids.is_empty()
                                 && m.custom_steps.is_empty()
                                 && m.custom_post_steps.is_empty()
@@ -625,6 +631,7 @@ pub(super) fn find_disjoint_fusable_404_mws(
                 || m.custom_steps_has_user_call
                 || !m.custom_post_steps.is_empty()
                 || m.csrf_guards.iter().any(|cg| cg.has_callback())
+                || m.ip_restrictions.iter().any(|ir| ir.is_async() || ir.has_user_call())
             {
                 is_sync_hdr_or_guard = false;
                 is_pure_sync_guard_or_setvar = false;
