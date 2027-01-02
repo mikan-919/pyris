@@ -89,6 +89,7 @@ pub(super) struct TrailingSlashMw {
     pub(super) kind: TrailingSlashKind,
     pub(super) always_redirect: bool,
     pub(super) skip_cond: Option<String>,
+    pub(super) skip_fn_expr: Option<String>,
 }
 
 #[derive(Clone)]

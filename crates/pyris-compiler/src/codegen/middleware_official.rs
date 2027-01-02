@@ -776,11 +776,20 @@ pub(super) fn extract_official_middleware_call(
                     return None;
                 }
                 let mut always_redirect = false;
+                let mut skip_fn_expr: Option<String> = None;
                 if let Some(arg0) = call.arguments.first() {
                     let Some(Expression::ObjectExpression(obj)) = arg0.as_expression() else {
                         return None;
                     };
                     for prop in &obj.properties {
+                        if kind == TrailingSlashKind::Append
+                            && matches!(prop, ObjectPropertyKind::MethodProperty(_))
+                        {
+                            skip_fn_expr = Some(extract_method_callback_expr(
+                                prop, "skip", &wrapped, false,
+                            )?);
+                            continue;
+                        }
                         let ObjectPropertyKind::ObjectProperty(p) = prop else {
                             return None;
                         };
@@ -792,13 +801,22 @@ pub(super) fn extract_official_middleware_call(
                             _ => return None,
                         };
                         match key {
-                            "alwaysRedirect" => {
-                                let Expression::BooleanLiteral(b) = &p.value else {
-                                    return None;
-                                };
-                                always_redirect = b.value;
+                            "alwaysRedirect" => match p.value.get_inner_expression() {
+                                Expression::BooleanLiteral(b) => always_redirect = b.value,
+                                Expression::Identifier(id) if id.name.as_str() == "undefined" => {
+                                    always_redirect = false;
+                                }
+                                Expression::UnaryExpression(u)
+                                    if u.operator == oxc_ast::ast::UnaryOperator::Void =>
+                                {
+                                    always_redirect = false;
+                                }
+                                _ => return None,
+                            },
+                            "skip" if kind == TrailingSlashKind::Append => {
+                                skip_fn_expr =
+                                    extract_value_callback_expr(&p.value, &wrapped, false)?;
                             }
-                            // `skip` or unknown options fall back to Hono runtime
                             _ => return None,
                         }
                     }
@@ -808,6 +826,7 @@ pub(super) fn extract_official_middleware_call(
                         kind,
                         always_redirect,
                         skip_cond: None,
+                        skip_fn_expr,
                     }],
                     ..Default::default()
                 });

@@ -427,3 +427,57 @@ export default app;
         out_cb_rej.code
     );
 }
+
+#[test]
+fn append_trailing_slash_skip_fuses_and_rejects_unsafe() {
+    let src_ok = r#"
+import { Hono } from "hono";
+import { appendTrailingSlash } from "hono/trailing-slash";
+const cfg = { check: (p: string) => p.endsWith(".png") };
+const app = new Hono();
+app.use("/a/*", appendTrailingSlash({ skip: (p) => p.includes(".") }));
+app.get("/a/home/", (c) => c.text("a"));
+app.use("/b/*", appendTrailingSlash({ alwaysRedirect: true, skip: function(p) { return p.endsWith(".css"); } }));
+app.get("/b/*", (c) => c.text("b"));
+app.use("/c/*", appendTrailingSlash({ skip(p) { return p.endsWith(".js"); } }));
+app.get("/c/home/", (c) => c.text("c"));
+app.use("/d/*", appendTrailingSlash({ skip: cfg.check }));
+app.get("/d/home/", (c) => c.text("d"));
+app.use("/e/*", appendTrailingSlash({ alwaysRedirect: void 0, skip: void 0 }));
+app.get("/e/home/", (c) => c.text("e"));
+export default app;
+"#;
+    let out_ok = compile_source(src_ok, "c117_ts_ok.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert_eq!(out_ok.report.fused_middlewares, 5);
+    assert!(out_ok.report.context_eliminated);
+    assert!(!out_ok.code.contains("hono/trailing-slash"));
+    assert!(
+        out_ok.code.contains("cfg.check"),
+        "static member expression skip helper must be retained:\n{}",
+        out_ok.code
+    );
+
+    let src_rej = r#"
+import { Hono } from "hono";
+import { appendTrailingSlash, trimTrailingSlash } from "hono/trailing-slash";
+const makeSkip = () => (p: string) => p.includes(".");
+const app = new Hono();
+app.use("/async/*", appendTrailingSlash({ skip: async (p) => p.includes(".") } as any));
+app.get("/async/home/", (c) => c.text("a"));
+app.use("/call/*", appendTrailingSlash({ skip: makeSkip() }));
+app.get("/call/home/", (c) => c.text("b"));
+app.use("/gen/*", appendTrailingSlash({ *skip(p: string) { yield p; } } as any));
+app.get("/gen/home/", (c) => c.text("c"));
+app.use("/trim/*", trimTrailingSlash({ skip: (p: string) => p.includes(".") } as any));
+app.get("/trim/home", (c) => c.text("d"));
+export default app;
+"#;
+    let out_rej = compile_source(src_rej, "c117_ts_rej.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert_eq!(
+        out_rej.report.fused_middlewares, 0,
+        "async skip, call expr skip, generator method skip, and trimTrailingSlash skip must fall back:\n{}",
+        out_rej.code
+    );
+}

@@ -429,6 +429,10 @@ pub(super) fn analyze_runtime_features(
                             mw_404_expr.push(' ');
                             mw_404_expr.push_str(cond);
                         }
+                        if let Some(skip_fn) = &ts.skip_fn_expr {
+                            mw_404_expr.push(' ');
+                            mw_404_expr.push_str(skip_fn);
+                        }
                     }
                     for jg in &m.jwt_auths {
                         jg.push_all_exprs(&mut mw_404_expr);
@@ -706,6 +710,19 @@ pub(super) fn analyze_runtime_features(
                         if let Some(digest_fn) = &et.generate_digest_expr {
                             all_expr.push(' ');
                             all_expr.push_str(digest_fn);
+                        }
+                    }
+                    for ts in &mw.trailing_slashes {
+                        if let Some(cond) = &ts.skip_cond {
+                            all_expr.push(' ');
+                            all_expr.push_str(cond);
+                        }
+                        if let Some(skip_fn) = &ts.skip_fn_expr {
+                            all_expr.push(' ');
+                            all_expr.push_str(skip_fn);
+                            if !inlined.is_async {
+                                has_user_call = true;
+                            }
                         }
                     }
                     for jg in &mw.jwt_auths {

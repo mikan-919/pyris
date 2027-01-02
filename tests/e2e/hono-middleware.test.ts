@@ -7493,4 +7493,107 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("fuses appendTrailingSlash({ skip }) callbacks (arrow, named fn, method shorthand, except(), alwaysRedirect, onError, undefined) Zero-Context with live Hono parity", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./dist/append-trailing-slash-skip-parity", import.meta.url).pathname;
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.out.js`;
+    const bin = new URL("../../target/debug/pyris", import.meta.url).pathname;
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { appendTrailingSlash } from "hono/trailing-slash";
+import { except } from "hono/combine";
+
+function shouldSkipAlways(path: string): boolean {
+  if (path === "/always/boom") throw new Error("skip-boom");
+  return path.endsWith(".json");
+}
+
+const app = new Hono();
+
+app.onError((err, c) => c.text("err:" + err.message, 500));
+
+// 1. Default (alwaysRedirect: false) with inline arrow skip
+app.use("/docs/*", appendTrailingSlash({ skip: (path) => path.includes(".") }));
+app.get("/docs/guide/", (c) => c.text("guide"));
+
+// 2. alwaysRedirect: true with named function identifier (including throw -> onError)
+app.use("/always/*", appendTrailingSlash({ alwaysRedirect: true, skip: shouldSkipAlways }));
+app.get("/always/*", (c) => c.text("always:" + c.req.path));
+
+// 3. Object method shorthand + hono/combine except()
+app.use(
+  "/comb/*",
+  except(
+    (c) => c.req.header("x-no-slash") === "1",
+    appendTrailingSlash({
+      skip(path) {
+        return path.endsWith(".xml");
+      },
+    }),
+  ),
+);
+app.get("/comb/feed/", (c) => c.text("feed"));
+
+// 4. Explicit undefined options
+app.use("/undef/*", appendTrailingSlash({ alwaysRedirect: undefined, skip: undefined }));
+app.get("/undef/page/", (c) => c.text("undef-page"));
+
+export default app;
+`,
+      );
+
+      const res = Bun.spawnSync([bin, "build", entry, "-o", out, "--fail-on-fallback"], {
+        stderr: "pipe",
+        stdout: "pipe",
+      });
+      if (res.exitCode !== 0) {
+        throw new Error(
+          `pyris build --fail-on-fallback failed:\n${res.stdout.toString()}\n${res.stderr.toString()}`,
+        );
+      }
+
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("hono/trailing-slash");
+      expect(code).not.toContain("hono/combine");
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(pRes.headers.get("location"), `${label} location`).toBe(hRes.headers.get("location"));
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+      };
+
+      await check("docs 404 redirect", new Request("http://localhost/docs/guide"));
+      await check("docs 404 redirect with query", new Request("http://localhost/docs/guide?v=1"));
+      await check("docs 404 HEAD redirect", new Request("http://localhost/docs/guide", { method: "HEAD" }));
+      await check("docs POST no redirect", new Request("http://localhost/docs/guide", { method: "POST" }));
+      await check("docs skip dot file", new Request("http://localhost/docs/favicon.ico"));
+      await check("docs matched trailing slash", new Request("http://localhost/docs/guide/"));
+
+      await check("always redirect", new Request("http://localhost/always/page"));
+      await check("always redirect with query", new Request("http://localhost/always/page?x=2"));
+      await check("always skip .json", new Request("http://localhost/always/data.json"));
+      await check("always already has slash", new Request("http://localhost/always/page/"));
+      await check("always skip throws -> onError", new Request("http://localhost/always/boom"));
+
+      await check("comb redirect", new Request("http://localhost/comb/feed"));
+      await check("comb skip .xml", new Request("http://localhost/comb/feed.xml"));
+      await check("comb except bypass", new Request("http://localhost/comb/feed", { headers: { "x-no-slash": "1" } }));
+
+      await check("undef redirect", new Request("http://localhost/undef/page"));
+      await check("undef dot not skipped", new Request("http://localhost/undef/file.txt"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
