@@ -156,9 +156,12 @@ pub(super) fn extract_official_middleware_call(
                                 }
                             } else if key == "contentSecurityPolicy" {
                                 if let Expression::ObjectExpression(csp_obj) = &p.value {
-                                    if let Some(val) =
-                                        parse_csp_object(csp_obj, official, "__PYRIS_MW_nonce")
-                                    {
+                                    if let Some(val) = parse_csp_object(
+                                        csp_obj,
+                                        official,
+                                        "__PYRIS_MW_nonce",
+                                        &wrapped,
+                                    ) {
                                         csp = Some(val);
                                     } else {
                                         valid = false;
@@ -170,9 +173,12 @@ pub(super) fn extract_official_middleware_call(
                                 }
                             } else if key == "contentSecurityPolicyReportOnly" {
                                 if let Expression::ObjectExpression(csp_obj) = &p.value {
-                                    if let Some(val) =
-                                        parse_csp_object(csp_obj, official, "__PYRIS_MW_nonce")
-                                    {
+                                    if let Some(val) = parse_csp_object(
+                                        csp_obj,
+                                        official,
+                                        "__PYRIS_MW_nonce",
+                                        &wrapped,
+                                    ) {
                                         csp_ro = Some(val);
                                     } else {
                                         valid = false;
@@ -200,8 +206,20 @@ pub(super) fn extract_official_middleware_call(
                     }
                     let mut custom_steps = Vec::new();
                     let mut custom_post_steps = Vec::new();
-                    let uses_nonce = matches!(csp, Some(CspValue::DynamicWithNonce(_)))
-                        || matches!(csp_ro, Some(CspValue::DynamicWithNonce(_)));
+                    let mut custom_steps_has_user_call = false;
+                    let uses_nonce = matches!(
+                        csp,
+                        Some(CspValue::Dynamic {
+                            uses_nonce: true,
+                            ..
+                        })
+                    ) || matches!(
+                        csp_ro,
+                        Some(CspValue::Dynamic {
+                            uses_nonce: true,
+                            ..
+                        })
+                    );
                     if uses_nonce {
                         let outer_nonce_ph =
                             super::inliner_placeholder::encode_mw_var_placeholder(
@@ -221,10 +239,19 @@ pub(super) fn extract_official_middleware_call(
                             CspValue::Static(s) => {
                                 post.push(("content-security-policy".to_string(), s));
                             }
-                            CspValue::DynamicWithNonce(val_expr) => {
+                            CspValue::Dynamic {
+                                expr,
+                                has_user_call,
+                                ..
+                            } => {
+                                custom_steps_has_user_call |= has_user_call;
+                                custom_steps.push(CustomMwStep::LocalConst {
+                                    ident: "__PYRIS_MW_csp".to_string(),
+                                    expr,
+                                });
                                 custom_post_steps.push(CustomPostStep::SetHeader {
                                     key_expr: "\"content-security-policy\"".to_string(),
-                                    val_expr,
+                                    val_expr: "__PYRIS_MW_csp".to_string(),
                                     append: false,
                                 });
                             }
@@ -235,10 +262,19 @@ pub(super) fn extract_official_middleware_call(
                             CspValue::Static(s) => {
                                 post.push(("content-security-policy-report-only".to_string(), s));
                             }
-                            CspValue::DynamicWithNonce(val_expr) => {
+                            CspValue::Dynamic {
+                                expr,
+                                has_user_call,
+                                ..
+                            } => {
+                                custom_steps_has_user_call |= has_user_call;
+                                custom_steps.push(CustomMwStep::LocalConst {
+                                    ident: "__PYRIS_MW_csp_ro".to_string(),
+                                    expr,
+                                });
                                 custom_post_steps.push(CustomPostStep::SetHeader {
                                     key_expr: "\"content-security-policy-report-only\"".to_string(),
-                                    val_expr,
+                                    val_expr: "__PYRIS_MW_csp_ro".to_string(),
                                     append: false,
                                 });
                             }
@@ -252,6 +288,7 @@ pub(super) fn extract_official_middleware_call(
                             Vec::new()
                         },
                         custom_steps,
+                        custom_steps_has_user_call,
                         custom_post_steps,
                         ..Default::default()
                     });

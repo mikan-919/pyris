@@ -6829,4 +6829,155 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("official secureHeaders() with dynamic CSP directive callbacks (c, directive) + NONCE mix + report-only + combine except() Zero-Context AOT matches Hono 100%", async () => {
+    const dir = mkdtempSync(new URL("./dist/csp-cb-", import.meta.url).pathname);
+    try {
+      const entry = `${dir}/app.ts`;
+      const out = `${dir}/app.pyris.js`;
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { secureHeaders, NONCE } from "hono/secure-headers";
+import { except } from "hono/combine";
+
+function formatOrigin(tenant: string, directive: string): string {
+  return "https://" + tenant + "." + directive + ".example.com";
+}
+
+const app = new Hono();
+
+// 1. Dynamic (c) & (c, directive) callbacks with outer c.set(), param, header, query, null/undefined, and report-only
+app.use("/c1/*", async (c, next) => {
+  c.set("tenant", c.req.header("x-tenant") ?? "pub");
+  await next();
+});
+app.use("/c1/*", secureHeaders({
+  contentSecurityPolicy: {
+    defaultSrc: (c, directive) => formatOrigin(c.get("tenant") as string, directive),
+    scriptSrc: [
+      "'self'",
+      (c) => (c.req.query("extra") ? "https://cdn-" + c.req.query("extra") + ".example.com" : (undefined as unknown as string)),
+    ],
+    connectSrc: [
+      "'self'",
+      function (c, d) {
+        const id = c.req.param("id") ?? "none";
+        return "https://api.example.com/" + d + "/" + id;
+      },
+    ],
+  },
+  contentSecurityPolicyReportOnly: {
+    imgSrc: ["'self'", (c) => "https://img-" + (c.get("tenant") as string) + ".example.com"],
+  },
+}));
+app.get("/c1/:id", (c) => c.json({ id: c.req.param("id"), tenant: c.get("tenant") }));
+
+// 2. Mix NONCE + custom block-body callback + 0-arg callback + outer preset secureHeadersNonce
+app.use("/c2/*", async (c, next) => {
+  c.set("secureHeadersNonce", "fixed-99");
+  await next();
+});
+app.use("/c2/*", secureHeaders({
+  contentSecurityPolicy: {
+    scriptSrc: [
+      "'self'",
+      NONCE,
+      (c, dir) => {
+        const tag = c.req.header("x-tag") ?? "v1";
+        return "https://" + dir + "-" + tag + ".example.com";
+      },
+    ],
+    styleSrc: [() => "'unsafe-inline'"],
+  },
+}));
+app.get("/c2/mix", (c) => c.text("n=" + c.get("secureHeadersNonce")));
+
+// 3. Wrapped in hono/combine except()
+app.use(
+  "/c3/*",
+  except(
+    (c) => c.req.header("x-skip") === "1",
+    secureHeaders({
+      contentSecurityPolicy: {
+        defaultSrc: ["'none'", (c) => "https://" + (c.req.header("x-host") ?? "default") + ".example.com"],
+      },
+    }),
+  ),
+);
+app.get("/c3/cond", (c) => c.text("ok"));
+
+// 4. 404 route under dynamic CSP callback
+app.use("/c4/*", secureHeaders({
+  contentSecurityPolicy: {
+    defaultSrc: [(c) => "https://" + (c.req.header("x-nf") ?? "nf") + ".example.com"],
+  },
+}));
+app.get("/c4/exists", (c) => c.text("exists"));
+
+export default app;
+`,
+      );
+
+      const bin = `${import.meta.dir}/../../target/debug/pyris`;
+      const build = Bun.spawnSync(
+        [bin, "build", entry, "-o", out, "--fail-on-fallback"],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      expect(build.exitCode, build.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("hono/secure-headers");
+      expect(code).not.toContain("hono/combine");
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+        expect(
+          pRes.headers.get("content-security-policy"),
+          `${label} csp`,
+        ).toBe(hRes.headers.get("content-security-policy"));
+        expect(
+          pRes.headers.get("content-security-policy-report-only"),
+          `${label} csp-ro`,
+        ).toBe(hRes.headers.get("content-security-policy-report-only"));
+        expect(
+          pRes.headers.get("x-frame-options"),
+          `${label} x-frame-options`,
+        ).toBe(hRes.headers.get("x-frame-options"));
+      };
+
+      await check(
+        "c1 with extra",
+        new Request("http://localhost/c1/42?extra=eu", { headers: { "x-tenant": "acme" } }),
+      );
+      await check(
+        "c1 without extra (undefined coercion)",
+        new Request("http://localhost/c1/7"),
+      );
+      await check(
+        "c2 mix NONCE + block + 0-arg",
+        new Request("http://localhost/c2/mix", { headers: { "x-tag": "beta" } }),
+      );
+      await check(
+        "c3 except skipped",
+        new Request("http://localhost/c3/cond", { headers: { "x-skip": "1", "x-host": "a" } }),
+      );
+      await check(
+        "c3 except enforced",
+        new Request("http://localhost/c3/cond", { headers: { "x-host": "prod" } }),
+      );
+      await check(
+        "c4 404 under dynamic CSP",
+        new Request("http://localhost/c4/missing", { headers: { "x-nf": "edge" } }),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

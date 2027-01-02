@@ -275,7 +275,7 @@ pub(super) fn rewrite_mw_callback_fn<'a>(
     official_mw: Option<&OfficialMwBindings>,
     wrapped: &str,
 ) -> Option<MwCallbackExpr> {
-    rewrite_mw_callback_fn_impl(fn_expr, val_placeholders, official_mw, wrapped, false)
+    rewrite_mw_callback_fn_impl(fn_expr, val_placeholders, official_mw, wrapped, false, false)
 }
 
 /// Synchronous-only variant of `rewrite_mw_callback_fn` for official middleware callbacks
@@ -286,7 +286,18 @@ pub(super) fn rewrite_sync_mw_callback_fn<'a>(
     official_mw: Option<&OfficialMwBindings>,
     wrapped: &str,
 ) -> Option<MwCallbackExpr> {
-    rewrite_mw_callback_fn_impl(fn_expr, val_placeholders, official_mw, wrapped, true)
+    rewrite_mw_callback_fn_impl(fn_expr, val_placeholders, official_mw, wrapped, true, false)
+}
+
+/// Synchronous-only variant where `c` (Context) is the first parameter followed by optional
+/// value parameters (e.g. `secureHeaders` CSP directive callbacks `(c, directive) => string`).
+pub(super) fn rewrite_sync_mw_callback_fn_ctx_first<'a>(
+    fn_expr: &'a oxc_ast::ast::Expression<'a>,
+    val_placeholders: &[&str],
+    official_mw: Option<&OfficialMwBindings>,
+    wrapped: &str,
+) -> Option<MwCallbackExpr> {
+    rewrite_mw_callback_fn_impl(fn_expr, val_placeholders, official_mw, wrapped, true, true)
 }
 
 fn rewrite_mw_callback_fn_impl<'a>(
@@ -295,6 +306,7 @@ fn rewrite_mw_callback_fn_impl<'a>(
     official_mw: Option<&OfficialMwBindings>,
     wrapped: &str,
     sync_only: bool,
+    ctx_first: bool,
 ) -> Option<MwCallbackExpr> {
     use oxc_ast::ast::{ArrowFunctionBody, BindingPattern, Expression};
     let expr = fn_expr.without_parentheses();
@@ -321,16 +333,35 @@ fn rewrite_mw_callback_fn_impl<'a>(
     if params.rest.is_some() || params.items.len() > val_placeholders.len() + 1 {
         return None;
     }
-    let c_name = if let Some(ctx_param) = params.items.get(val_placeholders.len()) {
-        let BindingPattern::BindingIdentifier(id) = &ctx_param.pattern else {
-            return None;
+    let (c_name, val_items) = if ctx_first {
+        let c_name = if let Some(ctx_param) = params.items.first() {
+            let BindingPattern::BindingIdentifier(id) = &ctx_param.pattern else {
+                return None;
+            };
+            id.name.as_str()
+        } else {
+            ""
         };
-        id.name.as_str()
+        let val_items = if params.items.len() > 1 {
+            &params.items[1..]
+        } else {
+            &[]
+        };
+        (c_name, val_items)
     } else {
-        ""
+        let c_name = if let Some(ctx_param) = params.items.get(val_placeholders.len()) {
+            let BindingPattern::BindingIdentifier(id) = &ctx_param.pattern else {
+                return None;
+            };
+            id.name.as_str()
+        } else {
+            ""
+        };
+        let val_param_count = params.items.len().min(val_placeholders.len());
+        (c_name, &params.items[..val_param_count])
     };
-    let val_param_count = params.items.len().min(val_placeholders.len());
-    for item in &params.items[..val_param_count] {
+    let val_param_count = val_items.len();
+    for item in val_items {
         if !c_name.is_empty() && !is_safe_binding_pattern(&item.pattern, c_name) {
             return None;
         }
@@ -339,7 +370,7 @@ fn rewrite_mw_callback_fn_impl<'a>(
     if let Some(body_expr) = arrow_expr_opt {
         let mut local_renames: Vec<(String, String)> = Vec::with_capacity(val_param_count);
         let mut all_ident_params = true;
-        for (i, item) in params.items[..val_param_count].iter().enumerate() {
+        for (i, item) in val_items.iter().enumerate() {
             if let BindingPattern::BindingIdentifier(id) = &item.pattern {
                 local_renames.push((id.name.as_str().to_string(), val_placeholders[i].to_string()));
             } else {
@@ -400,7 +431,7 @@ fn rewrite_mw_callback_fn_impl<'a>(
     };
     let mut reps = Vec::new();
     let mut has_user_call = false;
-    for item in &params.items[..val_param_count] {
+    for item in val_items {
         if let BindingPattern::AssignmentPattern(ap) = &item.pattern {
             if !collect_ctx_replacements(&ap.right, ctx, &mut reps, &mut has_user_call) {
                 return None;
@@ -413,7 +444,7 @@ fn rewrite_mw_callback_fn_impl<'a>(
         }
     }
     let mut param_strs = Vec::with_capacity(val_param_count);
-    for item in &params.items[..val_param_count] {
+    for item in val_items {
         let p_reps: Vec<_> = reps
             .iter()
             .filter(|(s, e, _)| {
