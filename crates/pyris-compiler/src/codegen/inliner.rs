@@ -31,8 +31,8 @@ pub(super) use super::inliner_placeholder::{
     resolve_mw_var_placeholders_in_response, simplify_header_coalesce,
 };
 pub(super) use super::inliner_mw::{
-    MwCallbackExpr, rewrite_mw_callback_fn, rewrite_safe_ctx_expr, rewrite_safe_post_ctx_expr,
-    rewrite_sync_mw_callback_fn,
+    MwCallbackExpr, rewrite_mw_callback_fn, rewrite_mw_callback_function, rewrite_safe_ctx_expr,
+    rewrite_safe_post_ctx_expr, rewrite_sync_mw_callback_fn,
 };
 
 pub(super) use super::inliner_resp::{

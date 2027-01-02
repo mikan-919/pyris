@@ -7319,4 +7319,178 @@ export default app;
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Cycle 115: hono/jwk dynamic keys(c) & jwks_uri(c) callbacks match Hono v5", async () => {
+    const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const dir = new URL("./dist/jwk-dynamic-cb", import.meta.url).pathname;
+    const entry = `${dir}/app.ts`;
+    const out = `${dir}/app.out.js`;
+    mkdirSync(dir, { recursive: true });
+
+    // Generate two real ES256 keypairs for multi-tenant & JWKS endpoint verification
+    const kpA = await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["sign", "verify"],
+    );
+    const kpB = await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["sign", "verify"],
+    );
+    const pubA = { ...(await crypto.subtle.exportKey("jwk", kpA.publicKey)), kid: "kid-a", alg: "ES256" };
+    const pubB = { ...(await crypto.subtle.exportKey("jwk", kpB.publicKey)), kid: "kid-b", alg: "ES256" };
+
+    const b64u = (buf: Uint8Array) =>
+      Buffer.from(buf).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const signEs256 = async (priv: CryptoKey, kid: string, payload: Record<string, unknown>) => {
+      const te = new TextEncoder();
+      const h = b64u(te.encode(JSON.stringify({ alg: "ES256", typ: "JWT", kid })));
+      const p = b64u(te.encode(JSON.stringify(payload)));
+      const sig = new Uint8Array(
+        await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, priv, te.encode(`${h}.${p}`)),
+      );
+      return `${h}.${p}.${b64u(sig)}`;
+    };
+
+    const now = Math.floor(Date.now() / 1000);
+    const tokA = await signEs256(kpA.privateKey, "kid-a", { sub: "alice", tenant: "a", iat: now - 5, exp: now + 300 });
+    const tokB = await signEs256(kpB.privateKey, "kid-b", { sub: "bob", tenant: "b", iat: now - 5, exp: now + 300 });
+
+    const jwksServer = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/a/.well-known/jwks.json") {
+          return Response.json({ keys: [pubA] });
+        }
+        if (url.pathname === "/b/.well-known/jwks.json") {
+          return Response.json({ keys: [pubB] });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const jwksBase = `http://127.0.0.1:${jwksServer.port}`;
+
+    try {
+      writeFileSync(
+        entry,
+        `import { Hono } from "hono";
+import { jwk } from "hono/jwk";
+import { some } from "hono/combine";
+
+const KEY_A = ${JSON.stringify(pubA)};
+const KEY_B = ${JSON.stringify(pubB)};
+const JWKS_BASE = ${JSON.stringify(jwksBase)};
+
+function getTenantKeys(tenant: string | undefined) {
+  if (tenant === "boom-err") throw new Error("key store down");
+  if (tenant === "boom-type") throw new TypeError("bad key");
+  return tenant === "b" ? [KEY_B] : [KEY_A];
+}
+
+const app = new Hono<{ Variables: { tenant: string; jwtPayload?: { sub: string } } }>();
+
+// 1. Sync arrow keys(c) using header + module-scope helper (including Error vs TypeError parity)
+app.use(
+  "/sync-keys/*",
+  jwk({
+    keys: (c) => getTenantKeys(c.req.header("x-tenant")),
+    alg: ["ES256"],
+  }),
+);
+app.get("/sync-keys/me", (c) => c.json({ sub: c.get("jwtPayload")?.sub ?? null }));
+
+// 2. Async arrow keys(c) using c.get("tenant") from prior middleware + allow_anon
+app.use("/async-keys/*", async (c, next) => {
+  c.set("tenant", c.req.header("x-tenant") ?? "a");
+  await next();
+});
+app.use(
+  "/async-keys/*",
+  jwk({
+    keys: async (c) => {
+      const t = c.get("tenant");
+      return await Promise.resolve(getTenantKeys(t));
+    },
+    alg: ["ES256"],
+    allow_anon: true,
+  }),
+);
+app.get("/async-keys/me", (c) => c.json({ sub: c.get("jwtPayload")?.sub ?? "anon" }));
+
+// 3. Dynamic jwks_uri(c) async method shorthand
+app.use(
+  "/dyn-uri/*",
+  jwk({
+    async jwks_uri(c) {
+      const t = c.req.header("x-tenant") ?? "a";
+      return JWKS_BASE + "/" + t + "/.well-known/jwks.json";
+    },
+    alg: ["ES256"],
+  }),
+);
+app.get("/dyn-uri/me", (c) => c.json({ sub: c.get("jwtPayload")?.sub ?? null }));
+
+// 4. combine some() with dynamic keys(c) and jwks_uri(c)
+app.use(
+  "/some/*",
+  some(
+    jwk({ keys: () => [KEY_A], alg: ["ES256"] }),
+    jwk({ jwks_uri: (c) => JWKS_BASE + "/" + (c.req.header("x-tenant") ?? "b") + "/.well-known/jwks.json", alg: ["ES256"] }),
+  ),
+);
+app.get("/some/me", (c) => c.json({ sub: c.get("jwtPayload")?.sub ?? null }));
+
+export default app;
+`,
+      );
+
+      const bin = `${import.meta.dir}/../../target/debug/pyris`;
+      const build = Bun.spawnSync(
+        [bin, "build", entry, "-o", out, "--fail-on-fallback"],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      expect(build.exitCode, build.stderr.toString()).toBe(0);
+      const code = readFileSync(out, "utf8");
+      expect(code).not.toContain("__PyrisContext");
+      expect(code).not.toContain("hono/jwk");
+      expect(code).not.toContain("hono/combine");
+
+      const { default: pyrisApp } = await import(`${out}?t=${Date.now()}`);
+      const { default: honoApp } = await import(`${entry}?t=${Date.now()}`);
+
+      const check = async (label: string, req: Request) => {
+        const pRes = await pyrisApp.fetch(req.clone());
+        const hRes = await honoApp.fetch(req.clone());
+        expect(pRes.status, `${label} status`).toBe(hRes.status);
+        expect(await pRes.text(), `${label} body`).toBe(await hRes.text());
+        expect(pRes.headers.get("www-authenticate"), `${label} www-authenticate`).toBe(
+          hRes.headers.get("www-authenticate"),
+        );
+      };
+
+      await check("sync-keys tenant a valid", new Request("http://localhost/sync-keys/me", { headers: { authorization: `Bearer ${tokA}`, "x-tenant": "a" } }));
+      await check("sync-keys tenant b valid", new Request("http://localhost/sync-keys/me", { headers: { authorization: `Bearer ${tokB}`, "x-tenant": "b" } }));
+      await check("sync-keys wrong tenant -> 401", new Request("http://localhost/sync-keys/me", { headers: { authorization: `Bearer ${tokA}`, "x-tenant": "b" } }));
+      await check("sync-keys no token -> 401", new Request("http://localhost/sync-keys/me"));
+      await check("sync-keys plain Error -> 500 onError", new Request("http://localhost/sync-keys/me", { headers: { authorization: `Bearer ${tokA}`, "x-tenant": "boom-err" } }));
+      await check("sync-keys TypeError -> 401", new Request("http://localhost/sync-keys/me", { headers: { authorization: `Bearer ${tokA}`, "x-tenant": "boom-type" } }));
+
+      await check("async-keys anon (no token, even with boom-err header)", new Request("http://localhost/async-keys/me", { headers: { "x-tenant": "boom-err" } }));
+      await check("async-keys tenant b valid", new Request("http://localhost/async-keys/me", { headers: { authorization: `Bearer ${tokB}`, "x-tenant": "b" } }));
+      await check("async-keys tenant a with tokB -> 401", new Request("http://localhost/async-keys/me", { headers: { authorization: `Bearer ${tokB}`, "x-tenant": "a" } }));
+
+      await check("dyn-uri tenant a valid", new Request("http://localhost/dyn-uri/me", { headers: { authorization: `Bearer ${tokA}`, "x-tenant": "a" } }));
+      await check("dyn-uri tenant b valid", new Request("http://localhost/dyn-uri/me", { headers: { authorization: `Bearer ${tokB}`, "x-tenant": "b" } }));
+      await check("dyn-uri mismatch -> 401", new Request("http://localhost/dyn-uri/me", { headers: { authorization: `Bearer ${tokA}`, "x-tenant": "b" } }));
+
+      await check("some first branch (tokA)", new Request("http://localhost/some/me", { headers: { authorization: `Bearer ${tokA}` } }));
+      await check("some second branch (tokB via jwks_uri)", new Request("http://localhost/some/me", { headers: { authorization: `Bearer ${tokB}`, "x-tenant": "b" } }));
+      await check("some both fail -> 401", new Request("http://localhost/some/me", { headers: { authorization: `Bearer ${tokB}`, "x-tenant": "a" } }));
+    } finally {
+      jwksServer.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

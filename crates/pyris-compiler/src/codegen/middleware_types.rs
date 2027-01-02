@@ -306,10 +306,59 @@ pub(super) enum JwtAuthKind {
     },
     Jwk {
         keys_expr: Option<String>,
+        keys_cb: Option<super::inliner::MwCallbackExpr>,
         jwks_uri: Option<String>,
+        jwks_uri_cb: Option<super::inliner::MwCallbackExpr>,
         algs: Vec<String>,
         allow_anon: bool,
     },
+}
+
+impl JwtAuthGuard {
+    pub(super) fn resolve_placeholders(
+        &mut self,
+        promoted_vars: &[(String, String)],
+        params: &[crate::trie::TrieParam],
+    ) {
+        if let JwtAuthKind::Jwk {
+            keys_cb,
+            jwks_uri_cb,
+            ..
+        } = &mut self.kind
+        {
+            if let Some(cb) = keys_cb {
+                cb.expr_js =
+                    super::inliner::resolve_mw_var_placeholders(&cb.expr_js, promoted_vars, params);
+            }
+            if let Some(cb) = jwks_uri_cb {
+                cb.expr_js =
+                    super::inliner::resolve_mw_var_placeholders(&cb.expr_js, promoted_vars, params);
+            }
+        }
+    }
+
+    pub(super) fn push_all_exprs(&self, buf: &mut String) {
+        if let JwtAuthKind::Jwk {
+            keys_expr,
+            keys_cb,
+            jwks_uri_cb,
+            ..
+        } = &self.kind
+        {
+            if let Some(expr) = keys_expr {
+                buf.push(' ');
+                buf.push_str(expr);
+            }
+            if let Some(cb) = keys_cb {
+                buf.push(' ');
+                buf.push_str(&cb.expr_js);
+            }
+            if let Some(cb) = jwks_uri_cb {
+                buf.push(' ');
+                buf.push_str(&cb.expr_js);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1590,6 +1639,7 @@ impl SomeBranch {
                     );
                 }
             }
+            Self::Jwt(jg) => jg.resolve_placeholders(promoted_vars, params),
             Self::CustomSteps { steps, .. } => {
                 for step in steps {
                     step.resolve_placeholders(promoted_vars, params);
@@ -1624,6 +1674,7 @@ impl SomeBranch {
                     buf.push_str(&cb.expr_js);
                 }
             }
+            Self::Jwt(jg) => jg.push_all_exprs(buf),
             Self::BodyLimit(bl) => bl.push_all_exprs(buf),
             Self::CustomSteps { steps, .. } => {
                 for step in steps {

@@ -278,6 +278,31 @@ pub(super) fn rewrite_mw_callback_fn<'a>(
     rewrite_mw_callback_fn_impl(fn_expr, val_placeholders, official_mw, wrapped, false, false)
 }
 
+/// Variant of `rewrite_mw_callback_fn` for `ObjectPropertyKind::MethodProperty` methods
+/// (e.g. `jwk({ async jwks_uri(c) { ... } })`).
+pub(super) fn rewrite_mw_callback_function<'a>(
+    func: &'a oxc_ast::ast::Function<'a>,
+    val_placeholders: &[&str],
+    official_mw: Option<&OfficialMwBindings>,
+    wrapped: &str,
+) -> Option<MwCallbackExpr> {
+    if func.generator {
+        return None;
+    }
+    let body = func.body.as_ref()?;
+    rewrite_mw_callback_parts(
+        func.r#async,
+        &func.params,
+        None,
+        Some(body.as_ref()),
+        val_placeholders,
+        official_mw,
+        wrapped,
+        false,
+        false,
+    )
+}
+
 /// Synchronous-only variant of `rewrite_mw_callback_fn` for official middleware callbacks
 /// that Hono invokes without `await` (e.g. `requestId({ generator: (c) => ... })`).
 pub(super) fn rewrite_sync_mw_callback_fn<'a>(
@@ -308,7 +333,7 @@ fn rewrite_mw_callback_fn_impl<'a>(
     sync_only: bool,
     ctx_first: bool,
 ) -> Option<MwCallbackExpr> {
-    use oxc_ast::ast::{ArrowFunctionBody, BindingPattern, Expression};
+    use oxc_ast::ast::{ArrowFunctionBody, Expression};
     let expr = fn_expr.without_parentheses();
     let (is_async_fn, params, arrow_expr_opt, func_body_opt) = match expr {
         Expression::ArrowFunctionExpression(arrow) => {
@@ -326,6 +351,32 @@ fn rewrite_mw_callback_fn_impl<'a>(
         }
         _ => return None,
     };
+    rewrite_mw_callback_parts(
+        is_async_fn,
+        params,
+        arrow_expr_opt,
+        func_body_opt,
+        val_placeholders,
+        official_mw,
+        wrapped,
+        sync_only,
+        ctx_first,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rewrite_mw_callback_parts<'a>(
+    is_async_fn: bool,
+    params: &'a oxc_ast::ast::FormalParameters<'a>,
+    arrow_expr_opt: Option<&'a oxc_ast::ast::Expression<'a>>,
+    func_body_opt: Option<&'a oxc_ast::ast::FunctionBody<'a>>,
+    val_placeholders: &[&str],
+    official_mw: Option<&OfficialMwBindings>,
+    wrapped: &str,
+    sync_only: bool,
+    ctx_first: bool,
+) -> Option<MwCallbackExpr> {
+    use oxc_ast::ast::BindingPattern;
     if sync_only && is_async_fn {
         return None;
     }

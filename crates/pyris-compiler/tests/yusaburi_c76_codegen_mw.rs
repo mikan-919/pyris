@@ -240,3 +240,73 @@ export default app;
     );
     assert_eq!(out.report.fused_middlewares, 0);
 }
+
+#[test]
+fn jwk_dynamic_keys_and_jwks_uri_callbacks_fuse_zero_context() {
+    let src = r#"
+import { Hono } from "hono";
+import { jwk } from "hono/jwk";
+import { some } from "hono/combine";
+function getKeys(t: string | undefined) { return t ? [] : []; }
+const app = new Hono();
+app.use("/a/*", jwk({
+  keys: (c) => getKeys(c.req.header("x-tenant")),
+  alg: ["ES256"],
+}));
+app.get("/a/hi", (c) => c.json(c.get("jwtPayload")));
+app.use("/b/*", jwk({
+  async jwks_uri(c) { return "https://example.com/" + (c.req.header("x-tenant") ?? "a"); },
+  alg: ["RS256"],
+}));
+app.get("/b/hi", (c) => c.json(c.get("jwtPayload")));
+app.use("/c/*", some(
+  jwk({ keys: async (c) => getKeys(c.req.header("x-t")), alg: ["ES256"] }),
+  jwk({ jwks_uri: (c) => "https://example.com/jwks.json", alg: ["RS256"] }),
+));
+app.get("/c/hi", (c) => c.json(c.get("jwtPayload")));
+export default app;
+"#;
+    let out = compile_source(src, "c115_jwk_dynamic.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        out.report.context_eliminated,
+        "jwk dynamic keys/jwks_uri callbacks must stay Zero-Context:\n{}",
+        out.code
+    );
+    assert!(
+        !out.code.contains("hono/jwk") && !out.code.contains("hono/combine"),
+        "hono/jwk and hono/combine imports should be pruned:\n{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("__pyris_jwk_verify(")
+            && out.code.contains("instanceof Error && __je.constructor === Error")
+            && out.code.contains("function getKeys("),
+        "expected __pyris_jwk_verify, Error rethrow guard, and retained helper:\n{}",
+        out.code
+    );
+}
+
+#[test]
+fn jwk_dynamic_callbacks_reject_unsafe_forms_safely() {
+    let src = r#"
+import { Hono } from "hono";
+import { jwk } from "hono/jwk";
+function loadKeys(c: any) { return [c.req.url]; }
+const app = new Hono();
+app.use("/ident/*", jwk({ keys: loadKeys, alg: ["ES256"] }));
+app.get("/ident/hi", (c) => c.text("ok"));
+app.use("/gen/*", jwk({ *keys() { yield []; }, alg: ["ES256"] } as any));
+app.get("/gen/hi", (c) => c.text("ok"));
+app.use("/ctx/*", jwk({ jwks_uri: (c) => String(c.res.status), alg: ["RS256"] }));
+app.get("/ctx/hi", (c) => c.text("ok"));
+export default app;
+"#;
+    let out = compile_source(src, "c115_jwk_reject.ts", &CompileOptions::default())
+        .expect("compile_source should succeed");
+    assert!(
+        !out.report.context_eliminated,
+        "named-fn, generator, and unsupported-ctx jwk callbacks must fall back safely"
+    );
+    assert_eq!(out.report.fused_middlewares, 0);
+}

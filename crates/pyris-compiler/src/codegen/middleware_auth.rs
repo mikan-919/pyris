@@ -825,7 +825,9 @@ pub(super) fn extract_jwt_or_jwk_mw<'a>(
     let mut secret: Option<String> = None;
     let mut alg: Option<String> = None;
     let mut keys_expr: Option<String> = None;
+    let mut keys_cb: Option<super::inliner::MwCallbackExpr> = None;
     let mut jwks_uri: Option<String> = None;
+    let mut jwks_uri_cb: Option<super::inliner::MwCallbackExpr> = None;
     let mut jwk_algs: Option<Vec<String>> = None;
     let mut allow_anon = false;
     let mut header_name = "authorization".to_string();
@@ -839,6 +841,34 @@ pub(super) fn extract_jwt_or_jwk_mw<'a>(
     let mut typ: Option<String> = None;
 
     for prop in &obj.properties {
+        if let ObjectPropertyKind::MethodProperty(m) = prop {
+            if !is_jwk || m.kind != oxc_ast::ast::ObjectMethodKind::Method {
+                return None;
+            }
+            let key = match &m.key {
+                PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                PropertyKey::StringLiteral(s) => s.value.as_str()?,
+                _ => return None,
+            };
+            let cb = super::inliner::rewrite_mw_callback_function(
+                &m.value,
+                &[],
+                Some(official),
+                wrapped,
+            )?;
+            match key {
+                "keys" => {
+                    keys_cb = Some(cb);
+                    keys_expr = None;
+                }
+                "jwks_uri" => {
+                    jwks_uri_cb = Some(cb);
+                    jwks_uri = None;
+                }
+                _ => return None,
+            }
+            continue;
+        }
         let ObjectPropertyKind::ObjectProperty(p) = prop else {
             return None;
         };
@@ -866,9 +896,18 @@ pub(super) fn extract_jwt_or_jwk_mw<'a>(
                 Expression::ArrayExpression(arr) => {
                     let slice = wrapped.get(arr.span.start as usize..arr.span.end as usize)?;
                     keys_expr = Some(slice.to_string());
+                    keys_cb = None;
                 }
-                Expression::Identifier(id) if id.name == "undefined" => {}
-                _ => return None,
+                Expression::Identifier(id) if id.name == "undefined" => {
+                    keys_expr = None;
+                    keys_cb = None;
+                }
+                _ => {
+                    let cb =
+                        super::inliner::rewrite_mw_callback_fn(&p.value, &[], Some(official), wrapped)?;
+                    keys_cb = Some(cb);
+                    keys_expr = None;
+                }
             },
             "jwks_uri" if is_jwk => {
                 if let Some(v) = official.resolve_const_str(&p.value) {
@@ -876,9 +915,15 @@ pub(super) fn extract_jwt_or_jwk_mw<'a>(
                         return None;
                     }
                     jwks_uri = Some(v.to_string());
+                    jwks_uri_cb = None;
                 } else if matches!(&p.value, Expression::Identifier(id) if id.name == "undefined") {
+                    jwks_uri = None;
+                    jwks_uri_cb = None;
                 } else {
-                    return None;
+                    let cb =
+                        super::inliner::rewrite_mw_callback_fn(&p.value, &[], Some(official), wrapped)?;
+                    jwks_uri_cb = Some(cb);
+                    jwks_uri = None;
                 }
             }
             "alg" if is_jwk => {
@@ -1013,12 +1058,19 @@ pub(super) fn extract_jwt_or_jwk_mw<'a>(
             });
         }
     } else if is_jwk {
-        if (keys_expr.is_some() || jwks_uri.is_some()) && jwk_algs.is_some() {
+        if (keys_expr.is_some()
+            || keys_cb.is_some()
+            || jwks_uri.is_some()
+            || jwks_uri_cb.is_some())
+            && jwk_algs.is_some()
+        {
             return Some(StaticHeaderMw {
                 jwt_auths: vec![JwtAuthGuard {
                     kind: JwtAuthKind::Jwk {
                         keys_expr,
+                        keys_cb,
                         jwks_uri,
+                        jwks_uri_cb,
                         algs: jwk_algs.unwrap(),
                         allow_anon,
                     },

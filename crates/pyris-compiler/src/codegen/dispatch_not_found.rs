@@ -357,8 +357,10 @@ fn prepare_mws_for_404(
         for ld in &mw.language_detectors {
             promoted_vars.push(("language".to_string(), ld.var_name().to_string()));
         }
-        for (ji, _) in mw.jwt_auths.iter().enumerate() {
-            let var_name = if mw.jwt_auths.len() == 1 {
+        let jwt_len = mw.jwt_auths.len();
+        for (ji, jg) in mw.jwt_auths.iter_mut().enumerate() {
+            jg.resolve_placeholders(&promoted_vars, &[]);
+            let var_name = if jwt_len == 1 {
                 format!("__pyris_jwt_{mw_idx}")
             } else {
                 format!("__pyris_jwt_{mw_idx}_{ji}")

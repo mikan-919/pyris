@@ -430,6 +430,9 @@ pub(super) fn analyze_runtime_features(
                             mw_404_expr.push_str(cond);
                         }
                     }
+                    for jg in &m.jwt_auths {
+                        jg.push_all_exprs(&mut mw_404_expr);
+                    }
                     for ld in &m.language_detectors {
                         if let Some(cond) = &ld.skip_cond {
                             mw_404_expr.push(' ');
@@ -704,6 +707,9 @@ pub(super) fn analyze_runtime_features(
                             all_expr.push(' ');
                             all_expr.push_str(digest_fn);
                         }
+                    }
+                    for jg in &mw.jwt_auths {
+                        jg.push_all_exprs(&mut all_expr);
                     }
                     for ld in &mw.language_detectors {
                         if let Some(cond) = &ld.skip_cond {

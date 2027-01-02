@@ -287,15 +287,12 @@ fn jwt_verify_call_expr(jg: &JwtAuthGuard, tok_var: &str, opts_expr: &str) -> St
         }
         JwtAuthKind::Jwk {
             keys_expr,
+            keys_cb,
             jwks_uri,
+            jwks_uri_cb,
             algs,
             ..
         } => {
-            let keys_s = keys_expr.as_deref().unwrap_or("null");
-            let uri_s = match jwks_uri {
-                Some(u) => format!("{u:?}"),
-                None => "null".to_string(),
-            };
             let algs_s = format!(
                 "[{}]",
                 algs.iter()
@@ -303,7 +300,31 @@ fn jwt_verify_call_expr(jg: &JwtAuthGuard, tok_var: &str, opts_expr: &str) -> St
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            format!("await __pyris_jwk_verify({tok_var}, {keys_s}, {uri_s}, {algs_s}, {opts_expr})")
+            if keys_cb.is_none() && jwks_uri_cb.is_none() {
+                let keys_s = keys_expr.as_deref().unwrap_or("null");
+                let uri_s = match jwks_uri {
+                    Some(u) => format!("{u:?}"),
+                    None => "null".to_string(),
+                };
+                format!("await __pyris_jwk_verify({tok_var}, {keys_s}, {uri_s}, {algs_s}, {opts_expr})")
+            } else {
+                let keys_s = if let Some(cb) = keys_cb {
+                    cb.expr_js.clone()
+                } else {
+                    keys_expr.as_deref().unwrap_or("null").to_string()
+                };
+                let uri_s = if let Some(cb) = jwks_uri_cb {
+                    cb.expr_js.clone()
+                } else {
+                    match jwks_uri {
+                        Some(u) => format!("{u:?}"),
+                        None => "null".to_string(),
+                    }
+                };
+                format!(
+                    "await (async () => {{ try {{ const __jk = {keys_s}; const __ju = {uri_s}; return await __pyris_jwk_verify({tok_var}, __jk, __ju, {algs_s}, {opts_expr}); }} catch (__je) {{ if (__je instanceof Error && __je.constructor === Error) throw __je; return null; }} }})()"
+                )
+            }
         }
     }
 }

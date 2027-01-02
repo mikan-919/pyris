@@ -4663,13 +4663,15 @@ export default app;
             out.code
         );
 
-        // 2. Dynamic keys function bails out safely to runtime hono/jwk
+        // 2. Named keys function identifier bails out safely to runtime hono/jwk
+        //    (inline dynamic keys(c) callbacks fuse Zero-Context as of Cycle 115)
         let src_bail = r#"
 import { Hono } from "hono";
 import { jwk } from "hono/jwk";
 
+declare function loadKeys(c: unknown): Promise<unknown[]>;
 const app = new Hono();
-app.use("/dyn/*", jwk({ keys: async (c) => [], alg: ["RS256"] }));
+app.use("/dyn/*", jwk({ keys: loadKeys, alg: ["RS256"] }));
 app.get("/dyn/ok", (c) => c.text("ok"));
 
 export default app;
@@ -4677,7 +4679,7 @@ export default app;
         let out_bail = compile_source(src_bail, "r89_bail.ts", &CompileOptions::default()).unwrap();
         assert!(
             out_bail.code.contains("\"hono/jwk\""),
-            "expected dynamic keys callback in jwk() to bail out cleanly:\n{}",
+            "expected named keys callback identifier in jwk() to bail out cleanly:\n{}",
             out_bail.code
         );
     }
